@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>0.1.0</Version>
+    <ApplicationIcon>CuiGuang.ico</ApplicationIcon>
+    <AssemblyName>CuiGuang.Editor</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
+    <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
+  </ItemGroup>
+</Project>

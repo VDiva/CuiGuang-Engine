@@ -1,0 +1,260 @@
+using System.Globalization;
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using CuiGuang.Core;
+using static CuiGuang.Editor.Kit;
+
+namespace CuiGuang.Editor;
+
+partial class Studio
+{
+    readonly List<Action> numberRefresh = [];
+    readonly HashSet<string> closedSections = [];
+    static (string key, string color) ObjectIcon(GameObject o) => o.Source switch
+    {
+        World.Camera => ("camera", "#90BFE5"),
+        World.Light => ("sun", "#FFBC66"),
+        _ when o.Name.Contains("灯") => ("lamp", "#E4A270"),
+        _ when o.Name.Contains("枫") || o.Name.Contains("松") => ("leaf", "#82C59E"),
+        _ when o.Meshes.FirstOrDefault()?.Material.Kind == 1 => ("water", "#66BBD3"),
+        _ => ("cube", "#A7B9D1")
+    };
+
+    void Select(GameObject obj)
+    {
+        selected = obj; overlayWidth = -1; RevealSelected(); RebuildHierarchy(); RebuildInspector();
+    }
+    static string Format(float f) => f.ToString("0.####", CultureInfo.InvariantCulture);
+    static void Commit(TextBox field, Action<string> action)
+    {
+        string last = field.Text;
+        field.GotKeyboardFocus += (_, _) => { last = field.Text; field.Dispatcher.BeginInvoke(() => field.SelectAll()); };
+        field.LostKeyboardFocus += (_, _) => { if (field.Text != last) action(field.Text.Trim()); };
+        field.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter) { e.Handled = true; Keyboard.ClearFocus(); }
+        };
+    }
+    void SyncNumbers() { foreach (var update in numberRefresh) update(); }
+    void RebuildInspector()
+    {
+        inspector.Children.Clear(); numberRefresh.Clear();
+        var obj = selected;
+        var (key, color) = ObjectIcon(obj);
+        var name = new TextBox { Text = obj.Name, FontWeight = FontWeights.SemiBold, Height = 27, FontSize = 13 };
+        Commit(name, s =>
+        {
+            if (string.IsNullOrWhiteSpace(s)) { name.Text = obj.Name; return; }
+            Remember(); obj.Name = s; RebuildHierarchy();
+        });
+        var tick = Tick(obj.Enabled, () => ShowObject(obj));
+        var row = Docked(Icon(key, color, 28).Margin(0, 0, 10), null, Docked(tick.Margin(0, 0, 7), null, name));
+        inspector.Children.Add(row.Margin(12, 15, 12, 9));
+        inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Text("默认层", Muted, 11.5),
+            Text(obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
+        if (obj.Parent != null)
+        {
+            var parent = Btn(Caption("tree", obj.Parent.Name, Soft), "选择父对象", () => Select(obj.Parent));
+            inspector.Children.Add(Docked(Text("父级", Soft).Margin(0, 0, 14), null, parent).Margin(14, 0, 14, 8));
+        }
+        var body = Section("move", obj.Parent == null ? "变换" : "局部变换", "Transform", () =>
+        {
+            Remember(); obj.Position = Vector3.Zero; obj.Rotation = Vector3.Zero; obj.Scale = Vector3.One; RebuildInspector();
+        });
+        void Values(string label, Func<Vector3> get, Action<Vector3> set)
+        {
+            var cells = new UniformGrid { Rows = 1, Columns = 3 };
+            for (int a = 0; a < 3; a++)
+            {
+                int i = a;
+                var field = new TextBox { Text = Format(get()[i]), Padding = new(3, 0, 1, 0), FontSize = 11.8, Height = 24 };
+                float displayed = get()[i];
+                numberRefresh.Add(() =>
+                {
+                    float next = get()[i];
+                    if (next == displayed) return;
+                    displayed = next;
+                    field.Text = Format(next);
+                });
+                Commit(field, s =>
+                {
+                    if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) && float.IsFinite(v) && Math.Abs(v) <= 1000000)
+                    {
+                        if (label == "缩放" && MathF.Abs(v) < .000001f) v = .000001f;
+                        var vec = get(); if (vec[i] != v) { Remember(); vec[i] = v; set(vec); }
+                    }
+                    field.Text = Format(displayed = get()[i]);
+                });
+                cells.Children.Add(Docked(Text("XYZ"[i].ToString(), axisColors[i], 11, true).Margin(5, 0, 4), null, field));
+            }
+            var title = Text(label, Soft); title.Width = 43;
+            body.Children.Add(Docked(title, null, cells).Margin(0, 3));
+        }
+        Values("位置", () => obj.Position, v => obj.Position = v);
+        Values("旋转", () => obj.Rotation, v => obj.Rotation = v);
+        Values("缩放", () => obj.Scale, v => obj.Scale = v);
+        if (obj == Light)
+        {
+            var lit = Section("sun", "平行光", "Light");
+            Property(lit, "光源类型", Text("方向光"));
+            Range(lit, "强度", scene.SunIntensity, 0, 3, v => scene.SunIntensity = v);
+            Property(lit, "投射阴影", Tick(scene.Shadows, () => { Remember(); scene.Shadows = !scene.Shadows; UpdateToolbar(); RebuildInspector(); }));
+        }
+        else if (obj == MainCamera)
+        {
+            var cam = Section("camera", "主摄像机", "Camera");
+            Property(cam, "投影方式", Text("透视")); Property(cam, "垂直视场角", Text("52°"));
+            cam.Children.Add(Btn("匹配当前场景视角", "Ctrl+Shift+F", AlignCamera).Margin(0, 4));
+        }
+        else if (obj.Meshes.Count > 0)
+        {
+            var mesh = Section("cube", "网格渲染器", "Mesh Renderer");
+            Property(mesh, "网格", Text(obj.Source == "" ? "程序化模型" : obj.Source == "model" ? "导入模型" : obj.Source));
+            Property(mesh, "三角形", Text(obj.Meshes.Sum(m => m.Indices.Length / 3).ToString("N0")));
+            Property(mesh, "材质槽", Text(string.Join("  /  ", obj.Meshes.Select(m => m.Material.Name).Distinct()), Fg, 11.5));
+            var mat = Section("material", "材质", "PBR", () => { Remember(); obj.Roughness = obj.Metallic = -1; obj.Tint = Vector4.One; RebuildInspector(); });
+            var panel = new Border
+            {
+                Height = 20,
+                CornerRadius = new(3),
+                BorderThickness = new(1),
+                BorderBrush = B("#62656B"),
+                Background = new SolidColorBrush(Color.FromRgb((byte)(255 * obj.Tint.X), (byte)(255 * obj.Tint.Y), (byte)(255 * obj.Tint.Z)))
+            };
+            var text = new TextBox { Text = $"#{(byte)(255 * obj.Tint.X):X2}{(byte)(255 * obj.Tint.Y):X2}{(byte)(255 * obj.Tint.Z):X2}", Width = 74, Height = 24 };
+            Commit(text, s =>
+            {
+                if (s.Length == 7 && s.StartsWith('#') && uint.TryParse(s[1..], NumberStyles.HexNumber, null, out var c))
+                {
+                    Remember(); obj.Tint = new(((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, 1);
+                }
+                RebuildInspector();
+            });
+            panel.Cursor = Cursors.Hand;
+            panel.ToolTip = "单击选取颜色，或输入 #RRGGBB";
+            panel.MouseLeftButtonDown += (_, _) => PickColor(panel, obj);
+            Property(mat, "颜色叠加", Docked(null, text.Margin(7, 0, 0), panel));
+            var m = obj.Meshes[0].Material;
+            Range(mat, "金属度", obj.Metallic < 0 ? m.Metallic : obj.Metallic, 0, 1, v => obj.Metallic = v);
+            Range(mat, "粗糙度", obj.Roughness < 0 ? m.Roughness : obj.Roughness, 0, 1, v => obj.Roughness = v);
+            if (obj.Meshes.Count > 1)
+                mat.Children.Add(Text(obj.Metallic < 0 && obj.Roughness < 0 ? "显示首个材质值，调整后覆盖所有材质" : "调整会覆盖所有材质，重置恢复原值", Muted, 10.5).Margin(0, 5));
+        }
+        if (obj != Light)
+        {
+            var lighting = Section("sun", "场景光照", "Lighting");
+            Range(lighting, "阳光强度", scene.SunIntensity, 0, 3, v => scene.SunIntensity = v);
+            Property(lighting, "实时阴影", Tick(scene.Shadows, () => { Remember(); scene.Shadows = !scene.Shadows; UpdateToolbar(); RebuildInspector(); }));
+        }
+        foreach (var c in obj.Components)
+        {
+            var settings = Section("console", c is RotateComponent ? "自动旋转" : "上下浮动", c is RotateComponent ? "Rotate" : "Bob");
+            var remove = Tool("trash", "移除组件", () => { Remember(); obj.Components.Remove(c); RebuildInspector(); });
+            Property(settings, "启用", Docked(null, remove, Tick(c.Enabled, () => { Remember(); c.Enabled = !c.Enabled; RebuildInspector(); })));
+            if (c is RotateComponent spin)
+                Range(settings, "角速度 °/s", spin.DegreesPerSecond, -360, 360, x => spin.DegreesPerSecond = x);
+            if (c is BobComponent bob)
+            {
+                Range(settings, "振幅 m", bob.Height, 0, 5, x => bob.Height = x);
+                Range(settings, "速度 rad/s", bob.Speed, 0, 10, x => bob.Speed = x);
+            }
+        }
+        Button add = Btn(Caption("plus", "添加组件"), "添加运行时行为", () => { });
+        add.Click += (_, _) => Menu(add, ("自动旋转", "Rotate", () => Attach(new RotateComponent())),
+            ("上下浮动", "Bob", () => Attach(new BobComponent())));
+        add.Background = B("#333740"); add.BorderBrush = B("#454950"); add.BorderThickness = new(1);
+        inspector.Children.Add(add.Margin(14, 10));
+    }
+
+    void Attach(Component component)
+    {
+        if (selected.Components.Any(c => c.GetType() == component.GetType()))
+        {
+            Log("此对象已挂载同类型组件"); return;
+        }
+        Remember(); selected.Components.Add(component);
+        RebuildInspector(); Log("组件已添加，点击播放可预览效果");
+        inspector.Dispatcher.BeginInvoke(() => ((FrameworkElement)inspector.Children[inspector.Children.Count - 1]).BringIntoView());
+    }
+
+    void PickColor(FrameworkElement anchor, GameObject obj)
+    {
+        var p = new Popup { Placement = PlacementMode.Bottom, PlacementTarget = anchor, StaysOpen = false, AllowsTransparency = true };
+        var colors = new UniformGrid { Columns = 6 };
+        foreach (var c in new[]{"FFFFFF","CECED2","888A8E","5B5961","3C4149","1D2229",
+            "FFCFAD","FF9E6B","FF644D","F03222","B95630","782B2A",
+            "FFF1A1","FFD164","F9B545","DBD26B","78BC93","40BDA2",
+            "A4DAFC","64BAE9","488BCA","576DD6","B381E1","E889A7"})
+        {
+            var btn = Btn(new Border { Width = 22, Height = 22, Background = B("#" + c), CornerRadius = new(3) }, c, () =>
+            {
+                var v = (SolidColorBrush)B("#" + c);
+                Remember(); obj.Tint = new(v.Color.R / 255f, v.Color.G / 255f, v.Color.B / 255f, 1);
+                p.IsOpen = false; RebuildInspector();
+            }, 27);
+            btn.Padding = new(1); colors.Children.Add(btn);
+        }
+        p.Child = Box(colors.Margin(6), Dark); p.IsOpen = true;
+    }
+
+    static Button Tick(bool on, Action action)
+    {
+        var b = Btn(on ? Icon("check", "#202328", 13) : new Grid(), "启用 / 关闭", action, 15);
+        b.Height = 15; b.HorizontalAlignment = HorizontalAlignment.Left; b.Padding = new(0);
+        b.Background = B(on ? Accent : Dark); b.BorderBrush = B(on ? Accent : "#50555D"); b.BorderThickness = new(1);
+        return b;
+    }
+    StackPanel Section(string icon, string title, string english, Action? reset = null)
+    {
+        var body = new StackPanel().Margin(13, 7, 13, 10);
+        var btn = Btn("", "展开 / 收起", () => { });
+        btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+        void Refresh()
+        {
+            bool closed = closedSections.Contains(title);
+            btn.Content = Row(Icon(closed ? "right" : "down", Soft, 13), Icon(icon, Soft, 16).Margin(6),
+                Text(title, Fg, 12, true), Text(english, Muted, 10.5).Margin(8, 0, 0));
+            body.Visibility = closed ? Visibility.Collapsed : Visibility.Visible;
+        }
+        btn.Click += (_, _) => { if (!closedSections.Add(title)) closedSections.Remove(title); Refresh(); };
+        Refresh();
+        var restore = reset == null ? null : Tool("rotate", "重置" + title, reset, 28);
+        inspector.Children.Add(Box(Docked(null, restore, btn), "#2E3138", 31));
+        inspector.Children.Add(body);
+        return body;
+    }
+
+    static void Property(StackPanel parent, string name, FrameworkElement control)
+    {
+        var title = Text(name, Soft); title.Width = 74;
+        var content = Docked(title, null, control);
+        content.MinHeight = 24;
+        parent.Children.Add(content.Margin(0, 2));
+    }
+
+    void Range(StackPanel parent, string label, float v, float min, float max, Action<float> change)
+    {
+        var field = new TextBox { Text = v.ToString("F2", CultureInfo.InvariantCulture), Width = 48, Height = 23 };
+        var slider = new Slider { Minimum = min, Maximum = max, Value = v };
+        bool editing = false;
+        slider.PreviewMouseDown += (_, _) => { if (!editing) Remember(); editing = true; };
+        slider.LostMouseCapture += (_, _) => editing = false;
+        slider.ValueChanged += (_, e) =>
+        {
+            if (!editing) Remember();
+            change((float)e.NewValue);
+            field.Text = e.NewValue.ToString("F2", CultureInfo.InvariantCulture);
+        };
+        Commit(field, s =>
+        {
+            if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) && float.IsFinite(x))
+                slider.Value = Math.Clamp(x, min, max);
+            field.Text = slider.Value.ToString("F2", CultureInfo.InvariantCulture);
+        });
+        Property(parent, label, Docked(null, field, slider.Margin(0, 0, 10)));
+    }
+}

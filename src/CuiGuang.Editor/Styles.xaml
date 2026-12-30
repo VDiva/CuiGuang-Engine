@@ -1,0 +1,121 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Style TargetType="Button">
+        <Setter Property="Foreground" Value="#D5D9E1"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="Padding" Value="7,3"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="Height" Value="27"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Box" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" CornerRadius="4">
+                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center" RecognizesAccessKey="False"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="Background" Value="#414751"/></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Box" Property="Background" Value="#565D67"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Box" Property="Opacity" Value="0.42"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ToolTip">
+        <Setter Property="Background" Value="#141519"/><Setter Property="Foreground" Value="#EBECEF"/>
+        <Setter Property="BorderBrush" Value="#464850"/><Setter Property="Padding" Value="9,5"/>
+    </Style>
+    <Style TargetType="TextBox">
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="#383C43"/>
+        <Setter Property="Background" Value="#191B20"/>
+        <Setter Property="Foreground" Value="#DFE2E8"/>
+        <Setter Property="CaretBrush" Value="White"/>
+        <Setter Property="SelectionBrush" Value="#E39755"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Padding" Value="5,0"/>
+        <Setter Property="Height" Value="25"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TextBox">
+                    <Border x:Name="InputBox" Background="{TemplateBinding Background}" CornerRadius="3"
+                            BorderThickness="{TemplateBinding BorderThickness}" BorderBrush="{TemplateBinding BorderBrush}">
+                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="InputBox" Property="BorderBrush" Value="#FFAA60"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+        <Setter Property="Width" Value="8"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollBar">
+                    <Grid Background="Transparent"><Track x:Name="PART_Track" IsDirectionReversed="True">
+                        <Track.Thumb>
+                            <Thumb>
+                                <Thumb.Template><ControlTemplate TargetType="Thumb">
+                                    <Border CornerRadius="3" Margin="1,0" Background="#50545E" />
+                                </ControlTemplate></Thumb.Template>
+                            </Thumb>
+                        </Track.Thumb>
+                    </Track></Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="ContextMenu">
+        <Setter Property="Background" Value="#272A31"/>
+        <Setter Property="Foreground" Value="#E9E9EA"/>
+        <Setter Property="BorderBrush" Value="#484C55"/>
+        <Setter Property="Padding" Value="5"/>
+        <Setter Property="Template">
+            <Setter.Value><ControlTemplate TargetType="ContextMenu">
+                <Border Background="{TemplateBinding Background}" CornerRadius="4" BorderThickness="1" BorderBrush="{TemplateBinding BorderBrush}" Padding="4">
+                    <StackPanel IsItemsHost="True"/>
+                </Border>
+            </ControlTemplate></Setter.Value>
+        </Setter>
+    </Style>
+    <Style TargetType="MenuItem">
+        <Setter Property="Foreground" Value="#EBECEF"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
+            <Border x:Name="MenuBox" Padding="10,6" CornerRadius="3" MinWidth="165">
+                <DockPanel><TextBlock Text="{TemplateBinding InputGestureText}" Foreground="#A5A9B4" Margin="26,0,0,0" DockPanel.Dock="Right"/>
+                    <ContentPresenter ContentSource="Header"/></DockPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="MenuBox" Property="Background" Value="#464A53"/></Trigger>
+                <Trigger Property="IsEnabled" Value="False"><Setter TargetName="MenuBox" Property="Opacity" Value=".45"/></Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="Slider">
+        <Setter Property="Height" Value="20"/><Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
+          <Grid Background="Transparent">
+            <Border Background="#464B53" Height="3" Margin="3,0" CornerRadius="2"/>
+            <Track x:Name="PART_Track">
+              <Track.DecreaseRepeatButton><RepeatButton Command="Slider.DecreaseLarge">
+                <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Height="3" CornerRadius="2" Background="#EC9958"/></ControlTemplate></RepeatButton.Template>
+              </RepeatButton></Track.DecreaseRepeatButton>
+              <Track.Thumb><Thumb Width="10" Height="12">
+                <Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="3" Background="#E1E4EA" BorderBrush="#23252B" BorderThickness="1"/></ControlTemplate></Thumb.Template>
+              </Thumb></Track.Thumb>
+              <Track.IncreaseRepeatButton><RepeatButton Command="Slider.IncreaseLarge">
+                <RepeatButton.Template><ControlTemplate TargetType="RepeatButton"><Border Height="10" Background="Transparent"/></ControlTemplate></RepeatButton.Template>
+              </RepeatButton></Track.IncreaseRepeatButton>
+            </Track>
+          </Grid>
+        </ControlTemplate></Setter.Value></Setter>
+    </Style>
+</ResourceDictionary>
