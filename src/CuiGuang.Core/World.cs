@@ -264,6 +264,7 @@ public sealed class FlyCamera
     public float Yaw, Pitch;
     public bool Orthographic;
     public float OrthoHeight = 8;
+    public float FarPlane = 350;
     public const float Fov = 52 * GameObject.Rad;
     public Vector3 Forward => Vector3.Transform(-Vector3.UnitZ, Quaternion.CreateFromYawPitchRoll(-Yaw, Pitch, 0));
     // At exactly +/-90 degrees the world-up cross product is singular. The
@@ -272,8 +273,8 @@ public sealed class FlyCamera
     public Vector3 Up => Vector3.Cross(Right, Forward);
     public Matrix4x4 View => Matrix4x4.CreateLookAt(Position, Position + Forward, Up);
     public Matrix4x4 Projection(float aspect) => Orthographic
-        ? Matrix4x4.CreateOrthographic(OrthoHeight * aspect, OrthoHeight, .045f, 350f)
-        : Matrix4x4.CreatePerspectiveFieldOfView(Fov, aspect, .045f, 350f);
+        ? Matrix4x4.CreateOrthographic(OrthoHeight * aspect, OrthoHeight, .045f, FarPlane)
+        : Matrix4x4.CreatePerspectiveFieldOfView(Fov, aspect, .045f, FarPlane);
 
     public void Look(float yaw, float pitch)
     {
@@ -283,6 +284,7 @@ public sealed class FlyCamera
 
     public void Match(GameObject camera)
     {
+        FarPlane = 350;
         var lens = camera.Get<CameraProjectionComponent>();
         Orthographic = lens is { Enabled:true, Orthographic:true };
         if (Orthographic) OrthoHeight = lens!.OrthographicSize * 2;

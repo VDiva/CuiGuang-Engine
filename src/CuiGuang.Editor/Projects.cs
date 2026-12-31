@@ -19,6 +19,7 @@ partial class Studio
     readonly DispatcherTimer projectBackups = new();
     EditorPreferences preferences = new();
     FileSystemWatcher? projectWatcher;
+    bool tablesChanged;
     ProjectAsset[] scriptIndex = [];
     string? activeSceneId;
     Scene? lastBackupEdit;
@@ -133,6 +134,9 @@ partial class Studio
             Dispatcher.BeginInvoke(() =>
             {
                 if (projectWatcher != watcher) return;
+                if (ProjectTables.InFolder(db.Root, e.FullPath) ||
+                    e is RenamedEventArgs moved && ProjectTables.InFolder(db.Root, moved.OldFullPath))
+                    tablesChanged = true;
                 if (e is RenamedEventArgs rename)
                     try { db.TrackExternalRename(rename.OldFullPath, rename.FullPath); }
                     catch (Exception ex) { Log("未能同步资源标识  ·  " + ex.Message); }
@@ -141,7 +145,12 @@ partial class Studio
             });
         }
         watcher.Created += Changed; watcher.Changed += Changed; watcher.Deleted += Changed; watcher.Renamed += Changed;
-        watcher.Error += (_, _) => Dispatcher.BeginInvoke(() => { if (projectWatcher == watcher) projectUpdates.Start(); });
+        watcher.Error += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (projectWatcher != watcher) return;
+            tablesChanged = true;
+            projectUpdates.Start();
+        });
         watcher.EnableRaisingEvents = true;
     }
 
@@ -163,9 +172,21 @@ partial class Studio
     ProjectAsset[] ProjectScripts() => project?.Items.Where(item => item.Extension == ".cs")
         .OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
 
+    void ImportTables(ProjectDatabase db)
+    {
+        tablesChanged = false;
+        try
+        {
+            int count = ProjectTables.Sync(db.Root);
+            if (count > 0) Log($"已更新 {count} 张配置表及 C# 查询代码。");
+        }
+        catch (Exception ex) { Log("Assets/Xlsx  ·  " + ex.GetBaseException().Message); }
+    }
+
     void SyncProject(bool force = true)
     {
         if (project == null) return;
+        if (force || tablesChanged) ImportTables(project);
         bool changed = project.Refresh();
         var scripts = ProjectScripts();
         if (!scripts.SequenceEqual(scriptIndex))
@@ -238,6 +259,7 @@ partial class Studio
         }
         ClosePages(documents, false);
         project = next; activeFolder = activeSceneId = null; lastBackupEdit = null;
+        if (next != null) { ImportTables(next); next.Refresh(); }
         resourceCache.Clear(); scriptIndex = ProjectScripts();
         try { WatchProject(); }
         catch (Exception ex) { Log("请使用手动刷新  ·  " + ex.Message); }
@@ -328,7 +350,9 @@ partial class Studio
     {
         List<(string, string, Action)> actions = [
             ("项目管理器…", "", () => ProjectHub()), ("创建项目…", "", () => ProjectHub(true)),
-            ("打开项目…", "", ChooseProject)];
+            ("打开项目…", "", ChooseProject),
+            ("导入 Unity 工程副本…", "", ImportUnityProject), ("打开 Unity 场景或预制体…", "", OpenUnity),
+            ("框架控制台", "", OpenFramework)];
         var sample = new[] { AppContext.BaseDirectory, Environment.CurrentDirectory }
             .Select(dir => Path.Combine(dir, "Samples", "AssetStudio", "AssetStudio.cgproject")).FirstOrDefault(File.Exists);
         if (sample != null) actions.Add(("打开资源编辑示例", "AssetStudio", () => ProjectAction(() => SwitchProject(sample))));

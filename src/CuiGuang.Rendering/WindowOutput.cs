@@ -60,14 +60,18 @@ public sealed partial class Renderer
 
         public Action<ID3D11Texture2D>? DrawOverlay { get; set; }
 
-        public bool Present(Scene scene,RenderFrame data,PlaySession? hud=null,bool previewUi=false,SceneParticles? particles=null)
+        public bool Present(Scene scene,RenderFrame data,PlaySession? hud=null,bool previewUi=false,
+            SceneParticles? particles=null,UiView? uiView=null)
         {
             if(data.Width!=w || data.Height!=h)
             {
                 chain.ResizeBuffers(2,(uint)data.Width,(uint)data.Height,ColorFormat,SwapChainFlags.None).CheckError();
                 w=data.Width;h=data.Height;
             }
-            var image=owner.DrawScene(scene,data);
+            bool showUi = previewUi || hud != null;
+            if (videoFrames.Count != 0) PrepareVideos(scene,hud);
+            displayedView = showUi ? uiView ?? new UiView(scene,w,h,data.View,data.Projection,false) : default;
+            var image=owner.DrawScene(scene,data,showUi);
             using(var target=chain.GetBuffer<ID3D11Texture2D>(0))
             {
                 owner._context.CopyResource(target,image);
@@ -98,11 +102,14 @@ public sealed partial class Renderer
         public void Dispose()
         {
             ReleaseScreen();
+            ReleaseVideos();
             ReleaseLabels();
             particleVertices?.Dispose();
             particlePixels?.Dispose();
             particleBuffer?.Dispose();
             hudBuffer?.Dispose();
+            ReleaseText();
+            hudVertices?.Dispose();
             hudShader?.Dispose();
             hudBlend?.Dispose();
             chain.Dispose();

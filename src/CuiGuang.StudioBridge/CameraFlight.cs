@@ -12,6 +12,7 @@ internal sealed class CameraFlight
     double last, spent;
     public int Mask { get; private set; }
     public bool Moving => velocity != Vector3.Zero;
+    public float SpeedScale { get; set; } = 1;
 
     public void Reset()
     {
@@ -43,7 +44,7 @@ internal sealed class CameraFlight
         int Key(int bit) => (Mask & bit)==0 ? 0 : 1;
         var direction = camera.Forward*(Key(W)-Key(S)) + camera.Right*(Key(D)-Key(A)) + Vector3.UnitY*(Key(E)-Key(Q));
         velocity = direction.LengthSquared() < 1e-10f ? Vector3.Zero
-            : Vector3.Normalize(direction) * (Key(Shift)==0 ? 4.8f : 18f);
+            : Vector3.Normalize(direction) * ((Key(Shift)==0 ? 4.8f : 18f)*SpeedScale);
     }
 
     void Advance(FlyCamera camera,double time)

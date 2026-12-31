@@ -38,37 +38,53 @@ public sealed partial class Renderer
         void Line(Vector2 a,Vector2 b,float thickness,Vector4 color,int axis)
         {
             if (Vector2.DistanceSquared(a,b)<.01f) return;
-            var row = hits[segments++];
-            row[0]=a.X; row[1]=a.Y; row[2]=b.X; row[3]=b.Y; row[4]=axis;
+            if (axis >= 0)
+            {
+                var row = hits[segments++];
+                row[0]=a.X; row[1]=a.Y; row[2]=b.X; row[3]=b.Y; row[4]=axis;
+            }
             var side=Vector2.Normalize(new(a.Y-b.Y,b.X-a.X))*(thickness*.5f);
             Point(a+side,color); Point(a-side,color); Point(b+side,color);
             Point(a-side,color); Point(b-side,color); Point(b+side,color);
         }
 
-        public void Prepare(RenderFrame data,string tool,int locked)
+        void Outline(UiQuad quad, float thickness, Vector4 color)
+        {
+            for (int i=0;i<4;i++)
+                if (quad.TryGetEdge(i,out var a,out var b)) Line(a,b,thickness,color,-1);
+        }
+
+        public void Prepare(RenderFrame data,string tool,int locked,UiView? ui = null,Scene? scene = null)
         {
             count=segments=0;
             if (data.Selected is not { } obj) return;
             scale=new(2f/data.Width,-2f/data.Height);
-            if (UiLayout.TryResolve(obj,data.Width,data.Height,out var box))
+            if (scene != null && ui is {} sceneView)
             {
-                if (!box.Visible || !obj.ActiveInHierarchy) return;
-                var a = new Vector2(box.X,box.Y);
-                var b = a + new Vector2(box.Width,0);
-                var c = b + new Vector2(0,box.Height);
-                var d = new Vector2(a.X,c.Y);
-                var color = new Vector4(.22f,.72f,1,1);
-                Line(a,b,2,color,0); Line(b,c,2,color,0);
-                Line(c,d,2,color,0); Line(d,a,2,color,0);
-                segments=0; // The screen-space border is never a 3D transform handle.
-                return;
+                foreach (var root in scene.Objects)
+                {
+                    // Reserve space for the selection outline and all three rotation rings.
+                    if (count + (8 + hits.Length) * 12 > vertices.Length) break;
+                    if (root != obj && root.Get<CanvasComponent>() != null && root.Parent?.Get<RectTransformComponent>() == null &&
+                        sceneView.TryProject(root,out var canvas) && canvas.Visible)
+                        Outline(canvas,1,new(.56f,.65f,.74f,1));
+                }
+            }
+            var position = obj.WorldPosition;
+            var parent=obj.Parent?.World ?? Matrix4x4.Identity;
+            if (obj.Get<RectTransformComponent>() != null)
+            {
+                if (ui is not {} view || !view.TryProject(obj,out var quad)) return;
+                if (quad.Visible) Outline(quad,2,new(.22f,.72f,1,1));
+                if (!UiLayout.IsWorldRoot(obj) && !UiLayout.CanEditAnchors(obj)) return;
+                position = quad.LocalToWorld.Translation;
+                parent = quad.ParentToWorld;
             }
             if (tool=="pan") return;
             var m=data.View*data.Projection;
-            var p=Vector4.Transform(new Vector4(obj.WorldPosition,1),m);
+            var p=Vector4.Transform(new Vector4(position,1),m);
             if (p.W<=0 || p.Z<0 || p.Z>p.W || MathF.Abs(p.X)>p.W || MathF.Abs(p.Y)>p.W) return;
             var center=(new Vector2(p.X,p.Y)/p.W+new Vector2(1,-1))/scale;
-            var parent=obj.Parent?.World ?? Matrix4x4.Identity;
             Span<Vector2> dirs = stackalloc Vector2[3];
             for (int i=0;i<3;i++)
             {

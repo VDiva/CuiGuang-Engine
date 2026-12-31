@@ -32,9 +32,12 @@ static partial class Program
         GameObject[] initial=[];
         GameObject[]? multi;
         GameAudio? audio;
+        GameVideo? video;
+        MediaPreviewHost? preview;
         Scene? scene;
         Task? savingBackup;
         Task? building;
+        WorkbookWatcher? workbooks;
         readonly FrameHistory history = new();
         bool profiling;
 
@@ -44,10 +47,16 @@ static partial class Program
                 issues=issues.Select(x=>new {file=x.File, line=x.Line, message=x.Message}) });
         }
 
+        static string[] ExportSources(string? project,bool includeScripts)
+        {
+            if (!includeScripts || project == null) return [];
+            ProjectTables.Sync(project);
+            return Directory.GetFiles(Path.Combine(project,"Assets"),"*.cs",StudioDocument.ScanOptions);
+        }
+
         static Task<string> Export(Scene snapshot, string folder, string? project, bool includeScripts)
         {
-            string[] sources = includeScripts && project != null
-                ? Directory.GetFiles(Path.Combine(project,"Assets"),"*.cs",StudioDocument.ScanOptions) : [];
+            var sources = ExportSources(project,includeScripts);
             return GameExport.BuildAsync(folder, snapshot, project, sources, issues => Diagnostics(issues,sources.Length));
         }
 
@@ -81,13 +90,51 @@ static partial class Program
         double sampleStart, lastStep;
         float animationTime;
         Vector3? pivot;
+        bool hasRects;
+        UiView SceneView => new(scene!,width,height,camera.View,camera.Projection((float)Math.Max(1,width)/Math.Max(1,height)),true);
+
+        Vector3 SelectionCenter() => SceneView.TryProject(doc.Object,out var quad)
+            ? quad.WorldCenter : doc.Scene.BoundsOf(doc.Object).Center;
+
+        bool FrameUi(bool creation)
+        {
+            if (game || width == 0 || height == 0) return false;
+            var owner = doc.Object;
+            var view = SceneView;
+            if (!view.TryProject(owner,out var quad)) return false;
+            if (creation)
+            {
+                // Keep an existing composition if the new control is already in view.
+                float span = Vector2.Distance(quad.A,quad.B);
+                var center = quad.Pixel((quad.TopLeft+quad.BottomRight)*.5f);
+                if (owner.Get<CanvasComponent>() == null && quad.Visible && span > 4 && span < width*3 &&
+                    center.X >= 0 && center.X < width && center.Y >= 0 && center.Y < height) return true;
+                while (owner.Parent?.Get<RectTransformComponent>() != null) owner = owner.Parent;
+                if (!view.TryProject(owner,out quad)) return false;
+            }
+            view.Frame(camera,quad);
+            pivot = quad.WorldCenter;
+            framePending = true;
+            return true;
+        }
+
+        float NavigationScale
+        {
+            get
+            {
+                if (!hasRects || !SceneView.TryProject(doc.Object,out var quad)) return 1;
+                var depth = Vector3.Dot(quad.WorldCenter-camera.Position,camera.Forward);
+                return Math.Max(1,(camera.Orthographic ? camera.OrthoHeight : depth)/10);
+            }
+        }
         GameObject? SelectedEmitter => session==null && !game && scene!=null && doc.Object.Get<ParticlesComponent>() is {Rate: > 0}
             && doc.Object.ActiveInHierarchy ? doc.Object : null;
         bool Continuous => flight.Moving || live || profiling || session != null && !paused || SelectedEmitter!=null;
         // A skipped Present must not leave an on-demand view waiting forever
         // for a new edit. Wait on the command queue so input stays responsive.
-        public int CommandTimeout => scene == null || width == 0 || height == 0 ? Timeout.Infinite
-            : retryPresent ? 80 : Continuous ? 0 : Timeout.Infinite;
+        int VideoTimeout => video?.NeedsTick == true ? 25 : Timeout.Infinite;
+        public int CommandTimeout => scene == null || width == 0 || height == 0 ? VideoTimeout
+            : retryPresent ? 80 : Continuous ? 0 : VideoTimeout;
         string Device => $"{renderer.DeviceName}      {NativeEngine.Backend}";
 
         void Bind(Scene value)
@@ -97,6 +144,7 @@ static partial class Program
             multi=null;
             framePending=true;
             scene = value;
+            hasRects = value.Objects.Any(o => o.Get<RectTransformComponent>() != null);
             sun = value.Objects.Single(o => o.Source == World.Light);
             mainCamera = value.Objects.Single(o => o.Source == World.Camera);
             pivot = null;
@@ -120,6 +168,7 @@ static partial class Program
             {
                 if (doc.ExplicitProject)
                 {
+                    ProjectTables.Sync(doc.ProjectRoot);
                     var sources = Directory.GetFiles(Path.Combine(doc.ProjectRoot, "Assets"), "*.cs", StudioDocument.ScanOptions);
                     if (sources.Length != 0)
                     {
@@ -143,6 +192,8 @@ static partial class Program
 
         void StartScene()
         {
+            video?.Dispose();
+            video = null;
             audio?.Dispose();
             session?.Dispose();
             Bind(doc.Scene.Clone());
@@ -161,6 +212,8 @@ static partial class Program
 
         void Stop()
         {
+            video?.Dispose();
+            video = null;
             audio?.Dispose();
             audio = null;
             try { session?.Dispose(); }
@@ -180,7 +233,7 @@ static partial class Program
         void Step(float dt)
         {
             if (session == null) return;
-            CuiGuang.Input.Sample(keys);
+            CuiGuang.Input.Sample(keys,CuiGuang.Input.MousePosition);
             session.Step(dt);
             if (session.RestartRequested) { StartScene(); return; }
             if (!session.Paused) particles.Step(session.Scene,dt);
@@ -202,10 +255,21 @@ static partial class Program
             }
             bool Bool(string key) => data.TryGetProperty(key, out var node) && node.GetBoolean();
             string PathArg() => data.GetProperty("path").GetString()!;
+            if (op == "mediaPreview")
+            {
+                if (data.TryGetProperty("path", out _))
+                {
+                    preview ??= new MediaPreviewHost(hwnd);
+                    preview.Show(PathArg(), Int("x"), Int("y"), Int("width"), Int("height"));
+                }
+                else preview?.Hide();
+                return;
+            }
             if (op=="flight")
             {
                 if (scene==null || game || width==0 || height==0) return;
                 bool idle=!Continuous;
+                flight.SpeedScale=NavigationScale;
                 if (flight.Set(camera,Int("mask"),received))
                 {
                     dirty=true;
@@ -240,6 +304,17 @@ static partial class Program
                 before2D = null;
                 framePending = true;
                 Reply(doc.Message("loaded", Device));
+                workbooks?.Dispose();
+                workbooks = null;
+                if (doc.ExplicitProject)
+                {
+                    try
+                    {
+                        workbooks = new WorkbookWatcher(doc.ProjectRoot, (count, error) =>
+                            Reply(new { kind = "workbooks", count, error }));
+                    }
+                    catch (Exception ex) { Reply(new { kind = "log", message = "无法监听 Assets/Xlsx  ·  " + ex.Message }); }
+                }
                 return;
             }
             if (op == "contextPick" && scene == null)
@@ -250,6 +325,7 @@ static partial class Program
             if (scene == null) throw new InvalidOperationException("请先打开场景。");
             switch (op)
             {
+                case "refreshTables": workbooks?.Refresh(); return;
                 case "openScript":
                 case "openCodeProject":
                     string? script = op=="openScript" ? PathArg() : null;
@@ -288,8 +364,13 @@ static partial class Program
                     if (session != null) { paused = true; Step(1f/60); }
                     Mode(); return;
                 case "view": game = Bool("game"); keys.Clear(); Mode(); return;
-                case "click":
-                    if (session != null && game && chain != null) chain.ClickHud(session, Float("x")*width, Float("y")*height);
+                case "pointer": case "click":
+                    if (session != null && game)
+                    {
+                        var point = new Vector2(Float("x")*width,Float("y")*height);
+                        CuiGuang.Input.PointerMoved(point);
+                        if (op == "click") chain?.ClickHud(session,point.X,point.Y);
+                    }
                     return;
                 case "tool":
                     tool = data.GetProperty("tool").GetString() ?? "move";
@@ -313,7 +394,7 @@ static partial class Program
                     {
                         before2D = camera;
                         var center2D = doc.Object.Source is World.Camera or World.Light
-                            ? Vector3.Zero : doc.Scene.BoundsOf(doc.Object).Item1;
+                            ? Vector3.Zero : SelectionCenter();
                         camera = new FlyCamera
                         {
                             Orthographic = true,
@@ -321,6 +402,7 @@ static partial class Program
                             Position = Bool("initial") ? before2D.Position : center2D + Vector3.UnitZ * 10
                         };
                         if (Bool("initial")) before2D.Orthographic = false;
+                        else FrameUi(false);
                     }
                     else if (!Bool("value") && before2D != null)
                     {
@@ -330,6 +412,7 @@ static partial class Program
                     pivot = null;
                     return;
                 case "focus":
+                    if (FrameUi(false)) return;
                     var (center, radius) = doc.Scene.BoundsOf(doc.Object);
                     pivot = center;
                     camera.Position = center - camera.Forward * Math.Clamp(radius * 2.3f, 1, 300);
@@ -337,9 +420,9 @@ static partial class Program
                     return;
                 case "projection": camera.Orthographic = Bool("ortho"); return;
                 case "look": flight.Look(camera,camera.Yaw + Float("x"), camera.Pitch - Float("y"),received); return;
-                case "fly": camera.Position += camera.Right * Float("x") + Vector3.UnitY * Float("y") + camera.Forward * Float("z"); return;
+                case "fly": camera.Position += (camera.Right * Float("x") + Vector3.UnitY * Float("y") + camera.Forward * Float("z")) * NavigationScale; return;
                 case "orbit":
-                    pivot ??= doc.Scene.BoundsOf(doc.Object).Center;
+                    pivot ??= SelectionCenter();
                     Vector3 offset = camera.Position - pivot.Value;
                     float yaw = camera.Yaw, pitch = camera.Pitch;
                     flight.Look(camera,yaw + Float("x"), pitch - Float("y"),received);
@@ -347,17 +430,17 @@ static partial class Program
                         Quaternion.Inverse(Quaternion.CreateFromYawPitchRoll(-yaw, pitch, 0));
                     camera.Position = pivot.Value + Vector3.Transform(offset, rotation);
                     return;
-                case "pan": camera.Position += camera.Up * Float("y") - camera.Right * Float("x"); return;
+                case "pan": camera.Position += (camera.Up * Float("y") - camera.Right * Float("x")) * NavigationScale; return;
                 case "zoom":
-                    if (camera.Orthographic) camera.OrthoHeight = Math.Clamp(camera.OrthoHeight * MathF.Exp(-Float("delta") * .2f), .015f, 300);
-                    else camera.Position += camera.Forward * Float("delta");
+                    if (camera.Orthographic) camera.OrthoHeight = Math.Clamp(camera.OrthoHeight * MathF.Exp(-Float("delta") * .2f), .015f, 65536);
+                    else camera.Position += camera.Forward * (Float("delta") * NavigationScale);
                     return;
                 case "pick": case "contextPick":
                     GameObject? picked = null;
                     if (!game && session == null && width > 0 && height > 0)
                     {
                         float x = Float("x"), y = Float("y"), aspect = (float)width / height;
-                        if (doc.Object.Get<RectTransformComponent>() != null)
+                        if (hasRects)
                             picked = chain?.PickUi(scene, x * width, y * height);
                         picked ??= World.Pick(scene, camera.RayOrigin(x, y, aspect), camera.Ray(x, y, aspect));
                     }
@@ -399,13 +482,22 @@ static partial class Program
                     if (building is { IsCompleted:false }) throw new InvalidOperationException("正在导出游戏。");
                     flight.Reset();
                     string? root = doc.ProjectRoot.Length > 0 ? doc.ProjectRoot : null;
-                    var message = SettingsHost.Show(hwnd, data, doc, root, (destination, choice) =>
-                        Task.Run(() => Export(ProjectSettings.ResolveScene(root,choice,doc.Scene.Clone()),
-                            destination, root, doc.ExplicitProject)));
+                    var message = SettingsHost.Show(hwnd,data,doc,root,
+                        (destination,choice) => Task.Run(() => Export(ProjectSettings.ResolveScene(root,choice,doc.Scene.Clone()),
+                            destination,root,doc.ExplicitProject)),
+                        (destination,choice,baseline) => Task.Run(() =>
+                        {
+                            if (!doc.ExplicitProject || root == null) throw new InvalidOperationException("请先打开游戏项目。");
+                            var snapshot = ProjectSettings.ResolveScene(root,choice,doc.Scene.Clone());
+                            var files = ExportSources(root,true);
+                            return GameExport.ExportDeltaAsync(destination,snapshot,root,files,
+                                issues=>Diagnostics(issues,files.Length),baseline);
+                        }));
                     Reply(new { kind="dialogClosed", message, preferences=EditorPreferences.Message() });
                     return;
                 case "diagnose":
                     if(doc.ProjectRoot.Length==0) throw new InvalidOperationException("请先打开项目，再用 F6 检查 Assets 下的脚本。");
+                    if (doc.ExplicitProject) ProjectTables.Sync(doc.ProjectRoot);
                     var clock = Stopwatch.StartNew();
                     var sources = Directory.GetFiles(Path.Combine(doc.ProjectRoot, "Assets"), "*.cs", StudioDocument.ScanOptions);
                     // Emit to memory only. Never load the assembly or invoke user code during F6.
@@ -422,7 +514,7 @@ static partial class Program
                     if (op == "uiMove")
                     {
                         if (game || multi != null) throw new InvalidOperationException("请在场景中选择单个 UI 控件。");
-                        doc.MoveUi(Int("id"),new(Float("x"),Float("y")),record);
+                        doc.MoveUi(Int("id"),new(Float("x"),Float("y")),record,data.TryGetProperty("z",out _) ? Float("z") : null);
                         framePending = true;
                     }
                     else doc.Edit(data, record);
@@ -458,12 +550,21 @@ static partial class Program
                     break;
             }
             Bind(doc.Scene);
+            if (op == "create") FrameUi(true);
+            else if (op == "property" && data.GetProperty("name").GetString() == "RenderMode") FrameUi(false);
             Reply(doc.Message("changed", Device));
         }
 
         public void Draw()
         {
-            if (scene == null || width == 0 || height == 0 || (!Continuous && !dirty)) return;
+            if (scene == null) return;
+            if (width == 0 || height == 0)
+            {
+                // Finish priming a clip if the viewport disappeared before its first frame.
+                video?.Tick(game:false,paused:true);
+                return;
+            }
+            if (!Continuous && !dirty && video?.NeedsTick != true) return;
             if (chain == null)
             {
                 chain = new(renderer, hwnd, width, height);
@@ -489,7 +590,8 @@ static partial class Program
                 animationTime, scene.Shadows && sun.ActiveInHierarchy, !game && wire, !game && grid,
                 game ? null : session==null ? doc.Object : initial[doc.Selected])
                 { Selection=game || session!=null ? null : multi };
-            handles!.Prepare(frame, session != null ? "pan" : tool, axis);
+            var ui = new UiView(scene,width,height,frame.View,frame.Projection,!game);
+            handles!.Prepare(frame, session != null ? "pan" : tool, axis, ui, game ? null : scene);
             if (session == null)
             {
                 var emitter = SelectedEmitter;
@@ -505,8 +607,13 @@ static partial class Program
                     lastPreview = now;
                 }
             }
-            bool previewUi = session == null && (game || doc.Object.Get<RectTransformComponent>() != null);
-            retryPresent = !chain.Present(scene, frame, game ? session : null, previewUi, particles);
+            if (session != null)
+            {
+                video ??= new GameVideo(session,doc.ProjectRoot,chain);
+                video.Tick(game,paused);
+            }
+            bool previewUi = session == null ? hasRects : !game;
+            retryPresent = !chain.Present(scene, frame, game ? session : null, previewUi, particles, ui);
             if (retryPresent) { history.Reset(); return; }
             if (checkFlight)
                 Reply(new { kind="flightFrame", x=camera.Position.X, y=camera.Position.Y, z=camera.Position.Z, mask=flight.Mask, time=now });
@@ -519,7 +626,7 @@ static partial class Program
             if (framePending || !Continuous || elapsed >= 1)
             {
                 Reply(new { kind = "stats", width, height, triangles = renderer.VisibleTriangleCount,
-                    uiRect = previewUi && !game && multi == null ? doc.UiRect(width,height) : null,
+                    uiRect = previewUi && !game && session == null && multi == null ? doc.ProjectedRect(ui) : null,
                     handles = handles.Segments, draws = renderer.DrawCalls, fps = Continuous && elapsed >= 1 ? (int)Math.Round(frames / elapsed) : 0 });
                 framePending = false;
                 if (!Continuous || elapsed >= 1)
@@ -533,6 +640,9 @@ static partial class Program
 
         public void Dispose()
         {
+            video?.Dispose();
+            preview?.Dispose();
+            workbooks?.Dispose();
             savingBackup?.GetAwaiter().GetResult();
             building?.GetAwaiter().GetResult();
             audio?.Dispose();

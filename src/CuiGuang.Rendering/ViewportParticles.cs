@@ -48,7 +48,7 @@ public sealed partial class Renderer
                             if (pt.W<=.01f || pt.Z<0 || pt.Z>pt.W) continue;
                             float r=2*scale*p.Size*(1-p.Age/p.Life);
                             data[count*2]=new(pt.X/pt.W,pt.Y/pt.W,r/w,r/h);
-                            data[count*2+1]=ParseColor(p.Color);
+                            data[count*2+1]=CuiGuang.Core.UiRichText.SceneColor(p.Color);
                             count++;
                         }
                     }

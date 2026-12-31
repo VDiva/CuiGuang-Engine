@@ -11,7 +11,7 @@ namespace CuiGuang.Tables;
 // retains the toolbox's independent multi-file workflow and close notifications.
 public sealed partial class TablesPanel
 {
-    sealed record PageData(string Name, string Header, string[][] Rows);
+    sealed record PageData(string Name, string Header, string[][] Rows, string[]? Descriptions);
     readonly List<string> undo = [], redo = [];
     bool workbookAsset, rawCsv, editing, tracking, projectStyle;
     string last = "", saved = "";
@@ -154,7 +154,7 @@ public sealed partial class TablesPanel
         Result("已保存", Path.GetFileName(path));
     }
 
-    string Snapshot() => JsonSerializer.Serialize(sheets.Select(s => new PageData(s.Name, s.Header, s.Rows().ToArray())));
+    string Snapshot() => JsonSerializer.Serialize(sheets.Select(s => new PageData(s.Name, s.Header, s.Rows().ToArray(), s.Descriptions)));
 
     void TrackAsset()
     {
@@ -193,7 +193,7 @@ public sealed partial class TablesPanel
         last = from[^1];
         from.RemoveAt(from.Count - 1);
         sheets = JsonSerializer.Deserialize<PageData[]>(last)!.Select(page =>
-            Sheet.FromRows(page.Name, page.Rows.Prepend(page.Header.Split(',')))).ToList();
+            Sheet.FromRows(page.Name, page.Rows.Prepend(page.Header.Split(',')), page.Descriptions)).ToList();
         unsaved.Clear();
         Bind(sheets.Find(x => x.Name == name) ?? sheets[0]);
         if (last != saved) unsaved.Add(current!);

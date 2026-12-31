@@ -16,6 +16,10 @@ pub struct ComponentInfo {
 #[derive(Deserialize)]
 pub struct Property {
     pub name: String,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default, rename = "optionLabels")]
+    pub option_labels: Option<Vec<String>>,
     pub value: serde_json::Value,
     #[serde(rename = "type")]
     pub kind: String,

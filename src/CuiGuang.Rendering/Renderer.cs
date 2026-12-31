@@ -386,7 +386,7 @@ public sealed partial class Renderer : IDisposable
         DrawShadowBatches(cascade.Draws, shader, cascade == _near ? _shadowBatchVS : _farShadowBatchVS);
     }
 
-    private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame)
+    private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_width == 0 || _width != frame.Width || _height != frame.Height) Resize(frame.Width, frame.Height);
@@ -437,10 +437,13 @@ public sealed partial class Renderer : IDisposable
         for (uint i = 0; i <= 7; i++) _context.PSSetShaderResource(i, null!);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         if (_resolved != null) _context.ResolveSubresource(_resolved, 0, _color, 0, ColorFormat);
-        if (frame.Wireframe && constants.SceneFlags.Z == 0) return _resolved ?? _color;
-
-        // Thumbnails and wireframe return from PSPost before its first depth read.
-        if (frame.Time >= -5 && !frame.Wireframe) PreparePostDepth();
+        // Projected UI also samples the resolved depth on wireframe frames that skip PSPost.
+        if (uiDepth || frame.Time >= -5 && !frame.Wireframe) PreparePostDepth();
+        if (frame.Wireframe && constants.SceneFlags.Z == 0)
+        {
+            if (uiDepth && _depthPS != null) _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
+            return _resolved ?? _color;
+        }
         _context.OMSetRenderTargets(_postTarget);
         _context.PSSetShaderResource(2, _colorView);
         _context.PSSetShaderResource(3, _postDepthView);

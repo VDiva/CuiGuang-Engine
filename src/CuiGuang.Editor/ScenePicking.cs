@@ -74,9 +74,15 @@ partial class Studio
     (Vector3 Center, float Radius) SelectionBounds()
     {
         Vector3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        var view = SceneUiView();
         foreach (var obj in SelectedGeometry())
         {
-            if (obj.Meshes.Count > 0) IncludeBounds(obj, ref lo, ref hi);
+            if (selection.Contains(obj) && view.TryProject(obj, out var quad))
+            {
+                lo = Vector3.Min(lo, quad.WorldCenter - quad.WorldSize * .5f);
+                hi = Vector3.Max(hi, quad.WorldCenter + quad.WorldSize * .5f);
+            }
+            else if (obj.Meshes.Count > 0) IncludeBounds(obj, ref lo, ref hi);
             else if (SelectedObjects.Count > 1 && selection.Contains(obj))
             {
                 var position = obj.WorldPosition;
@@ -107,7 +113,7 @@ partial class Studio
         if (PickCanvas(point) is { } item) return item;
         var ray = RayAt(point);
         float depth = Vector3.Dot(camera.Forward, ray);
-        return World.TryPick(scene, RayOriginAt(point), ray, out var hit, .045f / depth, 350 / depth)
+        return World.TryPick(scene, RayOriginAt(point), ray, out var hit, .045f / depth, camera.FarPlane / depth)
             ? hit.Object : null;
     }
 

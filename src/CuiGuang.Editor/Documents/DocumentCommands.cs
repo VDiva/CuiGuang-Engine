@@ -47,6 +47,7 @@ partial class Studio
 
     void OpenResourcePage(ProjectAsset item, int line = 0)
     {
+        if (MediaPreview.Supports(item.Path)) { ShowMediaPreview(item); return; }
         var found = documents.Find(x => x.Asset?.Id == item.Id);
         if (found == null)
         {

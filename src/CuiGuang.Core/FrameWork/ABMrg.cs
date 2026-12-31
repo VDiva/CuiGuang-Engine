@@ -11,13 +11,18 @@ public static partial class ABMrg
     {
         public readonly Lazy<object> Data = new(() =>
         {
-            var value = entry.Read();
-            if (type != typeof(ObjectView)) return value;
+            if (entry.ScriptType != null)
+                return UnityEngine.Resources.ReadScriptAsset(entry,type)
+                    ?? throw new InvalidDataException($"无法创建配置资源 {entry.Relative}  ·  {entry.ScriptType}");
+            var view = type == typeof(UnityEngine.Object) ? entry.UnityType! : type;
+            var value = entry.Read(view);
+            if (view != typeof(ObjectView)) return value;
             var prefab = (PrefabAsset)value;
             var wrapper = ObjectView.Wrap(prefab.Root);
             wrapper.Template = prefab;
             return wrapper;
         });
+        public readonly bool NeedsGameThread = entry.ScriptType != null || type == typeof(ObjectView) || type == typeof(UnityEngine.Object);
         public int References;
     }
 
@@ -27,6 +32,8 @@ public static partial class ABMrg
     static readonly HashSet<GameObject> instances = [];
     static readonly Dictionary<GameObject,(Type Type, string Name, Slot Slot)> actorTemplates = [];
     public static bool IsInitialized => index != null;
+    // A classic editor preview can reuse the same script assembly across play sessions.
+    public static long IndexVersion { get; private set; }
     public static IReadOnlyList<AssetAddress> Addresses => index?.Addresses() ?? [];
     public static Task Init() => IsInitialized ? Task.CompletedTask :
         Task.FromException(new InvalidOperationException("请先启动 PlaySession 或 FrameworkLauncher。"));
@@ -38,6 +45,7 @@ public static partial class ABMrg
         {
             cache.Clear();
             index = next;
+            IndexVersion++;
         }
         instances.Clear();
         actorTemplates.Clear();
@@ -91,6 +99,15 @@ public static partial class ABMrg
     }
     public static bool ReleaseAsset<T>(string name, bool force = false) => Release(typeof(T),name,force);
 
+    /// <summary>Open an independent read-only cursor, without retaining a cached asset.
+    /// Dispose the stream or transfer ownership to the video player.</summary>
+    public static Stream LoadStream(string name)
+    {
+        AssetIndex source;
+        lock (gate) source = index ?? throw new InvalidOperationException("框架尚未启动。");
+        return source.OpenStream(name);
+    }
+
     public static T Load<T>(string name)
     {
         var slot = Retain(typeof(T),name);
@@ -106,7 +123,7 @@ public static partial class ABMrg
         {
             // Decode managed asset data off the UI thread. Unity-compatible object views
             // are created only on the game thread.
-            if (typeof(T) != typeof(ObjectView) && !slot.Data.IsValueCreated)
+            if (!slot.NeedsGameThread && !slot.Data.IsValueCreated)
                 await Task.Run(() => slot.Data.Value, token);
             token.ThrowIfCancellationRequested();
             lock (gate)

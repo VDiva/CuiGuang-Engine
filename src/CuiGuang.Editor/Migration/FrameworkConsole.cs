@@ -28,20 +28,22 @@ partial class Studio
     }
 
     bool importing;
+    string? SelectBaseline()
+    {
+        var select = new OpenFolderDialog { Title="选择包含 Assets 文件夹的基线目录" };
+        if (select.ShowDialog(this) != true) return null;
+        if (Directory.Exists(Path.Combine(select.FolderName,"Assets"))) return select.FolderName;
+        Log("基线目录中找不到 Assets 文件夹。");
+        return null;
+    }
+
     async void ContentPack(bool incremental)
     {
         if (project == null) { Log("请先打开工程。"); return; }
         var root = project.Root;
-        string? baseline = null;
-        if (incremental)
-        {
-            var select = new OpenFolderDialog { Title="选择已有基线资源目录，包含 Assets/FrameWork/Asset" };
-            if (select.ShowDialog(this) != true) return;
-            baseline=select.FolderName;
-            if (!Directory.Exists(Path.Combine(baseline,"Assets","FrameWork","Asset")))
-            { Log("基线缺少框架资源目录。"); return; }
-        }
-        var save = new SaveFileDialog { Title="保存到新文件", FileName=incremental?"Update.cgpack":"Baseline.cgpack", Filter="框架资源包|*.cgpack" };
+        string? baseline = incremental ? SelectBaseline() : null;
+        if (incremental && baseline == null) return;
+        var save = new SaveFileDialog { Title="保存到新文件", FileName=incremental?"Update.cgpack":"Baseline.cgpack", Filter="Assets 资源包|*.cgpack" };
         if (save.ShowDialog(this)!=true) return;
         var target=save.FileName;
         try
@@ -54,7 +56,7 @@ partial class Studio
 
     async void RestoreContent()
     {
-        var open = new OpenFileDialog { Filter="框架资源包|*.cgpack" };
+        var open = new OpenFileDialog { Filter="Assets 资源包|*.cgpack" };
         if (open.ShowDialog(this)!=true) return;
         string package=open.FileName;
         var folder=new OpenFolderDialog { Title="选择输出的上级目录，合并结果会放入新文件夹" };
@@ -70,12 +72,11 @@ partial class Studio
             string? baseline=null;
             if (json.RootElement.GetProperty("Before").GetProperty("Files").GetArrayLength()>0)
             {
-                var pick = new OpenFolderDialog { Title="选择该增量包对应的基线资源目录" };
-                if (pick.ShowDialog(this)!=true) return;
-                baseline=pick.FolderName;
+                baseline=SelectBaseline();
+                if (baseline==null) return;
             }
             var result=await Task.Run(()=>FrameWork.ContentRelease.Rebuild(baseline,package,target));
-            Log($"已在新目录合并并验证 {result.Files.Length} 个框架资源    {target}");
+            Log($"已在新目录合并并验证 {result.Files.Length} 个资源    {target}");
         }
         catch(Exception e) { Report(e); }
     }
@@ -142,12 +143,15 @@ partial class Studio
             assets=ProjectRoot==null ? [] : FrameWork.FrameworkLauncher.InspectAssets(ProjectRoot);
             description.Text=ProjectRoot==null
                 ? "打开项目或导入 Unity 工程副本。转换时保留原工程和脚本文件。"
-                : $"Assets / FrameWork / Asset      ·      {assets.Count(a=>a.Type=="PrefabAsset")} 预制体      ·      {assets.Count(a=>a.Type=="TableAsset")} 配置表      ·      {NativeEngine.Backend}";
+                : $"{assets.Count(a=>a.Type=="PrefabAsset")} 预制体      ·      {assets.Count(a=>a.Type=="TableAsset")} 配置表      ·      {NativeEngine.Backend}";
             Filter();
         }
         void Top(FrameworkElement element) { DockPanel.SetDock(element,Dock.Top); panel.Children.Add(element); }
-        Top(Row(Caption("cube","FrameWork",Accent),Line(),summary).Margin(0,0,0,9));
-        Top(description.Margin(0,0,0,13));
+        Top(Row(Caption("cube","Assets",Accent),Line(),summary).Margin(0,0,0,9));
+        Top(description.Margin(0,0,0,5));
+        var notice=Text("打包和导出游戏会包含 Assets 下所有支持的运行时资源，包括文本和配置文件。请将私密数据移出 Assets。",Accent,11.5);
+        notice.TextWrapping=TextWrapping.Wrap;
+        Top(notice.Margin(0,0,0,12));
         var commands=new WrapPanel();
         void Command(string label,Action action)
         {

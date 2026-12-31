@@ -1,6 +1,6 @@
 using System.ComponentModel;
-using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
 using Vortice.Direct3D11;
@@ -14,17 +14,32 @@ public sealed partial class Renderer
         readonly Dictionary<HudComponent, Label> labels = [];
         readonly List<Label> visible = [];
         readonly List<HudComponent> stale = [];
+        ID3D11VertexShader? hudVertices;
         ID3D11PixelShader? hudShader;
         ID3D11BlendState? hudBlend;
         ID3D11Buffer? hudBuffer;
         PlaySession? displayed;
         Scene? displayedScene;
+        UiView displayedView;
 
         [StructLayout(LayoutKind.Sequential)]
-        struct HudData { public Vector4 Rect, Ink, Style, UV, Params; }
+        struct HudData
+        {
+            public Vector4 Rect, Ink, Style, UV, Params;
+            public Vector4 TopLeft, TopRight, BottomLeft, BottomRight;
+        }
 
         static bool IsVisible(PlaySession? game, GameObject obj, HudComponent spec) =>
             obj.ActiveInHierarchy && spec.Enabled && (!spec.OnlyOnWin || game?.Won == true);
+
+        bool Hit(Label item, float x, float y, out Vector2 uv)
+        {
+            if (item.BoxWidth > 0)
+                return item.Quad.TryHit(new(x,y),out uv) &&
+                    (item.Quad.Overlay || !displayedView.Occluded(item.Quad,uv));
+            uv = new((x-item.X)/item.DrawWidth,(y-item.Y)/item.DrawHeight);
+            return uv.X >= 0 && uv.Y >= 0 && uv.X < 1 && uv.Y < 1;
+        }
 
         /// <summary>Hit-test the editor preview without dispatching button or script events.</summary>
         public GameObject? PickUi(Scene scene, float x, float y)
@@ -33,7 +48,7 @@ public sealed partial class Renderer
             for (int i = visible.Count - 1; i >= 0; --i)
             {
                 var item = visible[i];
-                if (x >= item.X && y >= item.Y && x < item.X + item.DrawWidth && y < item.Y + item.DrawHeight &&
+                if (Hit(item,x,y,out _) &&
                     IsVisible(null,item.Owner,item.Spec) && item.Owner.Components.Contains(item.Spec) &&
                     scene.Objects.Contains(item.Owner)) return item.Owner;
             }
@@ -48,11 +63,10 @@ public sealed partial class Renderer
             {
                 var item = visible[i];
                 var spec = item.Spec;
-                if (!UiInput.Clickable(spec) || x < item.X || y < item.Y ||
-                    x >= item.X + item.DrawWidth || y >= item.Y + item.DrawHeight ||
+                if (!UiInput.Clickable(spec) || spec.Widget?.RaycastTarget == false || !Hit(item,x,y,out var uv) ||
                     !IsVisible(session, item.Owner, spec) || !item.Owner.Components.Contains(spec) ||
                     !session.Scene.Objects.Contains(item.Owner)) continue;
-                return UiInput.Activate(session,item.Owner,spec,(x-item.X)/item.DrawWidth,(y-item.Y)/item.DrawHeight);
+                return UiInput.Activate(session,item.Owner,spec,uv.X,uv.Y);
             }
             return false;
         }
@@ -83,16 +97,22 @@ public sealed partial class Renderer
             {
                 if (component is not HudComponent spec || !IsVisible(session,obj,spec)) continue;
                 if (session != null && spec.Widget is {Kind:UiKind.RawImage,Picture:null}) continue;
-                bool anchored=UiLayout.TryResolve(obj,w,h,out var layout);
-                if (anchored ? !layout.Visible : session == null) continue;
+                bool anchored = obj.Get<RectTransformComponent>() != null;
+                UiQuad quad = default;
+                if (anchored ? !displayedView.TryProject(obj,out quad) || !quad.Visible : session == null) continue;
+                var layout = quad.Box;
                 if (!labels.TryGetValue(spec, out var label)) labels.Add(spec, label = new Label(spec));
                 label.Visible = true;
                 label.Owner = obj;
                 label.Layer = FrameWork.UiManager.GetLayer(obj);
                 label.Order = visible.Count;
                 label.CanvasOrder = layout.SortingOrder;
-                label.X = (int)MathF.Round(anchored?layout.X:Math.Clamp(spec.X,0,100) * w / 100f);
-                label.Y = (int)MathF.Round(anchored?layout.Y:Math.Clamp(spec.Y,0,100) * h / 100f);
+                label.Quad = quad;
+                if (!anchored)
+                {
+                    label.X = (int)MathF.Round(Math.Clamp(spec.X,0,100) * w / 100f);
+                    label.Y = (int)MathF.Round(Math.Clamp(spec.Y,0,100) * h / 100f);
+                }
                 label.BoxWidth = anchored ? (int)Math.Clamp(MathF.Round(layout.Width),1,32767) : 0;
                 label.BoxHeight = anchored ? (int)Math.Clamp(MathF.Round(layout.Height),1,32767) : 0;
                 label.Scale = anchored ? layout.Scale : Math.Min(1,w/1050f);
@@ -105,16 +125,20 @@ public sealed partial class Renderer
                 foreach (var key in stale) labels.Remove(key);
                 stale.Clear();
             }
-            if (visible.Count == 0) return;
-            visible.Sort(static (a,b) => a.CanvasOrder != b.CanvasOrder ? a.CanvasOrder.CompareTo(b.CanvasOrder)
-                : a.Layer == b.Layer ? a.Order.CompareTo(b.Order) : a.Layer.CompareTo(b.Layer));
-            if (hudShader == null)
+            if (visible.Count == 0 && visibleVideos.Count == 0) return;
+            // Keep a canvas together when tilted. The root depth is shared by its children.
+            visible.Sort(static (a,b) =>
             {
-                var code = ShaderLibrary.Get("Hud","PSHud");
-                hudShader = owner._device.CreatePixelShader(code.Span);
-            }
+                if (a.Overlay != b.Overlay) return a.Overlay ? 1 : -1;
+                if (a.CanvasOrder != b.CanvasOrder) return a.CanvasOrder.CompareTo(b.CanvasOrder);
+                if (a.Layer != b.Layer) return a.Layer.CompareTo(b.Layer);
+                if (!a.Overlay && a.Quad.Depth != b.Quad.Depth) return b.Quad.Depth.CompareTo(a.Quad.Depth);
+                return a.Order.CompareTo(b.Order);
+            });
+            hudVertices ??= owner._device.CreateVertexShader(ShaderLibrary.Get("Hud","VSHud").Span);
+            hudShader ??= owner._device.CreatePixelShader(ShaderLibrary.Get("Hud","PSHud").Span);
             hudBlend ??= owner._device.CreateBlendState(BlendDescription.AlphaBlend);
-            hudBuffer ??= owner._device.CreateBuffer(80,BindFlags.ConstantBuffer);
+            hudBuffer ??= owner._device.CreateBuffer((uint)Unsafe.SizeOf<HudData>(),BindFlags.ConstantBuffer);
             var context = owner._context;
             using var target = owner._device.CreateRenderTargetView(image);
             context.OMSetRenderTargets(target);
@@ -122,17 +146,20 @@ public sealed partial class Renderer
             {
                 context.OMSetBlendState(hudBlend);
                 context.RSSetState(owner._solid);
-                context.VSSetShader(owner._skyVS);
+                context.RSSetViewport(0,0,w,h);
+                context.VSSetShader(hudVertices);
+                context.VSSetConstantBuffer(3,hudBuffer);
                 context.PSSetShader(hudShader);
                 context.PSSetConstantBuffer(3,hudBuffer);
+                context.PSSetShaderResource(3,owner._postDepthView);
+                if (visibleVideos.Count != 0) DrawVideos();
                 foreach (var label in visible)
                 {
-                    if (label.X < -Math.Max(label.BoxWidth,4096) || label.X >= w ||
-                        label.Y < -Math.Max(label.BoxHeight,4096) || label.Y >= h) continue;
                     var spec = label.Spec;
                     int size = float.IsFinite(spec.FontSize)
                         ? (int)MathF.Round(Math.Clamp(spec.FontSize * label.Scale,10,140)) : 18;
-                    label.Update(owner,session,size,Math.Clamp(w,64,4096));
+                    bool canvasText = label.BoxWidth > 0 && spec.HasCanvasText();
+                    if (!canvasText) label.Update(owner,session,size,Math.Clamp(Math.Max(label.BoxWidth,w),64,4096));
                     float progress = spec.Widget is {Kind:UiKind.Slider} range ? range.Progress : spec.Kind == HudKind.Progress
                         ? Math.Clamp((session?.Score ?? 0) / (float)Math.Max(1,session?.Goal ?? 0),0,1) : -1;
                     // Resize the control without reallocating or stretching its text texture.
@@ -141,39 +168,48 @@ public sealed partial class Renderer
                     var picture = spec.Widget?.Kind is UiKind.Image or UiKind.RawImage;
                     var data = new HudData
                     {
-                        Rect = new(label.X,label.Y,width,height),
-                        Ink = ParseColor(spec.Color),
+                        Rect = new(width,height,label.Overlay ? 0 : 1,0),
+                        Ink = UiRichText.SceneColor(spec.Color),
                         UV = spec.Widget?.UV ?? default,
                         Params = new(UiLayout.Opacity(label.Owner),spec.Widget?.Fill??1,spec.Widget?.PreserveAspect==true?1:0,spec.Widget?.Direction??0),
-                        Style = new(picture ? label.View==null?2:3 : spec.Widget?.Kind==UiKind.Slider ? 4 : spec.Kind == HudKind.Button ? 1 : plain ? -1 : 0,progress,
+                        Style = new(canvasText ? 1.5f : picture ? label.View==null?2:3 : spec.Widget?.Kind==UiKind.Slider ? 4 : spec.Kind == HudKind.Button ? 1 : plain ? -1 : 0,progress,
                             spec.Kind == HudKind.Button ? Math.Max(0,(width-label.Width)/2) : plain ? -15 : 0,
                             (height-label.Height)/2)
                     };
+                    if (label.BoxWidth > 0)
+                    {
+                        data.TopLeft = label.Quad.TopLeft;
+                        data.TopRight = label.Quad.TopRight;
+                        data.BottomLeft = label.Quad.BottomLeft;
+                        data.BottomRight = label.Quad.BottomRight;
+                    }
+                    else
+                    {
+                        // Legacy HUD uses percentage offsets and a size measured from the glyphs.
+                        data.TopLeft = new(label.X*2f/w-1,1-label.Y*2f/h,0,1);
+                        data.TopRight = data.TopLeft + new Vector4(width*2f/w,0,0,0);
+                        data.BottomLeft = data.TopLeft - new Vector4(0,height*2f/h,0,0);
+                        data.BottomRight = data.TopRight - new Vector4(0,height*2f/h,0,0);
+                    }
                     context.UpdateSubresource(data,hudBuffer);
-                    context.RSSetViewport(label.X,label.Y,Math.Min(width,w-label.X),Math.Min(height,h-label.Y));
-                    context.PSSetShaderResource(2,label.View!);
-                    context.Draw(3,0);
+                    if (!canvasText || spec.Kind == HudKind.Button)
+                    {
+                        context.PSSetShaderResource(2,label.View!);
+                        context.Draw(6,0);
+                    }
+                    if (canvasText) DrawText(label,session);
                 }
             }
             finally
             {
                 context.PSSetShaderResource(2,null!);
+                context.PSSetShaderResource(3,null!);
+                context.VSSetConstantBuffer(3,null!);
                 context.PSSetConstantBuffer(3,null!);
                 context.OMSetBlendState(null!);
                 context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
                 context.RSSetViewport(0,0,w,h);
             }
-        }
-
-        static Vector4 ParseColor(string text)
-        {
-            var raw = text.AsSpan().Trim().TrimStart('#');
-            if (!uint.TryParse(raw, NumberStyles.HexNumber,CultureInfo.InvariantCulture,out var value)) return Vector4.One;
-            if (raw.Length is 3 or 4)
-                return new Vector4((value>>8)&15,(value>>4)&15,value&15,raw.Length==4 ? value>>12 : 15)/15;
-            return raw.Length is 6 or 8
-                ? new Vector4((value>>16)&255,(value>>8)&255,value&255,raw.Length==8 ? value>>24 : 255)/255
-                : Vector4.One;
         }
 
         // Only changed strings and font sizes touch GDI. Movement, tint and the
@@ -184,9 +220,12 @@ public sealed partial class Renderer
             public GameObject Owner = null!;
             public int Layer, Order, X, Y, Width, Height, CanvasOrder;
             public int BoxWidth, BoxHeight;
+            public UiQuad Quad;
+            public bool Overlay => BoxWidth == 0 || Quad.Overlay;
             public int DrawWidth => BoxWidth > 0 ? BoxWidth : Width;
             public int DrawHeight => BoxHeight > 0 ? BoxHeight : Height;
             public float Scale;
+            public UiTextLayout? Layout;
             public bool Visible;
             public ID3D11ShaderResourceView? View;
             ID3D11Texture2D? texture;
@@ -215,9 +254,7 @@ public sealed partial class Renderer
                     Time: text.Contains("{time}") ? (int)Math.Round(time*10d,MidpointRounding.AwayFromZero) : 0,
                     Size: size, Limit: limit, Bar: Spec.Kind == HudKind.Progress,Checked:Spec.Widget?.Checked==true);
                 if (state == previous && View != null) return;
-                if (text.Contains('{'))
-                    text = text.Replace("{score}",state.Score.ToString()).Replace("{goal}",state.Goal.ToString())
-                        .Replace("{time}",time.ToString("0.0")).Replace("{state}",state.Paused ? "暂停" : "运行");
+                if (text.Contains('{')) text = Spec.DisplayText(session);
                 if (Spec.Widget?.Kind==UiKind.Toggle) text=(state.Checked?"☑ ":"☐ ")+text;
                 Rasterize(renderer,text.Length > 1024 ? text[..1024] : text,size,limit,state.Bar);
                 previous = state;

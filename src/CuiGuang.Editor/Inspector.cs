@@ -15,6 +15,34 @@ partial class Studio
     readonly List<Action> numberRefresh = [];
     readonly HashSet<string> closedSections = [];
     Button componentButton = null!;
+    ScrollViewer inspectorScroll = null!;
+
+    void ShowMediaPreview(ProjectAsset item)
+    {
+        ShowPane(Pane.Inspector);
+        if (inspectorScroll.Content is MediaPreview { Tag: ProjectAsset current } && current == item) return;
+        CloseMediaPreview();
+        var preview = new MediaPreview(item.Path) { Tag = item };
+        // A hidden document or a dock change can remove the inspector without
+        // changing the selected file. Restore its object controls when that happens.
+        preview.IsVisibleChanged += (_, e) =>
+        {
+            if (!(bool)e.NewValue) Dispatcher.InvokeAsync(() =>
+            {
+                if (inspectorScroll.Content == preview) CloseMediaPreview();
+            });
+        };
+        inspectorScroll.Content = preview;
+        inspectorScroll.ScrollToTop();
+    }
+
+    void CloseMediaPreview()
+    {
+        if (inspectorScroll.Content is not MediaPreview preview) return;
+        preview.Dispose();
+        inspectorScroll.Content = inspector;
+    }
+
     static (string key, string color) ObjectIcon(GameObject o) => o.Source switch
     {
         World.Camera => ("camera", "#90BFE5"),
@@ -47,30 +75,24 @@ partial class Studio
         };
     }
     void SyncNumbers() { foreach (var update in numberRefresh) update(); }
-    void RebuildInspector()
+    static bool UiOnly(GameObject obj) => obj.Meshes.Count == 0 && obj.Get<RectTransformComponent>() != null;
+    static bool UiRoot(GameObject obj) => obj.Parent?.Get<RectTransformComponent>() == null &&
+        obj.Components.Any(c => c is CanvasComponent);
+
+    void InspectTransform(GameObject obj, StackPanel? body = null)
     {
-        sceneUIDirty = gameUIDirty = true;
-        inspector.Children.Clear(); numberRefresh.Clear();
-        if (lockedObject != null && !scene.Objects.Contains(lockedObject)) lockedObject = null;
-        var obj = lockedObject ?? selected;
-        var (key, color) = ObjectIcon(obj);
-        var name = new TextBox { Text = obj.Name, FontWeight = FontWeights.SemiBold, Height = 27, FontSize = 13 };
-        Commit(name, s =>
+        static Vector3 Position(GameObject item) => UiOnly(item) && !UiRoot(item)
+            ? new(item.Get<RectTransformComponent>()!.AnchoredPosition,item.Position.Z) : item.Position;
+        static void SetPosition(GameObject item, Vector3 value)
         {
-            if (string.IsNullOrWhiteSpace(s)) { name.Text = obj.Name; return; }
-            Remember(); obj.Name = s; RebuildHierarchy();
-        });
-        var tick = Tick(obj.Enabled, () => ShowObject(obj));
-        var row = Docked(Icon(key, color, 28).Margin(0, 0, 10), null, Docked(tick.Margin(0, 0, 7), null, name));
-        inspector.Children.Add(row.Margin(12, 15, 12, 9));
-        inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Btn(lockedObject == null ? "锁定" : "已锁定", "切换检查器锁定", () => { lockedObject = lockedObject == null ? obj : null; RebuildInspector(); }),
-            Text(lockedObject == null && SelectedObjects.Count > 1 ? $"已选 {SelectedObjects.Count} 个对象" : obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
-        if (obj.Parent != null)
-        {
-            var parent = Btn(Caption("tree", obj.Parent.Name, Soft), "选择父对象", () => Select(obj.Parent));
-            inspector.Children.Add(Docked(Text("父级", Soft).Margin(0, 0, 14), null, parent).Margin(14, 0, 14, 8));
+            if (UiOnly(item) && !UiRoot(item))
+            {
+                item.Get<RectTransformComponent>()!.AnchoredPosition = new(value.X,value.Y);
+                item.Position = item.Position with { Z = value.Z };
+            }
+            else item.Position = value;
         }
-        var body = Section("move", obj.Parent == null ? "变换" : "局部变换", "Transform", () =>
+        body ??= Section("move", obj.Parent == null ? "变换" : "局部变换", "Transform", () =>
         {
             Remember(); obj.Position = Vector3.Zero; obj.Rotation = Vector3.Zero; obj.Scale = Vector3.One; RebuildInspector();
         });
@@ -98,9 +120,9 @@ partial class Studio
                             if (lockedObject == null)
                                 foreach (var peer in SelectedObjects.Where(x => x != obj))
                                 {
-                                    var values = label == "位置" ? peer.Position : label == "旋转" ? peer.Rotation : peer.Scale;
+                                    var values = label == "位置" ? Position(peer) : label == "旋转" ? peer.Rotation : peer.Scale;
                                     values[i] = v;
-                                    if (label == "位置") peer.Position = values;
+                                    if (label == "位置") SetPosition(peer, values);
                                     else if (label == "旋转") peer.Rotation = values;
                                     else peer.Scale = values;
                                 }
@@ -113,9 +135,36 @@ partial class Studio
             var title = Text(label, Soft); title.Width = 43;
             body.Children.Add(Docked(title, null, cells).Margin(0, 3));
         }
-        Values("位置", () => obj.Position, v => obj.Position = v);
+        Values("位置", () => Position(obj), v => SetPosition(obj,v));
         Values("旋转", () => obj.Rotation, v => obj.Rotation = v);
         Values("缩放", () => obj.Scale, v => obj.Scale = v);
+    }
+
+    void RebuildInspector()
+    {
+        CloseMediaPreview();
+        sceneUIDirty = gameUIDirty = true;
+        inspector.Children.Clear(); numberRefresh.Clear();
+        if (lockedObject != null && !scene.Objects.Contains(lockedObject)) lockedObject = null;
+        var obj = lockedObject ?? selected;
+        var (key, color) = ObjectIcon(obj);
+        var name = new TextBox { Text = obj.Name, FontWeight = FontWeights.SemiBold, Height = 27, FontSize = 13 };
+        Commit(name, s =>
+        {
+            if (string.IsNullOrWhiteSpace(s)) { name.Text = obj.Name; return; }
+            Remember(); obj.Name = s; RebuildHierarchy();
+        });
+        var tick = Tick(obj.Enabled, () => ShowObject(obj));
+        var row = Docked(Icon(key, color, 28).Margin(0, 0, 10), null, Docked(tick.Margin(0, 0, 7), null, name));
+        inspector.Children.Add(row.Margin(12, 15, 12, 9));
+        inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Btn(lockedObject == null ? "锁定" : "已锁定", "切换检查器锁定", () => { lockedObject = lockedObject == null ? obj : null; RebuildInspector(); }),
+            Text(lockedObject == null && SelectedObjects.Count > 1 ? $"已选 {SelectedObjects.Count} 个对象" : obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
+        if (obj.Parent != null)
+        {
+            var parent = Btn(Caption("tree", obj.Parent.Name, Soft), "选择父对象", () => Select(obj.Parent));
+            inspector.Children.Add(Docked(Text("父级", Soft).Margin(0, 0, 14), null, parent).Margin(14, 0, 14, 8));
+        }
+        if (!UiOnly(obj) || UiLayout.IsWorldRoot(obj)) InspectTransform(obj);
         if (obj == Light)
         {
             var lit = Section("sun", "平行光", "Light");
@@ -163,7 +212,7 @@ partial class Studio
             if (obj.Meshes.Count > 1)
                 mat.Children.Add(Text(obj.Metallic < 0 && obj.Roughness < 0 ? "显示首个材质值，调整后覆盖所有材质" : "调整会覆盖所有材质，重置恢复原值", Muted, 10.5).Margin(0, 5));
         }
-        if (obj != Light)
+        if (obj != Light && !UiOnly(obj))
         {
             var lighting = Section("sun", "场景光照", "Lighting");
             Range(lighting, "阳光强度", scene.SunIntensity, 0, 3, v => scene.SunIntensity = v);

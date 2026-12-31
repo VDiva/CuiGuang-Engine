@@ -80,7 +80,7 @@ struct Studio {
     opening: String,
     saving: bool,
     classic: Option<classic::Editor>,
-    open_after_save: Option<bool>,
+    open_after_save: bool,
     close_after_save: bool,
     preferences: Preferences,
     backup_timer: Option<gpui::Task<()>>,
@@ -162,8 +162,8 @@ impl Studio {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let (viewport, events) =
-            Viewport::open(window).expect("无法启动渲染进程，请使用 RunRustStudio.cmd");
+        let (viewport, events) = Viewport::open(window)
+            .expect("无法启动渲染进程，请检查渲染桥文件。源码版可运行 启动.cmd --rust 重新构建。");
         let owner = cx.weak_entity();
         let editor = window.window_handle();
         window.on_window_should_close(cx, move |window, cx| {
@@ -270,7 +270,7 @@ impl Studio {
             loading: true,
             saving: false,
             classic: classic::Editor::detect(),
-            open_after_save: None,
+            open_after_save: false,
             close_after_save: false,
             preferences: Preferences::default(),
             backup_timer: None,
@@ -425,6 +425,7 @@ impl Studio {
                 }
             }
             Some("changed") => {
+                self.dismiss_media();
                 self.session.anchor_picker = false;
                 self.session.gesture = None;
                 self.session.ui_rect = None;
@@ -516,6 +517,14 @@ impl Studio {
                     }
                 }
             }
+            Some("workbooks") => {
+                self.refresh_assets();
+                if let Some(error) = message["error"].as_str() {
+                    self.error(format!("Assets/Xlsx  ·  {error}"));
+                } else if let Some(count) = message["count"].as_u64().filter(|n| *n > 0) {
+                    self.log(format!("已更新 {count} 张配置表及 C# 查询代码。"));
+                }
+            }
             Some("log") => self.log(message["message"].as_str().unwrap_or_default()),
             Some("mode") => {
                 self.session.busy = false;
@@ -539,6 +548,7 @@ impl Studio {
                 }
             }
             Some("selected") => {
+                self.dismiss_media();
                 self.session.anchor_picker = false;
                 self.session.slider = None;
                 if let Some(id) = message["id"]
@@ -580,11 +590,11 @@ impl Studio {
                     self.refresh_assets();
                 }
                 self.log(format!("已保存   {}", self.doc.path.display()));
-                if let Some(framework) = self.open_after_save.take() {
+                if std::mem::take(&mut self.open_after_save) {
                     if self.doc.dirty() {
                         self.error("保存后场景又有修改，请重新打开完整编辑器。");
                     } else {
-                        self.launch_classic(framework);
+                        self.launch_classic();
                     }
                 }
             }
@@ -610,6 +620,17 @@ impl Studio {
                     self.stats.push_str(&format!("    {} FPS", self.fps));
                 }
             }
+            Some("mediaError") => {
+                if self.selected_media().and_then(|entry| entry.path.to_str())
+                    == message["path"].as_str()
+                {
+                    self.dismiss_media();
+                    self.error(format!(
+                        "无法打开预览   {}",
+                        message["message"].as_str().unwrap_or_default()
+                    ));
+                }
+            }
             Some("backupError") => {
                 self.error(message["message"].as_str().unwrap_or("场景备份失败"))
             }
@@ -620,7 +641,7 @@ impl Studio {
                 self.session.busy = false;
                 self.loading = false;
                 self.saving = false;
-                self.open_after_save = None;
+                self.open_after_save = false;
                 self.close_after_save = false;
                 self.error(message["message"].as_str().unwrap_or("渲染出错"));
                 if let Some((kind, value)) = self.session.assets.pending.take() {
@@ -628,6 +649,7 @@ impl Studio {
                 }
             }
             Some("disconnected") => {
+                self.dismiss_media();
                 self.release_keys();
                 self.has_frame = false;
                 self.close_after_save = false;
@@ -671,7 +693,8 @@ impl Studio {
         self.doc.extend(index, toggle, range);
         self.sync_selection();
     }
-    fn sync_selection(&self) {
+    fn sync_selection(&mut self) {
+        self.dismiss_media();
         self.viewport
             .post(json!({"op":"select","id":self.doc.id,"ids":self.doc.ids()}));
     }
@@ -694,6 +717,7 @@ impl Studio {
     }
 
     fn start_play(&mut self) {
+        self.dismiss_media();
         if self.preferences.clear_on_play {
             self.session.logs.clear();
         }

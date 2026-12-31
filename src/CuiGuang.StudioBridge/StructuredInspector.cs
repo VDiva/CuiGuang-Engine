@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -122,22 +123,16 @@ internal sealed partial class ScriptProperties
 
     static string[] AssetNames(string root,string type)
     {
-        var names=new List<string>{"（无）"};
-        foreach(var path in Directory.EnumerateFiles(Path.Combine(root,"Assets"),"*.asset",StudioDocument.ScanOptions))
+        const string none="（无）";
+        if (!Path.IsPathFullyQualified(root) || root.StartsWith(@"\\",StringComparison.Ordinal)) return [none];
+        try
         {
-            string normalized=path.Replace('\\','/');
-            int start=normalized.LastIndexOf("/Resources/",StringComparison.OrdinalIgnoreCase);
-            if (start<0 || new FileInfo(path).Length>4194304) continue;
-            try
-            {
-                using var json=JsonDocument.Parse(File.ReadAllBytes(path));
-                if (json.RootElement.ValueKind==JsonValueKind.Object && json.RootElement.TryGetProperty("type",out var tag) &&
-                    tag.ValueKind==JsonValueKind.String && tag.GetString()?.Split('.').Last()==type)
-                    names.Add(normalized[(start+11)..^6]);
-            }
-            catch(Exception e) when(e is JsonException or IOException or UnauthorizedAccessException) {}
+            return [none, .. RuntimeAssets.ScriptAddresses(root)
+                .Where(x=>x.Type.Split('.').Last()==type)
+                .Select(x=>x.Alias is null or none ? x.Path : x.Alias)
+                .Order(StringComparer.OrdinalIgnoreCase)];
         }
-        return names.ToArray();
+        catch(Exception e) when(e is IOException or UnauthorizedAccessException) { return [none]; }
     }
 
     static IEnumerable<InspectorProperty> StructureRows(string name,Shape shape,JsonNode? node,ReferenceChoices refs,string root)
@@ -157,9 +152,16 @@ internal sealed partial class ScriptProperties
         }
         else if(shape.Kind=="asset")
         {
-            var options=AssetNames(root,shape.Class!);
-            var current=node?.ToString();
-            yield return new(name,current?.StartsWith("@a:")==true ? Path.ChangeExtension(current[3..],null) : options[0],"enum",options);
+            var key="asset:ScriptableObject:"+shape.Class;
+            if (!refs.Options.TryGetValue(key,out var options))
+                refs.Options[key]=options=AssetNames(root,shape.Class!);
+            var raw=node?.ToString();
+            string current=raw?.StartsWith("@a:",StringComparison.Ordinal)==true ? raw[3..] : options[0];
+            if (current.EndsWith(".asset",StringComparison.OrdinalIgnoreCase) &&
+                !current.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase) &&
+                !options.Contains(current,StringComparer.OrdinalIgnoreCase))
+                current=current[..^6];
+            yield return new(name,current,key);
         }
         else if(shape.Kind=="ref") yield return refs.Describe(name,shape.Class!,node?.ToString());
         else yield return new(name,node?.ToString()??"",shape.Kind);

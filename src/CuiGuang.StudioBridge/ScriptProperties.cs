@@ -30,6 +30,8 @@ internal sealed record InspectorRange(double min, double max)
 
 internal sealed record InspectorProperty(string name, string value, string type, string[]? options = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? caption { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? optionLabels { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? header { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? tooltip { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public InspectorRange? range { get; init; }
@@ -306,13 +308,50 @@ internal sealed partial class ScriptProperties
     }
 
     public IEnumerable<InspectorProperty> Describe(Component c,string root,Func<string,ProjectAsset> asset,
-        ReferenceChoices references, bool anchored=false)
+        ReferenceChoices references, bool anchored=false, GameObject? owner=null)
     {
+        var rich = c is HudComponent hud && anchored && hud.HasCanvasText() ? hud : null;
         foreach (var property in Native(c))
         {
-            if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored)) continue;
+            if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored,owner)) continue;
+            if (rich != null && property.Name == "Text")
+            {
+                yield return new("Text",rich.Text.Replace("\\","\\\\").ReplaceLineEndings("\n"),"uiText")
+                    { caption="文本",tooltip="按 Shift+Enter 或输入 \\n 换行，按 Enter 提交。反斜杠写作 \\\\。" };
+                continue;
+            }
+            if (rich != null && property.Name is "FontSize" or "Color")
+            {
+                foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c)))
+                    yield return row with { caption=property.Name == "Color" ? "文字颜色" : "字号",
+                        tooltip=property.Name == "Color" ? UiTextInspector.ColorHint : "启用自动字号后使用最小和最大字号。" };
+                continue;
+            }
+            if (c is CanvasComponent canvas)
+            {
+                if (property.Name == "PlaneDistance")
+                {
+                    var camera = references.Describe("RenderCamera","Camera",canvas.CameraId == null ? null : "@g:"+canvas.CameraId);
+                    yield return camera with {value=canvas.CameraId == null ? "无" : camera.value,
+                        tooltip="未指定时使用主摄像机。"};
+                }
+                if (property.Name == "ScaleMode" || property.Name == "ScreenMatchMode")
+                {
+                    string[] options = property.Name == "ScaleMode" ? ["0","1"] : ["0","1","2"];
+                    yield return new(property.Name,Convert.ToString(property.GetValue(c),Invariant)!,"enum",options);
+                    continue;
+                }
+                if (property.Name == "MatchWidthOrHeight")
+                {
+                    yield return new(property.Name,canvas.MatchWidthOrHeight.ToString(Invariant),"float")
+                        {range=new(0,1),tooltip="0 匹配宽度，1 匹配高度。"};
+                    continue;
+                }
+            }
             foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c))) yield return row;
         }
+        if (rich != null)
+            foreach (var row in TypographyRows(rich.TextStyle(),references,root)) yield return row;
         if (c is HudComponent { Widget.Kind: UiKind.Image or UiKind.RawImage } image)
             yield return references.Picture(image.Widget,root);
         if (c is HudComponent { Widget: {} widget })
@@ -363,6 +402,39 @@ internal sealed partial class ScriptProperties
             }
     }
 
+    static IEnumerable<InspectorProperty> TypographyRows(UiTextStyle style,ReferenceChoices references,string root)
+    {
+        foreach (var field in UiTextInspector.Fields)
+        {
+            if (!field.Visible(style)) continue;
+            string name = "Typography." + field.Name;
+            if (field.Name == "FontFamily")
+            {
+                const string key = "font:system";
+                references.Options.TryAdd(key,UiTextInspector.Families.Value);
+                yield return new(name,style.FontFamily,key) { caption=field.Caption,header=field.Header,
+                    tooltip="单击输入字体名或从列表选择。选择系统字体会移除当前嵌入的字体。" };
+                continue;
+            }
+            if (field.Name == "FontFile")
+            {
+                const string key = "asset:Font";
+                if (!references.Options.ContainsKey(key)) references.Options[key] = ["无",..UiTextInspector.FontFiles(root)];
+                yield return new(name,style.FontFile ?? "无",key) { caption=field.Caption,tooltip=UiTextInspector.FontHint };
+                continue;
+            }
+            foreach (var row in Rows(name,field.Property.PropertyType,field.Property.GetValue(style)))
+                yield return row with
+                {
+                    header=field.Header,
+                    caption=field.Caption + (row.name == name ? "" : " " + row.name[^1]),
+                    optionLabels=row.options?.Select(UiTextInspector.Option).ToArray(),
+                    tooltip=field.Name.EndsWith("Color",StringComparison.Ordinal) ? UiTextInspector.ColorHint :
+                        field.Name == "MaxVisibleCharacters" ? "默认显示全部，设为 0 可隐藏所有字符。" : null
+                };
+        }
+    }
+
     static object Parse(Type type,object? current,string axis,string text)
     {
         if (type.IsEnum && Enum.GetNames(type).Contains(text)) return Enum.Parse(type,text);
@@ -387,10 +459,46 @@ internal sealed partial class ScriptProperties
         return value;
     }
 
-    public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene)
+    public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene,GameObject? owner=null)
     {
         var parts=name.Split('.',2);
         string axis=parts.Length==2 ? parts[1] : "";
+        if (c is HudComponent hud && hud.HasCanvasText() && owner?.Get<RectTransformComponent>() != null)
+        {
+            if (name == "Text") { hud.Text = UiTextInspector.DecodeText(text); return; }
+            if (parts[0] == "Typography")
+            {
+                var style = hud.TextStyle();
+                if (axis == "FontFile")
+                    hud.Typography = UiTextInspector.Embed(style,root,text == "无" ? null : text);
+                else
+                {
+                    var path = axis.Split('.',2);
+                    var styleField = UiTextInspector.Fields.FirstOrDefault(f=>f.Name==path[0])
+                        ?? throw new InvalidDataException("未知文字属性。");
+                    var styleProperty = styleField.Property;
+                    if (path.Length == 2 && styleProperty.PropertyType != typeof(Vector2))
+                        throw new InvalidDataException("无效文字属性。");
+                    var next = Parse(styleProperty.PropertyType,styleProperty.GetValue(style),path.Length == 2 ? path[1] : "",text);
+                    hud.Typography = UiTextInspector.Change(style,styleField,next);
+                }
+                return;
+            }
+        }
+        if (c is CanvasComponent canvas)
+        {
+            if (name == "RenderMode" && owner != null)
+            {
+                UiLayout.SetRenderMode(owner,canvas,(UnityEngine.RenderMode)Parse(typeof(UnityEngine.RenderMode),null,"",text));
+                return;
+            }
+            if (name == "RenderCamera")
+            {
+                var reference = new ReferenceChoices(scene).Bind("Camera",text);
+                canvas.CameraId = reference == "null" ? null : reference[3..];
+                return;
+            }
+        }
         if (name == "Picture" && c is HudComponent { Widget: {} image })
         {
             UiPictureAsset.Assign(image,root,text == "无" ? null : text);
@@ -416,7 +524,18 @@ internal sealed partial class ScriptProperties
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,false))
                 throw new InvalidDataException("该 UI 组件不支持此属性。");
-            property.SetValue(c,Parse(property.PropertyType,property.GetValue(c),axis,text));
+            var next = Parse(property.PropertyType,property.GetValue(c),axis,text);
+            if (c is RectTransformComponent && owner != null && UiLayout.IsWorldRoot(owner) &&
+                property.Name == "SizeDelta" && ((Vector2)next)[axis[0]-'X'] <= 0)
+                throw new InvalidDataException("世界空间画布的宽高必须为正数。");
+            if (c is CanvasComponent)
+            {
+                if ((name is "PlaneDistance" or "ScaleFactor" && (float)next <= 0) ||
+                    (property.Name == "ReferenceResolution" && ((Vector2)next)[axis[0]-'X'] <= 0))
+                    throw new InvalidDataException("平面距离、缩放系数和参考分辨率必须为正数。");
+                if (name == "MatchWidthOrHeight") next = Math.Clamp((float)next,0,1);
+            }
+            property.SetValue(c,next);
             return;
         }
         if (c is not ScriptComponent script) throw new InvalidDataException("无效属性。");

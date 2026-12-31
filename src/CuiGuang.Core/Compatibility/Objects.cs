@@ -202,6 +202,28 @@ public sealed class Camera : Component
     public static Camera? main => C.PlaySession.Current?.Scene.Objects.FirstOrDefault(
         o => o.Source == C.World.Camera && o.ActiveInHierarchy) is { } source ? GameObject.Wrap(source).GetComponent<Camera>() : null;
     public float fieldOfView => C.FlyCamera.Fov * Mathf.Rad2Deg;
+    public int pixelWidth => Screen.width;
+    public int pixelHeight => Screen.height;
+    internal C.FlyCamera View()
+    {
+        var view = new C.FlyCamera();
+        view.Match(gameObject.Raw);
+        return view;
+    }
+    public Vector3 WorldToScreenPoint(Vector3 position)
+    {
+        var camera = View();
+        var local = N.Vector3.Transform(position,camera.View);
+        var clip = N.Vector4.Transform(new N.Vector4(local,1),camera.Projection((float)pixelWidth/pixelHeight));
+        return new((clip.X/clip.W+1)*pixelWidth*.5f,(clip.Y/clip.W+1)*pixelHeight*.5f,-local.Z);
+    }
+    public Vector3 ScreenToWorldPoint(Vector3 position)
+    {
+        var camera = View();
+        float x = position.x/pixelWidth, y = 1-position.y/pixelHeight, aspect = (float)pixelWidth/pixelHeight;
+        var ray = camera.Ray(x,y,aspect);
+        return camera.RayOrigin(x,y,aspect) + ray*(position.z/N.Vector3.Dot(camera.Forward,ray));
+    }
     C.CameraProjectionComponent Projection()
     {
         return gameObject.Raw.Components.OfType<C.CameraProjectionComponent>().FirstOrDefault()
@@ -243,7 +265,8 @@ public class Transform : Component, IEnumerable<Transform>
     internal Transform() { }
     C.GameObject Raw => gameObject.Raw;
     C.Scene Scene => GameObject.Current.Scene;
-    public Vector3 position { get => Raw.WorldPosition; set => Raw.WorldPosition = value; }
+    internal virtual N.Matrix4x4 LocalToWorld => Raw.World;
+    public virtual Vector3 position { get => LocalToWorld.Translation; set => Raw.WorldPosition = value; }
     public virtual Vector3 localPosition { get => Raw.Position; set => Raw.Position = value; }
     public Vector3 localScale { get => Raw.Scale; set => Raw.Scale = value; }
     public Vector3 localEulerAngles { get => Raw.Rotation; set => Raw.Rotation = value; }
@@ -295,8 +318,8 @@ public class Transform : Component, IEnumerable<Transform>
         else rotation = q * rotation;
     }
     public void Rotate(float x,float y,float z,Space relativeTo=Space.Self) => Rotate(new(x,y,z),relativeTo);
-    public Vector3 TransformPoint(Vector3 point) => N.Vector3.Transform(point, Raw.World);
-    public Vector3 InverseTransformPoint(Vector3 point) => N.Matrix4x4.Invert(Raw.World, out var inverse)
+    public Vector3 TransformPoint(Vector3 point) => N.Vector3.Transform(point, LocalToWorld);
+    public Vector3 InverseTransformPoint(Vector3 point) => N.Matrix4x4.Invert(LocalToWorld, out var inverse)
         ? N.Vector3.Transform(point, inverse) : throw new InvalidOperationException("变换不可逆");
     public Vector3 TransformDirection(Vector3 direction) => rotation * direction;
     public Vector3 InverseTransformDirection(Vector3 direction) => Quaternion.Inverse(rotation)*direction;

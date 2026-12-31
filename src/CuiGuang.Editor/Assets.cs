@@ -172,6 +172,7 @@ partial class Studio
 
     void RebuildAssets()
     {
+        CloseMediaPreview();
         folders.Children.Clear(); tiles.Children.Clear(); currentTile = null;
         strip.ScrollToHome();
         if (assetPage != FolderPage) activeFolder = null;
@@ -315,11 +316,17 @@ partial class Studio
         tile.Tag = entry;
         void Choose()
         {
+            if (inspectorScroll.Content is MediaPreview { Tag: ProjectAsset current } && current != entry)
+                CloseMediaPreview();
             if (currentTile != null) Highlight(currentTile, false);
             currentTile = tile; Highlight(tile, true);
             status.Text = name + "  ·  " + tip;
         }
-        tile.Click += (_, _) => Choose();
+        tile.Click += (_, _) =>
+        {
+            Choose();
+            if (entry is { IsFolder: false } && MediaPreview.Supports(entry.Path)) OpenProjectItem(entry);
+        };
         tile.PreviewMouseRightButtonDown += (_, _) => Choose();
         tile.MouseDoubleClick += (_, e) =>
         {

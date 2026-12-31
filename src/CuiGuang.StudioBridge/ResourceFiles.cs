@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using CuiGuang.Core;
+using CuiGuang.Editor;
+using CuiGuang.Tables;
 
 namespace CuiGuang.StudioBridge;
 
@@ -41,12 +43,19 @@ internal static class ResourceFiles
         string temp=Path.Combine(directory,"."+Guid.NewGuid().ToString("N")+ext);
         try
         {
-            Write(temp,ext,name,project.Template,parent);
+            if (ext == ".xlsx" && ProjectTables.InFolder(project.Root, path))
+                FrameworkSheet.CreateTemplate(temp);
+            else Write(temp,ext,name,project.Template,parent);
             if (!File.Exists(temp) || new FileInfo(temp).Length==0) throw new IOException("资源生成失败，文件为空。");
             if (Path.Exists(path+".meta")) throw new IOException("同名元数据已存在，已停止写入。");
             File.Move(temp,path,overwrite:false);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
+        if (ext == ".xlsx" && ProjectTables.InFolder(project.Root, path))
+        {
+            try { ProjectTables.Sync(project.Root); }
+            catch (Exception ex) { CuiGuang.Debug.Log("工作簿已保存  ·  " + ex.GetBaseException().Message); }
+        }
         project.Refresh();
         return project.At(path)?.Path ?? throw new IOException("资源已写入，但未建立索引。请检查资源目录。");
     }

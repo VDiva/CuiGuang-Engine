@@ -77,6 +77,7 @@ try
         (await pack.LoadSceneAsync(pack.Keys[0])).Objects.Count==scene.Objects.Count,"async asset and scene decoding");
     try { await AssetPack.BuildAsync(packPath,new Dictionary<string,string>{{"../test",At("test.cgs")}}); throw new Exception(); }
     catch(InvalidDataException) { Check(new AssetPack(packPath).Keys.Count==1,"invalid key does not replace archive"); }
+    await AssetPackChecks.Run(tmp.FullName, Check);
 
     var shot=new RenderSnapshot(); shot.Capture(scene);
     var frozen=shot.Scene.Objects.Single(o=>o.Name=="child");

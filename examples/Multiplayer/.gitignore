@@ -1,0 +1,6 @@
+/Library/
+/Build/
+/Steamworks/
+/CuiGuang.Game.csproj
+steam_appid.txt
+steam_api64.dll

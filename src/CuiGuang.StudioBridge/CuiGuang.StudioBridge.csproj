@@ -11,14 +11,19 @@
     <Using Include="System.IO" />
     <InternalsVisibleTo Include="ProjectTemplateChecks" />
     <Compile Include="../CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
+    <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
     <Compile Include="../CuiGuang.Editor/Settings/*.cs" Link="Settings/%(Filename)%(Extension)" />
     <Page Include="../CuiGuang.Editor/Styles.xaml" Link="Styles.xaml" />
     <Page Include="../CuiGuang.Editor/Settings/Controls.xaml" Link="Settings/Controls.xaml" />
     <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
+    <ProjectReference Include="../../tools/CuiGuang.Tables/CuiGuang.Tables.csproj" />
+    <Compile Include="../Shared/ProjectTables.cs" Link="ProjectTables.cs" />
+    <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
     <Compile Include="../Shared/GameBuilder.cs" Link="GameBuilder.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
+    <Compile Include="../Shared/UiTextInspector.cs" Link="UiTextInspector.cs" />
     <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />
     <Compile Include="../Shared/ScriptIde.cs" Link="ScriptIde.cs" />
     <Compile Include="../../extensions/CuiGuang.PlayKit/Effects/FxGraph.cs" Link="FxGraph.cs" />
@@ -26,4 +31,5 @@
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" Private="true" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
   </ItemGroup>
+  <Import Project="../Shared/VlcMedia.props" />
 </Project>

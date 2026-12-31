@@ -58,7 +58,7 @@ impl Studio {
         };
         if choice == IDYES {
             if self.doc.path.as_os_str().is_empty() {
-                self.prompt_save(None, true, cx);
+                self.prompt_save(false, true, cx);
             } else {
                 self.close_after_save = true;
                 self.save_copy(self.doc.path.clone(), true);

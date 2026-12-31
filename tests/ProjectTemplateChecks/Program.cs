@@ -68,6 +68,9 @@ try
     }
     string manifest3D=Create(true,spatial,"3d");
     var db3D=ProjectDatabase.Open(manifest3D);
+    Check(Directory.Exists(Path.Combine(db.AssetRoot,"Xlsx")) && Directory.Exists(Path.Combine(db3D.AssetRoot,"Xlsx")),
+        "2D and 3D templates include Assets/Xlsx");
+    WorkbookChecks.Run(temp.FullName);
     var stage=SceneFile.Load(db3D.LastScene()!.Path);
     var perspective=new FlyCamera();
     perspective.Match(stage.Objects.Single(o=>o.Source==World.Camera));

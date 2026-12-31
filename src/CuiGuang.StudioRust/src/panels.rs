@@ -1,5 +1,14 @@
 use super::*;
 impl Studio {
+    fn select_asset(&mut self, index: Option<usize>) {
+        self.session.text = None;
+        self.session.selected_asset = index;
+        if self.selected_media().is_some() {
+            self.entry = None;
+            self.session.anchor_picker = false;
+        }
+    }
+
     pub(super) fn asset_menu(&self) -> Menu {
         if self.doc.project_root.as_os_str().is_empty() {
             Menu::Projects
@@ -16,8 +25,7 @@ impl Studio {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.session.text = None;
-        self.session.selected_asset = index;
+        self.select_asset(index);
         if let Some(path) = folder {
             self.session.assets.embedded = false;
             self.session.assets.go(path);
@@ -488,7 +496,6 @@ impl Studio {
                                                         MouseButton::Left,
                                                         cx.listener(
                                                             move |s, e: &MouseDownEvent, w, cx| {
-                                                                s.session.text = None;
                                                                 if embedded {
                                                                     s.select(i);
                                                                     s.reveal();
@@ -502,8 +509,7 @@ impl Studio {
                                                                     .get(i)
                                                                     .cloned()
                                                                 {
-                                                                    s.session.selected_asset =
-                                                                        Some(i);
+                                                                    s.select_asset(Some(i));
                                                                     s.status = entry
                                                                         .path
                                                                         .display()
@@ -823,6 +829,12 @@ impl Studio {
 impl Render for Studio {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = f32::from(w.viewport_size().width) - self.session.right - 4.;
+        let media = self
+            .selected_media()
+            .filter(|_| !self.loading && !self.wide);
+        if media.is_none() {
+            self.viewport.hide_preview();
+        }
         column()
             .size_full()
             .bg(rgb(BLACK))
@@ -875,7 +887,7 @@ impl Render for Studio {
                             }),
                     )
                     .when(!self.wide, |b| {
-                        b.child(self.resize(1, cx)).child(self.inspector(cx))
+                        b.child(self.resize(1, cx)).child(self.inspector(media, cx))
                     }),
             )
             .child(

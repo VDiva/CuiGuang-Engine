@@ -16,6 +16,7 @@ Windows x64。解压后运行 `cuiguang-studio.exe`，保留旁边的 bridge 文
 - Ctrl+N 新建场景，Ctrl+O 打开场景或项目。支持尝试转换 Unity 文本格式的 .unity 和 .prefab。转换结果需另存为 .cgs，差异和警告见控制台。
 - 双击项目中的文件夹进入目录。双击场景打开，双击 OBJ、GLB、glTF 导入模型。可查看图片缩略图、搜索当前目录、按 Ctrl+R 刷新，或切换到「场景网格」快速选择模型。
 - 在项目面板点「＋ 新建」，或右键空白处、文件夹或文件。可创建材质、材质实例、场景、预制体、脚本以及动画、UI、特效、关卡、玩法、表格和项目设置资源。右键文件夹会进入该目录。输入名称后按 Enter 确认，Esc 取消。「选中对象」子菜单可创建并挂载脚本、生成 UI 绑定或把对象连同子级保存成预制体。双击 .prefab 创建实例。
+- 单击项目面板中的音频或视频文件，在右侧检视面板通过内置 LibVLC 预览。点「播放」或「暂停」，点击或拖动进度条跳转。暂停时可以拖动查看视频画面。切换资源会停止上一段，按 Esc 或选回场景对象可返回属性面板。
 - 在项目面板双击 .cs，Studio 会打开游戏项目根目录并定位到脚本。右键选「打开 C# 工程」可只打开工程。拖到层级对象或检视面板上挂载，也可以右键选「挂载到选中对象」。Ctrl+Z 撤销挂载时保留脚本文件。
 - 新建或打开脚本时，Studio 同步项目根目录中的 `CuiGuang.Game.csproj`，包含 Assets 下的 C# 文件并引用编辑器附带的 `CuiGuang.Core.dll`。手动修改过的工程会保留。直接打开项目外的独立脚本时只能打开单个文件。
 - 默认优先使用 VS Code，支持 Rider 和 Visual Studio。可将环境变量 `CUIGUANG_SCRIPT_EDITOR` 设为编辑器 .exe 的绝对路径。VS Code 需要 .NET 8 SDK 和 [Microsoft C# 扩展](https://marketplace.visualstudio.com/items?itemName=ms-dotnettools.csharp)。首次打开时，仅对可信项目授予工作区信任。等待 C# 项目加载后在脚本中输入 `transform.` 可查看成员补全，F12 跳转到定义。
@@ -24,8 +25,9 @@ Windows x64。解压后运行 `cuiguang-studio.exe`，保留旁边的 bridge 文
 - 打开 .cgproject 后，保存为原生预制体会关联当前根对象。选中关联实例，在检视面板点「应用」并确认，可将当前子树写回预制体文件。写回文件不能用场景撤销恢复，外部修改会阻止写回。其他实例需手动点「还原」读取最新版本，保留根对象名称、父级、启用状态和变换。还原可以撤销。Unity 文本预制体需先另存为原生资源。
 - Ctrl+S 首次保存时选择新文件名，之后直接保存当前 .cgs。若文件在外部被修改，Studio 会中止保存。Ctrl+Shift+S 始终另存新文件。另存到项目 Assets 之外将切换为独立场景，引用的资源仍需按原相对位置保留。
 - 打开项目后，在编辑状态下默认每 90 秒检查一次未保存修改。有新改动时在后台写入 Library/Backups，最多保留 10 份。Ctrl+Alt+S 立即备份，「文件 → 从项目备份恢复」按 UTC 时间选择快照。恢复结果作为未保存的新场景打开。
-- 「完整编辑器」和「框架工具」会携带当前项目与场景。两个窗口后续修改相互独立。
-- 项目面板的「新建 → 脚本配置」列出标注 `[CreateAssetMenu]` 的 ScriptableObject 类型。单击配置类型切换模板，确认文件名后生成 `Assets/Resources/*.asset`，可在检视面板的对应脚本字段里选择。创建时只提取简单字面量，不执行构造器或表达式。
+- 打开项目会自动创建 `Assets/Xlsx`。在其中右键选择「表格 → Excel 工作簿」创建模板，或放入已有的 .xlsx。按说明、类型、字段名填写前三行，第 4 行起填数据。编辑器跟踪保存的更改，在 `Assets/FrameWork/Scripts/Xlsx` 生成 C# 查询代码，在 `Assets/FrameWork/Asset/Xlsx` 生成游戏数据。Ctrl+R 可手动刷新。
+- 「完整编辑器」会携带当前项目与场景。两个窗口后续的场景修改相互独立。需要迁移时，在完整编辑器选择「项目 → 导入 Unity 工程副本」。
+- 项目面板的「新建 → 脚本配置」列出标注 `[CreateAssetMenu]` 的 ScriptableObject 类型。单击配置类型切换模板，确认文件名后在当前目录生成 `.asset`，例如 `Assets/Items/Sword.asset`。可在检视面板的对应脚本字段里选择。创建时只提取简单字面量，不执行构造器或表达式。
 - 在层级右键 UI 根对象，选「生成 UI 绑定脚本」。脚本保存在项目面板当前目录，自动挂载到根对象，引用本节点及子层级中的 UI 组件。同名组件会分配不同字段。撤销会解除挂载并保留源文件。新建配置和脚本都不会覆盖已有文件。
 
 ## 编辑场景
@@ -33,7 +35,8 @@ Windows x64。解压后运行 `cuiguang-studio.exe`，保留旁边的 bridge 文
 右键场景视口或层级空白处创建根对象。右键已有对象，创建的普通对象会成为它的子对象。「游戏对象」和层级「＋」同样可以创建空对象、3D 对象、2D 精灵、光照、特效、音频、视频和 UI。场景保留一个主摄像机和一个平行光，菜单可选中它们。点「2D」进入 XY 正交视图，右键拖动平移，再点一次回到原视角。
 
 1. 在空场景右键选「UI → 按钮」。编辑器会补建缺失的 Canvas 和 EventSystem，自动选中按钮。Ctrl+Z 一次撤销本次创建的所有对象。再次显式创建「画布」可以得到第二个 Canvas。
-2. 右键画布或它的子对象创建控件，可指定父级。没有指定 UI 父级时优先使用场景中启用的画布。选中带 RectTransform 的对象可在场景里查看控件，按 W 拖动选中的控件。由布局组定位的子项跟随布局。
+2. 「UI → 画布」创建普通覆盖画布。「摄像机画布」按平面距离跟随渲染摄像机，未指定时跟随主摄像机。「世界空间画布」可挂到场景物体下。选中根画布即可在 Canvas 中切换渲染模式。右键目标画布新建控件，可指定父级。没有指定 UI 父级时优先使用场景中启用的画布。
+   在场景里按 F 聚焦画布或控件，按住 Alt 拖动鼠标左键环绕查看。按 W 拖动控件，或拖坐标轴调整单个方向，按 E 旋转、R 缩放。子控件的 X、Y 是相对锚点的位置，Z 是局部深度。布局组控制的子项跟随布局。切到「游戏」查看最终画面。
 3. 在 RectTransform 中展开「锚点预设」。普通点击保持当前外观，按 Alt 点击可将控件贴到指定位置或拉伸。图像和原始图像可在 Picture 中选择项目内的 PNG、JPG、JPEG 或 BMP，图片副本会嵌入场景。每张图片最大 4 MiB、宽高各不超过 4096 像素。
 4. 点击「添加组件」，可逐级浏览「物理 → 碰撞体」「UI → 布局」等分类。搜索支持中文名、类型名和路径，多个词用空格分隔。脚本的 `[AddComponentMenu("玩法/角色/移动")]` 会生成对应子菜单。搜索框为空时按 → 进入，← 或退格返回，↑ ↓ 选择，Enter 确认。Esc 或点击外部关闭。
 
@@ -58,7 +61,16 @@ Windows x64。解压后运行 `cuiguang-studio.exe`，保留旁边的 bridge 文
 
 挂载 C# 脚本后，检视面板会用 Roslyn 读取源码中的公开字段和标有 `[SerializeField]` 的字段，跳过静态、常量、只读、隐藏与不参与序列化的字段。支持 float、int、bool、string、常见 Vector3 构造及同文件内简单枚举。字面量默认值可直接显示，动态表达式不会求值。编辑值随场景保存，不会改写源码。检视脚本时不执行代码。运行和导出可信项目时会编译脚本。
 
-「组件」中的视频播放器可编辑播放设置。File 填写 `Assets/StreamingAssets/片段.mp4` 等本地资源路径，实际播放请使用完整编辑器或导出后的播放器。
+「组件」中的视频播放器使用内置 LibVLC。File 填写 `Assets/StreamingAssets/片段.mp4` 等本地资源路径，勾选启动播放，在运行时切换到游戏视口观看。脚本可调用 `player.Play(ABMrg.LoadStream("Assets/Video/片头.mp4"))` 流式播放，也支持 `VideoClip`、`AssetPack.OpenStream` 和已有的 `byte[]`。切回场景视口时视频暂停。
+
+## 画布文字
+
+右键画布，选择「UI → TMP 文字」创建一个 320 × 80 的居中文本框，默认字号为 36。「UI → 文本」保留原来的 160 × 30 布局。两种文本和按钮标题都能在检视面板调整字形、排版和文字效果。
+
+- **输入文本**　可直接粘贴多行文本，按 Shift+Enter 或输入 `\n` 换行，Enter 提交，Esc 取消。输入 `\\` 显示一个反斜杠。勾选「富文本」后可试用 `<b>任务完成</b>\n获得 30 金币`。
+- **字体与字形**　点击「系统字体」右侧箭头选择字体，也可以直接输入字体家族名。要让其他电脑沿用同一字体，请将允许嵌入和分发的 TTF 或 OTF 文件放入项目 `Assets`，再从「项目字体」中选择。单个文件最大 24 MiB，副本随场景保存。切换到系统字体会清除该控件嵌入的副本。
+- **段落与间距**　选择九种对齐方式之一，分别调整字距、词距、行距和段距。文字超出矩形时，可启用自动换行，或设置截断和省略号。启用「自动字号」后，排版会在指定的最小和最大字号之间选择能容纳文本的字号。
+- **文字效果**　勾选「垂直渐变」设置底部颜色，顶部使用文字颜色。将描边或发光宽度设为正数即可选择相应颜色。勾选「阴影」后可调偏移、柔和度和颜色，Y 轴正向朝上。颜色可用 `#RRGGBB` 或带透明度的 `#AARRGGBB`。
 
 ## 运行
 
@@ -80,7 +92,9 @@ Windows x64。解压后运行 `cuiguang-studio.exe`，保留旁边的 bridge 文
 
 点击「构建」即可生成 Windows x64 游戏。Ctrl+B 直接打开「构建并运行」窗口，确认构建后会启动生成的 Game.exe。只有通过 .cgproject 打开的项目会编译脚本，请仅对可信项目执行构建。已有同名目录会保留。分发时请带上整个游戏子目录。
 
-打包会收集项目 Assets 中的场景、预制体和它们的资源依赖。启动场景的索引为 0，其他场景按路径排序。用字符串动态访问的资源请放在 Resources 或 Assets/FrameWork/Asset 内，流式音视频放在 Assets/StreamingAssets。上述目录中的可发布格式会随包分发，请检查配置内容。不同目录的同名媒体请使用完整的 Assets 相对路径。
+启动场景的索引为 0，其他场景按路径排序。`ABMrg` 和 `UnityEngine.Resources.Load/LoadAll` 共用整个 `Assets/` 下的运行时资源索引。可以直接加载 `Assets/Characters/Hero.prefab`，也可以用 `Characters/Hero`、GUID 或唯一短名 `Hero`。重名时使用带扩展名的完整项目路径。旧的框架地址和 `Resources/` 后的相对路径仍然可用。
+
+**发布前请将凭据和敏感配置移出 `Assets`。** 游戏导出和资源增量包会收集所有支持的资源，包括场景未引用的 JSON、文本和音视频。仅供编辑器使用的资源放入 `Editor` 子目录。运行时索引排除 `Editor` 目录、隐藏项、链接、`.cs`、`.dll`、`.xlsx` 和无效的 `.asset` 文件。
 
 ## 脚本检查与运行分析
 
@@ -97,13 +111,13 @@ Rust + GPUI 负责窗口、层级、检视面板、资源浏览和输入。独�
 在仓库根目录使用 Windows x64、.NET 8 SDK 和 Rust stable。常规 MSVC 工具链需要 Visual C++、Windows SDK 和 fxc.exe。亦可使用 rustup 的 stable-x86_64-pc-windows-gnu 完整主机工具链及 LLVM-MinGW 的 windres.exe。构建脚本会识别 PATH 中的 windres.exe 或 work/rust-studio/llvm-mingw-*-ucrt-x86_64/bin 下的便携版本。GNU 方式使用系统 D3D 编译器生成 GPUI 所需的着色器。首次还原依赖需要网络。
 
 ```powershell
-.\RunRustStudio.cmd
-.\RunRustStudio.cmd "Samples\LumenTrial\LumenTrial.cgproject"
-.\RunRustStudio.cmd "Samples\LumenTrial\Assets\Scenes\拾光试炼.cgs"
+.\启动.cmd --rust
+.\启动.cmd --rust "Samples\LumenTrial\LumenTrial.cgproject"
+.\启动.cmd --rust "Samples\LumenTrial\Assets\Scenes\拾光试炼.cgs"
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\src\CuiGuang.StudioRust\Build.ps1 -Test -Publish
-.\RunRustStudio.cmd --check "work\studio-check-01"
-.\RunRustStudio.cmd --check-editor "work\studio-editor-01"
-.\RunRustStudio.cmd --check-motion "work\studio-motion-01"
+.\启动.cmd --rust --check "work\studio-check-01"
+.\启动.cmd --rust --check-editor "work\studio-editor-01"
+.\启动.cmd --rust --check-motion "work\studio-motion-01"
 ```
 
 发布目录为 build/CuiGuang-Rust-Studio-win-x64。测试时为每次检查使用新的输出目录，最后可追加一个 .cgs 路径。检查会验证 GPUI 启动、D3D11 呈现、对象移动、撤销和重做、存档和重新载入，开启实时显示后按采样区间记录前两次帧率，依次生成 roundtrip.cgs、warmup.txt 和 passed.txt。`--check-editor` 还会验证创建与修改对象、搜索、层级、组件和属性、覆盖自己的测试副本、运行、暂停和单步、新项目与空场景、GPU 变换控件和脚本挂载。如有 AssetStudio 示例资源，还会在临时工程中验证预制体实例化和材质应用。检查不会执行外部项目脚本。

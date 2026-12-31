@@ -16,4 +16,5 @@
     <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
     <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
   </ItemGroup>
+  <Import Project="../Shared/VlcMedia.props" />
 </Project>

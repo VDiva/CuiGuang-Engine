@@ -73,7 +73,9 @@ internal static class Formats
     internal static List<Sheet> Excel(string file, bool preview = false, bool framework = false)
     {
         if (new FileInfo(file).Length > FileLimit) throw new InvalidDataException("输入文件超过 16 MiB。");
-        using var zip = ZipFile.OpenRead(file);
+        // Excel and WPS may keep the saved file open while the editor reimports it.
+        using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var zip = new ZipArchive(input, ZipArchiveMode.Read);
         long budget = 64L * 1024 * 1024;
         XDocument Read(string path)
         {
@@ -102,35 +104,27 @@ internal static class Formats
             if (!relationships.TryGetValue(id, out string? target)) continue;
             var path = target.StartsWith('/') ? target[1..] : "xl/" + target;
             var doc = Read(path);
-            var rows = Rows(doc).ToList();
-            if (rows.Count == 0) continue;
             var name = Field.SuggestName((string)item.Attribute("name")!);
-            if (framework)
+            var numbers = new List<int>();
+            var rows = Rows(doc, numbers, name).ToList();
+            if (rows.Count == 0) continue;
+            try
             {
-                if (rows.Count < 3 || rows[1].Length != rows[2].Length)
-                    throw new InvalidDataException($"{name} 缺少框架表头，请检查说明、字段类型、字段名三行。");
-                string Kind(string type) => type.Trim().ToLowerInvariant() switch
-                {
-                    "string" or "str" or "text" => "string",
-                    "int" or "int32" => "int",
-                    "boolean" or "bool" => "bool",
-                    "float" or "single" => "float",
-                    _ => throw new InvalidDataException($"{name} 无法自动转换类型 {type}。")
-                };
-                var header = rows[2].Select((field,i) => $"{field.Trim()}:{Kind(rows[1][i])}").ToArray();
-                rows = rows.Skip(3).Prepend(header).ToList();
+                results.Add(framework || preview && FrameworkSheet.IsTemplate(rows, numbers)
+                    ? FrameworkSheet.Parse(name, rows, numbers, framework)
+                    : Sheet.FromRows(name, rows));
             }
-            try { results.Add(Sheet.FromRows(name, rows)); }
             catch (InvalidDataException) when (preview) { results.Add(AsValues(name, rows)); }
         }
         if (results.Count == 0) throw new InvalidDataException("工作簿无数据。");
         return results;
 
-        IEnumerable<string[]> Rows(XDocument doc)
+        IEnumerable<string[]> Rows(XDocument doc, List<int> numbers, string name)
         {
-            int cells = 0;
+            int cells = 0, number = 0;
             foreach (var row in doc.Descendants(ns + "row"))
             {
+                number = int.TryParse((string?)row.Attribute("r"), out var indexInFile) ? indexInFile : number + 1;
                 var values = new List<string>();
                 foreach (var c in row.Elements(ns + "c"))
                 {
@@ -149,14 +143,14 @@ internal static class Formats
                     string? raw = c.Element(ns + "v")?.Value;
                     if (raw == null && c.Element(ns + "f") is { } formula)
                     {
-                        if (!preview) throw new InvalidDataException($"公式 {address} 没有缓存值，请先在 Excel 中计算并保存。");
+                        if (!preview) throw new InvalidDataException($"{name} 公式 {address} 没有缓存值，请先在 Excel 中计算并保存。");
                         raw = "=" + formula.Value;
                     }
                     string v = ((string?)c.Attribute("t")) switch
                     {
                         "s" when int.TryParse(raw, out int index) && index >= 0 && index < strings.Length => strings[index],
                         "e" when preview => raw ?? "#ERROR!",
-                        "s" or "e" => throw new InvalidDataException("Excel 单元格错误 " + address),
+                        "s" or "e" => throw new InvalidDataException($"{name} Excel 单元格错误 {address}"),
                         "inlineStr" => Rich(c),
                         "b" => raw == "1" ? "true" : "false",
                         _ => raw ?? ""
@@ -167,6 +161,7 @@ internal static class Formats
                 while (values.Count != 0 && values[^1] == "") values.RemoveAt(values.Count-1);
                 if (values.Count == 0) continue;
                 if ((cells += values.Count) > MaxCells) throw new InvalidDataException("Excel 单表超过 50 万格。");
+                numbers.Add(number);
                 yield return values.ToArray();
             }
         }

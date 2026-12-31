@@ -2,10 +2,10 @@ use gpui::{Bounds, Pixels, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::{self, BufRead, BufReader, Write},
     os::windows::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr::null_mut,
     rc::Rc,
@@ -29,8 +29,19 @@ pub fn native_id(window: &Window) -> HWND {
 pub struct Viewport {
     handle: HWND,
     placement: Rc<Cell<Placement>>,
+    preview: Rc<RefCell<Option<(PathBuf, [i32; 4])>>>,
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
     sender: mpsc::Sender<Value>,
+}
+
+fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> [i32; 4] {
+    [
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+    ]
+    .map(|n| (f32::from(n) * scale).round() as i32)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -143,6 +154,7 @@ impl Viewport {
                 handle,
                 sender: send,
                 placement: Rc::default(),
+                preview: Rc::default(),
                 bounds: Rc::default(),
             },
             messages,
@@ -157,15 +169,36 @@ impl Viewport {
         self.placement.get().accepts(width, height)
     }
 
+    // The bridge owns playback and its clock. Only selection and layout
+    // changes cross the pipe, even when the scene is rendering continuously.
+    pub fn arrange_preview(&self, path: &Path, bounds: Bounds<Pixels>, scale: f32) {
+        let rect = physical_rect(bounds, scale);
+        let [x, y, width, height] = rect;
+        if width <= 0 || height <= 0 {
+            return self.hide_preview();
+        }
+        let mut current = self.preview.borrow_mut();
+        if current
+            .as_ref()
+            .is_some_and(|(file, r)| file == path && *r == rect)
+        {
+            return;
+        }
+        *current = Some((path.to_owned(), rect));
+        self.post(
+            json!({"op":"mediaPreview", "path":path, "x":x, "y":y, "width":width, "height":height}),
+        );
+    }
+
+    pub fn hide_preview(&self) {
+        if self.preview.take().is_some() {
+            self.post(json!({"op":"mediaPreview"}));
+        }
+    }
+
     pub fn arrange(&self, bounds: Bounds<Pixels>, scale: f32, ready: bool) {
         self.bounds.set(bounds);
-        let [x, y, w, h] = [
-            bounds.origin.x,
-            bounds.origin.y,
-            bounds.size.width,
-            bounds.size.height,
-        ]
-        .map(|n| (f32::from(n) * scale).round() as i32);
+        let [x, y, w, h] = physical_rect(bounds, scale);
         // Allocate the real swap-chain size immediately, but keep the child
         // hidden until it owns a complete frame. WS_CLIPCHILDREN would otherwise
         // punch an unpainted hole through the editor during renderer startup.

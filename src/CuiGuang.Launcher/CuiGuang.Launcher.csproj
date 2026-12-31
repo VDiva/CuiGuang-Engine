@@ -17,14 +17,17 @@
 
   <!-- Keep the published directory layout used by Studio's relative lookups. -->
   <ItemGroup Condition="'$(StudioDirectory)' != ''">
-    <Content Include="$(StudioDirectory)\**\*" Exclude="$(StudioDirectory)\**\*.pdb"
+    <Content Include="$(StudioDirectory)\**\*"
+             Exclude="$(StudioDirectory)\**\*.pdb;$(StudioDirectory)\bridge\libvlc\**\*;$(StudioDirectory)\classic\libvlc\**\*"
              Link="Studio\%(RecursiveDir)%(Filename)%(Extension)" CopyToPublishDirectory="Always" />
   </ItemGroup>
   <Target Name="CheckStudioPackage" BeforeTargets="PrepareForPublish">
     <Error Condition="!Exists('$(StudioDirectory)\cuiguang-studio.exe') Or
                       !Exists('$(StudioDirectory)\bridge\CuiGuang.StudioBridge.exe') Or
                       !Exists('$(StudioDirectory)\classic\CuiGuang.Editor.exe') Or
-                      !Exists('$(StudioDirectory)\classic\Player\CuiGuang.Player.exe')"
+                      !Exists('$(StudioDirectory)\classic\Player\CuiGuang.Player.exe') Or
+                      !Exists('$(StudioDirectory)\classic\Player\libvlc\win-x64\libvlc.dll') Or
+                      !Exists('$(StudioDirectory)\classic\Player\libvlc\win-x64\plugins\video_output\libvmem_plugin.dll')"
            Text="Missing Studio distribution. Run publish.ps1 -SingleFile from the repository root." />
   </Target>
 </Project>

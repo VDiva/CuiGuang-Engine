@@ -40,6 +40,9 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("玩法/导航代理", "NavMeshAgent"),
     ("玩法/可拾取物", "Pickup"),
     ("玩法/事件逻辑", "VisualLogic"),
+    ("联机/联机房间", "NetworkRoom"),
+    ("联机/网络变换", "NetworkTransform"),
+    ("联机/网络动画", "NetworkAnimator"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -216,6 +219,7 @@ impl Picker {
 
 impl Studio {
     pub fn open_component_picker(&mut self) {
+        self.dismiss_media();
         self.wide = false;
         self.session.picker = Picker::default();
         self.begin_text(Field::Component, String::new());

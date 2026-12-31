@@ -14,12 +14,16 @@ static class Kit
     static readonly Dictionary<string, Brush> Brushes = new();
     public static Brush B(string color)
     {
-        if (!Brushes.TryGetValue(color, out var b))
+        // In StudioBridge the inspector and modal settings use separate dispatchers.
+        lock (Brushes)
         {
-            b = (Brush)new BrushConverter().ConvertFromString(color)!;
-            b.Freeze(); Brushes[color] = b;
+            if (!Brushes.TryGetValue(color, out var b))
+            {
+                b = (Brush)new BrushConverter().ConvertFromString(color)!;
+                b.Freeze(); Brushes[color] = b;
+            }
+            return b;
         }
-        return b;
     }
 
     static readonly Dictionary<string, string> Icons = new()

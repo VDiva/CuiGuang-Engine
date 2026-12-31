@@ -37,7 +37,20 @@ internal static class GameBuilder
         return Path.Combine(output,"CuiGuang.Player.exe");
     }
 
-    internal static string WriteGame(string folder, Scene data, string player, byte[]? scripts, string? root)
+    // Only a local SDK redistributable or the player template may supply the optional native library.
+    // Check from the root down before probing a child, including on junctions and file symlinks.
+    static string? SteamLibrary(string directory)
+    {
+        var file = new FileInfo(Path.Combine(directory, "steam_api64.dll"));
+        if (file.FullName.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+        var folders = new Stack<DirectoryInfo>();
+        for (var folder = file.Directory; folder != null; folder = folder.Parent) folders.Push(folder);
+        foreach (var folder in folders)
+            if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+        return file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0 ? file.FullName : null;
+    }
+
+    internal static string PrepareOutput(string folder, Scene data, string? root)
     {
         folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         if (root != null)
@@ -46,35 +59,33 @@ internal static class GameBuilder
             if ((folder+Path.DirectorySeparatorChar).StartsWith(assets,StringComparison.OrdinalIgnoreCase))
                 throw new IOException("请在项目 Assets 目录外选择游戏输出位置。");
         }
-        // Game.cgs already contains the selected snapshot, which may override the project's default.
-        var settings = ProjectSettings.Load(root) with { StartScene = "" };
         foreach (var ch in Path.GetInvalidFileNameChars()) data.Name = data.Name.Replace(ch,'_');
+        return folder;
+    }
+
+    internal static string WriteGame(string folder, Scene data, string player, byte[]? scripts, string? root)
+    {
+        folder = PrepareOutput(folder,data,root);
         var name = "Game-" + data.Name.Trim().TrimEnd('.');
         var target = Path.Combine(folder,name);
         for (int n=2; Directory.Exists(target) || File.Exists(target); n++) target=Path.Combine(folder,name+"-"+n);
         var staging = Directory.CreateDirectory(Path.Combine(folder,".cg-build-"+Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            if (settings != new ProjectSettings()) settings.Save(staging);
-            SceneFile.Save(data,Path.Combine(staging,"Game.cgs"));
-            _ = SceneFile.Load(Path.Combine(staging,"Game.cgs"));
-            if (scripts != null) File.WriteAllBytes(Path.Combine(staging,"Scripts.dll"),scripts);
-            CuiGuang.Runtime.RuntimeAssets.Export(data,root,staging);
-            if (root != null && data.SourcePath != null)
-            {
-                string source = Path.GetRelativePath(root,data.SourcePath).Replace('\\','/');
-                if (source.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(staging,source)))
-                    File.WriteAllText(Path.Combine(staging,"Game.scene"),source);
-            }
-            foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","RUST-NATIVE-MIT.txt","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt","WINDOWSDESKTOP-LICENSE.txt"})
+            CuiGuang.Runtime.RuntimeAssets.ExportGameData(data,root,staging,scripts);
+            foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","RUST-NATIVE-MIT.txt","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt","WINDOWSDESKTOP-LICENSE.txt","ASPNETCORE-THIRD-PARTY-NOTICES.txt"})
             {
                 string origin=Path.Combine(Distribution,notice);
                 if (!File.Exists(origin) && SourceRoot() is { } source) origin=Path.Combine(source,notice);
                 if (File.Exists(origin)) File.Copy(origin,Path.Combine(staging,notice));
             }
             File.Copy(player,Path.Combine(staging,"Game.exe"));
-            string native = Path.Combine(Path.GetDirectoryName(player)!, NativeEngine.Library + ".dll");
-            if (File.Exists(native)) File.Copy(native, Path.Combine(staging,Path.GetFileName(native)));
+            string playerFolder = Path.GetDirectoryName(player)!;
+            CuiGuang.Runtime.PlayerLibraries.CopyTo(playerFolder, staging);
+            string? steam = string.IsNullOrWhiteSpace(root) ? null :
+                SteamLibrary(Path.Combine(root, "Steamworks", "redistributable_bin", "win64"));
+            steam ??= SteamLibrary(playerFolder);
+            if (steam != null) File.Copy(steam, Path.Combine(staging, "steam_api64.dll"));
             Directory.Move(staging,target);
             return target;
         }

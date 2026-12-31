@@ -47,18 +47,31 @@ try {
     Copy-Item -LiteralPath (Join-Path $runtime.FullName 'THIRD-PARTY-NOTICES.TXT') -Destination "$release\DOTNET-THIRD-PARTY-NOTICES.txt"
     $desktop = Join-Path $runtime.Parent.Parent.FullName "microsoft.windowsdesktop.app.runtime.win-x64\$($runtime.Name)\LICENSE"
     Copy-Item -LiteralPath $desktop -Destination "$release\WINDOWSDESKTOP-LICENSE.txt"
+    $aspnet = Join-Path $runtime.Parent.Parent.FullName "microsoft.aspnetcore.app.runtime.win-x64\$($runtime.Name)\THIRD-PARTY-NOTICES.TXT"
+    Copy-Item -LiteralPath $aspnet -Destination "$release\ASPNETCORE-THIRD-PARTY-NOTICES.txt"
     if(Test-Path -LiteralPath 'docs\editor.png') {
         New-Item -ItemType Directory -Force -Path "$release\docs" | Out-Null
         Copy-Item -LiteralPath 'docs\editor.png' -Destination "$release\docs"
         Copy-Item -LiteralPath 'docs\project-hub.png' -Destination "$release\docs"
         Copy-Item -LiteralPath 'docs\inspector-components.png' -Destination "$release\docs"
         Copy-Item -LiteralPath 'docs\studio-profiler.png' -Destination "$release\docs"
+        Copy-Item -LiteralPath 'docs\network-arena.png' -Destination "$release\docs"
+        Copy-Item -LiteralPath 'docs\websocket-lobby.png' -Destination "$release\docs"
         Copy-Item -LiteralPath 'docs\rust-studio.png','docs\render-benchmark.csv','docs\viewport-benchmark.csv','docs\studio-workflow.csv' -Destination "$release\docs"
         Copy-Item -LiteralPath 'docs\asset-editors.png','docs\material-editor.png','docs\effect-editor.png' -Destination "$release\docs"
         Copy-Item -LiteralPath 'extensions\CuiGuang.PlayKit\README.md' -Destination "$release\docs\play-assets.md"
         Get-ChildItem -Path 'docs' -Filter '*.md' -File | Copy-Item -Destination "$release\docs"
         New-Item -ItemType Directory -Force -Path "$release\examples\Multiplayer" | Out-Null
-        Copy-Item -LiteralPath 'examples\Multiplayer\LanAvatar.cs' -Destination "$release\examples\Multiplayer"
+        Copy-Item -LiteralPath 'examples\Multiplayer\LanAvatar.cs','examples\Multiplayer\NetworkArena.cgproject','examples\Multiplayer\LocalPair.cmd' -Destination "$release\examples\Multiplayer"
+        Copy-Item -LiteralPath 'examples\Multiplayer\WebSocketPair.cmd','examples\Multiplayer\WebLobby.cmd' -Destination "$release\examples\Multiplayer"
+        New-Item -ItemType Directory -Force -Path "$release\examples\Multiplayer\Web" | Out-Null
+        Copy-Item -LiteralPath 'examples\Multiplayer\Web\index.html' -Destination "$release\examples\Multiplayer\Web"
+        foreach ($part in 'Assets','ProjectSettings') {
+            $destination = Join-Path "$release\examples\Multiplayer" $part
+            if (!(Test-Path -LiteralPath $destination)) {
+                Copy-Item -LiteralPath "examples\Multiplayer\$part" -Destination $destination -Recurse
+            }
+        }
         New-Item -ItemType Directory -Force -Path "$release\examples\Orbit" | Out-Null
         Copy-Item -LiteralPath 'examples\Orbit\README.md','examples\Orbit\OrbitFollower.cs','examples\Orbit\OrbitSwitch.cs' -Destination "$release\examples\Orbit"
         Copy-Item -LiteralPath 'examples\Orbit\SceneGate.cs','examples\Orbit\TravelPlan.cs','examples\Orbit\Travel.asset' -Destination "$release\examples\Orbit"
@@ -78,7 +91,7 @@ try {
         Copy-Item -LiteralPath 'Samples\AssetStudio\Assets' -Destination $studio -Recurse
     }
     if (Test-Path -LiteralPath $studio) {
-        Copy-Item -LiteralPath 'AssetStudio.cmd' -Destination $release
+        Copy-Item -LiteralPath 'tools\AssetStudio.cmd' -Destination $release
     }
     if ($SingleFile) {
         $bundle = Join-Path $stage.FullName 'bundle'

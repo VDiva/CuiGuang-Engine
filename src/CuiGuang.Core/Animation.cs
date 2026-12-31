@@ -21,6 +21,7 @@ public sealed partial class AnimatorComponent : GameComponent
     public float Speed { get; set; } = 1;
     public float FadeSeconds { get; set; } = .16f;
     [JsonIgnore] public int State { get; private set; } = -1;
+    internal int? NetworkClip;
     // Clip names must be available in the inspector before entering play mode.
     // Resolve once on demand instead of parsing every GLB while opening a scene.
     [JsonIgnore]
@@ -120,7 +121,7 @@ public sealed partial class AnimatorComponent : GameComponent
             if (JumpClip >= 0 && !body.Grounded && body.Gravity) next = JumpClip;
             else if (MovingClip >= 0 && new Vector2(body.Velocity.X, body.Velocity.Z).LengthSquared() > .01f) next = MovingClip;
         }
-        next = Math.Clamp(Evaluate(next), 0, root.LogicalAnimations.Count - 1);
+        next = Math.Clamp(NetworkClip ?? Evaluate(next), 0, root.LogicalAnimations.Count - 1);
         if (next != State)
         {
             prior = State; State = next; previousTime = time; time = fade = 0;

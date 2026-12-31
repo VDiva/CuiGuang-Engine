@@ -22,7 +22,9 @@ static class SettingsChecks
             "invalid preferences fall back without overwriting");
         ExceptionDispatchInfo? failure = null;
         // Exercise the same dispatcher and resource lifetime as a bridge without a WPF Application.
-        foreach (var page in new[] { SettingsPage.Project, SettingsPage.Preferences, SettingsPage.Build, SettingsPage.Run })
+        foreach (var (page,explicitProject) in new[] {
+            (SettingsPage.Project,false), (SettingsPage.Preferences,false), (SettingsPage.Build,false),
+            (SettingsPage.Run,false), (SettingsPage.Build,true) })
         {
             var thread = new Thread(() =>
             {
@@ -33,7 +35,11 @@ static class SettingsChecks
                     {
                         scene=choice;
                         return Task.FromResult(folder);
-                    },includeScripts:false)
+                    },includeScripts:explicitProject,exportDelta:(_,choice,_) =>
+                    {
+                        scene=choice;
+                        throw new InvalidOperationException("Unexpected delta export");
+                    })
                     {
                         ShowActivated=false, ShowInTaskbar=false, WindowStartupLocation=WindowStartupLocation.Manual,
                         Left=SystemParameters.VirtualScreenLeft+SystemParameters.VirtualScreenWidth-1, Top=0
@@ -47,7 +53,7 @@ static class SettingsChecks
                         try
                         {
                             window.UpdateLayout();
-                            using (var stream = File.Create(Path.Combine(output,page+".png")))
+                            using (var stream = File.Create(Path.Combine(output,explicitProject ? "BuildProject.png" : page+".png")))
                             {
                                 var bitmap = new RenderTargetBitmap((int)window.ActualWidth,(int)window.ActualHeight,96,96,PixelFormats.Pbgra32);
                                 bitmap.Render(window);
@@ -76,8 +82,26 @@ static class SettingsChecks
                                 Require(Find<TextBox>("备份间隔（秒）").Text=="90","reset preference draft");
                                 Click("取消");
                             }
+                            else if (explicitProject)
+                            {
+                                var button=Find<Button>("导出热更新增量包");
+                                Require(button.IsVisible && button.IsEnabled,"standalone export available in project build settings");
+                                Click("导出热更新增量包");
+                                window.UpdateLayout();
+                                var baseline=Find<TextBox>("基线发布目录");
+                                Require(Find<CheckBox>("游戏启动时检查热更新").IsChecked==true &&
+                                    Find<ComboBox>("发布方式").SelectedIndex==1 && baseline.IsVisible,
+                                    "standalone button enables updates and exposes the baseline");
+                                Find<TextBox>("发布目录 URL").Text="http://127.0.0.1:8080/";
+                                Click("导出热更新增量包");
+                                Require(scene==null && window.ResultMessage.Length==0 &&
+                                    !File.Exists(Path.Combine(root,"ProjectSettings","Updates.json")),
+                                    "missing baseline neither exports nor saves settings");
+                            }
                             else
                             {
+                                Require(!Walk(window).OfType<Button>().Any(b=>Equals(b.Content,"导出热更新增量包")),
+                                    "standalone export hidden outside an explicit project");
                                 var choices=Find<ListBox>("启动场景");
                                 Require(choices.SelectedIndex==1,"build preselects project default");
                                 if (page==SettingsPage.Run) choices.SelectedIndex=0;

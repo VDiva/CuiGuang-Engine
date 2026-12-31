@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>联机房间 · 淬光引擎</title>
+<link rel="icon" href="data:,">
+<style>
+* { box-sizing: border-box }
+:root { --ink: #172e33; --muted: #5c7075; --line: #dce5e4; --teal: #006b5d }
+body {
+  margin: 0; color: var(--ink); background: #f1f5f4;
+  font: 15px/1.6 system-ui, "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+main { width: min(900px, 92%); margin: 0 auto; padding: clamp(28px, 8vh, 92px) 0 }
+header, .brand, .list-head, li, .actions, #status { display: flex; align-items: center; gap: 10px }
+header, .list-head { justify-content: space-between }
+.brand { font-size: 17px; font-weight: 700 }
+.brand span { padding-left: 12px; border-left: 1px solid #bccbc9; font-size: 13px; letter-spacing: .06em; color: var(--muted) }
+#status { font-size: 14px; color: var(--muted) }
+#status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #84979a }
+#status[data-state="busy"]::before { background: #c48918 }
+#status[data-state="online"]::before { background: #069878; box-shadow: 0 0 0 4px #d6eee7 }
+#status[data-state="error"]::before { background: #bf422e }
+h1 { margin: 40px 0 4px; font-size: clamp(32px, 5vw, 44px); letter-spacing: -.04em; line-height: 1.3 }
+p { margin: 0; color: var(--muted) }
+.room {
+  display: grid; grid-template-columns: minmax(340px, 42%) 1fr;
+  background: white; border: 1px solid var(--line); border-radius: 18px;
+  box-shadow: 0 15px 35px #183f3810; margin-top: 28px;
+}
+form, section { min-width: 0; padding: 32px }
+form { border-right: 1px solid var(--line) }
+h2 { font-size: 19px; margin: 0; font-weight: 650 }
+label { display: block; margin: 20px 0 7px; font-size: 14px; font-weight: 600 }
+label span, #summary { color: var(--muted); font-size: 13px; font-weight: 400 }
+input, button { min-height: 46px; border: 1px solid #c9d6d5; border-radius: 9px; color: inherit }
+input { width: 100%; padding: 0 12px; font: 15px/1.4 Consolas, monospace; background: #fbfcfc }
+input:read-only { border-color: var(--line); color: var(--muted); background: #f4f7f7 }
+:focus-visible { outline: 3px solid #46bda7; outline-offset: 2px }
+.actions { margin-top: 26px }
+button { flex: 1; cursor: pointer; font: inherit; font-weight: 600; background: #fff }
+button:hover { background: #f2f7f6 }
+.primary { background: var(--teal); border-color: var(--teal); color: white }
+.primary:hover { background: #005549 }
+button:disabled { opacity: .62; cursor: default }
+#notice { margin-top: 16px; font-size: 14px; color: #a43f28 }
+.list-head { flex-wrap: wrap; padding-bottom: 16px; border-bottom: 1px solid var(--line) }
+#empty { padding: 28px 0 10px; text-align: center; font-size: 14px }
+#empty svg { display: block; width: min(214px, 96%); margin: 0 auto 12px }
+ul { margin: 0; padding: 0; max-height: 360px; overflow: auto }
+li { padding: 14px 0; font-weight: 600; font-variant-numeric: tabular-nums }
+li + li { border-top: 1px solid #edf1f1 }
+li::before {
+  content: ""; width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
+  background: radial-gradient(circle at 50% 40%, currentColor 4px, transparent 4.6px),
+    radial-gradient(circle at 50% 103%, currentColor 11px, transparent 11.5px), #edf2f2;
+  color: #849799;
+}
+li.mine::before { color: var(--teal); background-color: #d9f4ee }
+li small { color: var(--teal); font-size: 13px }
+li span { margin-left: auto; color: var(--muted); font-size: 14px; font-weight: 500 }
+li .done { color: var(--teal) }
+footer { color: var(--muted); font-size: 13px; margin-top: 20px }
+@media (max-width: 735px) {
+  .room { grid-template-columns: 1fr; margin-top: 20px }
+  form, section { padding: 22px }
+  form { border-right: 0; border-bottom: 1px solid var(--line) }
+  input { font-size: 16px }
+  h1 { margin-top: 26px }
+  #empty { padding-top: 14px }
+  #empty svg { width: 150px }
+}
+@media (max-width: 380px) { .brand span { display: none } form, section { padding: 18px } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <svg width="29" height="32" viewBox="0 0 29 32" aria-hidden="true">
+        <path fill="#007060" d="M14 0 28 8 14 16 0 8ZM0 11l12.5 7v14L0 25Z"/>
+        <path fill="#26ac93" d="M15.5 18 28 11v14l-12.5 7Z"/>
+      </svg>
+      淬光引擎 <span>Network Arena</span>
+    </div>
+    <div id="status" role="status">未连接</div>
+  </header>
+  <h1>联机房间</h1>
+  <p>网页客户端占用 1 个玩家名额，可查看名单和切换准备状态。操控角色请使用游戏客户端。</p>
+  <div class="room">
+    <form id="connection" autocomplete="off">
+      <h2>连接设置</h2>
+      <label for="endpoint">服务器地址 <span>WebSocket</span></label>
+      <input id="endpoint" value="ws://127.0.0.1:31242/game" spellcheck="false" autocapitalize="off" required>
+      <label for="gameKey">游戏标识 <span>GameKey</span></label>
+      <input id="gameKey" value="NetworkArena-1" spellcheck="false" autocapitalize="off" maxlength="1024" required>
+      <div class="actions">
+        <button class="primary" id="connect" type="submit">加入房间</button>
+        <button class="primary" id="ready" type="button" hidden>准备</button>
+        <button id="leave" type="button" hidden>离开房间</button>
+      </div>
+      <p id="notice" role="alert" hidden></p>
+    </form>
+    <section aria-labelledby="listTitle">
+      <div class="list-head">
+        <h2 id="listTitle">房间成员</h2>
+        <span id="summary" aria-live="polite">0 人在线</span>
+      </div>
+      <ul id="players"></ul>
+      <div id="empty">
+        <svg viewBox="0 0 216 142" aria-hidden="true">
+          <g stroke="#b8d7d1" stroke-linejoin="round">
+            <path fill="#edf6f4" d="M9 78 108 25l99 53-99 53Z"/>
+            <path fill="#d4e9e5" d="M9 78v7l99 53v-7Zm99 53v7l99-53v-7Z"/>
+            <path fill="none" d="m42 60 99 53M75 43l99 53M42 96l99-53M75 113l99-53"/>
+          </g>
+          <path fill="none" stroke="#138571" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 5" d="m70 89 29-16 11 6 36-20"/>
+          <g fill="#007162">
+            <path d="m44 64 23 12v25L44 89Z"/><path fill="#16947f" d="M67 76 90 64v25l-23 12Z"/>
+            <path fill="#52c6af" d="m44 64 23-12 23 12-23 12Z"/>
+          </g>
+          <g fill="#d18435">
+            <path d="m126 37 19 10v20l-19-10Z"/><path fill="#eea44f" d="m145 47 19-10v20l-19 10Z"/>
+            <path fill="#ffd291" d="m126 37 19-10 19 10-19 10Z"/>
+          </g>
+        </svg>
+        <p id="waiting">加入后，这里将显示玩家和准备状态</p>
+      </div>
+    </section>
+  </div>
+  <footer>先在游戏中启动 WebSocket 房间。跨设备连接时，请填写主机地址和一致的游戏标识。</footer>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const address = el("endpoint"), key = el("gameKey"), ready = el("ready");
+if (new URLSearchParams(location.search).has("same-origin") && /^https?:$/.test(location.protocol))
+  address.value = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/game";
+
+// CGN2 uses one binary WebSocket message per packet, with little-endian integers.
+const Hello = 1, Welcome = 2, Room = 3, Ready = 4, Spawn = 5, State = 6, Destroy = 7, Rpc = 9, Ping = 10;
+let socket = null, timer, selfId = 0, inRoom = false, isReady = false, started = false, pending = null, sentAt = 0;
+
+function status(label, state = "") {
+  el("status").textContent = label;
+  el("status").dataset.state = state;
+}
+function controls() {
+  address.readOnly = key.readOnly = !!socket;
+  el("connect").hidden = !!socket;
+  el("leave").hidden = !socket;
+  el("leave").textContent = inRoom ? "离开房间" : "取消连接";
+  ready.hidden = !inRoom;
+  ready.disabled = !inRoom || started || pending !== null;
+  ready.textContent = started ? "游戏已开始" : pending !== null ? "更新中…" : isReady ? "取消准备" : "准备";
+}
+function leave(error = "") {
+  const previous = socket;
+  socket = null;
+  clearInterval(timer);
+  if (previous) previous.close();
+  selfId = 0;
+  inRoom = isReady = started = false;
+  pending = null;
+  el("players").replaceChildren();
+  el("empty").hidden = false;
+  el("summary").textContent = "0 人在线";
+  el("waiting").textContent = "加入后，这里将显示玩家和准备状态";
+  el("notice").textContent = error;
+  el("notice").hidden = !error;
+  status(error ? "连接异常" : "未连接", error ? "error" : "");
+  controls();
+}
+function send(bytes) {
+  if (socket?.readyState !== WebSocket.OPEN) return leave("连接已断开，请重新加入。");
+  socket.send(bytes);
+}
+function check(condition) {
+  if (!condition) throw new Error("房间数据无效，请检查游戏标识和协议版本。");
+}
+function roster(view) {
+  check(view.byteLength >= 3);
+  const playing = view.getUint8(1), count = view.getUint8(2), members = new Map();
+  check(playing <= 1 && count >= 1 && count <= 32 && view.byteLength === 3 + 5 * count);
+  for (let i = 3; i < view.byteLength; i += 5) {
+    const id = view.getUint32(i, true), flag = view.getUint8(i + 4);
+    check(id && !members.has(id) && flag <= 1);
+    members.set(id, !!flag);
+  }
+  check(members.has(selfId));
+  inRoom = true;
+  started = !!playing;
+  isReady = members.get(selfId);
+  if (pending === isReady || started) pending = null;
+  const list = el("players");
+  list.replaceChildren();
+  let total = 0;
+  for (const [id, done] of members) {
+    const row = document.createElement("li"), flag = document.createElement("span");
+    row.textContent = "玩家 " + id;
+    if (id === selfId) {
+      row.className = "mine";
+      const mine = document.createElement("small");
+      mine.textContent = "我";
+      row.append(mine);
+    }
+    flag.textContent = done ? "✓ 已准备" : "未准备";
+    if (done) { flag.className = "done"; ++total; }
+    row.append(flag);
+    list.append(row);
+  }
+  el("empty").hidden = true;
+  el("summary").textContent = count + " 人在线 · " + total + " 人已准备";
+  status(started ? "游戏进行中" : "已加入", "online");
+  controls();
+}
+function receive(buffer, hello) {
+  check(buffer instanceof ArrayBuffer && buffer.byteLength > 0 && buffer.byteLength <= 65536);
+  const view = new DataView(buffer), type = view.getUint8(0);
+  if (!selfId) {
+    check(type === Welcome && buffer.byteLength === hello.length + 4);
+    for (let i = 1; i < hello.length; ++i) check(view.getUint8(i) === hello[i]);
+    selfId = view.getUint32(hello.length, true);
+    check(selfId !== 0);
+    return;
+  }
+  if (type === Room) roster(view);
+  else if (type === Ping) check(buffer.byteLength === 1);
+  // The lobby has no game objects or script handlers. Never interpret game payloads.
+  else check(type === Spawn || type === State || type === Destroy || type === Rpc);
+}
+el("connection").addEventListener("submit", event => {
+  event.preventDefault();
+  if (socket) return;
+  const bytes = new TextEncoder().encode(key.value);
+  if (!key.value.trim() || bytes.length > 1024) return leave("游戏标识不能为空，UTF-8 长度上限为 1024 字节。");
+  let url;
+  try { url = new URL(address.value.trim()); } catch {}
+  if (!url || !/^wss?:$/.test(url.protocol) || url.username || url.password || url.hash)
+    return leave("请填写以 ws:// 或 wss:// 开头的服务器地址，不含账号、密码或片段。");
+  if (location.protocol === "https:" && url.protocol === "ws:") return leave("HTTPS 页面请使用 wss:// 连接。");
+  const hello = new Uint8Array(7 + bytes.length);
+  hello.set([Hello, 0x43, 0x47, 0x4e, 0x32]);
+  new DataView(hello.buffer).setUint16(5, bytes.length, true);
+  hello.set(bytes, 7);
+  try { socket = new WebSocket(url.href); }
+  catch { return leave("无法创建 WebSocket 连接，请检查地址与浏览器权限。"); }
+  const ws = socket, start = Date.now();
+  let lastMessage = start;
+  ws.binaryType = "arraybuffer";
+  el("notice").hidden = true;
+  el("waiting").textContent = "正在获取房间名单…";
+  status("连接中", "busy");
+  controls();
+  ws.onopen = () => { if (socket === ws) send(hello); };
+  ws.onmessage = event => {
+    if (socket !== ws) return;
+    try { receive(event.data, hello); lastMessage = Date.now(); }
+    catch (error) { leave(error.message); }
+  };
+  ws.onerror = () => { if (socket === ws) leave("连接失败，请检查主机、WebSocket 地址和页面来源设置。"); };
+  ws.onclose = () => {
+    if (socket === ws) leave(inRoom ? "与主机断开了连接。" : "未能加入，请检查游戏标识、房间容量和版本。");
+  };
+  timer = setInterval(() => {
+    if (socket !== ws) return;
+    if ((!inRoom && Date.now() - start > 10000) || Date.now() - lastMessage > 30000)
+      return leave("主机响应超时，请重新加入。");
+    if (pending !== null && Date.now() - sentAt > 10000)
+      return leave("主机未确认准备状态，请重新加入。");
+    if (selfId) send(Uint8Array.of(Ping));
+  }, 3000);
+});
+ready.addEventListener("click", () => {
+  if (!inRoom || started || pending !== null) return;
+  pending = !isReady;
+  sentAt = Date.now();
+  controls();
+  send(Uint8Array.of(Ready, Number(pending)));
+});
+el("leave").addEventListener("click", () => leave());
+window.addEventListener("pagehide", () => leave());
+</script>
+</body>
+</html>

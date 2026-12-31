@@ -80,7 +80,7 @@ partial class Studio
                     sibling = parent; parent = parent.Parent;
                 }
             }
-            bool valid = asset || hierarchyMoving.All(obj => obj != sibling && scene.CanReparent(obj, parent));
+            bool valid = asset || hierarchyMoving.All(obj => obj != sibling && scene.CanReparent(obj, parent, UiLayout.KeepWorldOnDrop(obj, parent)));
             e.Effects = !valid ? DragDropEffects.None : asset ? DragDropEffects.Copy : DragDropEffects.Move;
             if (drop || !valid || cue != activeDropCue) ClearDropCue();
             if (!valid) return;
@@ -112,7 +112,8 @@ partial class Studio
 
     bool MoveInHierarchy(GameObject child, GameObject? parent, GameObject? sibling = null, bool after = false)
     {
-        if (!scene.CanReparent(child, parent) || sibling == child ||
+        bool keepWorld = UiLayout.KeepWorldOnDrop(child, parent);
+        if (!scene.CanReparent(child, parent, keepWorld) || sibling == child ||
             (sibling != null && (sibling.Parent != parent || !scene.Objects.Contains(sibling)))) return false;
         if (child.Parent == parent)
         {
@@ -123,7 +124,7 @@ partial class Studio
             if (previousIndex == nextIndex) return false;
         }
         Remember();
-        if (!scene.Reparent(child, parent)) return false;
+        if (!scene.Reparent(child, parent, keepWorld)) return false;
         // The flat scene list defines sibling order. Descendants remain attached by reference.
         scene.Objects.Remove(child);
         int index = sibling == null ? scene.Objects.Count : scene.Objects.IndexOf(sibling) + (after ? 1 : 0);
@@ -138,9 +139,9 @@ partial class Studio
 
     void MoveBranches(GameObject[] roots, GameObject? parent, GameObject? sibling, bool after)
     {
-        if (roots.Any(obj => obj == sibling || !scene.CanReparent(obj, parent))) return;
+        if (roots.Any(obj => obj == sibling || !scene.CanReparent(obj, parent, UiLayout.KeepWorldOnDrop(obj, parent)))) return;
         Remember();
-        foreach (var obj in roots) scene.Reparent(obj, parent);
+        foreach (var obj in roots) scene.Reparent(obj, parent, UiLayout.KeepWorldOnDrop(obj, parent));
         var moved = roots.ToHashSet();
         scene.Objects.RemoveAll(moved.Contains);
         int index = sibling == null ? scene.Objects.Count : scene.Objects.IndexOf(sibling) + (after ? 1 : 0);

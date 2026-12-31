@@ -17,6 +17,32 @@ static bool Rejected(Action action)
     catch (Exception error) when (error is InvalidDataException or FileNotFoundException) { return true; }
 }
 
+static void CheckPlayerExport(DirectoryInfo temp)
+{
+    string template = temp.CreateSubdirectory("Player").FullName;
+    string player = Path.Combine(template, "CuiGuang.Player.exe");
+    string native = NativeEngine.Library + ".dll";
+    File.WriteAllText(player, "template");
+    File.WriteAllText(Path.Combine(template, native), "native");
+    string Export() => GameBuilder.WriteGame(Path.Combine(temp.FullName,"Build"), World.Create(false), player, null, null);
+    string legacy = Export();
+    Check(File.ReadAllText(Path.Combine(legacy,native)) == "native" && !Directory.Exists(Path.Combine(legacy,"libvlc")),
+        "legacy player template without LibVLC");
+
+    string vlc = Path.Combine(template, "libvlc", "win-x64");
+    Directory.CreateDirectory(Path.Combine(vlc,"plugins","codec"));
+    string[] required = ["libvlc.dll", "libvlccore.dll", "LGPL-2.1.txt", "plugins/codec/test.dll"];
+    foreach (var file in required) File.WriteAllText(Path.Combine(vlc,file), file);
+    File.WriteAllText(Path.Combine(vlc,"extra.dll"), "ignore");
+    File.WriteAllText(Path.Combine(vlc,"plugins","plugins.dat"), "ignore");
+    string exported = Path.Combine(Export(), "libvlc", "win-x64");
+    Check(Directory.GetFiles(exported,"*",SearchOption.AllDirectories).Length == required.Length &&
+        required.All(file => File.ReadAllText(Path.Combine(exported,file)) == file),
+        "LibVLC exports libraries, plugin subdirectories and license only");
+    File.Delete(Path.Combine(vlc,"LGPL-2.1.txt"));
+    Check(Rejected(() => Export()), "incomplete LibVLC template blocks export");
+}
+
 var temp = Directory.CreateTempSubdirectory("cg-scenes-");
 var root = temp.FullName;
 var assets = temp.CreateSubdirectory("Assets");
@@ -25,6 +51,7 @@ List<string> log = [];
 CuiGuang.Debug.Sink = log.Add;
 try
 {
+    CheckPlayerExport(temp);
     string script = Path.Combine(assets.FullName,"Level.cs");
     File.WriteAllText(script, """
         using UnityEngine;

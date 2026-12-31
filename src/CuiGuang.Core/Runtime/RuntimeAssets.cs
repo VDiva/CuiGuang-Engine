@@ -4,10 +4,18 @@ using FrameWork;
 
 namespace CuiGuang.Runtime;
 
-/// <summary>Project-relative media lookup and dependency collection shared by preview and export.</summary>
+/// <summary>Project-relative runtime content shared by preview, export and content updates.</summary>
 public static class RuntimeAssets
 {
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
+    static readonly char[] InvalidChars = Path.GetInvalidFileNameChars();
+    const FileAttributes Excluded = FileAttributes.Hidden | FileAttributes.ReparsePoint | FileAttributes.System;
+
+    /// <summary>Validate a canonical project path independently of file format and disk access.</summary>
+    internal static bool IsRuntimePath(string relative) =>
+        relative.StartsWith(AssetIndex.Prefix,StringComparison.Ordinal) && !relative.Contains('\\') &&
+        !relative.Contains(':') && !relative.Split('/').Any(p => p.Length == 0 || p.StartsWith('.') ||
+            p.EndsWith(' ') || p.EndsWith('.') || Names.Equals(p,"Editor") || p.IndexOfAny(InvalidChars) >= 0);
 
     static bool LocalRoot(string root)
     {
@@ -22,21 +30,40 @@ public static class RuntimeAssets
     }
 
     static bool Audio(string ext) => ext is ".wav" or ".mp3" or ".m4a" or ".wma";
-    static bool Video(string ext) => ext is ".mp4" or ".m4v" or ".wmv" or ".avi";
+    public static bool Video(string ext) => ext is
+        ".mp4" or ".m4v" or ".wmv" or ".avi" or ".mov" or ".mkv" or ".webm" or ".mpg" or ".mpeg";
 
-    static IEnumerable<string> Files(string assets)
+    static IEnumerable<string> Files(string assets,string pattern = "*")
     {
         var options = new EnumerationOptions
         {
             RecurseSubdirectories=true, IgnoreInaccessible=false,
-            AttributesToSkip=FileAttributes.Hidden | FileAttributes.ReparsePoint | FileAttributes.System
+            AttributesToSkip=Excluded
         };
-        foreach (var path in Directory.EnumerateFiles(assets,"*",options))
+        foreach (var path in Directory.EnumerateFiles(assets,pattern,options))
         {
             if (path.EndsWith(".meta",StringComparison.OrdinalIgnoreCase)) continue;
-            if (!Path.GetRelativePath(assets,path).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')))
+            if (IsRuntimePath(AssetIndex.Prefix + Path.GetRelativePath(assets,path).Replace('\\','/')))
                 yield return path;
         }
+    }
+
+    static string? ExactFile(string folder,IEnumerable<string> parts)
+    {
+        foreach (var part in parts)
+        {
+            folder = Path.Combine(folder,part);
+            if (!Path.Exists(folder) || (File.GetAttributes(folder) & Excluded) != 0) return null;
+        }
+        return File.Exists(folder) ? folder : null;
+    }
+
+    internal static Stream OpenStream(string root,string relative)
+    {
+        if (!IsRuntimePath(relative) || !LocalRoot(root) ||
+            ExactFile(root,relative.Split('/')) is not { } file)
+            throw new FileNotFoundException("资源不存在或不在本地项目内。",relative);
+        return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
     }
 
     static string? Media(string? root,string? name,bool video)
@@ -48,8 +75,7 @@ public static class RuntimeAssets
         // reject the same invalid paths even when a normalized file would exist.
         if (video && parts.Any(p => p.Length == 0 || p == ".")) return null;
         if (!video) parts = parts.Where(p => p.Length != 0 && p != ".").ToArray();
-        if (parts.Length == 0 || parts.Any(p => p.StartsWith('.') || p.EndsWith(' ') || p.EndsWith('.') ||
-            p.IndexOfAny(Path.GetInvalidFileNameChars())>=0)) return null;
+        if (parts.Length == 0 || !IsRuntimePath(AssetIndex.Prefix + string.Join('/',parts))) return null;
         var ext = Path.GetExtension(name).ToLowerInvariant();
         if (video ? !Video(ext) : !Audio(ext)) return null;
         try
@@ -57,20 +83,10 @@ public static class RuntimeAssets
             if (!LocalRoot(root)) return null;
             var assets = Path.Combine(root,"Assets");
             if ((File.GetAttributes(assets) & FileAttributes.ReparsePoint) != 0) return null;
-            string? Exact(IEnumerable<string> folders)
-            {
-                var here = assets;
-                foreach (var part in folders)
-                {
-                    here = Path.Combine(here,part);
-                    if (!Path.Exists(here) || (File.GetAttributes(here) & FileAttributes.ReparsePoint) != 0) return null;
-                }
-                return File.Exists(here) ? here : null;
-            }
-            if (Names.Equals(parts[0],"Assets")) return Exact(parts.Skip(1));
+            if (Names.Equals(parts[0],"Assets")) return ExactFile(assets,parts.Skip(1));
             // VideoPlayer treats non-project paths as relative to StreamingAssets.
-            if (video && Exact(parts.Prepend("StreamingAssets")) is { } stream) return stream;
-            if (parts.Length > 1) return Exact(parts);
+            if (video && ExactFile(assets,parts.Prepend("StreamingAssets")) is { } stream) return stream;
+            if (parts.Length > 1) return ExactFile(assets,parts);
             // Legacy scenes stored just a file name. Never guess between two matches.
             string? found = null;
             foreach (var file in Files(assets))
@@ -111,7 +127,7 @@ public static class RuntimeAssets
         return string.Join('/',parts.Skip(marker+1));
     }
 
-    static bool IsScriptAsset(string path)
+    static string? ScriptAssetType(string path)
     {
         try
         {
@@ -121,97 +137,110 @@ public static class RuntimeAssets
             return root.ValueKind == JsonValueKind.Object &&
                 root.TryGetProperty("type",out var type) && type.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(type.GetString()) &&
-                root.TryGetProperty("fields",out var fields) && fields.ValueKind == JsonValueKind.Object;
+                root.TryGetProperty("fields",out var fields) && fields.ValueKind == JsonValueKind.Object
+                    ? type.GetString() : null;
         }
-        catch (JsonException) { return false; } // Ignore Unity YAML and unrelated binary assets.
+        catch (JsonException) { return null; } // Ignore Unity YAML and unrelated binary assets.
     }
 
-    internal static IEnumerable<AssetIndex.Entry> Enumerate(string root)
+    /// <summary>Inspector choices must resolve to the same file in the game. Never load the script assembly here.</summary>
+    public static IEnumerable<(string Type,string Path,string? Alias)> ScriptAddresses(string root) =>
+        new AssetIndex(root,scriptsOnly:true).ScriptAddresses();
+
+    internal static IEnumerable<AssetIndex.Entry> Enumerate(string root,bool scriptsOnly = false)
     {
         var assets = Path.Combine(root,"Assets");
         if (!Directory.Exists(assets)) yield break;
         if (!LocalRoot(assets)) throw new IOException("运行资源必须位于本地项目，不能使用链接目录。");
-        foreach (var file in Files(assets))
+        foreach (var file in Files(assets,scriptsOnly ? "*.asset" : "*"))
         {
             var relative = Path.GetRelativePath(root,file).Replace('\\','/');
-            var ext = Path.GetExtension(file).ToLowerInvariant();
-            var type = AssetIndex.KindOf(ext);
-            if (ext == ".asset" && ResourceName(relative) != null && IsScriptAsset(file)) type = typeof(UnityEngine.ScriptableObject);
-            if (type == null && ext is ".cgworld" or ".cgfx" or ".cganim" or ".cgplay" or ".ktx2" or ".mtl"
-                or ".cgphys" or ".cgnav" or ".cg2d")
-                type = typeof(byte[]);
-            if (type != null) yield return new(relative,file,ReadId(file),type);
+            if (AssetIndex.KindOf(Path.GetExtension(file)) is not { } type) continue;
+            string? scriptType = null;
+            if (type == typeof(UnityEngine.ScriptableObject) && (scriptType = ScriptAssetType(file)) == null) continue;
+            yield return new(relative,file,ReadId(file),type,scriptType);
         }
     }
 
     // Build and playback share this ordering and the same exclusion of hidden,
     // linked and editor-only content. Scene paths are never supplied to File.Open by scripts.
-    internal static bool IsScene(string relative) =>
-        relative.EndsWith(".cgs",StringComparison.OrdinalIgnoreCase) && !relative.Split('/').Any(p => Names.Equals(p,"Editor"));
-
     internal static IEnumerable<AssetIndex.Entry> SceneFiles(string root)
     {
         string assets = Path.Combine(root,"Assets");
         if (!Directory.Exists(assets) || !LocalRoot(assets)) yield break;
-        foreach (var path in Files(assets).Where(p => p.EndsWith(".cgs",StringComparison.OrdinalIgnoreCase)).Order(Names))
+        foreach (var path in Files(assets,"*.cgs").Order(Names))
         {
             string relative = Path.GetRelativePath(root,path).Replace('\\','/');
-            if (IsScene(relative)) yield return new(relative,path,ReadId(path),typeof(Scene));
+            yield return new(relative,path,ReadId(path),typeof(Scene));
         }
     }
 
-    /// <summary>Copy reachable local data into a new staging directory. Never open the project for writing.</summary>
+    /// <summary>Validate dependencies before staging all runtime files, including script-only addresses.</summary>
     public static void Export(Scene scene,string? projectRoot,string staging)
+    {
+        foreach (var entry in Collect(scene,projectRoot)) entry.CopyTo(staging);
+    }
+
+    // Use the same scene snapshot, player defaults and script bytes for a build and a standalone patch.
+    public static void ExportGameData(Scene scene,string? projectRoot,string staging,byte[]? scripts)
+    {
+        var entries = StageSnapshot(scene,projectRoot,staging,scripts);
+        foreach (var entry in entries) entry.CopyTo(staging);
+    }
+
+    internal static IReadOnlyCollection<AssetIndex.Entry> StageSnapshot(Scene scene,string? projectRoot,string staging,byte[]? scripts)
+    {
+        var entries = Collect(scene,projectRoot);
+        // Game.cgs already contains the selected snapshot, which may override the project's default.
+        var settings = ProjectSettings.Load(projectRoot) with { StartScene = "" };
+        if (settings != new ProjectSettings()) settings.Save(staging);
+        SceneFile.Save(scene,Path.Combine(staging,"Game.cgs"));
+        _ = SceneFile.Load(Path.Combine(staging,"Game.cgs"));
+        if (scripts != null) File.WriteAllBytes(Path.Combine(staging,"Scripts.dll"),scripts);
+        if (projectRoot != null && scene.SourcePath != null)
+        {
+            var source = Path.GetRelativePath(projectRoot,scene.SourcePath).Replace('\\','/');
+            if (entries.Any(e=>Names.Equals(e.Relative,source)))
+                File.WriteAllText(Path.Combine(staging,"Game.scene"),source);
+        }
+        return entries;
+    }
+
+    static IReadOnlyCollection<AssetIndex.Entry> Collect(Scene scene,string? projectRoot)
     {
         var root = string.IsNullOrWhiteSpace(projectRoot) ? null : Path.GetFullPath(projectRoot);
         var files = new Dictionary<string,AssetIndex.Entry>(Names);
         var ids = new Dictionary<string,AssetIndex.Entry?>(Names);
-        var pending = new Queue<AssetIndex.Entry>();
-        var selected = new HashSet<string>(Names);
-        void Include(AssetIndex.Entry entry)
-        {
-            if (selected.Add(entry.FullName)) pending.Enqueue(entry);
-        }
         if (root != null)
         {
             foreach (var entry in Enumerate(root))
             {
                 files.Add(entry.FullName,entry);
                 if (entry.Id != "" && !ids.TryAdd(entry.Id,entry)) ids[entry.Id] = null;
-                var name = entry.Relative;
-                var ext = Path.GetExtension(name).ToLowerInvariant();
-                // Only designated runtime data directories are implicit. No project-wide
-                // sweep of text files, scripts, local settings, editor backups or binaries.
-                if (IsScene(name) || name.StartsWith(AssetIndex.Prefix,StringComparison.OrdinalIgnoreCase) ||
-                    ResourceName(name) != null ||
-                    (name.StartsWith("Assets/StreamingAssets/",StringComparison.OrdinalIgnoreCase) && (Video(ext) || Audio(ext))))
-                    Include(entry);
             }
         }
 
-        void Link(string id,params string[] allowed)
+        void Link(string id)
         {
             if (string.IsNullOrWhiteSpace(id) || !ids.TryGetValue(id,out var file)) return; // Embedded geometry remains usable.
             if (file == null) throw new InvalidDataException("多个项目资源共用了同一个 GUID  ·  " + id);
-            if (allowed.Contains(Path.GetExtension(file.FullName),Names)) Include(file);
         }
 
         void MediaFile(string? path,string name,string label)
         {
-            if (path == null || !files.TryGetValue(path,out var item))
+            if (path == null || !files.ContainsKey(path))
                 throw new FileNotFoundException($"{label}缺失、重名或路径无效，请使用 Assets/ 下的完整路径  ·  {name}");
-            Include(item);
         }
 
         void Visit(Scene data)
         {
             foreach (var obj in data.Objects)
             {
-                Link(obj.AssetId,".gltf",".glb",".obj");
-                Link(obj.PrefabId,".prefab");
-                Link(obj.MaterialId,".cgmat",".cgmi");
+                Link(obj.AssetId);
+                Link(obj.PrefabId);
+                Link(obj.MaterialId);
                 foreach (var (ext,id) in obj.AssetLinks)
-                    if (ext.StartsWith(".cg",StringComparison.OrdinalIgnoreCase)) Link(id,ext);
+                    if (ext.StartsWith(".cg",StringComparison.OrdinalIgnoreCase)) Link(id);
                 foreach (var component in obj.Components)
                 {
                     if (component is AudioSourceComponent sound && !string.IsNullOrWhiteSpace(sound.File))
@@ -222,7 +251,7 @@ public static class RuntimeAssets
             }
         }
         Visit(scene);
-        while (pending.TryDequeue(out var entry))
+        foreach (var entry in files.Values)
         {
             var extension = Path.GetExtension(entry.FullName).ToLowerInvariant();
             if (extension is ".prefab" or ".cgs") Visit(SceneFile.Load(entry.FullName));
@@ -233,26 +262,17 @@ public static class RuntimeAssets
                 if (!ids.TryGetValue(id,out var parent) || parent == null ||
                     !Names.Equals(Path.GetExtension(parent.FullName),".cgmat"))
                     throw new InvalidDataException($"找不到唯一的父材质  ·  {entry.Relative}  ·  {id}");
-                Include(parent);
             }
             else if (extension == ".gltf")
             {
                 foreach (var uri in GltfReferences(entry.FullName))
                 {
-                    if (!files.TryGetValue(uri,out var external))
+                    if (!files.ContainsKey(uri))
                         throw new FileNotFoundException($"glTF 缺少项目内图像或缓冲区  ·  {entry.Relative}  ·  {Path.GetFileName(uri)}");
-                    Include(external);
                 }
             }
         }
-        foreach (var path in selected)
-        {
-            var entry = files[path];
-            var target = Path.Combine(staging,entry.Relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            File.Copy(entry.FullName,target,false);
-            if (entry.Id != "") ProjectDatabase.Write(target+".meta",new { Guid = entry.Id },false);
-        }
+        return files.Values;
     }
 
     internal static IEnumerable<string> GltfReferences(string path)

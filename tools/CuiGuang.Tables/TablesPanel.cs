@@ -43,6 +43,7 @@ public sealed partial class TablesPanel : UserControl
     {
         bool embedded = assetPath != null;
         if (assetPath != null) OpenAsset(assetPath);
+        bool template = sheets.Any(s => s.Descriptions != null);
         Foreground = TextInk;
         FontFamily = new FontFamily("Microsoft YaHei UI");
         FontSize = 13;
@@ -56,8 +57,11 @@ public sealed partial class TablesPanel : UserControl
         }
         commands.Children.Add(Command("校验全部", Check));
         commands.Children.Add(Command("对比旧表", Compare));
-        commands.Children.Add(Command("生成 C# 类", () => Publish(true)));
-        commands.Children.Add(Command("发布 JSON", () => Publish(false), true));
+        if (!template)
+        {
+            commands.Children.Add(Command("生成 C# 类", () => Publish(true)));
+            commands.Children.Add(Command("发布 JSON", () => Publish(false), true));
+        }
         if (!embedded) commands.Children.Add(Command("载入示例", Samples));
         Put(body, commands, Dock.Top);
         var right = new DockPanel();
@@ -65,8 +69,9 @@ public sealed partial class TablesPanel : UserControl
         side.Width = 278;
         side.Margin = new(12,8,0,0);
         Put(body, side, Dock.Right);
-        Put(right, Label("战斗与收益模拟", 15, true), Dock.Top);
-        Put(right, Label("使用 Enemies 表，可关联 Items 掉落物。", 12), Dock.Top);
+        Put(right, Label(template ? "配置表" : "战斗与收益模拟", 15, true), Dock.Top);
+        Put(right, Label(template ? "保留说明、字段类型、字段名三行表头。项目 Assets/Xlsx 中的工作簿保存后会自动生成 C# 代码。" :
+            "使用 Enemies 表，可关联 Items 掉落物。", 12), Dock.Top);
         var stats = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3, Margin = new(0,6,0,0) };
         foreach (var (name, box) in new[] { ("玩家生命",health), ("攻击",attack), ("防御",armor), ("战斗次数",times), ("每次支出",fee) })
         {
@@ -78,7 +83,7 @@ public sealed partial class TablesPanel : UserControl
         run.Margin = new(0,18,0,5);
         run.VerticalAlignment = VerticalAlignment.Bottom;
         stats.Children.Add(run);
-        Put(right, stats, Dock.Top);
+        if (!template) Put(right, stats, Dock.Top);
         Put(right, new Border { Background = Line, Height = 1, Margin = new(0,10,0,12) }, Dock.Top);
         Put(right, title, Dock.Top);
         right.Children.Add(report);
@@ -103,6 +108,7 @@ public sealed partial class TablesPanel : UserControl
         tools.Children.Add(count);
         Put(left, tools, Dock.Top);
         Put(left, Label(ReadOnlyAsset ? "外部工作簿 · 只读预览。另存为新工作簿仅导入单元格值，不复制格式、公式或图表。" :
+            template ? "双击编辑数据，首列为查询键。按 Ctrl+S 保存工作簿。" :
             rawCsv ? "普通 CSV · 首行也可编辑。Column 为临时列名，不会写入文件。" :
             "双击编辑，首列为唯一主键。保存工作簿包含全部表，CSV 仅保存当前表。", 12), Dock.Top);
         var bottom = new StackPanel();
@@ -119,6 +125,7 @@ public sealed partial class TablesPanel : UserControl
         {
             bottom.Children.Add(fields);
             bottom.Children.Add(Label(rawCsv ? "用逗号增减临时字段可以调整列数。CSV 以 UTF-8 保存。" :
+                template ? "支持 string、int、float、bool、long、double、Vector2、Vector3、string[]、int[]、float[]。" :
                 "字段按位置保留数据。支持 string、int、float、bool 和 ref(表名)。", 12));
         }
         bottom.Children.Add(state);
@@ -301,7 +308,7 @@ public sealed partial class TablesPanel : UserControl
             throw new InvalidDataException("已存在同名表。");
         string[] columns = schema.Text.Split(',');
         bool shrink = columns.Length < original.Schema.Length;
-        var updated = Sheet.FromRows(name, original.Rows().Select(x => x.Take(columns.Length).ToArray()).Prepend(columns));
+        var updated = Sheet.FromRows(name, original.Rows().Select(x => x.Take(columns.Length).ToArray()).Prepend(columns), original.Descriptions);
         if (shrink && !Ask($"字段减少将移除最右侧 {original.Schema.Length - columns.Length} 列数据，继续吗？")) return;
         sheets[sheets.IndexOf(original)] = updated;
         unsaved.Remove(original);
@@ -309,7 +316,8 @@ public sealed partial class TablesPanel : UserControl
         pristineDemo = false;
         Bind(updated);
         RecordAsset();
-        Result("已应用字段", "字段按位置更新。如有表名变动，请同步更新引用该表的 ref 字段。");
+        Result("已应用字段", updated.Descriptions != null ? "字段按位置更新，新增列使用字段名作为说明。" :
+            "字段按位置更新。如有表名变动，请同步更新引用该表的 ref 字段。");
     }
     void Import()
     {
@@ -343,7 +351,8 @@ public sealed partial class TablesPanel : UserControl
         pristineDemo = false;
         int i = 1;
         while (sheets.Any(x => x.Name.Equals("Table" + i, StringComparison.OrdinalIgnoreCase))) i++;
-        var sheet = new Sheet("Table" + i, ["Id:string", "Name:string"]);
+        var sheet = current?.Descriptions == null ? new Sheet("Table" + i, ["Id:string", "Name:string"])
+            : new Sheet("Table" + i, ["Key:string", "Name:string"], ["主键", "名称"]);
         unsaved.Add(sheet);
         sheets.Add(sheet); Bind(sheet);
         RecordAsset();
@@ -376,6 +385,16 @@ public sealed partial class TablesPanel : UserControl
     }
     void Check()
     {
+        if (sheets.Any(s => s.Descriptions != null))
+        {
+            foreach (var sheet in sheets)
+            {
+                int number = sheet.Descriptions == null ? 2 : 4;
+                foreach (var row in sheet.Rows()) FrameworkSheet.Normalize(sheet, row, number++);
+            }
+            Result("校验通过", "各表的查询键与字段类型有效。");
+            return;
+        }
         var typed = Catalog.Validate(sheets);
         Result("校验通过", string.Join("\n", typed.Select(t => $"{t.Key}    {t.Value.Count} 行")) + "\n\n字段类型、主键和跨表引用有效。");
     }
@@ -383,7 +402,8 @@ public sealed partial class TablesPanel : UserControl
     {
         var d = new OpenFileDialog { Filter = "数据表 (*.csv, *.xlsx)|*.csv;*.xlsx" };
         if (d.ShowDialog() != true) return;
-        var prior = Formats.Load(d.FileName);
+        var prior = current?.Descriptions != null && Path.GetExtension(d.FileName).Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            ? Formats.Excel(d.FileName, preview: true) : Formats.Load(d.FileName);
         var match = prior.Count == 1 ? prior[0] : prior.FirstOrDefault(x => x.Name == current!.Name)
             ?? throw new InvalidDataException("旧工作簿中找不到同名表。");
         var diff = current!.Compare(match).Take(501).ToArray();

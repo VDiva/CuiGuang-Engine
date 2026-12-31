@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using CuiGuang.Editor;
+using CuiGuang.Updates;
 
 namespace CuiGuang.StudioBridge;
 
@@ -16,7 +17,7 @@ internal static class SettingsHost
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint window);
 
     internal static string Show(nint viewport, JsonElement request, StudioDocument doc, string? root,
-        Func<string,string,Task<string>> build)
+        Func<string,string,Task<string>> build,Func<string,string,string,Task<PublishedUpdate>> exportDelta)
     {
         var page = request.GetProperty("page").GetString() switch
         {
@@ -34,7 +35,7 @@ internal static class SettingsHost
         {
             try
             {
-                var window = new StudioSettingsWindow(root, doc.Scene.Name, doc.FilePath, page, build, doc.ExplicitProject);
+                var window = new StudioSettingsWindow(root,doc.Scene.Name,doc.FilePath,page,build,doc.ExplicitProject,exportDelta);
                 // WPF only disables owners on the same dispatcher. Our owner is the GPUI window.
                 if (owner != 0)
                 {

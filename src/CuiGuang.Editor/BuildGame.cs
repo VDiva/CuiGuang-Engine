@@ -1,4 +1,5 @@
 using CuiGuang.Core;
+using CuiGuang.Updates;
 
 namespace CuiGuang.Editor;
 
@@ -39,13 +40,24 @@ partial class Studio
         {
             var source = project;
             var current = scene;
-            Task<string> Build(string folder, string choice)
+            void CheckProject()
             {
                 if (project != source || scene != current)
                     throw new InvalidOperationException("项目或场景已切换，请重新打开构建设置。");
+            }
+            Task<string> Build(string folder, string choice)
+            {
+                CheckProject();
                 return BuildGameAsync(folder, choice);
             }
-            var dialog = new StudioSettingsWindow(ProjectRoot, scene.Name, filePath, page, Build) { Owner = this };
+            Task<PublishedUpdate> Delta(string folder,string choice,string baseline)
+            {
+                CheckProject();
+                if (source == null) throw new InvalidOperationException("请先打开游戏项目。");
+                return ExportSceneAsync(choice,(snapshot,sources) => GameExport.ExportDeltaAsync(folder,snapshot,
+                    source.Root,sources,ReportBuildIssues,baseline));
+            }
+            var dialog = new StudioSettingsWindow(ProjectRoot, scene.Name, filePath, page, Build,exportDelta:Delta) { Owner = this };
             dialog.ShowDialog();
             if (page == SettingsPage.Preferences) ApplyPreferences(EditorPreferences.Load());
             if (page is SettingsPage.Project or SettingsPage.Preferences && dialog.ResultMessage.Length != 0)
@@ -54,22 +66,34 @@ partial class Studio
     }
 
     bool building;
-    async Task<string> BuildGameAsync(string folder, string sceneChoice)
+    void ReportBuildIssues(GameCompiler.Issue[] issues) => Dispatcher.Invoke(() => LogScriptIssues(issues));
+
+    Task<string> BuildGameAsync(string folder,string sceneChoice)
+    {
+        var root = ProjectRoot;
+        return ExportSceneAsync(sceneChoice,
+            (snapshot,sources) => GameExport.BuildAsync(folder,snapshot,root,sources,ReportBuildIssues));
+    }
+
+    async Task<T> ExportSceneAsync<T>(string sceneChoice,Func<Scene,string[],Task<T>> export)
     {
         if (building || playing) throw new InvalidOperationException("请先结束运行或等待本次构建完成。");
         building = true;
         try
         {
             // Build in isolation. A one-time build should not authorize automatic script reloads.
-            project?.Refresh();
+            if (project != null)
+            {
+                ProjectTables.Sync(project.Root);
+                project.Refresh();
+            }
             var sources = ProjectScripts().Select(item => item.Path).ToArray();
             var current = scene.Clone();
             var root = ProjectRoot;
             Log("正在导出  ·  " + (sceneChoice.Length == 0 ? current.Name : sceneChoice));
             var snapshot = await Task.Run(() => ProjectSettings.ResolveScene(root, sceneChoice, current));
-            var destination = await GameExport.BuildAsync(folder, snapshot, root, sources,
-                issues => Dispatcher.Invoke(() => LogScriptIssues(issues)));
-            Log("已构建  ·  " + destination);
+            var destination = await export(snapshot,sources);
+            Log(destination is PublishedUpdate release ? "已导出热更新增量包  ·  " + release.Directory : "已构建  ·  " + destination);
             return destination;
         }
         catch (Exception ex)

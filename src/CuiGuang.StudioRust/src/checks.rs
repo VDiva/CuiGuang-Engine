@@ -313,6 +313,8 @@ impl Studio {
             }
             (24, "loaded") => {
                 assert!(self.doc.path.as_os_str().is_empty());
+                self.session.tool = Tool::Move;
+                self.set_tool();
                 self.request(json!({"op":"create","shape":"button"}));
                 stage = 120;
             }
@@ -328,7 +330,21 @@ impl Studio {
                         .count(),
                     1
                 );
+                stage = 125;
+            }
+            (125, "stats") if self.session.ui_rect.is_some() => {
+                let [x, y, ..] = self.session.handles[0];
+                let drag = self
+                    .session
+                    .ui_rect
+                    .unwrap()
+                    .hit(id, x, y, 1., handles::Hit::Center)
+                    .unwrap();
+                let [ax, ay, az] = drag.position(25., -10., 0.).unwrap();
+                assert!(drag.anchored && ax > 0. && ay > 0. && az == 0.);
                 self.session.anchor_picker = true;
+                stage = 121;
+                cx.notify();
             }
             (122, "changed") => {
                 let rect = &self.doc.nodes[id].properties[0];
@@ -530,22 +546,24 @@ impl Studio {
                 self.create_asset(project::NewAsset::Config, "测试配置".into());
             }
             (101, "changed") => {
-                assert!(
-                    self.doc
-                        .project_root
-                        .join("Assets/Resources/测试配置.asset")
-                        .is_file()
-                );
+                let config = "Assets/功能测试/测试配置.asset";
+                assert!(self.doc.project_root.join(config).is_file());
                 let index = self.doc.nodes[id]
                     .properties
                     .iter()
                     .position(|p| p.name == "ExtraProbe")
                     .unwrap();
-                self.request(
-                    json!({"op":"property","index":index,"name":"item","value":"测试配置"}),
-                );
+                self.request(json!({"op":"property","index":index,"name":"item","value":config}));
             }
             (102, "changed") => {
+                let probe = self.doc.nodes[id]
+                    .properties
+                    .iter()
+                    .find(|p| p.name == "ExtraProbe")
+                    .unwrap();
+                assert!(probe.fields.iter().any(|f| {
+                    f.name == "item" && f.value == "Assets/功能测试/测试配置.asset"
+                }));
                 self.request(json!({"op":"addComponent","id":id,"type":"Button"}));
             }
             (103, "changed") => {
@@ -693,7 +711,7 @@ impl Studio {
                             .is_some_and(|p| !p.samples.is_empty() && p.p95 > 0.0)
                     );
                     report.push_str("\nF6 compilation diagnostics, source line, prefab apply/revert, batch activation, keep transforms, ScriptableObject asset creation, UI bindings and F8 frame history passed.");
-                    report.push_str("\nCanvas, EventSystem, button, anchor preset click and composite undo passed.");
+                    report.push_str("\nCanvas, EventSystem, projected UI handles, button, anchor preset click and composite undo passed.");
                     report.push_str("\nNew folder, material and linked instance, C# template, component popup dismissal and search, RequireComponent, slider drag and undo, field editing, prefab creation and reuse passed.");
                     if self.inspector.max_offset().y > px(1.) {
                         assert!(self.inspector.offset().y < px(0.));

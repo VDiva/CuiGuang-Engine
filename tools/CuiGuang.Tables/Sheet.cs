@@ -9,11 +9,13 @@ namespace CuiGuang.Tables;
 internal sealed record Field(string Name, string Kind, string? Target)
 {
     public string Header => Name + ":" + (Target is null ? Kind : "ref(" + Target + ")");
-    public static Field Parse(string spec)
+    public static Field Parse(string spec, bool framework = false)
     {
         var parts = spec.Split(':', 2, StringSplitOptions.TrimEntries);
         ValidateName(parts[0]);
         var kind = parts.Length == 1 ? "string" : parts[1];
+        if (framework) return new(parts[0], FrameworkSheet.Kind(kind) ??
+            throw new InvalidDataException($"不支持的字段类型「{kind}」。"), null);
         if (kind is "int" or "float" or "string" or "bool") return new(parts[0], kind, null);
         if (kind.StartsWith("ref(", StringComparison.Ordinal) && kind.EndsWith(')'))
         {
@@ -56,28 +58,32 @@ internal sealed class Sheet
 {
     public string Name { get; }
     public Field[] Schema { get; }
+    // Non-null only for Unity workbooks with description, type and field name rows.
+    public string[]? Descriptions { get; }
     public DataTable Data { get; } = new() { Locale = CultureInfo.InvariantCulture };
     public string Header => string.Join(",", Schema.Select(f => f.Header));
 
-    public Sheet(string name, IEnumerable<string> header)
+    public Sheet(string name, IEnumerable<string> header, string[]? descriptions = null)
     {
         Field.ValidateName(name);
         Name = name;
-        Schema = header.Select(Field.Parse).ToArray();
+        Schema = header.Select(spec => Field.Parse(spec, descriptions != null)).ToArray();
+        Descriptions = descriptions == null ? null : Schema.Select((field,i) =>
+            i < descriptions.Length ? descriptions[i] : field.Name).ToArray();
         if (Schema.Length is 0 or > Formats.MaxCols)
             throw new InvalidDataException($"列数须在 1 到 {Formats.MaxCols} 之间。");
-        if (Schema[0].Kind is not ("string" or "int") || Schema[0].Target != null)
+        if (Descriptions == null && (Schema[0].Kind is not ("string" or "int") || Schema[0].Target != null))
             throw new InvalidDataException("首列为主键，须为 string 或 int。");
         if (Schema.DistinctBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Count() != Schema.Length)
             throw new InvalidDataException("列名重复。");
         foreach (var field in Schema) Data.Columns.Add(field.Name, typeof(string)).DefaultValue = "";
     }
 
-    public static Sheet FromRows(string name, IEnumerable<string[]> source)
+    public static Sheet FromRows(string name, IEnumerable<string[]> source, string[]? descriptions = null)
     {
         using var iter = source.GetEnumerator();
         if (!iter.MoveNext()) throw new InvalidDataException(name + " 没有表头。");
-        var result = new Sheet(name, iter.Current);
+        var result = new Sheet(name, iter.Current, descriptions);
         while (iter.MoveNext())
         {
             var row = iter.Current;

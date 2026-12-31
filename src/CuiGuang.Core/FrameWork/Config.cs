@@ -27,7 +27,8 @@ public static class Config
     {
         if (loaded != null) return;
         var scene = FrameworkLauncher.Scene;
-        var json = await ABMrg.LoadAsync<string>(AssetPath);
+        var address = ABMrg.HasAsset<string>(AssetPath) ? AssetPath : "ConfigData.json";
+        var json = await ABMrg.LoadAsync<string>(address);
         try
         {
             if (!FrameworkLauncher.IsRunning || FrameworkLauncher.Scene != scene)
@@ -36,7 +37,7 @@ public static class Config
         }
         finally
         {
-            if (FrameworkLauncher.IsRunning && FrameworkLauncher.Scene == scene) ABMrg.ReleaseAsset<string>(AssetPath);
+            if (FrameworkLauncher.IsRunning && FrameworkLauncher.Scene == scene) ABMrg.ReleaseAsset<string>(address);
         }
     }
     internal static void Reset() => loaded = null;

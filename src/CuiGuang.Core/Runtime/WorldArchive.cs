@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Numerics;
 using System.Text.Json;
 using CuiGuang.Core;
+using ZipMethod = ICSharpCode.SharpZipLib.Zip.CompressionMethod;
 
 namespace CuiGuang.Runtime;
 
@@ -24,6 +25,7 @@ public sealed class AssetPack
 
     static string Key(string key)
     {
+        ArgumentNullException.ThrowIfNull(key);
         if (key.Length is < 1 or > 512 || key.Contains('\\') || key.Contains(':') ||
             key.Split('/').Any(x => x is "." or ".." || string.IsNullOrWhiteSpace(x)))
             throw new InvalidDataException("资源包路径无效");
@@ -42,7 +44,10 @@ public sealed class AssetPack
                 if (!used.Add(Key(name)) || used.Count > 65536) throw new InvalidDataException("资源数量或键名无效");
                 using var input = File.OpenRead(file);
                 if (input.Length > MaxBytes) throw new InvalidDataException("单个资源最大 512 MiB");
-                using var target = zip.CreateEntry(name, CompressionLevel.Fastest).Open();
+                // Keep video bytes directly addressable for seeks during playback.
+                var level = RuntimeAssets.Video(Path.GetExtension(name).ToLowerInvariant())
+                    ? CompressionLevel.NoCompression : CompressionLevel.Fastest;
+                using var target = zip.CreateEntry(name, level).Open();
                 input.CopyToAsync(target, ct).GetAwaiter().GetResult();
             }
         },token);
@@ -58,6 +63,26 @@ public sealed class AssetPack
             File.Move(tmp,destination,true);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+
+    /// <summary>Open an independent, seekable entry. Dispose it to release the archive handle.</summary>
+    public Stream OpenStream(string key)
+    {
+        Key(key);
+        var zip = new ICSharpCode.SharpZipLib.Zip.ZipFile(path);
+        try
+        {
+            int index = zip.FindEntry(key, ignoreCase:false);
+            if (index < 0) throw new FileNotFoundException("资源包中不存在 " + key);
+            var entry = zip[index];
+            if (zip.Count > 65536 || entry.Size is < 0 or > MaxBytes)
+                throw new InvalidDataException("资源超出限制");
+            if (entry.IsCrypted || entry.CompressionMethod is not (ZipMethod.Stored or ZipMethod.Deflated) ||
+                entry.CompressionMethod == ZipMethod.Stored && entry.CompressedSize != entry.Size)
+                throw new InvalidDataException("资源包条目格式无效或不支持。");
+            return new AssetPackStream(zip, index, entry.Size);
+        }
+        catch { zip.Close(); throw; }
     }
 
     internal T Read<T>(string key, Func<Stream,T> decode)

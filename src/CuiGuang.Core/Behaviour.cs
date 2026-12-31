@@ -21,6 +21,8 @@ public static partial class Input
     static HashSet<string> down = new(StringComparer.OrdinalIgnoreCase);
     static HashSet<string> up = new(StringComparer.OrdinalIgnoreCase);
     public static Vector2 MousePosition { get; private set; }
+    // Update an event callback's cursor without consuming key transitions for the next tick.
+    public static void PointerMoved(Vector2 pixel) => MousePosition = pixel;
     public static void Sample(IEnumerable<string> current, Vector2 mouse = default)
     {
         Span<GamepadState> devices=stackalloc GamepadState[4];
@@ -64,11 +66,20 @@ public static class Debug
 public sealed class Transform(GameObject owner)
 {
     internal GameObject Owner => owner;
-    public Vector3 position { get => owner.WorldPosition; set => owner.WorldPosition = value; }
-    public Vector3 localPosition { get => owner.Position; set => owner.Position = value; }
+    UnityEngine.Transform? Rect => owner.Get<RectTransformComponent>() == null ? null : UnityEngine.GameObject.Wrap(owner).transform;
+    public Vector3 position
+    {
+        get => Rect is {} rect ? (Vector3)rect.position : owner.WorldPosition;
+        set { if (Rect is {} rect) rect.position = value; else owner.WorldPosition = value; }
+    }
+    public Vector3 localPosition
+    {
+        get => Rect is {} rect ? (Vector3)rect.localPosition : owner.Position;
+        set { if (Rect is {} rect) rect.localPosition = value; else owner.Position = value; }
+    }
     public Vector3 eulerAngles { get => owner.Rotation; set => owner.Rotation = value; }
     public Vector3 localScale { get => owner.Scale; set => owner.Scale = value; }
-    public void Translate(Vector3 movement) => owner.WorldPosition += movement;
+    public void Translate(Vector3 movement) => position += movement;
     public void Rotate(Vector3 angles) => owner.Rotation += angles;
 }
 

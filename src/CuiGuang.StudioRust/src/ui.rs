@@ -2,8 +2,10 @@ use super::*;
 pub mod picker;
 mod rect_transform;
 use gpui::{
-    AnyElement, CursorStyle, Div, FontWeight, MouseDownEvent, ScrollEvent, canvas, div, rgb, svg,
+    AnyElement, CursorStyle, Div, FontWeight, Image, ImageFormat, MouseDownEvent, ScrollEvent,
+    canvas, div, img, rgb, svg,
 };
+use std::sync::{Arc, LazyLock};
 
 const BLACK: u32 = 0x1a1c1f;
 const PANEL: u32 = 0x292b2f;
@@ -33,6 +35,14 @@ fn label(text: impl Into<String>, color: u32) -> Div {
         .child(text.into())
 }
 
+pub(crate) fn logo(width: f32) -> impl IntoElement {
+    static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        let bytes = include_bytes!("../../CuiGuang.Editor/CuiGuang.ico");
+        Arc::new(Image::from_bytes(ImageFormat::Ico, bytes.to_vec()))
+    });
+    img(LOGO.clone()).size(px(width)).flex_none()
+}
+
 pub(crate) fn icon(name: &str, color: u32, width: f32) -> impl IntoElement + use<> {
     let path = match name {
         "pin" => "M8 3h8M9 3v6l-4 5v1h14v-1l-4-5V3M12 15v6",
@@ -59,13 +69,13 @@ pub(crate) fn icon(name: &str, color: u32, width: f32) -> impl IntoElement + use
             "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0ZM3 12q9-8 18 0-9 8-18 0ZM12 3q-8 9 0 18 8-9 0-18Z"
         }
         "audio" => "M4 9h4l6-5v16l-6-5H4ZM17 9q4 3 0 6M19 6q6 6 0 12",
+        "video" => "M3 4h18v16H3ZM3 8h18M8 4l3 4M14 4l3 4M10 11v6l5-3Z",
         "script" => "M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16",
         "close" => "M6 6l12 12M6 18 18 6",
         "eye" => "M2 12q10-14 20 0-10 14-20 0ZM9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
         "hide" => "M4 4l16 16M2 12q4-6 7-6M15 6q4 2 7 6M4 14q7 7 14 2",
         "more" => "M5 12h1M12 12h1M19 12h1",
         "trash" => "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7",
-        "logo" => "M20 6 12 2 4 6v12l8 4 8-4M4 6l8 4 8-4M12 10v4l5 2M4 18l8-4",
         "undo" => "M9 5 3 11l6 6M3 11h11q7 0 7 8",
         "redo" => "m15 5 6 6-6 6M21 11H10q-7 0-7 8",
         "open" => "M3 19V5h6l3 3h8v3M3 19l4-8h15l-4 8Z",
@@ -124,6 +134,38 @@ fn node_icon(node: &document::Node) -> &'static str {
         _ if node.components.iter().any(|c| c == "ParticlesComponent") => "sphere",
         _ if node.meshes == 0 => "layers",
         _ => "cube",
+    }
+}
+
+fn canvas_field(name: &str) -> &str {
+    match name {
+        "RenderMode" => "渲染模式",
+        "RenderCamera" => "渲染摄像机",
+        "PlaneDistance" => "平面距离",
+        "OverrideSorting" => "覆盖排序",
+        "SortingOrder" => "排序顺序",
+        "ScaleMode" => "缩放模式",
+        "ScaleFactor" => "缩放系数",
+        "ReferenceResolution.X" => "参考宽度",
+        "ReferenceResolution.Y" => "参考高度",
+        "ScreenMatchMode" => "匹配模式",
+        "MatchWidthOrHeight" => "宽高匹配",
+        _ => name,
+    }
+}
+
+fn canvas_choice<'a>(name: &str, value: &'a str) -> &'a str {
+    match (name, value) {
+        ("RenderMode", "ScreenSpaceOverlay") => "屏幕空间 - 覆盖",
+        ("RenderMode", "ScreenSpaceCamera") => "屏幕空间 - 摄像机",
+        ("RenderMode", "WorldSpace") => "世界空间",
+        ("RenderCamera", "无") => "自动（主摄像机）",
+        ("ScaleMode", "0") => "固定像素大小",
+        ("ScaleMode", "1") => "随屏幕大小缩放",
+        ("ScreenMatchMode", "0") => "匹配宽度或高度",
+        ("ScreenMatchMode", "1") => "扩展",
+        ("ScreenMatchMode", "2") => "收缩",
+        _ => value,
     }
 }
 
@@ -484,7 +526,7 @@ impl Studio {
             .flex_none()
             .px_2()
             .bg(rgb(0x222428))
-            .child(icon("logo", ACTIVE, 19.))
+            .child(logo(19.))
             .child(
                 label("淬光", TEXT)
                     .ml_1()
@@ -520,14 +562,15 @@ impl Studio {
                 .max_w(px(260.)),
             )
             .child(div().flex_1());
-        menu = menu
-            .child(button("history", "项目中心", Action::Hub, false, cx))
-            .child(divider());
+        menu = menu.child(button("history", "项目中心", Action::Hub, false, cx));
         if self.classic.is_some() {
-            menu = menu
-                .child(button("script", "框架工具", Action::Framework, false, cx))
-                .child(divider())
-                .child(button("classic", "完整编辑器", Action::Classic, false, cx));
+            menu = menu.child(divider()).child(button(
+                "classic",
+                "完整编辑器",
+                Action::Classic,
+                false,
+                cx,
+            ));
         }
         let mut tools = row().flex_1().gap(px(1.));
         for (tool, symbol) in [
@@ -786,7 +829,61 @@ impl Studio {
             )
     }
 
-    fn inspector(&self, cx: &mut Context<Self>) -> Div {
+    fn transform_axis(&self, axis: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let col = axis % 3;
+        let editing = self.entry.as_ref().filter(|(i, _)| *i == axis);
+        let value = editing
+            .map(|(_, text)| format!("{text}|"))
+            .unwrap_or_else(|| {
+                let n = self.doc.nodes[self.doc.id].state.values[axis];
+                // World canvases often use sub-centimetre scale factors.
+                if n != 0. && n.abs() < 0.01 {
+                    n.to_string()
+                } else {
+                    format!("{n:.2}")
+                }
+            });
+        let selected = editing.is_some() || self.scrub.as_ref().is_some_and(|s| s.axis == axis);
+        row()
+            .id(("number", axis))
+            .flex_1()
+            .min_w_0()
+            .h(px(23.))
+            .px(px(4.))
+            .gap_1()
+            .rounded(px(3.))
+            .bg(rgb(BLACK))
+            .border_1()
+            .border_color(rgb(if selected { ACTIVE } else { EDGE }))
+            .hover(|b| b.border_color(rgb(SOFT)))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .child(label(["X", "Y", "Z"][col], [RED, GREEN, BLUE][col]).text_size(px(11.)))
+            .child(
+                label(value, TEXT)
+                    .font_family("Segoe UI")
+                    .text_size(px(12.))
+                    .truncate(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    if s.loading || s.session.playing || s.session.busy || s.saving {
+                        return;
+                    }
+                    s.session.text = None;
+                    s.entry = None;
+                    s.scrub = Some(Scrub {
+                        axis,
+                        before: s.doc.nodes[s.doc.id].state,
+                        start: e.position.x.into(),
+                        changed: false,
+                    });
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn inspector(&self, media: Option<&project::Entry>, cx: &mut Context<Self>) -> Div {
         let panel = column()
             .w(px(self.session.right))
             .flex_none()
@@ -798,25 +895,61 @@ impl Studio {
                     .bg(rgb(HEAD))
                     .flex_none()
                     .child(heading("props", "检视面板"))
-                    .when(!self.doc.group.is_empty(), |b| {
+                    .when(media.is_none() && !self.doc.group.is_empty(), |b| {
                         b.child(label(format!("   已选 {} 项", self.doc.group.len()), BLUE))
                     })
                     .child(div().flex_1())
-                    .when(self.session.playing, |b| {
+                    .when(media.is_none() && self.session.playing, |b| {
                         b.child(label("运行中 · 编辑场景", BLUE))
+                    })
+                    .when(media.is_some(), |b| {
+                        b.child(
+                            row()
+                                .id("close-media")
+                                .cursor_pointer()
+                                .p_1()
+                                .rounded(px(3.))
+                                .hover(|b| b.bg(rgb(HOVER)))
+                                .child(icon("close", TEXT, 16.))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.dismiss_media();
+                                    cx.notify();
+                                })),
+                        )
                     }),
             );
+        if let Some(file) = media {
+            let surface = self.viewport.clone();
+            let path = file.path.clone();
+            return panel.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        surface.arrange_preview(&path, bounds, window.scale_factor())
+                    },
+                )
+                .w_full()
+                .flex_1(),
+            );
+        }
         let Some(node) = self.doc.nodes.get(self.doc.id) else {
             return panel;
         };
         let enabled = node.state.enabled;
-        // A UI object's layout is edited with RectTransform first.
+        // Nested canvases inherit their root's render mode and use the normal anchored controls.
         let ui = node.meshes == 0
             && node
                 .components
                 .iter()
                 .any(|c| c == "RectTransformComponent");
-        let hide_transform = self.session.folded.contains(&0) != ui;
+        let root_mode = node
+            .properties
+            .iter()
+            .find(|c| c.name == "CanvasComponent")
+            .and_then(|c| c.fields.iter().find(|p| p.name == "RenderMode"))
+            .and_then(|p| p.value.as_str());
+        let show_transform = !ui || root_mode == Some("WorldSpace");
+        let hide_transform = self.session.folded.contains(&0);
         let mut content = column()
             .flex_none()
             .gap(px(4.))
@@ -917,16 +1050,18 @@ impl Studio {
                     )
                 },
             )
-            .child(
-                section("move", "变换  Transform", 0, hide_transform, None, cx).child(button(
-                    "reset",
-                    "重置",
-                    Action::Reset,
-                    false,
-                    cx,
-                )),
-            );
-        let transforms: &[&str] = if hide_transform {
+            .when(show_transform, |b| {
+                b.child(
+                    section("move", "变换  Transform", 0, hide_transform, None, cx).child(button(
+                        "reset",
+                        "重置",
+                        Action::Reset,
+                        false,
+                        cx,
+                    )),
+                )
+            });
+        let transforms: &[&str] = if hide_transform || !show_transform {
             &[]
         } else {
             &["位置", "旋转", "缩放"]
@@ -938,54 +1073,7 @@ impl Studio {
                 .gap_1()
                 .child(label(*title, SOFT).w(px(34.)).text_size(px(12.)));
             for col in 0..3 {
-                let axis = 3 * r + col;
-                let editing = self.entry.as_ref().filter(|(i, _)| *i == axis);
-                let value = editing
-                    .map(|(_, text)| format!("{text}|"))
-                    .unwrap_or_else(|| format!("{:.2}", node.state.values[axis]));
-                let selected =
-                    editing.is_some() || self.scrub.as_ref().is_some_and(|s| s.axis == axis);
-                values = values.child(
-                    row()
-                        .id(("number", axis))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(23.))
-                        .px(px(4.))
-                        .gap_1()
-                        .rounded(px(3.))
-                        .bg(rgb(BLACK))
-                        .border_1()
-                        .border_color(rgb(if selected { ACTIVE } else { EDGE }))
-                        .hover(|b| b.border_color(rgb(SOFT)))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .child(
-                            label(["X", "Y", "Z"][col], [RED, GREEN, BLUE][col]).text_size(px(11.)),
-                        )
-                        .child(
-                            label(value, TEXT)
-                                .font_family("Segoe UI")
-                                .text_size(px(12.))
-                                .truncate(),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                                if s.loading || s.session.playing || s.session.busy || s.saving {
-                                    return;
-                                }
-                                s.session.text = None;
-                                s.entry = None;
-                                s.scrub = Some(Scrub {
-                                    axis,
-                                    before: s.doc.nodes[s.doc.id].state,
-                                    start: e.position.x.into(),
-                                    changed: false,
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                );
+                values = values.child(self.transform_axis(3 * r + col, cx));
             }
             content = content.child(values);
         }
@@ -1043,8 +1131,14 @@ impl Studio {
                     })
                 });
             let folded = self.session.folded.contains(&(i + 2));
+            let heading = match component.as_str() {
+                "CanvasComponent" => "画布  Canvas",
+                "RectTransformComponent" => "矩形变换  RectTransform",
+                "TextComponent" => "文字  Text",
+                _ => name,
+            };
             content = content.child(
-                section(symbol, name, i + 2, folded, enabled, cx).child(button(
+                section(symbol, heading, i + 2, folded, enabled, cx).child(button(
                     "trash",
                     "",
                     Action::Remove(i),
@@ -1055,9 +1149,13 @@ impl Studio {
             if folded {
                 continue;
             }
+            if component == "CanvasComponent" && root_mode.is_none() {
+                content =
+                    content.child(label("渲染模式跟随根画布", MUTED).px_3().text_size(px(11.)));
+            }
             if component == "VideoPlayerComponent" {
                 content = content.child(
-                    label("在完整编辑器或播放器中播放", BLUE)
+                    label("LibVLC · 运行后在游戏视口播放", BLUE)
                         .text_size(px(11.))
                         .px_3()
                         .my_1(),
@@ -1065,7 +1163,7 @@ impl Studio {
             }
             if let Some(info) = node.properties.get(i) {
                 if component == "RectTransformComponent" {
-                    content = content.child(self.rect_transform(i, info, cx));
+                    content = content.child(self.rect_transform(i, info, ui, root_mode, cx));
                     continue;
                 }
                 for (j, prop) in info.fields.iter().enumerate() {
@@ -1102,15 +1200,55 @@ impl Studio {
                     let boolean = prop.kind.eq_ignore_ascii_case("bool") || prop.kind == "Boolean";
                     let checked = text.eq_ignore_ascii_case("true");
                     let options = prop.options.clone();
+                    let labels = prop.option_labels.clone();
+                    let system_font = prop.kind == "font:system";
+                    let multiline = prop.kind == "uiText";
+                    let swatch = text
+                        .strip_prefix('#')
+                        .filter(|hex| {
+                            prop.caption.is_some()
+                                && prop.name.ends_with("Color")
+                                && matches!(hex.len(), 6 | 8)
+                        })
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .map(|ink| ink & 0xffffff);
                     let enum_field = options.is_some()
                         || prop.kind.starts_with("ref:")
                         || prop.kind.starts_with("asset:");
+                    let canvas = component == "CanvasComponent";
+                    let caption = if canvas {
+                        canvas_field(&prop.name)
+                    } else {
+                        prop.caption.as_deref().unwrap_or(&prop.name)
+                    };
                     let value = if boolean {
                         checkbox(checked)
                     } else if editable {
                         self.editor_field(cx)
+                    } else if multiline {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_color(rgb(TEXT))
+                            .child(text.clone())
                     } else {
-                        label(&text, TEXT).truncate().flex_1()
+                        label(
+                            if canvas {
+                                canvas_choice(&prop.name, &text)
+                            } else if let Some(titles) = &labels
+                                && let Some(index) = options
+                                    .as_ref()
+                                    .and_then(|items| items.iter().position(|item| item == &text))
+                            {
+                                titles.get(index).unwrap_or(&text)
+                            } else {
+                                &text
+                            },
+                            TEXT,
+                        )
+                        .truncate()
+                        .flex_1()
                     };
                     let mut details = prop.name.clone();
                     let reference = prop.kind.starts_with("ref:");
@@ -1132,17 +1270,36 @@ impl Studio {
                     }
                     let label_width =
                         self.session.right * if limits.is_some() { 0.34 } else { 0.43 };
-                    content=content.child(row().id(("field",(i<<32)|j)).px_3().gap_1().h(px(23.)).flex_none()
+                    content=content.child(row().id(("field",(i<<32)|j)).px_3().gap_1().h(px(if multiline {74.} else {23.})).flex_none()
                         .when(!details.is_empty() && drag.is_none() && !editable, |b|b.tooltip(move|_,cx|cx.new(|_|FieldHint(details.clone())).into()))
-                        .child(label(&prop.name,SOFT).w(px(label_width)).truncate())
+                        .child(label(caption,SOFT).w(px(label_width)).truncate())
                         .when_some(limits,|b,range|b.child(slider_track(i,j,range.fraction(&text),drag.is_some(),
                             self.check.as_ref().is_some_and(|test|test.stage==70) && prop.name=="speed" && info.name=="StudioProbe",cx)))
-                        .child(row().min_w_0().h_full()
+                        .child(row().min_w_0().h_full().when(multiline,|b|b.overflow_hidden())
                             .when(limits.is_some(),|b|b.w(px(62.)).flex_none())
                             .when(limits.is_none(),|b|b.flex_1())
                             .when(!boolean,|b|b.bg(rgb(BLACK)).border_1().border_color(rgb(if editable{ACTIVE}else{EDGE})).rounded(px(3.)).px_1())
+                            .when_some(swatch,|b,color|b.child(div().size(px(13.)).mr_1().rounded(px(2.)).bg(rgb(color))))
                             .cursor_pointer().child(value)
                             .when(enum_field,|b|b.child(icon("down",SOFT,13.)))
+                            .when(system_font,|b|b.child(
+                                row().id(("font-pick",(i<<32)|j)).p_1().hover(|b|b.bg(rgb(HOVER))).child(icon("down",SOFT,13.))
+                                    .on_mouse_down(MouseButton::Left,cx.listener(move|s,_,window,cx|{
+                                        cx.stop_propagation();
+                                        if s.session.playing || s.session.busy || s.loading || s.saving { return; }
+                                        s.entry=None;
+                                        s.session.text=None;
+                                        let prop=&s.doc.nodes[s.doc.id].properties[i].fields[j];
+                                        if let Some(items)=s.doc.references.get(&prop.kind) {
+                                            let titles=items.iter().map(|name|name.replace('&',"&&")).collect::<Vec<_>>();
+                                            if let Some(choice)=commands::choose(titles.iter().map(String::as_str),window)
+                                                && let Some(selected)=items.get(choice) {
+                                                s.request(json!({"op":"property","id":s.doc.id,"index":i,"name":prop.name,"value":selected}));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                            ))
                             .when(reference,|b|b
                                 .when(self.session.hierarchy_drag.is_some(),|b|b.border_color(rgb(BLUE)))
                                 .on_mouse_up(MouseButton::Left,cx.listener(move|s,_,w,cx|{
@@ -1157,8 +1314,13 @@ impl Studio {
                                 let name=s.doc.nodes[s.doc.id].properties[i].fields[j].name.clone();
                                 s.session.text=None;
                                 let reference=&s.doc.nodes[s.doc.id].properties[i].fields[j].kind;
-                                if let Some(items)=options.as_ref().or_else(||s.doc.references.get(reference)){
-                                    let titles=items.iter().map(|x|x.replace('&',"&&")).collect::<Vec<_>>();
+                                if system_font {
+                                    s.begin_text(field,text.clone());
+                                }else if let Some(items)=options.as_ref().or_else(||s.doc.references.get(reference)){
+                                    let titles=items.iter().enumerate().map(|(k,x)|{
+                                        let title = if canvas { canvas_choice(&name,x) } else { labels.as_ref().and_then(|l|l.get(k)).unwrap_or(x) };
+                                        title.replace('&',"&&")
+                                    }).collect::<Vec<_>>();
                                     if let Some(choice)=commands::choose(titles.iter().map(String::as_str),window)
                                         && let Some(selected)=items.get(choice) && selected!=&text{
                                         s.request(json!({"op":"property","id":s.doc.id,"index":i,"name":name,"value":selected}));

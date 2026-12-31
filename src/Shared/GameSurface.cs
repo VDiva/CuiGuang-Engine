@@ -5,7 +5,10 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
 using CuiGuang.Core;
+using CuiGuang.Rendering;
 
 namespace CuiGuang;
 
@@ -19,7 +22,10 @@ internal sealed class GameSurface : Grid, IDisposable
     readonly Canvas movies = new() { IsHitTestVisible = false, ClipToBounds = true };
     readonly Dictionary<VideoPlayerComponent,VideoFrame> video = [];
     readonly Effects effects = new() { IsHitTestVisible = false };
-    readonly List<(GameObject owner, HudComponent spec, FrameworkElement control, TextBlock label)> hud = [];
+    readonly List<HudControl> hud = [];
+    readonly List<HudControl> visibleHud = [];
+    SdfFontCache? textFonts;
+    UiView displayedView;
     readonly List<MediaPlayer> voices = [];
     int hudVersion;
     PlaySession? game;
@@ -86,6 +92,7 @@ internal sealed class GameSurface : Grid, IDisposable
         hudVersion = FrameWork.FrameworkLauncher.UiVersion;
         ui.Children.Clear();
         hud.Clear();
+        visibleHud.Clear();
         foreach (var owner in scene.Objects)
         {
             if (game == null && owner.Get<RectTransformComponent>() == null) continue;
@@ -154,8 +161,19 @@ internal sealed class GameSurface : Grid, IDisposable
                             break;
                     }
                 }
-                hud.Add((owner,spec,control,text));
-                Panel.SetZIndex(control, FrameWork.UiManager.GetLayer(owner));
+                var item = new HudControl(owner, spec, control, text);
+                if (spec.HasCanvasText() && owner.Get<RectTransformComponent>() != null)
+                {
+                    item.Caption = new Image { Stretch = Stretch.Fill, IsHitTestVisible = false,
+                        Margin = new Thickness(-frame.BorderThickness.Left,0,0,0) };
+                    frame.Child = item.Caption;
+                }
+                if (game != null && UiInput.Clickable(spec))
+                    control.PreviewMouseDown += (_, e) =>
+                    {
+                        if (item.Anchored && !Hits(item, e.GetPosition(this))) e.Handled = true;
+                    };
+                hud.Add(item);
                 ui.Children.Add(control);
             }
         }
@@ -218,97 +236,346 @@ internal sealed class GameSurface : Grid, IDisposable
             if (frame.Attached(game.Scene)) frame.Step(ActualWidth,ActualHeight,game.Paused || dt <= 0);
             else { frame.Close(); video.Remove(clip); }
         }
-        DrawHud();
+        DrawHud(game.Scene, new UiView(game.Scene, (float)ActualWidth, (float)ActualHeight, camera.View,
+            camera.Projection((float)(ActualWidth / ActualHeight)), false));
         effects.Step(game.Scene, camera.View * camera.Projection((float)(ActualWidth / ActualHeight)), game.Paused ? 0 : dt);
     }
 
     // A separate, non-interactive instance previews canvas controls without creating
     // a play session, binding scripts or opening media files.
-    public void DrawPreview(Scene scene, bool rebuild)
+    public void DrawPreview(Scene scene, bool rebuild, UiView? view = null)
     {
         if (game != null) return;
         if (rebuild) BindHud(scene);
-        if (ActualWidth > 0 && ActualHeight > 0) DrawHud();
+        if (ActualWidth > 0 && ActualHeight > 0) DrawHud(scene, view ?? UiView.Game(scene, (float)ActualWidth, (float)ActualHeight));
     }
 
     public GameObject? PickPreview(Point point)
     {
-        GameObject? hit = null;
-        int top = int.MinValue;
-        foreach (var (owner, _, control, _) in hud)
+        for (int i = visibleHud.Count - 1; i >= 0; i--)
         {
-            int layer = Panel.GetZIndex(control);
-            if (layer < top || !control.IsVisible || !double.IsFinite(control.Width)) continue;
-            if (new Rect(Canvas.GetLeft(control), Canvas.GetTop(control), control.Width, control.Height).Contains(point))
-            {
-                top = layer;
-                hit = owner;
-            }
+            var item = visibleHud[i];
+            if (item.Anchored && Hits(item, point)) return item.Owner;
         }
-        return hit;
+        return null;
     }
 
-    void DrawHud()
+    bool Hits(HudControl item, Point point) =>
+        item.Quad.TryHit(new((float)point.X, (float)point.Y), out var uv) &&
+        (item.Quad.Overlay || !displayedView.Occluded(item.Quad, uv));
+
+    // WPF and the scene bitmap are separate surfaces. For meshes too large
+    // for a vector clip, reject fully covered controls using a few ray tests.
+    static bool Covered(UiView view, UiQuad quad) =>
+        view.Occluded(quad, new(.5f)) && view.Occluded(quad, Vector2.Zero) &&
+        view.Occluded(quad, Vector2.UnitX) && view.Occluded(quad, Vector2.UnitY) &&
+        view.Occluded(quad, Vector2.One);
+
+    void DrawHud(Scene scene, UiView view)
     {
-        foreach (var (owner, spec, control, label) in hud)
+        displayedView = view;
+        visibleHud.Clear();
+        int triangleBudget = 2000;
+        foreach (var item in hud)
         {
+            var (owner, spec, control, label) = item;
             bool visible = owner.ActiveInHierarchy && spec.Enabled && (!spec.OnlyOnWin || game?.Won == true);
-            bool anchored = UiLayout.TryResolve(owner,(float)ActualWidth,(float)ActualHeight,out var box);
-            if (anchored) visible &= box.Visible && box.Width > 0 && box.Height > 0;
-            control.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            bool anchored = owner.Get<RectTransformComponent>() != null;
+            UiQuad quad = default;
+            if (anchored) visible = visible && view.TryProject(owner, out quad) && quad.Visible;
+            Geometry? clip = null;
+            if (visible && anchored && !quad.Overlay)
+            {
+                if (!MeshClip.TryBuild(scene, view, quad, ref triangleBudget, out clip))
+                    visible = !Covered(view, quad);
+            }
+            item.Visual.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
             if (!visible) continue;
+            var box = quad.Box;
+            item.Quad = quad;
+            item.Anchored = anchored;
+            item.Order = (quad.Overlay || !anchored, box.SortingOrder, FrameWork.UiManager.GetLayer(owner),
+                quad.Overlay ? 0f : -quad.Depth, visibleHud.Count);
+            visibleHud.Add(item);
             control.Opacity=UiLayout.Opacity(owner);
+            control.IsHitTestVisible = UiInput.Clickable(spec) && spec.Widget?.RaycastTarget != false;
             if(spec.Widget is {} widget)SyncControl(control,owner,spec,widget);
             label.FontSize = anchored ? Math.Clamp(spec.FontSize * box.Scale, 1, 256) :
                 Math.Clamp(spec.FontSize * Math.Min(1, ActualWidth / 1050), 10, 140);
-            var text = spec.Text ?? "";
-            if (game != null && text.Contains('{'))
-            {
-                if (text.Contains("{score}")) text = text.Replace("{score}",game.Score.ToString());
-                if (text.Contains("{goal}")) text = text.Replace("{goal}",game.Goal.ToString());
-                if (text.Contains("{time}")) text = text.Replace("{time}",(game.CompletionTime ?? game.Elapsed).ToString("0.0"));
-                if (text.Contains("{state}")) text = text.Replace("{state}", game.Paused ? "暂停" : "运行");
-            }
+            var text = spec.DisplayText(game);
             if (game != null && spec.Kind == HudKind.Progress && spec.Widget==null)
             {
                 int n = Math.Clamp((int)(12f * game.Score / Math.Max(1, game.Goal)), 0, 12);
                 text += "   " + new string('▰', n) + new string('▱', 12 - n);
             }
-            if (label.Text != text) label.Text = text;
+            if (item.Caption != null && anchored)
+                item.DrawCaption(textFonts ??= new(),text);
+            else if (label.Text != text) label.Text = text;
             if (anchored)
             {
-                Canvas.SetLeft(control,box.X);
-                Canvas.SetTop(control,box.Y);
                 control.Width = box.Width;
                 control.Height = box.Height;
-                if (spec.Widget is { Kind: UiKind.Image } image)
+                if (spec.Widget is { Kind: UiKind.Image, Fill: < 1 } image)
                 {
-                    if (image.Fill >= 1) control.Clip = null;
-                    else
-                    {
-                        var clip = new Rect(0, 0, box.Width * Math.Max(0, image.Fill), box.Height);
-                        if (control.Clip is not RectangleGeometry geometry || geometry.Rect != clip)
-                            control.Clip = new RectangleGeometry(clip);
-                    }
+                    var fill = new Rect(0, 0, box.Width * Math.Max(0, image.Fill), box.Height);
+                    var filled = control.Clip is RectangleGeometry geometry && geometry.Rect == fill ? geometry : new RectangleGeometry(fill);
+                    clip = clip == null ? filled : new CombinedGeometry(GeometryCombineMode.Intersect, filled, clip);
                 }
-                Panel.SetZIndex(control,box.SortingOrder + FrameWork.UiManager.GetLayer(owner));
+                control.Clip = clip;
+                item.Place(ui, ActualWidth, ActualHeight);
             }
             else
             {
                 if (!double.IsNaN(control.Width))
                 {
                     control.Width = control.Height = double.NaN;
-                    Panel.SetZIndex(control,FrameWork.UiManager.GetLayer(owner));
+                    control.Clip = null;
+                    item.ClearProjection(ui);
                 }
                 Canvas.SetLeft(control, Math.Clamp(spec.X,0,100) * ActualWidth / 100);
                 Canvas.SetTop(control, Math.Clamp(spec.Y,0,100) * ActualHeight / 100);
             }
         }
+        visibleHud.Sort(static (a, b) => a.Order.CompareTo(b.Order));
+        for (int i = 0; i < visibleHud.Count; i++)
+            if (Panel.GetZIndex(visibleHud[i].Visual) != i) Panel.SetZIndex(visibleHud[i].Visual, i);
+    }
+
+    static class MeshClip
+    {
+        sealed class Bounds
+        {
+            readonly Vector3 center, extent;
+            public Bounds(Mesh mesh)
+            {
+                var lo = new Vector3(float.MaxValue);
+                var hi = new Vector3(float.MinValue);
+                foreach (ref readonly var vertex in mesh.Vertices.AsSpan())
+                {
+                    lo = Vector3.Min(lo, vertex.Position);
+                    hi = Vector3.Max(hi, vertex.Position);
+                }
+                center = (lo + hi) * .5f;
+                extent = (hi - lo) * .5f;
+            }
+
+            public bool Overlaps(Matrix4x4 m)
+            {
+                var c = Vector4.Transform(new Vector4(center, 1), m);
+                var r = Vector4.Abs(new Vector4(m.M11, m.M12, m.M13, m.M14)) * extent.X
+                      + Vector4.Abs(new Vector4(m.M21, m.M22, m.M23, m.M24)) * extent.Y
+                      + Vector4.Abs(new Vector4(m.M31, m.M32, m.M33, m.M34)) * extent.Z;
+                var lo = c - r;
+                var hi = c + r;
+                return hi.W > 0 && hi.Z > 0 && hi.X > 0 && hi.Y > 0 && lo.X < hi.Z && lo.Y < hi.Z;
+            }
+        }
+
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, Bounds> bounds = new();
+
+        public static bool TryBuild(Scene scene, UiView view, UiQuad quad, ref int budget, out Geometry? visible)
+        {
+            visible = null;
+            if (budget <= 0) return false;
+            var a = quad.TopLeft;
+            var u = quad.TopRight - a;
+            var v = quad.BottomLeft - a;
+            // In this basis a clip-space point becomes (u*h, v*h, h, depth gap).
+            // Positive gap means a mesh lies in front of the canvas at that UV.
+            var basis = new Matrix4x4(u.X,u.Y,u.Z,u.W, v.X,v.Y,v.Z,v.W, a.X,a.Y,a.Z,a.W, 0,0,-1,0);
+            if (!Matrix4x4.Invert(basis, out var inverse)) return false;
+            var worldToCanvas = view.ViewProjection * inverse;
+            ReadOnlySpan<Vector4> planes = [
+                new(u.Z,v.Z,a.Z,-1), new(u.W-u.Z,v.W-v.Z,a.W-a.Z,1),
+                new(-u.W*1e-7f,-v.W*1e-7f,-a.W*1e-7f,1),
+                Vector4.UnitX, Vector4.UnitY, new(-1,0,1,0), new(0,-1,1,0)
+            ];
+            StreamGeometry? mask = null;
+            StreamGeometryContext? writer = null;
+            try
+            {
+                // An angled UI plane can itself cross a frustum depth limit.
+                for (int i = 0; i < 2; i++)
+                {
+                    var p = planes[i];
+                    if (p.Z + Math.Min(0, p.X) + Math.Min(0, p.Y) >= 0) continue;
+                    ReadOnlySpan<Vector4> outside = [-p];
+                    Vector4 tl = new(0,0,1,0), tr = new(1,0,1,0), bl = new(0,1,1,0), br = new(1,1,1,0);
+                    AddFace(tl, tr, br, outside, quad.Box, ref mask, ref writer);
+                    AddFace(tl, br, bl, outside, quad.Box, ref mask, ref writer);
+                }
+                foreach (var obj in scene.Objects)
+                {
+                    if (obj.Meshes.Count == 0 || !obj.ActiveInHierarchy) continue;
+                    var local = obj.World * worldToCanvas;
+                    foreach (var mesh in obj.Meshes)
+                    {
+                        var indices = mesh.Indices;
+                        if (indices.Length < 3 || !bounds.GetValue(mesh, static m => new Bounds(m)).Overlaps(local)) continue;
+                        if (indices.Length / 3 > budget) return false;
+                        budget -= indices.Length / 3;
+                        var vertices = mesh.Vertices;
+                        Vector4 Vertex(int i) => Vector4.Transform(vertices[indices[i]].Position, local);
+                        for (int i = 0; i + 2 < indices.Length; i += 3)
+                            AddFace(Vertex(i), Vertex(i+1), Vertex(i+2), planes, quad.Box, ref mask, ref writer);
+                    }
+                }
+            }
+            finally { writer?.Close(); }
+            if (mask == null) return true;
+            var rect = new RectangleGeometry(new Rect(0, 0, quad.Box.Width, quad.Box.Height));
+            visible = new CombinedGeometry(GeometryCombineMode.Exclude, rect, mask);
+            visible.Freeze();
+            return true;
+        }
+
+        static void AddFace(Vector4 a, Vector4 b, Vector4 c, ReadOnlySpan<Vector4> planes, UiBox box,
+            ref StreamGeometry? mask, ref StreamGeometryContext? writer)
+        {
+            Span<Vector4> input = stackalloc Vector4[12], output = stackalloc Vector4[12];
+            input[0] = a; input[1] = b; input[2] = c;
+            int count = 3;
+            foreach (var plane in planes)
+            {
+                int n = 0;
+                var previous = input[count - 1];
+                float from = Vector4.Dot(previous, plane);
+                foreach (var point in input[..count])
+                {
+                    float to = Vector4.Dot(point, plane);
+                    if ((from >= 0) != (to >= 0)) output[n++] = Vector4.Lerp(previous, point, from / (from - to));
+                    if (to >= 0) output[n++] = point;
+                    previous = point;
+                    from = to;
+                }
+                if (n < 3) return;
+                count = n;
+                var swap = input; input = output; output = swap;
+            }
+            Span<Point> polygon = stackalloc Point[12];
+            double area = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var p = input[i];
+                if (!(p.Z > 0)) return;
+                polygon[i] = new Point(p.X / p.Z * box.Width, p.Y / p.Z * box.Height);
+                if (i >= 2) area += System.Windows.Vector.CrossProduct(polygon[i - 1] - polygon[0], polygon[i] - polygon[0]);
+            }
+            if (!double.IsFinite(area) || Math.Abs(area) < 1e-6) return;
+            // Give all faces the same winding, so overlapping triangles are
+            // united by Nonzero rather than punching holes in one another.
+            mask ??= new StreamGeometry { FillRule = FillRule.Nonzero };
+            writer ??= mask.Open();
+            writer.BeginFigure(polygon[0], true, true);
+            for (int i = 1; i < count; i++) writer.LineTo(polygon[area > 0 ? i : count-i], false, false);
+        }
+    }
+
+    sealed record HudControl(GameObject Owner, HudComponent Spec, FrameworkElement Control, TextBlock Label)
+    {
+        public Image? Caption;
+        UiTextKey? captionKey;
+        int captionWidth, captionHeight;
+        public bool Anchored;
+        public UiQuad Quad;
+        public (bool Overlay, int Canvas, int Layer, float Depth, int Index) Order;
+        Viewport3D? viewport;
+        public FrameworkElement Visual => (FrameworkElement?)viewport ?? Control;
+
+        public void DrawCaption(SdfFontCache cache,string text)
+        {
+            var key = UiTextKey.From(Spec,text,Quad.Box);
+            // Reuse the bitmap while orbiting. Only switch resolution when the
+            // projected plane crosses a magnification threshold.
+            float zoom = Math.Max(Vector2.Distance(Quad.A,Quad.B)/Quad.Box.Width,
+                Vector2.Distance(Quad.A,Quad.D)/Quad.Box.Height);
+            float scale = zoom > 2 ? 4 : zoom > 1.1f ? 2 : 1;
+            scale = Math.Min(scale,2048/MathF.Sqrt(Quad.Box.Width*Quad.Box.Height));
+            int width = (int)Math.Clamp(Quad.Box.Width*scale,1,8192);
+            int height = (int)Math.Clamp(Quad.Box.Height*scale,1,Math.Min(8192,4194304/width));
+            if (key == captionKey && width == captionWidth && height == captionHeight) return;
+            var layout = new UiTextLayout(cache,key);
+            var pixels = UiTextBitmap.Render(layout,width,height);
+            var image = BitmapSource.Create(width,height,96,96,PixelFormats.Pbgra32,null,pixels,width*4);
+            image.Freeze();
+            Caption!.Source = image;
+            (captionKey,captionWidth,captionHeight) = (key,width,height);
+        }
+
+        public void ClearProjection(Canvas host)
+        {
+            if (viewport != null)
+            {
+                var plane = (Viewport2DVisual3D)viewport.Children[0];
+                ((Grid)plane.Visual).Children.Clear();
+                plane.Visual = null;
+                host.Children.Remove(viewport);
+                host.Children.Add(Control);
+                viewport = null;
+            }
+            Control.RenderTransform = System.Windows.Media.Transform.Identity;
+        }
+
+        public void Place(Canvas host, double width, double height)
+        {
+            var q = Quad;
+            if (q.TopLeft.W == q.TopRight.W && q.TopLeft.W == q.BottomLeft.W && q.TopLeft.W == q.BottomRight.W)
+            {
+                if (viewport != null) ClearProjection(host);
+                var x = (q.B - q.A) / q.Box.Width;
+                var y = (q.D - q.A) / q.Box.Height;
+                var transform = new Matrix(x.X, x.Y, y.X, y.Y, q.A.X, q.A.Y);
+                if (Control.RenderTransform.Value != transform) Control.RenderTransform = new MatrixTransform(transform);
+                Canvas.SetLeft(Control, 0);
+                Canvas.SetTop(Control, 0);
+                return;
+            }
+            // A 2D RenderTransform cannot represent perspective. Map the same
+            // interactive WPF visual onto a textured plane, preserving text
+            // input, slider dragging, and the clip-space W at every corner.
+            if (viewport == null)
+            {
+                host.Children.Remove(Control);
+                Control.RenderTransform = System.Windows.Media.Transform.Identity;
+                // EmissiveMaterial does not write the texture's alpha channel
+                // when WPF composites this viewport over a transparent surface.
+                var material = new DiffuseMaterial(Brushes.White);
+                Viewport2DVisual3D.SetIsVisualHostMaterial(material, true);
+                // Keep the texture extent fixed when a mesh obscures an edge.
+                // Otherwise VisualBrush stretches the remaining pixels across the plane.
+                var texture = new Grid { Background = Brushes.Transparent, Children = { Control } };
+                var mesh = new MeshGeometry3D
+                {
+                    TextureCoordinates = [new(0,0), new(1,0), new(1,1), new(0,1)],
+                    TriangleIndices = [0,3,2, 2,1,0, 0,1,2, 2,3,0]
+                };
+                viewport = new Viewport3D
+                {
+                    Camera = new PerspectiveCamera(new(0,0,0), new(0,0,-1), new(0,1,0), 90) { NearPlaneDistance = .045 },
+                    Children =
+                    {
+                        new Viewport2DVisual3D { Geometry = mesh, Material = material, Visual = texture },
+                        new ModelVisual3D { Content = new AmbientLight(Colors.White) }
+                    }
+                };
+                host.Children.Add(viewport);
+            }
+            viewport.Width = width;
+            viewport.Height = height;
+            viewport.IsHitTestVisible = UiInput.Clickable(Spec) && Spec.Widget?.RaycastTarget != false;
+            Point3D Vertex(Vector4 clip) => new(clip.X, clip.Y * height / width, -clip.W);
+            var geometry = (MeshGeometry3D)((Viewport2DVisual3D)viewport.Children[0]).Geometry;
+            var a = Vertex(q.TopLeft); var b = Vertex(q.TopRight);
+            var c = Vertex(q.BottomRight); var d = Vertex(q.BottomLeft);
+            var old = geometry.Positions;
+            if (old.Count != 4 || old[0] != a || old[1] != b || old[2] != c || old[3] != d)
+                geometry.Positions = [a, b, c, d];
+        }
     }
 
     sealed class VideoFrame(GameObject owner, VideoPlayerComponent clip, Canvas host, string? root)
     {
-        MediaElement? element;
+        VlcMediaView? element;
         VideoPlayerComponent.VideoPlayback? playback;
         bool playing;
         public bool Attached(Scene scene) => owner.Components.Contains(clip) && scene.Objects.Contains(owner);
@@ -323,51 +590,46 @@ internal sealed class GameSurface : Grid, IDisposable
 
         public void Close()
         {
+            if (playback is { Current:true, HasStream:true }) clip.Stop();
             playback = null;
             if (element == null) return;
             var control = element;
             element = null;
             playing = false;
-            control.Close();
             host.Children.Remove(control);
+            control.Dispose();
         }
 
         void Open(VideoPlayerComponent.VideoPlayback request)
         {
-            if (Runtime.RuntimeAssets.VideoPath(root,request.Source) is not { } file)
-            {
-                request.Failed("找不到项目视频  ·  " + request.Source);
-                return;
-            }
             playback = request;
-            var control = element = new MediaElement
+            var control = element = new VlcMediaView
             {
-                LoadedBehavior=MediaState.Manual, UnloadedBehavior=MediaState.Manual,
-                Stretch=Stretch.Uniform, ScrubbingEnabled=true, IsMuted=clip.Mute, Volume=clip.Volume
+                Stretch=Stretch.Uniform, IsMuted=clip.Mute, Volume=clip.Volume, SpeedRatio=clip.PlaybackRate
             };
-            control.MediaOpened += (_,_) =>
+            control.Opened += () =>
             {
                 if (element != control || !request.Current) return;
-                var duration = control.NaturalDuration;
-                request.Opened(control.NaturalVideoWidth,control.NaturalVideoHeight,
-                    duration.HasTimeSpan ? duration.TimeSpan.TotalSeconds : 0);
+                request.Opened(control.VideoWidth,control.VideoHeight,control.Duration);
+                if (element == control && !request.Current) Close();
             };
-            control.MediaFailed += (_,e) =>
+            control.Failed += error =>
             {
                 if (element != control) return;
-                request.Failed("视频解码失败  ·  " + e.ErrorException.Message);
-                Close();
+                request.Failed("视频解码失败  ·  " + error.GetBaseException().Message);
+                if (element == control) Close();
             };
-            control.MediaEnded += (_,_) =>
+            control.Ended += () =>
             {
                 if (element != control) return;
-                if (!request.Ended()) { Close(); return; }
-                control.Position = TimeSpan.Zero;
-                if (clip.IsPlaying) control.Play();
+                playing = false;
+                var loop = request.Ended();
+                if (element != control) return;
+                if (!loop) { Close(); return; }
+                if (clip.IsPlaying) { playing = true; control.Play(); }
             };
             host.Children.Add(control);
-            control.Source = new Uri(file,UriKind.Absolute);
-            if (request.Paused || request.Suspended) control.Pause();
+            control.Open(request,root);
         }
 
         static double Scale(float value,double extent) => float.IsFinite(value) ? Math.Clamp(value,0,100) * extent / 100 : 0;
@@ -398,10 +660,10 @@ internal sealed class GameSurface : Grid, IDisposable
                 }
                 if (request.TryGetSeek(out var seconds))
                 {
-                    control.Position=TimeSpan.FromSeconds(seconds);
-                    request.ReportPosition(control.Position.TotalSeconds,true);
+                    control.Seek(seconds);
+                    request.ReportPosition(seconds,true);
                 }
-                else if (request.Prepared && playing) request.ReportPosition(control.Position.TotalSeconds);
+                else if (request.Prepared && playing) request.ReportPosition(control.Position);
             }
             catch (Exception error)
             {
@@ -437,7 +699,9 @@ internal sealed class GameSurface : Grid, IDisposable
         foreach (var frame in video.Values) frame.Close();
         video.Clear();
         foreach (var sound in voices.ToArray()) sound.Close();
-        voices.Clear(); ui.Children.Clear(); hud.Clear(); effects.Reset();
+        voices.Clear(); ui.Children.Clear(); hud.Clear(); visibleHud.Clear(); displayedView = default; effects.Reset();
+        textFonts?.Dispose();
+        textFonts = null;
     }
 
     sealed class Effects : FrameworkElement

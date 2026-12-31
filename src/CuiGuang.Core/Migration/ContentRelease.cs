@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.IO.Compression;
 using System.Text.Json;
+using CuiGuang.Runtime;
 
 namespace FrameWork;
 
@@ -37,9 +38,7 @@ public static class ContentRelease
 
     static void CheckPath(string key)
     {
-        if (!key.StartsWith(AssetIndex.Prefix,StringComparison.Ordinal) || key.Length>512 ||
-            key.Contains('\\') || key.Split('/').Any(p=>p.Length==0 || p.StartsWith('.') || p.EndsWith(' ') || p.EndsWith('.') ||
-                p.IndexOfAny(Path.GetInvalidFileNameChars())>=0) || AssetIndex.KindOf(Path.GetExtension(key)) == null)
+        if (key.Length>512 || !RuntimeAssets.IsRuntimePath(key) || AssetIndex.KindOf(Path.GetExtension(key)) == null)
             throw new InvalidDataException("更新包包含无效资源路径。");
     }
 

@@ -311,7 +311,6 @@ internal sealed class StudioDocument
         ValidateAssetName(name,script);
         var project = AssetDatabase();
         if (type == "folder") return project.CreateFolder(directory,name);
-        if(type=="config") directory=project.Folder("Resources");
         string path = project.Destination(directory,name + (script ? ".cs" : type=="config" ? ".asset" : ".prefab"));
         if (Path.Exists(path) || Path.Exists(path + ".meta"))
             throw new IOException("同名资源或元数据已存在，请换一个名称。");
@@ -403,7 +402,7 @@ internal sealed class StudioDocument
         object Description(GameObject node, Component c) => new
         {
             name = c is ScriptComponent script ? script.ClassName : ComponentName(node,c),
-            fields = properties.Describe(c,ProjectRoot,Asset,references,node.Get<RectTransformComponent>() != null).ToArray()
+            fields = properties.Describe(c,ProjectRoot,Asset,references,node.Get<RectTransformComponent>() != null,node).ToArray()
         };
         var indices = Scene.Objects.Select((node,i) => (node,i)).ToDictionary(x => x.node, x => x.i);
         var nodes = Scene.Objects.Select(node => new
@@ -429,7 +428,7 @@ internal sealed class StudioDocument
     }
 
     RectTransformComponent? MovableRect() => Object.ActiveInHierarchy && UiLayout.CanEditAnchors(Object)
-        && !Object.Components.Any(c => c is CanvasComponent) ? Object.Get<RectTransformComponent>() : null;
+        ? Object.Get<RectTransformComponent>() : null;
 
     public float[]? UiRect(int width, int height)
     {
@@ -438,14 +437,31 @@ internal sealed class StudioDocument
         return [Selected, box.X, box.Y, box.Width, box.Height, rect.AnchoredPosition.X, rect.AnchoredPosition.Y, box.Scale];
     }
 
-    public void MoveUi(int id, Vector2 anchoredPosition, bool record)
+    public object? ProjectedRect(UiView view)
+    {
+        var rect = MovableRect();
+        if (rect == null && !UiLayout.IsWorldRoot(Object) || !view.TryProject(Object,out var quad) || !quad.Visible)
+            return null;
+        static float[] Clip(Vector4 p) => [p.X,p.Y,p.Z,p.W];
+        var xy = rect?.AnchoredPosition ?? new Vector2(Object.Position.X,Object.Position.Y);
+        return new
+        {
+            id = Selected, anchored = rect != null, origin = new[] { xy.X,xy.Y,Object.Position.Z },
+            size = new[] { quad.Viewport.X,quad.Viewport.Y },
+            plane = new[] { Clip(quad.TopLeft),Clip(quad.TopRight-quad.TopLeft),Clip(quad.BottomLeft-quad.TopLeft) },
+            pivot = Clip(quad.Pivot), axes = new[] { Clip(quad.AxisX),Clip(quad.AxisY),Clip(quad.AxisZ) }
+        };
+    }
+
+    public void MoveUi(int id, Vector2 anchoredPosition, bool record, float? z = null)
     {
         if (id != Selected || MovableRect() is not {} rect)
             throw new InvalidOperationException("所选控件已改变或位置由布局组控制。");
-        if (!float.IsFinite(anchoredPosition.X) || !float.IsFinite(anchoredPosition.Y))
+        if (!float.IsFinite(anchoredPosition.X) || !float.IsFinite(anchoredPosition.Y) || !float.IsFinite(z ?? 0))
             throw new InvalidDataException("无效的 UI 锚点坐标。");
         BeginDragEdit(record);
         rect.AnchoredPosition = anchoredPosition;
+        if (z.HasValue) Object.Position = Object.Position with { Z = z.Value };
     }
 
     public void Edit(JsonElement data, bool record)
@@ -579,7 +595,8 @@ internal sealed class StudioDocument
                         break;
                     case "reparent":
                         var destination=Parent();
-                        foreach(var obj in group) if(!Scene.Reparent(obj,destination)) throw new InvalidOperationException("无法设置父级，已取消整组操作。");
+                        foreach(var obj in group) if(!Scene.Reparent(obj,destination,UiLayout.KeepWorldOnDrop(obj,destination)))
+                            throw new InvalidOperationException("无法设置父级，已取消整组操作。");
                         break;
                     case "enabled": foreach(var obj in group) obj.Enabled=data.GetProperty("value").GetBoolean(); break;
                     case "reset": foreach(var obj in group) { obj.Position=obj.Rotation=Vector3.Zero; obj.Scale=Vector3.One; } break;
@@ -680,7 +697,9 @@ internal sealed class StudioDocument
                     target = fallback;
                     break;
                 case "reparent":
-                    if (!Scene.Reparent(target, Parent())) throw new InvalidOperationException("无法重新设置父级，可能存在循环或不可逆变换。");
+                    var nextParent = Parent();
+                    if (!Scene.Reparent(target,nextParent,UiLayout.KeepWorldOnDrop(target,nextParent)))
+                        throw new InvalidOperationException("无法重新设置父级，可能存在循环或不可逆变换。");
                     break;
                 case "alignCamera":
                     target = MainCamera;
@@ -710,7 +729,7 @@ internal sealed class StudioDocument
                     break;
                 case "property":
                     var c = target.Components[Number("index")];
-                    properties.Set(c,Text("name"),data.GetProperty("value").ToString(),ProjectRoot,Asset,Scene);
+                    properties.Set(c,Text("name"),data.GetProperty("value").ToString(),ProjectRoot,Asset,Scene,target);
                     break;
                 default: throw new InvalidOperationException("无法识别的操作 " + op);
             }
@@ -740,6 +759,9 @@ internal sealed class StudioDocument
             "RectTransform" => new RectTransformComponent(), "VisualLogic" => new VisualLogicComponent(),
             "Timeline" => new TimelineComponent(), "MaterialGraph" => new MaterialGraphComponent(),
             "Animator" => new AnimatorComponent(), "NavMeshAgent" => new NavAgentComponent(),
+            "NetworkRoom" => new Networking.NetworkRoomComponent(),
+            "NetworkTransform" => new Networking.NetworkTransform(),
+            "NetworkAnimator" => new Networking.NetworkAnimator(),
             _ => throw new InvalidDataException("未知组件。")
         };
         if (o.Components.Any(existing => existing.GetType() == c.GetType()) && c is not (HudComponent or ColliderComponent or VisualLogicComponent))

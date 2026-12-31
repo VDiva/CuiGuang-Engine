@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
 
@@ -23,7 +24,17 @@ public sealed class VideoPlayerComponent : GameComponent
     public event Action<string>? OnError;
 
     bool commanded;
-    [JsonIgnore] public VideoPlayback? Playback { get; private set; }
+    VideoPlayback? playback;
+    [JsonIgnore] public VideoPlayback? Playback
+    {
+        get => playback;
+        private set
+        {
+            var previous = playback;
+            playback = value;
+            previous?.ReleaseStream();
+        }
+    }
     [JsonIgnore] public string InitialSource => File;
     [JsonIgnore] public string CurrentSource => Playback?.Source ?? "";
     [JsonIgnore] public bool IsPlaying => Playback is { Paused:false, Suspended:false };
@@ -50,12 +61,36 @@ public sealed class VideoPlayerComponent : GameComponent
     };
 
     public void Play() => Play(File,Loop);
+    public void Play(UnityEngine.Video.VideoClip? clip, bool isLoop = false) => Play(clip?.AssetPath ?? "",isLoop);
     public void Play(string source, bool isLoop = false)
     {
         commanded = true;
-        if (RelativePath(source) == null) { Raise(OnError,"视频必须是 Assets 下的本地 MP4、M4V、WMV 或 AVI 文件。"); return; }
+        if (!ValidSource(source)) { Raise(OnError,"请使用 Assets 下支持的本地视频文件。"); return; }
         Loop = isLoop;
         Playback = new VideoPlayback(this,source);
+    }
+    /// <summary>The playback holds the original buffer. Keep its contents unchanged until playback stops.</summary>
+    public void Play(byte[]? data, bool isLoop = false)
+    {
+        commanded = true;
+        if (data is not { Length: > 0 }) { Raise(OnError,"视频数据不能为空。"); return; }
+        Loop = isLoop;
+        Playback = new VideoPlayback(this,"",data);
+    }
+    /// <summary>Transfers ownership of a readable, seekable stream to the player.
+    /// Playback starts at offset zero and closes the stream on stop, failure or replacement.</summary>
+    public void Play(Stream? stream, bool isLoop = false)
+    {
+        commanded = true;
+        if (stream is not { CanRead:true, CanSeek:true })
+        {
+            stream?.Dispose();
+            Raise(OnError,"视频流必须可读取并支持定位。");
+            return;
+        }
+        Loop = isLoop;
+        Playback = new VideoPlayback(this,"",stream:stream);
+        Playback.TrackStream(PlaySession.Current);
     }
     public void Pause() { if (Playback is { } p) p.Paused = true; }
     public void Resume() { if (Playback is { } p) p.Paused = false; }
@@ -71,64 +106,22 @@ public sealed class VideoPlayerComponent : GameComponent
     public void SetPlaybackRate(float rate) => PlaybackRate = rate;
     public void SetLoop(bool isLoop) => Loop = isLoop;
 
-    static string? RelativePath(string? source)
-    {
-        if (string.IsNullOrWhiteSpace(source) || source.Contains(':') || source.Contains('\0')) return null;
-        var relative = source.Replace('\\','/');
-        if (relative.Split('/').Any(p => p.Length == 0 || p is "." or ".." || p.EndsWith(' ') || p.EndsWith('.')))
-            return null;
-        if (Path.GetExtension(relative).ToLowerInvariant() is not (".mp4" or ".m4v" or ".wmv" or ".avi")) return null;
-        return relative.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase) ? relative : "Assets/StreamingAssets/" + relative;
-    }
+    static bool ValidSource(string? source) => !string.IsNullOrWhiteSpace(source) &&
+        RuntimeAssets.IsRuntimePath("Assets/" + source.Replace('\\','/')) &&
+        RuntimeAssets.Video(Path.GetExtension(source).ToLowerInvariant());
 
-    public static string? ResolveFile(string? projectRoot, string? source)
-    {
-        if (string.IsNullOrWhiteSpace(projectRoot) || RelativePath(source) is not { } relative) return null;
-        try
-        {
-            var path = Path.GetFullPath(projectRoot);
-            if (path.StartsWith(@"\\",StringComparison.Ordinal)) return null;
-            // Validate parents before accessing a child through a junction or symlink.
-            foreach (var part in relative.Split('/'))
-            {
-                path = Path.Combine(path,part);
-                if ((System.IO.File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
-            }
-            return System.IO.File.Exists(path) ? path : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        { return null; }
-    }
+    public static string? ResolveFile(string? projectRoot, string? source) => RuntimeAssets.VideoPath(projectRoot,source);
 
-    /// <summary>Include scene references and local StreamingAssets clips used directly by game scripts.</summary>
+    /// <summary>Include all playable local clips, even those used only by game scripts.</summary>
     public static void ExportVideos(Scene scene, string? root, string destination)
     {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var owner in scene.Objects)
             foreach (var component in owner.Components)
-                if (component is VideoPlayerComponent clip && !string.IsNullOrWhiteSpace(clip.File))
-                    paths.Add(ResolveFile(root,clip.File) ??
-                        throw new FileNotFoundException("视频不在项目中，请重新导入  ·  " + clip.File));
+                if (component is VideoPlayerComponent clip && !string.IsNullOrWhiteSpace(clip.File) && ResolveFile(root,clip.File)==null)
+                    throw new FileNotFoundException("视频不在项目中，请重新导入  ·  " + clip.File);
         if (string.IsNullOrWhiteSpace(root)) return;
-        var assets = Path.Combine(root,"Assets");
-        var folder = Path.Combine(assets,"StreamingAssets");
-        if (Directory.Exists(assets) && !System.IO.File.GetAttributes(assets).HasFlag(FileAttributes.ReparsePoint) &&
-            Directory.Exists(folder) && !System.IO.File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint))
-        {
-            var options = new EnumerationOptions
-            {
-                RecurseSubdirectories=true, IgnoreInaccessible=false,
-                AttributesToSkip=FileAttributes.Hidden | FileAttributes.ReparsePoint | FileAttributes.System
-            };
-            foreach (var path in Directory.EnumerateFiles(folder,"*",options))
-                if (ResolveFile(root,Path.GetRelativePath(root,path)) is { } local) paths.Add(local);
-        }
-        foreach (var path in paths)
-        {
-            var target = Path.Combine(destination,Path.GetRelativePath(root,path));
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            System.IO.File.Copy(path,target);
-        }
+        foreach (var entry in RuntimeAssets.Enumerate(Path.GetFullPath(root)).Where(e=>ValidSource(e.Relative)).ToArray())
+            entry.CopyTo(destination);
     }
 
     static void Raise(Action? callback)
@@ -148,8 +141,45 @@ public sealed class VideoPlayerComponent : GameComponent
         bool normalized;
         double lastReport = -1;
 
-        internal VideoPlayback(VideoPlayerComponent player, string source) { this.player=player; Source=source; }
+        IDisposable? streamOwner;
+        PlaySession? session;
+        internal VideoPlayback(VideoPlayerComponent player, string source, byte[]? data = null, Stream? stream = null)
+        {
+            this.player=player; Source=source; Data=data; streamOwner=stream;
+        }
         public string Source { get; }
+        [JsonIgnore] public byte[]? Data { get; }
+        public bool HasStream => streamOwner != null;
+        // Before the first frame the request owns the stream. Once bound, the
+        // decoder must stop its read callbacks before closing the stream.
+        public Stream BindStream(IDisposable decoder)
+        {
+            if (streamOwner is not Stream input) throw new InvalidOperationException("视频流已绑定或已关闭。");
+            streamOwner = decoder;
+            return input;
+        }
+        internal void TrackStream(PlaySession? current)
+        {
+            if (!HasStream || current == null || session == current) return;
+            session?.VideoStreams.Remove(this);
+            session = current;
+            session.VideoStreams.Add(this);
+        }
+        internal void ReleaseStream()
+        {
+            if (streamOwner == null) return;
+            session?.VideoStreams.Remove(this);
+            session = null;
+            var owner = streamOwner;
+            streamOwner = null;
+            try { owner.Dispose(); }
+            catch (Exception error) { Debug.Log(error.GetBaseException().Message); }
+        }
+        internal void StopStream(bool stopping)
+        {
+            if (Current && (stopping || streamOwner is Stream &&
+                !session!.Scene.Objects.Any(o => o.Components.Contains(player)))) player.Stop();
+        }
         public bool Current => player.Playback == this;
         public bool Paused { get; internal set; }
         public bool Suspended { get; set; }

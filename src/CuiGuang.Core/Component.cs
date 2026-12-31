@@ -38,6 +38,10 @@ namespace CuiGuang.Core;
 [JsonDerivedType(typeof(WorldKitComponent), "worldKit")]
 [JsonDerivedType(typeof(RouteComponent), "splineRoute")]
 [JsonDerivedType(typeof(ClimateComponent), "climate")]
+[JsonDerivedType(typeof(Networking.NetworkIdentity), "netIdentity")]
+[JsonDerivedType(typeof(Networking.NetworkTransform), "netTransform")]
+[JsonDerivedType(typeof(Networking.NetworkAnimator), "netAnimator")]
+[JsonDerivedType(typeof(Networking.NetworkRoomComponent), "netRoom")]
 public abstract class Component
 {
     // Assigned only when a script references this specific component.

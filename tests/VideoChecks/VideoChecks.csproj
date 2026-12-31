@@ -8,6 +8,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../../src/CuiGuang.StudioBridge/GameVideo.cs" Link="GameVideo.cs" />
+    <Compile Include="../../src/Shared/MediaPreview.cs" Link="MediaPreview.cs" />
+    <Compile Include="../../src/CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
+    <Page Include="../../src/CuiGuang.Editor/Styles.xaml" Link="Styles.xaml" />
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
+    <ProjectReference Include="../../src/CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
   </ItemGroup>
+  <Import Project="../../src/Shared/VlcMedia.props" />
 </Project>

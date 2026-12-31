@@ -44,6 +44,7 @@ partial class Studio
         RevealSelected();
         SetTool(2);
         RefreshAll();
+        FrameNewCanvas(item);
         Log("已添加  ·  " + item.Name);
     }
 
@@ -99,6 +100,7 @@ partial class Studio
         void Widget(string label, string shape) =>
             MenuCommand(ui, label, () => CreateSceneObject(shape, anchor != null ? selected : parent));
         Widget("文本", "text");
+        Widget("TMP 文字", "tmpText");
         Widget("图像", "image");
         Widget("原始图像", "rawImage");
         MenuDivider(ui);
@@ -109,6 +111,8 @@ partial class Studio
         Widget("面板", "panel");
         MenuDivider(ui);
         Add(ui, "画布", "canvas");
+        Add(ui, "摄像机画布", "cameraCanvas");
+        Add(ui, "世界空间画布", "worldCanvas");
         Add(ui, "事件系统", "eventSystem");
         Add(menu, "选择主摄像机", "camera");
         if (parent == null) MenuCommand(menu, "导入模型…", () => Import(), "Ctrl+I");

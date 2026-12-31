@@ -346,18 +346,27 @@ static partial class Program
                 [SerializeField] private string title="铜剑";
                 public int other=System.Environment.TickCount;
             }
+            public class Equip : MonoBehaviour { public Loadout item; }
             """);
         var config=AssetTemplates.Configs(d.ProjectRoot).Single();
         if(config.title!="配置/角色" || config.file!="初始装备" || config.type!="Game.Configs.Loadout") throw new InvalidDataException("Config menu");
         var command=new {type="config",name=config.file,config=config.type,directory=sub};
         Change("createAsset",command);
-        var configPath=Path.Combine(assets,"Resources","初始装备.asset");
+        var configPath=Path.Combine(sub,"初始装备.asset");
+        if (JsonSerializer.SerializeToElement(d.Message("changed","test")).GetProperty("assetPath").GetString()!=configPath ||
+            !File.Exists(configPath+".meta")) throw new InvalidDataException("Config must use the selected folder");
         using var json=JsonDocument.Parse(File.ReadAllBytes(configPath));
         var fields=json.RootElement.GetProperty("fields");
         if(json.RootElement.GetProperty("type").GetString()!=config.type || fields.GetProperty("count").GetInt32()!=-2 ||
             fields.GetProperty("title").GetString()!="铜剑" || fields.TryGetProperty("other",out _)) throw new InvalidDataException("Config data");
         try { Change("createAsset",command); throw new Exception("Replaced existing config"); } catch(IOException){}
-        Console.WriteLine("PASS CreateAssetMenu, namespace, literal defaults, no execution or overwrite");
+        Change("create",new {shape="empty"});
+        Change("attachScript",new {path=definition,className="Game.Configs.Equip"});
+        const string configAddress="Assets/测试资源/初始装备.asset";
+        Change("property",new {index=0,name="item",value=configAddress});
+        if (d.Object.Get<ScriptComponent>()!.Fields["item"]!="@a:"+configAddress)
+            throw new InvalidDataException("Config reference must retain the full asset path");
+        Console.WriteLine("PASS CreateAssetMenu in selected folder, full reference, namespace, literal defaults, no execution or overwrite");
         Change("create",new {shape="empty"});
         int view=d.Selected;
         Change("addComponent",new {type="Canvas"});

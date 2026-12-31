@@ -52,10 +52,16 @@ static class GameCompiler
         CSharpCompilation.Create("CuiGuangGame_" + Guid.NewGuid().ToString("N"), sources.Select(ReadScript), references.Value,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
 
-    public static Result Compile(string[] sources)
+    public static Result Compile(string[] sources,bool forExport = false)
     {
         if (sources.Length == 0) return new(null, []);
-        var compilation = Analyze(sources);
+        // Rebuilding unchanged business code must not produce a new DLL in a resource-only patch.
+        var compilation = Analyze(forExport ? sources.Order(StringComparer.OrdinalIgnoreCase) : sources);
+        if (forExport)
+            compilation = compilation.WithAssemblyName("CuiGuangGame").WithOptions(compilation.Options.WithDeterministic(true));
+        var networkIssues = new List<Issue>();
+        compilation = NetworkMethods.Rewrite(compilation, networkIssues);
+        if (networkIssues.Count != 0) return new(null, networkIssues.Take(50).ToArray());
         using var stream = new MemoryStream();
         var result = compilation.Emit(stream);
         var errors = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(50).Select(d =>
@@ -181,5 +187,105 @@ static class GameCompiler
             """;
         old = old.ReplaceLineEndings("\n");
         return text == old || text == old.Replace("\n<Using ","\n    <Using ");
+    }
+}
+
+// The editor, Studio bridge and game exporter all emit scripts here. Keep Analyze()
+// on the original source so that generated receivers never appear in the inspector.
+static class NetworkMethods
+{
+    const string ReceiverPrefix = "__cgnet_";
+
+    public static CSharpCompilation Rewrite(CSharpCompilation original, List<GameCompiler.Issue> issues)
+    {
+        var core = original.SourceModule.ReferencedAssemblySymbols.Single(a => a.Name == typeof(Scene).Assembly.GetName().Name);
+        var command = core.GetTypeByMetadataName("CuiGuang.Networking.CommandAttribute");
+        var rpc = core.GetTypeByMetadataName("CuiGuang.Networking.ClientRpcAttribute");
+        var behaviour = core.GetTypeByMetadataName("CuiGuang.Networking.NetworkBehaviour");
+        var result = original;
+        foreach (var tree in original.SyntaxTrees)
+        {
+            var root = tree.GetCompilationUnitRoot();
+            var model = original.GetSemanticModel(tree);
+            var sends = new Dictionary<MethodDeclarationSyntax, string>();
+            foreach (var attribute in root.DescendantNodes().OfType<AttributeSyntax>())
+            {
+                if (model.GetSymbolInfo(attribute).Symbol is not IMethodSymbol ctor) continue;
+                string? send = SymbolEqualityComparer.Default.Equals(ctor.ContainingType, command) ? "SendCommand" :
+                    SymbolEqualityComparer.Default.Equals(ctor.ContainingType, rpc) ? "SendClientRpc" : null;
+                if (send == null) continue;
+                string? error;
+                if (attribute.Parent?.Parent is not MethodDeclarationSyntax { Parent: ClassDeclarationSyntax } syntax ||
+                    model.GetDeclaredSymbol(syntax) is not { } method)
+                    error = "网络特性只能标记 NetworkBehaviour 类中的普通方法。";
+                else if (!sends.TryAdd(syntax, send))
+                    error = $"{method.Name} 只能标记一次 Command 或 ClientRpc。";
+                else
+                    error = Check(method, behaviour, send);
+                if (error != null)
+                    issues.Add(new("CGNET001  " + error, tree.FilePath, attribute.GetLocation().GetLineSpan().StartLinePosition.Line + 1));
+            }
+            if (sends.Count == 0 || issues.Count != 0) continue;
+            var classes = sends.Keys.Select(m => (ClassDeclarationSyntax)m.Parent!).Distinct();
+            var rewritten = root.ReplaceNodes(classes, (source, updated) =>
+            {
+                var members = new List<MemberDeclarationSyntax>();
+                for (int i = 0; i < source.Members.Count; ++i)
+                {
+                    if (source.Members[i] is MethodDeclarationSyntax method && sends.TryGetValue(method, out var send))
+                    {
+                        var name = method.Identifier;
+                        members.Add(method.WithIdentifier(SyntaxFactory.Identifier(ReceiverPrefix + name.ValueText).WithTriviaFrom(name)));
+                        members.Add(Wrapper(method, send));
+                    }
+                    else members.Add(updated.Members[i]);
+                }
+                return updated.WithMembers(SyntaxFactory.List(members));
+            });
+            result = result.ReplaceSyntaxTree(tree, tree.WithRootAndOptions(rewritten, tree.Options));
+        }
+        return result;
+    }
+
+    static string? Check(IMethodSymbol method, INamedTypeSymbol? behaviour, string send)
+    {
+        string name = method.Name;
+        if (method.MethodKind != MethodKind.Ordinary || method.IsStatic || !method.ReturnsVoid || method.IsGenericMethod ||
+            method.IsAbstract || method.IsVirtual || method.IsOverride || method.IsAsync || method.IsExtern ||
+            method.IsPartialDefinition || method.PartialDefinitionPart != null || method.IsVararg)
+            return $"{name} 必须是有实现的非泛型、非虚、同步 void 实例方法。";
+        if (method.Parameters.Length > 8) return $"{name} 最多接受 8 个参数。";
+        foreach (var p in method.Parameters)
+            if (p.RefKind != RefKind.None || !Supported(p.Type))
+                return $"{name} 的参数 {p.Name} 需要按值传递，支持布尔、整数、float、double、字符串、枚举和 System.Numerics 向量或四元数。";
+        if (name.StartsWith(ReceiverPrefix, StringComparison.Ordinal)) return $"{name} 使用了保留前缀 {ReceiverPrefix}。";
+        for (var type = method.ContainingType; type != null; type = type.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type, behaviour)) return null;
+            if (type.GetMembers(name).Any(other => !SymbolEqualityComparer.Default.Equals(other, method)) ||
+                type.GetMembers(ReceiverPrefix + name).Length != 0 || type.GetMembers(send).Length != 0)
+                return $"{name} 存在重载或命名冲突，请检查 {name}、{ReceiverPrefix + name} 和 {send}。";
+        }
+        return $"{name} 的声明类型须继承 CuiGuang.Networking.NetworkBehaviour。";
+    }
+
+    static bool Supported(ITypeSymbol type) =>
+        type.TypeKind == TypeKind.Enum || type.SpecialType is SpecialType.System_Boolean or SpecialType.System_String
+            or SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16
+            or SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64
+            or SpecialType.System_Single or SpecialType.System_Double ||
+        type.ToDisplayString() is "System.Numerics.Vector2" or "System.Numerics.Vector3" or "System.Numerics.Vector4" or "System.Numerics.Quaternion";
+
+    static MethodDeclarationSyntax Wrapper(MethodDeclarationSyntax method, string send)
+    {
+        var name = SyntaxFactory.LiteralExpression(SyntaxKind.StringLiteralExpression, SyntaxFactory.Literal(method.Identifier.ValueText));
+        var arguments = method.ParameterList.Parameters.Select(p => SyntaxFactory.Argument(SyntaxFactory.IdentifierName(p.Identifier)))
+            .Prepend(SyntaxFactory.Argument(name));
+        var call = SyntaxFactory.InvocationExpression(SyntaxFactory.ParseExpression("this." + send),
+            SyntaxFactory.ArgumentList(SyntaxFactory.SeparatedList(arguments)));
+        var wrapper = method.WithAttributeLists(default).WithBody(null).WithExpressionBody(SyntaxFactory.ArrowExpressionClause(call))
+            .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken));
+        // Do not duplicate directives, comments or source lines. The handler keeps the original body and trivia.
+        return wrapper.ReplaceTrivia(wrapper.DescendantTrivia(), static (_, _) => default);
     }
 }

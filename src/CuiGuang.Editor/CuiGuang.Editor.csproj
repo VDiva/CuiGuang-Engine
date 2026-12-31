@@ -12,8 +12,12 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
     <Compile Include="../Shared/GameBuilder.cs" Link="GameBuilder.cs" />
+    <Compile Include="../Shared/ProjectTables.cs" Link="ProjectTables.cs" />
+    <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
+    <Compile Include="../Shared/UiTextInspector.cs" Link="UiTextInspector.cs" />
     <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />
     <Compile Include="../Shared/ScriptIde.cs" Link="ScriptIde.cs" />
     <Compile Include="../Shared/DirectView.cs" Link="DirectView.cs" />
@@ -26,4 +30,5 @@
     <ProjectReference Include="../../tools/CuiGuang.Tables/CuiGuang.Tables.csproj" />
   </ItemGroup>
   <Import Project="../../extensions/CuiGuang.PlayKit/AssetEditors.props" />
+  <Import Project="../Shared/VlcMedia.props" />
 </Project>

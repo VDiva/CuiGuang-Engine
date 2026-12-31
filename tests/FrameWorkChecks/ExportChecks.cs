@@ -30,23 +30,31 @@ static class ExportChecks
             return path;
         }
         var left = Wave("Sounds/A/hit.wav",22050);
-        var right = Wave("Sounds/B/hit.wav",44100);
+        Wave("Sounds/B/hit.wav",44100);
         Wave("Sounds/Foes/enemy.wav",32000);
         Wave("StreamingAssets/menu.wav",22050);
-        Wave("Sounds/not-referenced.wav",44100);
+        var unusedSound = File.ReadAllBytes(Wave("Sounds/not-referenced.wav",44100));
         File.WriteAllBytes(Asset("Video/cut.mp4"),[2,7]);
-        File.WriteAllText(Asset("Settings.json"),"private");
-        File.WriteAllText(Asset("StreamingAssets/private.json"),"unrelated");
-        File.WriteAllText(Asset("Editor/Resources/password.txt"),"unrelated");
+        File.WriteAllText(Asset("Settings.json"),"""{"difficulty":3}""");
+        File.WriteAllText(Asset("StreamingAssets/private.json"),"""{"music":true}""");
+        File.WriteAllText(Asset("Balance/Levels/forest.json"),"""{"level":7}""");
+        File.WriteAllText(Asset("Editor/Resources/password.txt"),"editor only");
+        File.WriteAllText(Asset("Balance/Editor/keys.json"),"editor only");
+        File.WriteAllText(Asset("Balance/.local/notes.txt"),"private");
+        File.WriteAllText(Asset("Xlsx/Source.xlsx"),"authoring file");
         File.WriteAllText(Asset("Content/Resources/Items/readme.txt"),"物品");
         File.WriteAllText(Asset("Content/Resources/Items/code.cs"),"not exported");
         File.WriteAllText(Asset("Content/Resources/Items/plugin.dll"),"not exported");
         File.WriteAllText(Asset("Content/Resources/Twin.txt"),"first");
         File.WriteAllText(Asset("Characters/Resources/Twin.txt"),"second");
+        File.WriteAllText(Asset("FrameWork/Asset/Base/title.txt"),"legacy");
+        File.WriteAllText(Asset("UI/English/title.txt"),"ordinary");
         new TableAsset().Save(Asset("Data/linked.cgtable"));
         File.WriteAllText(Asset("Models/hero.gltf"),
             """{"asset":{"version":"2.0"},"buffers":[{"uri":"../Buffers/one%20buffer.bin","byteLength":4}]}""");
         File.WriteAllBytes(Asset("Buffers/one buffer.bin"),[1,2,3,4]);
+        var crate = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"u8.ToArray();
+        File.WriteAllBytes(Asset("Scenery/Props/Crate.obj"),crate);
         var baseMat = Asset("Materials/base.cgmat");
         MaterialAsset.Create().Save(baseMat);
         db.Refresh();
@@ -59,7 +67,64 @@ static class ExportChecks
         PrefabAsset.Save(tree,enemy,Asset("FrameWork/Asset/NPC/Enemy.prefab"));
         enemy.Add(new VideoPlayerComponent { File="Video/cut.mp4" });
         PrefabAsset.Save(tree,enemy,Asset("Content/Resources/Foes/Mini.prefab"));
+        PrefabAsset.Save(tree,enemy,Asset("Characters/Units/Scout.prefab"));
         db.Refresh();
+        var crateId = Id("Scenery/Props/Crate.obj");
+        var scoutId = Id("Characters/Units/Scout.prefab");
+        string[] excluded = ["Content/Resources/Items/code.cs","Content/Resources/Items/plugin.dll",
+            "Editor/Resources/password.txt","Balance/Editor/keys.json","Balance/.local/notes.txt","Xlsx/Source.xlsx"];
+        void CheckRuntimeFiles()
+        {
+            Verify(ABMrg.Addresses.Count(a=>a.Path=="Assets/Scenery/Props/Crate.obj" && a.Id==crateId)==1,
+                "missing or duplicated ordinary asset address");
+            foreach (var path in excluded)
+                Verify(!ABMrg.Addresses.Any(a=>a.Path=="Assets/"+path) &&
+                    Resources.Load<string>(path)==null && Resources.Load<byte[]>(path)==null,
+                    "non-runtime address exposed: "+path);
+            foreach (var bad in new[] {"../Settings", @"Assets\Balance\..\Settings.json",
+                         "/Settings.json", @"\\server\Settings.json", "https://example.invalid/Settings.json"})
+                Verify(!ABMrg.HasAsset<string>(bad) && Resources.Load<string>(bad)==null,"unsafe address: "+bad);
+            Verify(ABMrg.Load<string>("Settings")=="""{"difficulty":3}""" &&
+                Resources.Load<UnityEngine.TextAsset>(@"Assets\Settings.json")?.text=="""{"difficulty":3}""" &&
+                ABMrg.Load<string>(@"StreamingAssets\private")=="""{"music":true}""" &&
+                Resources.Load<string>("Assets/StreamingAssets/private")=="""{"music":true}""" &&
+                ABMrg.Load<string>("Assets/Balance/Levels/forest")=="""{"level":7}""" &&
+                Resources.Load<string>(@"Balance\Levels\forest.json")=="""{"level":7}""",
+                "root, nested and StreamingAssets JSON");
+            Verify(ABMrg.Load<byte[]>("not-referenced").SequenceEqual(unusedSound) &&
+                Resources.Load<byte[]>("Sounds/not-referenced.wav")?.SequenceEqual(unusedSound)==true,
+                "unreferenced audio was unavailable");
+            var model = ABMrg.Load<byte[]>(@"Assets\Scenery\Props\Crate");
+            Verify(model.SequenceEqual(crate) && ReferenceEquals(model,ABMrg.Load<byte[]>(crateId)) &&
+                ABMrg.GetRefCount<byte[]>("Scenery/Props/Crate.obj")==2 &&
+                !ABMrg.ReleaseAsset<byte[]>("Crate") && ABMrg.ReleaseAsset<byte[]>(crateId),
+                "model path and GUID must share one cache slot");
+            Verify(Resources.Load<byte[]>(crateId)?.SequenceEqual(crate)==true &&
+                Resources.Load<byte[]>("Crate")?.SequenceEqual(crate)==true,"model GUID and short name");
+            Verify(!ABMrg.HasAsset<string>("Twin") && !ABMrg.HasAsset<string>("title.txt") &&
+                Resources.Load<string>("Twin")==null && Resources.Load<string>("title")==null &&
+                ABMrg.Load<string>("Base/title.txt")=="legacy" && ABMrg.Load<string>("UI/English/title")=="ordinary" &&
+                Resources.Load<string>("Assets/Content/Resources/Twin.txt")=="first" &&
+                Resources.Load<string>("Characters/Resources/Twin")=="second",
+                "ambiguous names must require a qualified address");
+            var texts = Resources.LoadAll<UnityEngine.TextAsset>("");
+            Verify(texts.Count(t=>t.name=="readme")==1 && texts.Count(t=>t.name=="Twin")==2 &&
+                Resources.LoadAll<UnityEngine.TextAsset>("Twin").Length==2 &&
+                Resources.LoadAll<UnityEngine.TextAsset>(@"Assets\Content\Resources\Items").Length==1 &&
+                Resources.LoadAll<UnityEngine.TextAsset>("Items").Length==1,
+                "LoadAll should enumerate each physical file once regardless of aliases");
+            var scout = ABMrg.Load<PrefabAsset>("Characters/Units/Scout");
+            Verify(scout.Root.Name=="Enemy" && ReferenceEquals(scout,ABMrg.Load<PrefabAsset>(scoutId)) &&
+                ABMrg.Load<UnityEngine.GameObject>(@"Assets\Characters\Units\Scout.prefab").name=="Enemy" &&
+                Resources.Load<UnityEngine.GameObject>(scoutId)?.name=="Enemy" &&
+                Resources.Load<UnityEngine.GameObject>("Scout")?.name=="Enemy",
+                "ordinary prefab lookup and wrapper");
+        }
+        using (var preview = new PlaySession(World.Create(false)))
+        {
+            preview.Start(projectRoot:db.Root);
+            CheckRuntimeFiles();
+        }
         var scene = World.Create(false);
         var a = new GameObject("Left") { AssetId=Id("Models/hero.gltf"),MaterialId=Id("Materials/hero.cgmi") };
         a.AssetLinks[".cgtable"] = Id("Data/linked.cgtable");
@@ -94,23 +159,22 @@ static class ExportChecks
         RuntimeAssets.Export(snapshot,db.Root,dest);
         foreach (var relative in new[] { "Sounds/A/hit.wav","Sounds/B/hit.wav","StreamingAssets/menu.wav",
             "Sounds/Foes/enemy.wav","Video/cut.mp4","Data/linked.cgtable","Materials/base.cgmat",
-            "Materials/hero.cgmi","Models/hero.gltf","Buffers/one buffer.bin","Content/Resources/Foes/Mini.prefab" })
+            "Materials/hero.cgmi","Models/hero.gltf","Buffers/one buffer.bin","Content/Resources/Foes/Mini.prefab",
+            "Settings.json","StreamingAssets/private.json","Balance/Levels/forest.json","Sounds/not-referenced.wav",
+            "Scenery/Props/Crate.obj","Characters/Units/Scout.prefab" })
         {
             string target = Exported(relative);
             Verify(File.ReadAllBytes(target).SequenceEqual(File.ReadAllBytes(Asset(relative))),"wrong bytes for "+relative);
             Verify(File.ReadAllText(target+".meta").Contains(Id(relative)),"wrong GUID for "+relative);
         }
-        foreach (var excluded in new[] { "Settings.json","StreamingAssets/private.json","Content/Resources/Items/code.cs",
-                 "Content/Resources/Items/plugin.dll","Editor/Resources/password.txt","Sounds/not-referenced.wav" })
-            Verify(!File.Exists(Exported(excluded)),"unrelated file copied");
+        foreach (var file in excluded)
+            Verify(!File.Exists(Exported(file)) && !File.Exists(Exported(file)+".meta"),"non-runtime file copied: "+file);
         Verify(RuntimeAssets.AudioPath(dest,snapshot.Objects.Single(o=>o.Name=="Left").Get<AudioSourceComponent>()!.File)==
             Exported("Sounds/A/hit.wav"),"cloned path not portable");
-        File.Delete(left); File.Delete(right);
-        File.Delete(Asset("Sounds/Foes/enemy.wav"));
-        File.Delete(Asset("Video/cut.mp4"));
-        File.Delete(Asset("Content/Resources/Items/readme.txt"));
+        Directory.Move(db.AssetRoot,Path.Combine(temp,"DisconnectedAssets"));
         using var player = new PlaySession(snapshot);
         player.Start(projectRoot:dest);
+        CheckRuntimeFiles();
         Verify(Resources.Load<UnityEngine.TextAsset>("Items/readme")?.text=="物品" &&
             Resources.LoadAll<UnityEngine.TextAsset>("Items").Length==1 &&
             Resources.Load<UnityEngine.TextAsset>("Twin")==null &&
@@ -124,6 +188,6 @@ static class ExportChecks
             "late-loaded prefab sound");
         player.Dispose();
         Verify(Resources.Load<string>("Items/readme")==null,"resource cache retained after session");
-        Console.WriteLine("PASS  standalone project export / media collisions / nested dependencies / Resources / source isolation");
+        Console.WriteLine("PASS  global Assets lookup / standalone export / media collisions / nested dependencies / Resources / source isolation");
     }
 }

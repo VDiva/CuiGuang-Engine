@@ -123,10 +123,11 @@ partial class Studio : Window
             if (!args.Contains("--check") && !CanDiscard(true)) { e.Cancel = true; return; }
             closingWorkspace = true;
             documentTimer.Stop();
+            CloseMediaPreview();
             foreach (var d in documents) d.Page.Dispose();
             SaveLayout();
         };
-        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); renderer.Dispose(); };
+        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); sceneUI.Dispose(); gameUI.Dispose(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); renderer.Dispose(); };
         Loaded += (_, _) =>
         {
             try
@@ -139,7 +140,6 @@ partial class Studio : Window
                 if (requested == null && args.FirstOrDefault(x => x.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase)) is { } path) OpenScene(path);
                 RestoreFloating();
                 if (screen.IsVisible) screen.Focus();
-                if (args.Contains("--framework")) OpenFramework();
                 // Scene loading and workspace restoration both activate the scene tab.
                 if (requested != null)
                 {
@@ -214,9 +214,6 @@ partial class Studio : Window
             ("编译脚本", "F6", () => _ = CompileScripts()), ("打开 C# 工程", "", OpenCodeProject), ("事件逻辑图…", "", () => OpenLogicGraph(selected)),
             ("性能分析器", "F8", OpenProfiler), ("运行 / 停止", "Ctrl+P", PlayWithScripts)));
         AddMenu("扩展", ExtensionsMenu);
-        left.Children.Add(TopMenu("框架", ("框架控制台", "", OpenFramework),
-            ("导入 Unity 工程副本…", "", ImportUnityProject), ("打开 Unity 场景或预制体…", "", OpenUnity),
-            ("刷新资源索引", "", () => ProjectAction(() => SyncProject())), ("项目体检", "", OpenAudit)));
         left.Children.Add(TopMenu("构建", build, run, separator, settings));
         left.Children.Add(TopMenu("帮助", ("操作指南", "F1", Help), ("关于淬光引擎", "", () => MessageBox.Show(this,
             $"淬光引擎  CuiGuang Engine  1.0.0 Preview\n\nWindows · 计算后端 {NativeEngine.Backend} · Direct3D 11\n" + renderer.DeviceName + "\n\n示例场景  云霞渡", "关于淬光引擎"))));

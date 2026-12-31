@@ -9,6 +9,8 @@
   <ItemGroup>
     <ProjectReference Include="../../tools/CuiGuang.Tables/CuiGuang.Tables.csproj" />
     <Compile Include="../../src/CuiGuang.Editor/Migration/UnityProject.cs" Link="UnityProject.cs" />
+    <Compile Include="../../src/Shared/ProjectTables.cs" Link="ProjectTables.cs" />
+    <Compile Include="../../src/Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Include="../../src/CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />

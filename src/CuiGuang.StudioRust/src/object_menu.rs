@@ -87,6 +87,7 @@ pub fn items(menu: Menu) -> Vec<Item> {
             "UI",
             vec![
                 widget("文本", "text"),
+                widget("TMP 文字", "tmpText"),
                 widget("图像", "image"),
                 widget("原始图像", "rawImage"),
                 Separator,
@@ -97,6 +98,8 @@ pub fn items(menu: Menu) -> Vec<Item> {
                 widget("面板", "panel"),
                 Separator,
                 create("画布", "canvas"),
+                create("摄像机画布", "cameraCanvas"),
+                create("世界空间画布", "worldCanvas"),
                 command("事件系统", Action::Create("eventSystem")),
             ],
         ),
@@ -167,12 +170,15 @@ mod tests {
                 "cube",
                 "circle",
                 "canvas",
+                "cameraCanvas",
+                "worldCanvas",
                 "light",
                 "particles",
                 "audio",
                 "video",
                 "button",
                 "text",
+                "tmpText",
                 "inputField",
             ] {
                 let children: Vec<_> = actions
@@ -185,7 +191,7 @@ mod tests {
                     .collect();
                 let expected = matches!(origin, Menu::Context)
                     || matches!(origin, Menu::Create)
-                        && matches!(key, "button" | "text" | "inputField");
+                        && matches!(key, "button" | "text" | "tmpText" | "inputField");
                 assert_eq!(children, [expected], "{key}");
             }
         }

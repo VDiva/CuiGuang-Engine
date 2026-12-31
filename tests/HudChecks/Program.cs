@@ -27,6 +27,8 @@ if (!OperatingSystem.IsWindows())
 }
 
 AudioChecks.Run();
+SdfFontChecks.Run();
+TextLayoutChecks.Run();
 const int W = 512, H = 256;
 nint window = CreateWindowExW(0, "STATIC", "Warp HUD", 0x80000000, 0, 0, W, H, 0, 0, 0, 0);
 Check(window != 0, "create hidden window");
@@ -188,6 +190,68 @@ try
     finally {context.Unmap(stage,0);}
     scene.Objects.Remove(picture);
 
+    int PixelAt(int x,int y)
+    {
+        var pixels = context.Map(stage,0,MapMode.Read);
+        try { return Marshal.ReadInt32(pixels.DataPointer,(int)(y*pixels.RowPitch+x*4)) & 0xffffff; }
+        finally { context.Unmap(stage,0); }
+    }
+
+    var cinema = new Scene();
+    var screen = new GameObject("Movie");
+    var video = screen.Add(new VideoPlayerComponent { X=25, Y=25, WidthPercent=50, HeightPercent=50 });
+    cinema.Objects.Add(screen);
+    using (var viewing = new PlaySession(cinema))
+    {
+        void Upload(int height)
+        {
+            // Red and blue rows with zero alpha, padded to a pitch of twelve bytes.
+            int[] rows = [0xff0000,0xff0000,0x00ff00, 0x0000ff,0x0000ff,0x00ff00];
+            var buffer = Marshal.AllocHGlobal(rows.Length*4);
+            try
+            {
+                Marshal.Copy(rows,0,buffer,rows.Length);
+                output.UpdateVideo(video,buffer,2,height,12);
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+        void MovieFrame()
+        {
+            output.Present(cinema,frame,viewing);
+            using var rtv = device.CreateRenderTargetView(target);
+            context.ClearRenderTargetView(rtv,new(0,0,0,1));
+            draw.Invoke(output,[target,viewing]);
+            context.CopyResource(stage,target);
+        }
+        Upload(2);
+        MovieFrame();
+        Check(PixelAt(256,80)==0xff0000 && PixelAt(256,176)==0x0000ff &&
+            PixelAt(191,80)==0 && PixelAt(320,80)==0 && PixelAt(256,63)==0,
+            "RV32 pitch, opaque alpha and centered uniform video in percentage bounds");
+        viewing.Paused=true;
+        cinema.Objects.Add(picture);
+        MovieFrame();
+        Check(PixelAt(256,128)==0x00ff00 && PixelAt(256,80)==0xff0000,"HUD above paused video");
+        video.Enabled=false;
+        MovieFrame();
+        Check(PixelAt(256,80)==0,"disabled video component");
+        video.Enabled=true;
+        screen.Enabled=false;
+        MovieFrame();
+        Check(PixelAt(256,80)==0,"inactive video object");
+        screen.Enabled=true;
+        Upload(1);
+        MovieFrame();
+        Check(PixelAt(150,80)==0xff0000,"replace video texture on resolution change");
+        output.ClearVideo(video);
+        MovieFrame();
+        Check(PixelAt(256,80)==0,"clear video on stop");
+        Upload(2);
+        output.Present(scene,frame);
+        MovieFrame();
+        Check(PixelAt(256,80)==0,"release stale video when changing scenes");
+    }
+
     var preview = new Scene();
     preview.Objects.Add(first);
     var panel = SceneObjectFactory.Create(preview, "panel");
@@ -211,6 +275,181 @@ try
     output.DrawOverlay = null;
     output.Present(preview, frame);
     Check(output.PickUi(preview,W/2,H/2) == null, "leaving UI mode clears preview targets");
+
+    // Sample the actual composited preview before flip-discard. A tilted 4x2 plane
+    // at z=0 has a tall near (left) edge and a short far (right) edge.
+    var planes = new Scene();
+    var eye = new GameObject("Camera") { Source = World.Camera, Position = new(0,0,5) };
+    planes.Objects.Add(eye);
+    var lens = new FlyCamera();
+    lens.Match(eye);
+    var shot = frame with { CameraPosition=lens.Position, View=lens.View, Projection=lens.Projection(2) };
+    var board = SceneObjectFactory.Create(planes,"canvas");
+    var mode = board.Get<CanvasComponent>()!;
+    UiLayout.SetRenderMode(board,mode,UnityEngine.RenderMode.WorldSpace);
+    board.Get<RectTransformComponent>()!.SizeDelta = new(400,200);
+    board.Scale = new(.01f);
+    board.Rotation = new(0,60,0);
+    var tint = SceneObjectFactory.Create(planes,"panel",board);
+    tint.Get<HudComponent>()!.Color = "#00FF00";
+    output.DrawOverlay = image => context.CopyResource(stage,image);
+    bool GreenAt(int x,int y) => PixelAt(x,y) == 0x00ff00;
+    output.Present(planes,shot,previewUi:true);
+    Check(GreenAt(206,66) && !GreenAt(281,66) && output.PickUi(planes,206,66) == tint &&
+        output.PickUi(planes,281,66) == null, "tilted canvas renders and picks the projected quad");
+    int RedPixels()
+    {
+        int red = 0;
+        var pixels = context.Map(stage,0,MapMode.Read);
+        try
+        {
+            for (int y=100;y<156;y++)
+            for (int x=228;x<284;x++)
+                if ((Marshal.ReadInt32(pixels.DataPointer,(int)(y*pixels.RowPitch+x*4)) & 0xffffff) == 0xff0000) red++;
+        }
+        finally { context.Unmap(stage,0); }
+        return red;
+    }
+    var projected = SceneObjectFactory.Create(planes,"tmpText",board);
+    projected.Get<RectTransformComponent>()!.SizeDelta = new(90,100);
+    var caption = projected.Get<HudComponent>()!;
+    caption.Text = "<b><color=#ff0000>H</color></b>";
+    caption.FontSize = 70;
+    output.Present(planes,shot,previewUi:true);
+    Check(RedPixels() > 20,"tilted world canvas projects rich text glyphs");
+    board.Position = new(0,0,8);
+    output.Present(planes,shot,previewUi:true);
+    Check(!GreenAt(256,128) && output.PickUi(planes,256,128) == null, "world canvas clips behind the eye");
+    board.Position = Vector3.Zero;
+    board.Rotation = Vector3.Zero;
+    var blocker = SceneObjectFactory.Create(planes,"cube");
+    blocker.Position = new(0,0,2);
+    output.Present(planes,shot,previewUi:true);
+    Check(!GreenAt(256,128) && GreenAt(336,128) && output.PickUi(planes,256,128) == null &&
+        output.PickUi(planes,336,128) == tint, "opaque geometry occludes world canvas pixels and pointer hits");
+    Check(RedPixels() == 0,"world text obeys the foreground depth buffer");
+    planes.Objects.Remove(projected);
+    mode.RenderMode = UnityEngine.RenderMode.ScreenSpaceCamera;
+    mode.CameraId = ScriptLibrary.Reference(eye)[3..];
+    mode.PlaneDistance = 6;
+    output.Present(planes,shot,previewUi:true);
+    Check(!GreenAt(256,128) && GreenAt(5,5) && output.PickUi(planes,256,128) == null,
+        "camera canvas fills the frustum behind foreground geometry");
+    mode.PlaneDistance = 1;
+    output.Present(planes,shot,previewUi:true);
+    Check(GreenAt(256,128) && output.PickUi(planes,256,128) == tint,
+        "camera plane distance moves UI ahead of geometry");
+    mode.RenderMode = UnityEngine.RenderMode.ScreenSpaceOverlay;
+    output.Present(planes,shot,previewUi:true);
+    Check(GreenAt(256,128) && GreenAt(5,5), "overlay ignores geometry and world transform in game view");
+    blocker.Enabled = false;
+    var editor = new UiView(planes,W,H,shot.View,shot.Projection,true);
+    output.Present(planes,shot,previewUi:true,uiView:editor);
+    Check(!GreenAt(128,64) && GreenAt(384,64) && !GreenAt(384,192) &&
+        output.PickUi(planes,128,64) == null && output.PickUi(planes,384,64) == tint,
+        "the same overlay occupies an XY plane viewed by the scene camera");
+    var distant = SceneObjectFactory.Create(planes,"canvas");
+    var back = distant.Get<CanvasComponent>()!;
+    UiLayout.SetRenderMode(distant,back,UnityEngine.RenderMode.WorldSpace);
+    distant.Position = new(0,0,-1);
+    var red = SceneObjectFactory.Create(planes,"panel",distant);
+    red.Get<HudComponent>()!.Color = "#FF0000";
+    back.SortingOrder = 10;
+    output.Present(planes,shot,previewUi:true);
+    Check(GreenAt(256,128) && output.PickUi(planes,256,128) == tint,
+        "overlay renders above world canvases regardless of world sorting order");
+    mode.RenderMode = UnityEngine.RenderMode.WorldSpace;
+    output.Present(planes,shot,previewUi:true);
+    Check(!GreenAt(256,128) && output.PickUi(planes,256,128) == red, "explicit world sorting order");
+    back.SortingOrder = 0;
+    output.Present(planes,shot,previewUi:true);
+    Check(GreenAt(256,128) && output.PickUi(planes,256,128) == tint, "world canvases sort back to front");
+    distant.Enabled = false;
+    output.DrawOverlay = null;
+    board.Rotation = new(0,60,0);
+    var range = SceneObjectFactory.Create(planes,"slider",board);
+    range.Get<RectTransformComponent>()!.SizeDelta = new(400,30);
+    using (var play = new PlaySession(planes))
+    {
+        play.Start();
+        output.Present(planes,shot,play);
+        // 75% across the plane is +100 local units from its center.
+        var point = Vector4.Transform(new Vector4(100,0,0,1),board.World * shot.View * shot.Projection);
+        Check(output.ClickHud(play,(1+point.X/point.W)*W/2,H/2) &&
+            Math.Abs(range.Get<HudComponent>()!.Widget!.Value-.75f) < .001f,
+            "perspective-correct pointer coordinates drive slider values");
+    }
+
+    // Draw identical text over transparent black on both backends. Include
+    // alpha in the comparison so a straight-vs-premultiplied error cannot hide.
+    using (var fonts = new SdfFontCache())
+    {
+        var textScene = new Scene();
+        var node = SceneObjectFactory.Create(textScene,"text");
+        node.Get<RectTransformComponent>()!.SizeDelta = new(W,H);
+        var spec = node.Get<HudComponent>()!;
+        spec.Typography = new UiTextStyle
+        {
+            FontFamily="Arial", Alignment=UiTextAlignment.Center, Gradient=true, GradientColor="#2474FF",
+            OutlineWidth=2, OutlineColor="#E7266E", Shadow=true, ShadowSoftness=2, GlowColor="#AAFF851C", GlowWidth=3
+        };
+        spec.Text = "<b>Hello</b>, 淬光\n<i>AV & <u>To</u> <color=lime>UI!</color></i>";
+        spec.FontSize = 42;
+        spec.Color = "#AAFFB4AA";
+        using var play = new PlaySession(textScene);
+        play.Start();
+        output.Present(textScene,frame,play);
+        using var rtv = device.CreateRenderTargetView(target);
+        context.ClearRenderTargetView(rtv,new(0,0,0,0));
+        draw.Invoke(output,[target,play]);
+        context.CopyResource(stage,target);
+        var key = new UiTextKey(spec.Text,spec.TextStyle(),spec.Color,spec.FontSize,W,H);
+        var cpu = UiTextBitmap.Render(new UiTextLayout(fonts,key),W,H);
+        var pixels = context.Map(stage,0,MapMode.Read);
+        int ink = 0, mismatches = 0;
+        try
+        {
+            for (int y=0;y<H;y++)
+            for (int x=0;x<W*4;x++)
+            {
+                int actual = Marshal.ReadByte(pixels.DataPointer,(int)(y*pixels.RowPitch+x));
+                int expected = cpu[y*W*4+x];
+                if (actual > 0 || expected > 0) ink++;
+                if (Math.Abs(actual-expected) > 5) mismatches++;
+            }
+        }
+        finally { context.Unmap(stage,0); }
+        Check(ink > 10000 && mismatches < ink/1000,
+            $"SDF atlas and CPU text agree across BGRA channels ({mismatches} mismatches / {ink})");
+
+        // Exceed both the 512-item constant buffer and a single atlas. Repeat
+        // the draw to catch stale atlas coordinates retained in the cached layout.
+        spec.Text = new string(Enumerable.Range(0x4e00,900).Select(n=>(char)n).ToArray());
+        spec.FontSize = 9;
+        spec.Color = "#FFFFFF";
+        spec.Typography = UiTextStyle.Default;
+        byte[] Page()
+        {
+            context.ClearRenderTargetView(rtv,new(0,0,0,0));
+            draw.Invoke(output,[target,play]);
+            context.CopyResource(stage,target);
+            var readback = context.Map(stage,0,MapMode.Read);
+            try
+            {
+                var data = new byte[W*H*4];
+                for (int y=0;y<H;y++)
+                    Marshal.Copy(readback.DataPointer+(int)(y*readback.RowPitch),data,y*W*4,W*4);
+                return data;
+            }
+            finally { context.Unmap(stage,0); }
+        }
+        var page = Page();
+        var again = Page();
+        // Repacking changes the texture coordinates and can round bilinear samples by one level.
+        int delta = page.Zip(again,(a,b)=>Math.Abs(a-b)).Max();
+        Check(page.Skip(W*H*2).Any(b=>b > 0) && delta <= 2,
+            $"Chinese atlas recycling and repeated multi-batch draws (max difference {delta}/255)");
+    }
 
     if (args is ["--orbit", var game])
     {

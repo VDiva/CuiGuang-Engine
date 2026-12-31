@@ -71,8 +71,10 @@ public static class Tool
             if (lazy != deferred) continue;
             if (entry.Type == nameof(TableAsset))
                 await EnsureXlsxAssetLoadedAsync(entry.Path);
-            else if (entry.Type == nameof(String) && entry.Path.StartsWith(AssetIndex.Prefix + "Xlsx/", StringComparison.OrdinalIgnoreCase)
-                     && !ABMrg.TryGetLoaded<string>(entry.Path,out _))
+            else if (entry.Type == nameof(String) &&
+                (entry.Path.StartsWith(AssetIndex.LegacyPrefix + "Xlsx/", StringComparison.OrdinalIgnoreCase) ||
+                 entry.Path.StartsWith(AssetIndex.Prefix + "Xlsx/", StringComparison.OrdinalIgnoreCase)) &&
+                !ABMrg.TryGetLoaded<string>(entry.Path,out _))
                 await ABMrg.LoadAsync<string>(entry.Path);
         }
     }
@@ -88,7 +90,10 @@ public static class Tool
     {
         if (!typeof(IXlsxAsset).IsAssignableFrom(typeof(T)))
             return ABMrg.TryGetLoaded<T>(address,out var table) ? table : ABMrg.Load<T>(address);
-        var source = LoadXlsxAsset<TableAsset>(address);
+        // Generated queries use the bare class name. A same-named project table must not shadow their data.
+        var generated = AssetIndex.LegacyPrefix + "Xlsx/" + address + ".cgtable";
+        var source = LoadXlsxAsset<TableAsset>(Path.GetFileName(address)==address && ABMrg.HasAsset<TableAsset>(generated)
+            ? generated : address);
         return (T)views.GetOrCreateValue(source).GetValue(typeof(T), type =>
         {
             var asset = (IXlsxAsset)UnityEngine.ScriptableObject.CreateInstance(type);

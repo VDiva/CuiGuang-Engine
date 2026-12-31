@@ -81,6 +81,13 @@ public enum KeyCode
     Joystick3Button0,Joystick3Button1,Joystick3Button2,Joystick3Button3,Joystick3Button4,Joystick3Button5,Joystick3Button6,Joystick3Button7,Joystick3Button8,Joystick3Button9,Joystick3Button10,Joystick3Button11,Joystick3Button12,Joystick3Button13,Joystick3Button14,Joystick3Button15,
     Joystick4Button0,Joystick4Button1,Joystick4Button2,Joystick4Button3,Joystick4Button4,Joystick4Button5,Joystick4Button6,Joystick4Button7,Joystick4Button8,Joystick4Button9,Joystick4Button10,Joystick4Button11,Joystick4Button12,Joystick4Button13,Joystick4Button14,Joystick4Button15
 }
+public static class Screen
+{
+    static CuiGuang.Core.PlaySession? Game => CuiGuang.Core.PlaySession.Current;
+    public static int width => Game is { UiViewport.X: > 0 } game ? (int)MathF.Round(game.UiViewport.X) : Game?.Settings.Width ?? 800;
+    public static int height => Game is { UiViewport.Y: > 0 } game ? (int)MathF.Round(game.UiViewport.Y) : Game?.Settings.Height ?? 600;
+}
+
 public static class Input
 {
     static readonly string[] Names = Enum.GetValues<KeyCode>().Select(k=>k switch
@@ -90,7 +97,7 @@ public static class Input
         >= KeyCode.Alpha0 and <= KeyCode.Alpha9 => "D"+(k-KeyCode.Alpha0),
         _=>k.ToString()
     }).ToArray();
-    public static Vector3 mousePosition => (Vector2)InputState.MousePosition;
+    public static Vector3 mousePosition => new(InputState.MousePosition.X,Screen.height-InputState.MousePosition.Y);
     public static bool anyKey => InputState.anyKey;
     public static bool anyKeyDown => InputState.anyKeyDown;
     public static string[] GetJoystickNames()=>InputState.GetJoystickNames();

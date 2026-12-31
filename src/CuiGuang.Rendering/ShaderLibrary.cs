@@ -133,7 +133,7 @@ namespace CuiGuang.Rendering
                 add("Scene",mode,samples,
                     "VSMain VSBatch PSMain VSShadow VSFarShadow VSShadowBatch VSFarShadowBatch VSSky PSSky PSPost" +
                     (samples>1 ? " PSDepth" : ""));
-            add("Hud","Standard",1,"PSHud");
+            add("Hud","Standard",1,"VSHud PSHud VSText PSText");
             add("ViewHandles","Standard",1,"VS PS");
             add("Particles","Standard",1,"VS PS");
 

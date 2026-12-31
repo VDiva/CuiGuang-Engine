@@ -125,6 +125,7 @@ partial class Studio
         }
         ProjectAction(() =>
         {
+            CloseMediaPreview();
             var result = project.Move(item, folder, name);
             SyncProject(); BrowseFolder(folder);
             Log("已移动  ·  " + result.Name);
@@ -137,6 +138,7 @@ partial class Studio
             "淬光引擎", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
         ProjectAction(() =>
         {
+            CloseMediaPreview();
             project.Trash(item);
             SyncProject(); Log("已移入项目回收站  ·  " + item.Name);
         });
@@ -382,6 +384,7 @@ partial class Studio
             string icon = item.IsFolder ? "folder" : item.Extension switch
             {
                 ".cgs" => "scene", ".cgmat" => "material", ".cs" => "console", ".prefab" => "panels",
+                _ when MediaPreview.Supports(item.Path) => MediaPreview.IsVideo(item.Path) ? "camera" : "bars",
                 _ => item.IsModel ? "cube" : AssetKindOf(item.Extension)?.Icon ?? "frame"
             };
             AddTile(item.Name, icon, null, item.Path, () => OpenProjectItem(item),

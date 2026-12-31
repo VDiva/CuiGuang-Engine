@@ -21,7 +21,7 @@ internal static class Workbook
     {
         if (all.Any(x => x.Name.Length > 31 || x.Name.Equals("History", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Excel 工作表名不能超过 31 个字符或使用保留名称 History。请缩短表名或分表保存 CSV。");
-        if (all.Any(x => ((long)x.Data.DefaultView.Count + 1) * x.Schema.Length > Formats.MaxCells))
+        if (all.Any(x => ((long)x.Data.DefaultView.Count + (x.Descriptions == null ? 1 : 3)) * x.Schema.Length > Formats.MaxCells))
             throw new InvalidDataException("单个 Excel 工作表不能超过 50 万格。请拆分数据。");
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -99,7 +99,11 @@ internal static class Workbook
             writer.WriteStartElement("worksheet", Main.NamespaceName);
             writer.WriteStartElement("sheetData", Main.NamespaceName);
             int r = 0;
-            foreach (var row in data.Rows().Prepend(data.Schema.Select(x => x.Header).ToArray()))
+            var content = data.Descriptions == null
+                ? data.Rows().Prepend(data.Schema.Select(x => x.Header).ToArray())
+                : data.Rows().Prepend(data.Schema.Select(x => x.Name).ToArray())
+                    .Prepend(data.Schema.Select(x => x.Kind).ToArray()).Prepend(data.Descriptions);
+            foreach (var row in content)
             {
                 writer.WriteStartElement("row", Main.NamespaceName);
                 writer.WriteAttributeString("r", (++r).ToString());

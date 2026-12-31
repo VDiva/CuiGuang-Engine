@@ -37,11 +37,12 @@ partial class Studio
                 if(result!=null) yield return result;
             }
         }
-        const string prefix = "Assets/FrameWork/Asset/";
-        foreach (var group in files.Where(f=>!f.IsFolder && Path.GetRelativePath(root,f.Path).Replace('\\','/').StartsWith(prefix,StringComparison.OrdinalIgnoreCase))
-            .GroupBy(f=>Path.GetFileNameWithoutExtension(f.Path)+f.Extension,StringComparer.OrdinalIgnoreCase).Where(g=>g.Count()>1))
+        // Match ABMrg's typed short names, including collisions such as Data.json and Data.txt.
+        token.ThrowIfCancellationRequested();
+        foreach (var group in FrameWork.FrameworkLauncher.InspectAssets(root)
+            .GroupBy(f=>(f.Type,Name:Path.GetFileNameWithoutExtension(f.Path).ToUpperInvariant())).Where(g=>g.Count()>1))
             foreach (var file in group)
-                yield return new AuditRow(Finding.Warning,Path.GetRelativePath(root,file.Path),"—","框架同名资源",file.Name,
-                    "使用子目录或 GUID 作为 ABMrg 地址，避免短名称冲突。",AssetPath:file.Path);
+                yield return new AuditRow(Finding.Warning,file.Path,"—","资源短名称冲突",Path.GetFileName(file.Path),
+                    "请使用以 Assets/ 开头的完整路径或 GUID 加载资源。",AssetPath:Path.GetFullPath(file.Path,root));
     }
 }

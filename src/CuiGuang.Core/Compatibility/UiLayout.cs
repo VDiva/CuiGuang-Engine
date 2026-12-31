@@ -34,6 +34,32 @@ public readonly record struct UiBox(float X,float Y,float Width,float Height,flo
 
 public static class UiLayout
 {
+    // Editor hierarchy drops preserve authored UI units between canvases.
+    // Inverting a world canvas scale here would enlarge a HUD button 100-fold.
+    public static bool KeepWorldOnDrop(GameObject child, GameObject? parent) =>
+        child.Get<RectTransformComponent>() == null ||
+        (parent?.Get<RectTransformComponent>() == null && child.Parent?.Get<RectTransformComponent>() == null);
+
+    public static bool IsWorldRoot(GameObject owner) =>
+        owner.Parent?.Get<RectTransformComponent>() == null &&
+        owner.Components.Any(c => c is CanvasComponent { RenderMode: UnityEngine.RenderMode.WorldSpace });
+
+    public static void SetRenderMode(GameObject owner, CanvasComponent canvas, UnityEngine.RenderMode mode)
+    {
+        if (!Enum.IsDefined(mode)) throw new InvalidDataException("无效的画布渲染模式。");
+        if (canvas.RenderMode == mode) return;
+        canvas.RenderMode = mode;
+        if (!IsWorldRoot(owner) || owner.Get<RectTransformComponent>() is not {} rect) return;
+        // The stretched, screen-driven preset has no authored physical size.
+        // Initialize it once. Switching back must preserve an edited world pose.
+        if (rect.SizeDelta == Vector2.Zero)
+        {
+            rect.SizeDelta = Vector2.Max(Vector2.One, canvas.ReferenceResolution);
+            if (owner.Scale == Vector3.One)
+                owner.Scale = new Vector3(1 / Math.Max(1, canvas.ReferencePixelsPerUnit));
+        }
+    }
+
     public static bool CanEditAnchors(GameObject owner) =>
         owner.Get<RectTransformComponent>() != null &&
         !(owner.Parent?.Get<RectTransformComponent>() == null && owner.Components.Any(c => c is CanvasComponent)) &&
@@ -52,7 +78,7 @@ public static class UiLayout
         if (!CanEditAnchors(owner))
             throw new InvalidOperationException("请选中不受布局组控制的 UI 元素。");
         var rect = owner.Get<RectTransformComponent>()!;
-        var parent = owner.Parent == null ? new UiBox(0,0,width,height,1,true,0) : Resolve(owner.Parent,width,height,1);
+        var parent = owner.Parent == null ? new UiBox(0,0,width,height,1,true,0) : Resolve(owner.Parent,width,height,1).Box;
         if (parent.Scale <= 0 || parent.Width <= 0 || parent.Height <= 0)
             throw new InvalidOperationException("父容器尺寸无效，无法设置锚点。");
 
@@ -93,34 +119,47 @@ public static class UiLayout
     {
         box = default;
         if (owner.Get<RectTransformComponent>() == null || width <= 0 || height <= 0) return false;
-        box = Resolve(owner,width,height,0);
+        box = Resolve(owner,width,height,0).Box;
         if (!float.IsFinite(box.X) || !float.IsFinite(box.Y) || !float.IsFinite(box.Scale) || box.Scale <= 0 ||
             !float.IsFinite(box.Width) || !float.IsFinite(box.Height) || box.Width <= 0 || box.Height <= 0)
             box = box with { Visible = false };
         return true;
     }
 
-    static UiBox Resolve(GameObject owner,float width,float height,int depth)
+    // Keep the unrotated box for layout groups and anchor presets. The two
+    // transforms take pivot-relative coordinates to the root canvas space.
+    internal readonly record struct Pose(UiBox Box, GameObject? Root, CanvasComponent? Canvas,
+        Vector2 Pivot, Matrix4x4 Local, Matrix4x4 Parent);
+
+    internal static Pose Resolve(GameObject? owner,float width,float height,int depth = 0)
     {
         if (depth > 256) return default;
-        var rect = owner.Get<RectTransformComponent>();
-        if (rect == null) return new(0,0,width,height,1,true,0);
+        if (owner?.Get<RectTransformComponent>() is not {} rect)
+            return new(new(0,0,width,height,1,true,0),null,null,default,Matrix4x4.Identity,Matrix4x4.Identity);
         CanvasComponent? canvas = null;
         foreach (var c in owner.Components) if (c is CanvasComponent view) { canvas=view; break; }
         if (canvas != null && owner.Parent?.Get<RectTransformComponent>() == null)
         {
             canvas.Viewport = new(width,height);
-            return new(0,0,width,height,CanvasScale(canvas,width,height),canvas.Enabled,canvas.SortingOrder);
+            var rootSize = canvas.RenderMode == UnityEngine.RenderMode.WorldSpace ? rect.SizeDelta : canvas.Viewport;
+            return new(new(0,0,rootSize.X,rootSize.Y,CanvasScale(canvas,width,height),canvas.Enabled,canvas.SortingOrder),
+                owner,canvas,rect.Pivot,Matrix4x4.Identity,Matrix4x4.Identity);
         }
-        var parent = owner.Parent == null ? new UiBox(0,0,width,height,1,true,0) : Resolve(owner.Parent,width,height,depth+1);
+        var pose = Resolve(owner.Parent,width,height,depth+1);
+        var parent = pose.Box;
         var size = new Vector2(parent.Width,parent.Height);
         Vector2 lower = rect.AnchorMin * size + (rect.AnchoredPosition - rect.Pivot * rect.SizeDelta) * parent.Scale;
         Vector2 extent = size * (rect.AnchorMax - rect.AnchorMin) + rect.SizeDelta * parent.Scale;
-        return new(parent.X + lower.X,parent.Y + size.Y - lower.Y - extent.Y,extent.X,extent.Y,parent.Scale,
+        var box = new UiBox(parent.X + lower.X,parent.Y + size.Y - lower.Y - extent.Y,extent.X,extent.Y,parent.Scale,
             parent.Visible && canvas?.Enabled != false,canvas?.OverrideSorting == true ? canvas.SortingOrder : parent.SortingOrder);
+        var offset = rect.AnchoredPosition + size / parent.Scale *
+            (rect.AnchorMin + rect.Pivot * (rect.AnchorMax - rect.AnchorMin) - pose.Pivot);
+        var local = GameObject.Transform(new(offset,owner.Position.Z),owner.Rotation,owner.Scale);
+        return new(box,pose.Root,pose.Canvas,rect.Pivot,local * pose.Local,pose.Local);
     }
     internal static float CanvasScale(CanvasComponent canvas,float w,float h)
     {
+        if (canvas.RenderMode == UnityEngine.RenderMode.WorldSpace) return 1;
         if (canvas.ScaleMode != 1) return Math.Max(.01f,canvas.ScaleFactor);
         float x = w / Math.Max(1,canvas.ReferenceResolution.X), y = h / Math.Max(1,canvas.ReferenceResolution.Y);
         return canvas.ScreenMatchMode switch

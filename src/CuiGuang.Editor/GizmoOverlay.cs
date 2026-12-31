@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Media;
+using CuiGuang.Core;
 using static CuiGuang.Editor.Kit;
 using Vector = System.Windows.Vector;
 
@@ -223,17 +224,23 @@ partial class Studio
         }
     }
 
-    Vector3 EditPivot() => centerPivot ? SelectionBounds().Center : selected.WorldPosition;
+    Vector3 EditPivot() => centerPivot ? SelectionBounds().Center :
+        EditingCanvas && SceneUiView().TryProject(selected, out var quad) ? quad.LocalToWorld.Translation : selected.WorldPosition;
+
+    Matrix4x4 HandleOrientation() => EditingCanvas && SceneUiView().TryProject(selected, out var quad)
+        ? CanvasOrientation(quad.LocalToWorld) : OrientationOf(selected);
 
     void UpdateHandles(Matrix4x4 vp, Vector3? displayedPivot = null)
     {
         double w = screen.ActualWidth, h = screen.ActualHeight;
         double dpi = VisualTreeHelper.GetDpi(screen).PixelsPerDip;
-        bool editing = preview == null && !EditingCanvas && tool >= 2 && selected.ActiveInHierarchy;
-        var position = editing && centerPivot ? EditPivot() : displayedPivot ?? selected.WorldPosition;
-        if (editing && centerPivot && tool == 2 && displayedPivot is { } shown)
+        bool anchored = EditingCanvas;
+        bool editing = preview == null && tool >= 2 && selected.ActiveInHierarchy &&
+            (!anchored || (!playing && UiLayout.CanEditAnchors(selected) && SceneUiView().TryProject(selected, out _)));
+        var position = editing && (centerPivot || anchored) ? EditPivot() : displayedPivot ?? selected.WorldPosition;
+        if (!anchored && editing && centerPivot && tool == 2 && displayedPivot is { } shown)
             position += shown - selected.WorldPosition;
-        var basis = editing && localSpace ? OrientationOf(selected) : Matrix4x4.Identity;
+        var basis = editing && localSpace ? HandleOrientation() : Matrix4x4.Identity;
         if (overlayWidth == w && overlayHeight == h && vp == lastVp && lastPivot == position &&
             gizmoDpi == dpi && basis == lastBasis && editing == (manipulator.Visibility == Visibility.Visible)) return;
         overlayWidth = w; overlayHeight = h; lastVp = vp; lastPivot = position; lastBasis = basis;

@@ -206,6 +206,17 @@ pub struct Entry {
     pub icon: &'static str,
     pub title: String,
     pub openable: bool,
+    pub media: bool,
+}
+
+// Keep in sync with Shared/MediaPreview.cs. The .cgaudio mixer is an editor
+// document even though it shares the speaker icon with audio clips.
+fn media_icon(extension: &str) -> Option<&'static str> {
+    match extension {
+        "wav" | "mp3" | "m4a" | "wma" | "ogg" | "aac" | "flac" | "opus" => Some("audio"),
+        "mp4" | "m4v" | "wmv" | "avi" | "mov" | "mkv" | "webm" | "mpg" | "mpeg" => Some("video"),
+        _ => None,
+    }
 }
 
 pub fn sample_path(relative: &str) -> Option<PathBuf> {
@@ -237,6 +248,9 @@ impl Browser {
     fn suggested_stem(&self, kind: NewAsset, object: &str) -> Option<String> {
         if kind == NewAsset::Config {
             return self.configs.get(self.config).map(|c| c.file.clone());
+        }
+        if kind == NewAsset::Resource(".xlsx") && self.folder.starts_with(self.root.join("Xlsx")) {
+            return Some("Test".into());
         }
         if kind == NewAsset::Resource(".cgmi")
             && let Some(stem) = self.form_parent.as_deref().and_then(Path::file_stem)
@@ -306,6 +320,7 @@ impl Browser {
                 let title = entry.file_name().to_string_lossy().into_owned();
                 let kind = entry.file_type().ok()?;
                 if title.starts_with('.')
+                    || (title.starts_with("~$") && title.to_ascii_lowercase().ends_with(".xlsx"))
                     || title.ends_with(".meta")
                     || title.ends_with(".tmp")
                     || kind.is_symlink()
@@ -318,6 +333,7 @@ impl Browser {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_lowercase();
+                let media = media_icon(&extension).filter(|_| kind.is_file());
                 let (icon, openable) = if kind.is_dir() {
                     ("folder", true)
                 } else if let Some(ext) = resource_extension(&path) {
@@ -331,8 +347,7 @@ impl Browser {
                         "asset" => ("props", false),
                         "rs" | "hlsl" | "lua" => ("script", false),
                         "mat" => ("sphere", false),
-                        "wav" | "mp3" | "ogg" => ("audio", false),
-                        _ => ("file", false),
+                        _ => (media.unwrap_or("file"), false),
                     }
                 };
                 Some(Entry {
@@ -340,6 +355,7 @@ impl Browser {
                     title,
                     icon,
                     openable,
+                    media: media.is_some(),
                 })
             })
             .collect();
@@ -394,11 +410,7 @@ impl Studio {
         };
         let mut suggested = base.clone();
         let mut n = 1;
-        let directory = if kind == NewAsset::Config {
-            browser.root.join("Resources")
-        } else {
-            browser.folder.clone()
-        };
+        let directory = &browser.folder;
         while directory
             .join(format!("{suggested}{}", kind.extension()))
             .exists()
@@ -411,7 +423,8 @@ impl Studio {
         }
         self.status = match kind {
             NewAsset::Config => format!(
-                "Assets / Resources    ·    {}    ·    单击类型可切换配置模板",
+                "{}    ·    {}    ·    单击类型可切换配置模板",
+                browser.location(),
                 browser.configs[browser.config].class
             ),
             NewAsset::Bindings => format!(
@@ -438,6 +451,9 @@ impl Studio {
             }
             NewAsset::Resource(".cgmat") => {
                 "创建材质。双击可编辑，右键可应用到选中对象或创建材质实例。".into()
+            }
+            NewAsset::Resource(".xlsx") if browser.folder.starts_with(browser.root.join("Xlsx")) => {
+                "使用 Unity 三行表头模板。保存后自动生成 C# 查询代码，文件名请用字母、数字、中文或下划线。".into()
             }
             NewAsset::Resource(".prefab") => {
                 "创建空白预制体。如需保存选中对象，请在层级中右键选择「保存为预制体」。".into()
@@ -493,7 +509,7 @@ impl Studio {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.log(match kind {
             Some(NewAsset::Config) => {
-                format!("已创建 Resources/{name}，可在匹配的脚本字段中选择。")
+                format!("已创建 {name}，可在匹配的脚本字段中选择。")
             }
             Some(NewAsset::ScriptAttach | NewAsset::Bindings) => format!(
                 "已创建 {name} 并挂载到「{}」。双击可编辑，撤销挂载会保留脚本文件。",
@@ -519,6 +535,58 @@ mod tests {
     use super::NewAsset::*;
     use super::{Browser, RESOURCES, resource_extension, resource_icon};
     use std::path::Path;
+
+    #[test]
+    fn media_files_are_distinct_from_folders_and_mixer_documents() {
+        let root = std::env::temp_dir().join(format!("cuiguang-media-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("目录.mp4")).unwrap();
+        for name in [
+            "音效.WAV",
+            "片头.Mp4",
+            "音乐.m4a",
+            "混音.cgaudio",
+            "笔记.txt",
+        ] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        let mut browser = Browser::default();
+        browser.go(root.clone());
+        std::fs::remove_dir_all(root).unwrap();
+        let media: Vec<_> = browser.files.iter().filter(|e| e.media).collect();
+        assert_eq!(media.len(), 3);
+        assert!(
+            media
+                .iter()
+                .any(|e| e.title == "音效.WAV" && e.icon == "audio")
+        );
+        assert!(
+            media
+                .iter()
+                .any(|e| e.title == "音乐.m4a" && e.icon == "audio")
+        );
+        assert!(
+            media
+                .iter()
+                .any(|e| e.title == "片头.Mp4" && e.icon == "video")
+        );
+    }
+
+    #[test]
+    fn workbook_template_is_scoped_to_project_xlsx_folder() {
+        let mut browser = Browser::default();
+        browser.root = "Project/Assets".into();
+        browser.folder = browser.root.join("Xlsx/Skills");
+        assert_eq!(
+            browser.suggested_stem(Resource(".xlsx"), "").unwrap(),
+            "Test"
+        );
+        browser.folder = browser.root.join("Other");
+        assert_eq!(
+            browser.suggested_stem(Resource(".xlsx"), "").unwrap(),
+            "新建Excel 工作簿"
+        );
+    }
 
     #[test]
     fn classic_resources_have_distinct_extensions_and_native_templates() {

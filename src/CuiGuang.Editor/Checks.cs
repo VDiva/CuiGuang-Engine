@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -17,6 +18,24 @@ partial class Studio
             if (args.Contains("--edit-asset"))
             {
                 var item = project?.At(args[Array.IndexOf(args,"--edit-asset") + 1]);
+                if (item != null && MediaPreview.Supports(item.Path))
+                {
+                    bool InInspector() => activePage == null && inspectorScroll.Content is MediaPreview
+                        { IsVisible: true, Tag: ProjectAsset asset } && asset == item;
+                    if (!InInspector()) throw new InvalidOperationException("未在检查器中打开媒体。");
+                    BrowseFolder(Path.GetDirectoryName(item.Path)!);
+                    var tile = tiles.Children.OfType<Button>().Single(b => b.Tag is ProjectAsset entry && entry == item);
+                    tile.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    UpdateLayout();
+                    if (!InInspector()) throw new InvalidOperationException("单击资源未显示媒体预览。");
+                    var control = inspectorScroll.Content;
+                    OpenProjectItem(item);
+                    if (inspectorScroll.Content != control) throw new InvalidOperationException("重复打开重置了媒体预览。");
+                    Select(selected);
+                    if (inspectorScroll.Content != inspector) throw new InvalidOperationException("选择对象未退出媒体预览。");
+                    Application.Current.Shutdown(0);
+                    return;
+                }
                 bool opened = item?.Extension == ".cgs" ? activePage == null && filePath == item.Path
                     : item != null && activePage?.Asset?.Id == item.Id && activePage.Frame.IsVisible;
                 if (!opened)

@@ -6,6 +6,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shell;
 using CuiGuang.Core;
+using CuiGuang.Updates;
 using static CuiGuang.Editor.Kit;
 
 namespace CuiGuang.Editor;
@@ -20,6 +21,7 @@ internal sealed partial class StudioSettingsWindow : Window
     readonly string? scenePath;
     readonly SettingsPage page;
     readonly Func<string,string,Task<string>>? build;
+    readonly Func<string,string,string,Task<PublishedUpdate>>? exportDelta;
     readonly DockPanel surface = new();
     readonly TextBlock status = Text("", Soft, 12);
     readonly StackPanel actions = Row();
@@ -31,13 +33,15 @@ internal sealed partial class StudioSettingsWindow : Window
     public string ResultMessage { get; private set; } = "";
 
     public StudioSettingsWindow(string? root, string sceneName, string? scenePath, SettingsPage page,
-        Func<string,string,Task<string>>? build = null, bool includeScripts = true)
+        Func<string,string,Task<string>>? build = null, bool includeScripts = true,
+        Func<string,string,string,Task<PublishedUpdate>>? exportDelta = null)
     {
         this.root = root;
         this.sceneName = sceneName;
         this.scenePath = scenePath;
         this.page = page;
         this.build = build;
+        this.exportDelta = exportDelta;
         this.includeScripts = root != null && includeScripts;
         bool exporting = page is SettingsPage.Build or SettingsPage.Run;
         Title = page switch

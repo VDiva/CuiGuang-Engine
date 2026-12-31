@@ -12,6 +12,28 @@ $destination=[IO.Path]::GetFullPath($destination)
 if ($LASTEXITCODE -ne 0) { throw "Conversion failed. See $destination\UnityImport.json" }
 $project=(Resolve-Path -LiteralPath "$destination\StudioProbe.cgproject").Path
 $test=(Resolve-Path -LiteralPath "$destination\Assets\FrameWork\Scenes\Test.cgs").Path
+$probe=New-Item -ItemType Directory -Path "$destination\Assets\ProbeData\Editor"
+[IO.File]::WriteAllText("$destination\Assets\ProbeData\Level.json",'{"level":23}')
+[IO.File]::WriteAllText("$($probe.FullName)\Local.txt",'editor only')
+[IO.File]::WriteAllText("$destination\Assets\ProbeData\AssetProbe.cs",@'
+using System.IO;
+public sealed class AssetProbe : IGamePlugin
+{
+    public void OnLoad(Scene scene)
+    {
+        const string address = "Assets/ProbeData/Level.json";
+        if (FrameWork.ABMrg.Load<string>(address) != "{\"level\":23}" ||
+            UnityEngine.Resources.Load<string>("ProbeData/Level") != "{\"level\":23}" ||
+            FrameWork.ABMrg.HasAsset<string>("ProbeData/Editor/Local")) return;
+        FrameWork.ABMrg.ReleaseAsset<string>(address);
+        Debug.Log("AssetProbe.OK");
+        if (File.Exists(Path.Combine(AppContext.BaseDirectory,"Game.cgs")))
+            File.WriteAllText(Path.Combine(AppContext.BaseDirectory,"asset-check.txt"),"AssetProbe.OK");
+    }
+    public void OnFrame(float dt) {}
+    public void OnUnload() {}
+}
+'@)
 $psi=[System.Diagnostics.ProcessStartInfo]::new("$base\bridge\CuiGuang.StudioBridge.exe",'--viewport 0')
 $psi.CreateNoWindow=$true
 $psi.UseShellExecute=$false
@@ -28,8 +50,9 @@ function Invoke-StudioProtocolCheck($data){
     if(!$reply.Wait(30000) -or !$reply.Result){ throw 'Timed out loading project' }
     $m=$reply.Result | ConvertFrom-Json
     if ($m.kind -eq 'error'){throw $m.message}
+    if ($m.kind -eq 'workbooks' -and $m.error) {throw $m.error}
     if($m.kind -eq 'log'){Write-Host $m.message; $logs.Add($m.message)}
-  }while ($m.kind -eq 'log')
+  }while ($m.kind -in 'log','workbooks')
   return $m
 }
 try{
@@ -49,6 +72,7 @@ try{
    Start-Sleep -Milliseconds 5
   }
   if (!(($logs -match $expect).Count)) {throw 'project failed to boot'}
+  if (!(($logs -match 'AssetProbe\.OK').Count)) {throw 'could not load ordinary project data in Studio'}
   $end=Invoke-StudioProtocolCheck @{op="stop"}
   if ($end.playing){throw 'failed to stop'}
   if($path -eq $project){
@@ -59,6 +83,11 @@ try{
     & $build.path --check --require-framework | Out-Host
     $report=Get-Content -LiteralPath player-check.txt -Raw
     if($LASTEXITCODE -or $report -notmatch "framework=ready  uiCamera=ready"){throw 'Exported game failed'}
+    $game=Split-Path -Parent $build.path
+    if ((Get-Content -LiteralPath "$game\asset-check.txt" -Raw) -ne 'AssetProbe.OK' -or
+        (Test-Path -LiteralPath "$game\Assets\ProbeData\Editor\Local.txt") -or
+        (Test-Path -LiteralPath "$game\Assets\ProbeData\AssetProbe.cs")) {throw 'incorrect standalone asset scope'}
+    Write-Host "PASS ordinary Assets lookup in Studio and standalone player with editor data and source excluded"
     Write-Host "PASS direct Studio export and standalone game" $report
    } finally { Pop-Location }
   }

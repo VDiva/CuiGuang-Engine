@@ -56,6 +56,7 @@ partial class Studio
         int job = ++compileEpoch;
         try
         {
+            ProjectTables.Sync(db.Root);
             db.Refresh();
             var current = ProjectScripts();
             scriptIndex = current;
@@ -89,6 +90,7 @@ partial class Studio
         if (playing || project == null) { TogglePlay(); return; }
         try
         {
+            ProjectTables.Sync(project.Root);
             project.Refresh();
             if (ProjectScripts().SequenceEqual(compiledIndex) && !compilationFailed) { TogglePlay(); return; }
             CompileAndPlay();

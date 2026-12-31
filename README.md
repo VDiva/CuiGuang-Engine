@@ -2,17 +2,19 @@
 
 ## 淬光引擎 · CuiGuang Engine 1.0 Preview
 
-Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGuang.exe`、源码目录中的 `Run.cmd` 或发行包中的 `cuiguang-studio.exe` 进入项目中心。选择 2D 或 3D 模板，填写项目名称和保存位置，点击「创建并打开」。也可以打开最近项目，或直接拖入项目文件夹。
+Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGuang.exe`、源码根目录的 `启动.cmd` 或发行包中的 `cuiguang-studio.exe` 进入项目中心。选择 2D 或 3D 模板，填写项目名称和保存位置，点击「创建并打开」。也可以打开最近项目，或直接拖入项目文件夹。
 
 ![项目中心](docs/project-hub.png)
 
 **创建项目**　2D 预设使用正交相机和 XY 网格，附方块和圆形预制体，碰撞使用现有的三维组件。3D 预设使用透视相机，带平行光和有静态碰撞体的地面。两个模板都会生成 `Assets/Scenes/Main.cgs`。在编辑器顶部点击「项目中心」可打开另一个项目并保留当前窗口。内置庭院示例在「文件 → 打开云霞渡」。
 
-**Rust 场景编辑器**　双击 `Run.cmd` 启动淬光 Studio，或传入 `.cgproject`、`.cgs`、Unity 文本场景或预制体。按 Q、W、E、R 切换工具，F 聚焦，Ctrl+S 保存。打开可信项目后，在项目面板右键新建材质、场景、预制体和脚本等资源。双击脚本打开源码，拖到层级对象上挂载，在检视面板调整字段。Ctrl+P 运行与停止，Ctrl+Shift+P 暂停，Ctrl+Alt+P 单步。默认按需绘制，点「实时」可连续更新动态画面。
+**Rust 场景编辑器**　双击 `启动.cmd` 启动淬光 Studio，或传入 `.cgproject`、`.cgs`、Unity 文本场景或预制体。按 Q、W、E、R 切换工具，F 聚焦，Ctrl+S 保存。打开可信项目后，在项目面板右键新建材质、场景、预制体和脚本等资源。双击脚本打开源码，拖到层级对象上挂载，在检视面板调整字段。Ctrl+P 运行与停止，Ctrl+Shift+P 暂停，Ctrl+Alt+P 单步。默认按需绘制，点「实时」可连续更新动态画面。
 
 **创建场景对象**　在场景或层级空白处右键，选择「3D 对象 → 立方体」「2D 对象 → 精灵 → 圆形」或「UI → 按钮」。右键已有对象可创建子对象。顶部「游戏对象」和层级「＋」使用同一套分类。场景里按住右键拖动仍可转动视角。
 
-**制作界面**　直接创建控件时会复用画布，缺少 Canvas 或 EventSystem 会自动补齐。右键画布内的面板创建控件，控件就放在该面板下。按 W 拖动选中的控件，在 RectTransform 中选锚点预设，按住 Alt 选择可直接贴边或拉伸。Ctrl+Z 可一次撤销一整次创建。
+**制作界面**　在「UI」中选择「画布」「摄像机画布」或「世界空间画布」。也可以在 Canvas 的「渲染模式」里切换。场景视图里按 F 聚焦画布，按 W、E、R 移动、旋转、缩放控件。游戏视图里，覆盖画布始终贴屏，摄像机画布跟随镜头，世界空间画布随物体移动。右键指定画布或面板创建控件，缺少 Canvas 或 EventSystem 时会自动补齐。[画布模式和坐标操作](docs/workflow.md#画布模式和坐标)
+
+**制作文字**　在「UI → TMP 文字」创建标题，或直接选中画布里的文字和按钮。检视面板可以选字体、调整换行和自动字号、添加渐变、描边、阴影和发光。在文本里输入 `得分 <b><color=#FFBB66>{score}</color></b>` 可以单独加粗并高亮分数。[字体、富文本与排版](docs/workflow.md#字体和富文本) · [TMP 脚本与导入](docs/compatibility.md#画布文字与-textmeshpro)
 
 **添加组件**　选中对象，点检视面板的「添加组件」或按 Ctrl+Shift+A。可逐级打开「物理 → 碰撞体 → 盒碰撞体」「UI → 控件 → 滑动条」，也能直接搜索组件、类名和脚本路径。
 
@@ -22,11 +24,19 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 **从场景到游戏**　在项目面板点「＋ 新建」创建脚本、挂载组件或保存预制体。检视面板可以绑定场景对象。Ctrl+Alt+S 立即备份，Ctrl+Shift+B 打开构建设置，Ctrl+B 打开构建并运行窗口。
 
+**游戏热更新**　首次在构建设置中勾选「游戏启动时检查热更新」，选择全量发布并点「构建」。后续只更新资源和 C# 业务脚本时，点「导出热更新增量包」，以上一版已上线的发布目录为基线。编辑器只生成 `Update-发布序号/`，无需查找播放器或重新生成游戏目录。先将 `files/` 合并到 HTTPS 站点，再替换 `latest.json`，玩家下次启动即可更新。[首包、增量发布与本机自测](docs/hot-update.md)
+
+**运行时资源**　`ABMrg` 和 `UnityEngine.Resources.Load/LoadAll` 共用整个 `Assets/` 下的运行时资源索引。预制体可直接放在 `Assets/Characters/Hero.prefab` 等项目目录。重名时用含扩展名的完整项目路径。[查看加载和实例化示例](docs/framework.md#资源表格和预制体)
+
+**发布前检查**　游戏导出和资源增量包都会收集支持的资源，即使场景未引用其中的 JSON、文本、音频或视频。请将凭据和敏感配置移出 `Assets`，将仅供编辑器使用的资源放入 `Editor` 子目录。
+
 **项目设置与首选项**　两套编辑器共用「编辑 → 项目设置」和「编辑 → 首选项」。前者配置游戏名称、启动场景、窗口和画质，保存到项目内的 `ProjectSettings/Player.json`。后者调整自动备份、控制台、场景视角与吸附步长，保存在本机。按 Ctrl+F 搜索设置，点击「保存」生效。
 
 选中对象按 **Ctrl+Shift+A** 搜索组件。试试[伴星示例](examples/Orbit/README.md)，用检视面板滑杆调节轨道，再用游戏中的按钮切换伴星显隐。[查看检视面板截图](docs/inspector-components.png)
 
-**项目迁移**　点「框架工具」打开框架控制台，选择「导入 Unity 工程」。转换器写入新目录，在目标中生成 `UnityImport.json`。可在控制台查看资源、打开配置表、检查依赖、生成增量包和导出游戏。下文菜单与资源编辑说明适用于「完整编辑器」或 `RunClassic.cmd`。
+**Excel 配置表**　新建或打开项目时，编辑器会自动创建 `Assets/Xlsx`。进入该目录，右键选择「表格 → Excel 工作簿」创建三行表头模板，也可以放入已有的 Unity 配置表。保存后自动生成 C# 查询类和游戏数据。[表头和查询示例](docs/framework.md#excel-自动转换)
+
+**项目迁移**　在「完整编辑器」选择「项目 → 导入 Unity 工程副本」。转换器写入新目录，在目标中生成 `UnityImport.json`。在「项目 → 框架控制台」可查看资源、打开配置表、检查依赖、生成增量包和导出游戏。下文菜单与资源编辑说明适用于「完整编辑器」，可在源码根目录运行 `.\启动.cmd --classic` 打开。
 
 [迁移实操](docs/unity-migration.md) · [C# 脚本适配](docs/compatibility.md) · [FrameWork 和背包示例](docs/framework.md)
 
@@ -40,7 +50,7 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 ## 项目资源与标签页
 
-双击 `AssetStudio.cmd` 启动资源示例，也可以选「项目 → 打开资源编辑示例」。在底部项目面板的空白处或文件夹上右键，选择「新建资源」，命名后双击打开。按 Ctrl+空格展开项目面板，Ctrl+S 保存当前标签。拖到对象上或使用右键菜单应用资源。
+双击源码仓库中的 `tools\AssetStudio.cmd` 或 Rust 发行包中的 `classic\AssetStudio.cmd` 启动资源示例，也可以选「项目 → 打开资源编辑示例」。在底部项目面板的空白处或文件夹上右键，选择「新建资源」，命名后双击打开。按 Ctrl+空格展开项目面板，Ctrl+S 保存当前标签。拖到对象上或使用右键菜单应用资源。
 
 [28 种资源、场景关联和操作说明](docs/asset-editors.md) · [蓝图、动画与表格](docs/logic-assets.md)
 
@@ -57,6 +67,8 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 | 体验任务、对话、战斗、装备、存档和切换语言 | [守灯人和玩法框架](docs/gameplay.md) |
 | 项目体检、资源反查、录制回放、GPU 直显、世界分区、资源包和 ECS | [运行与调试](docs/extensions.md) |
 | 在两个游戏实例间同步角色位置和朝向 | [局域网示例](docs/multiplayer.md) |
+| 用 TCP、KCP、WebSocket 或 Steam 联机，同步角色、技能与血量 | [联机训练场](docs/networking.md) · [Steam 好友房间](docs/steam.md) |
+| 在浏览器加入房间、查看成员和切换准备状态 | [WebSocket 与网页大厅](docs/websocket.md) |
 
 ## 第一次运行
 
@@ -64,7 +76,11 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 **运行包**　Rust 版双击 `cuiguang-studio.exe`，保留相邻的 `bridge` 和 `classic` 目录。传统版双击 `CuiGuang.Editor.exe`。两者均包含 .NET 运行时。完整编辑器支持用 `CuiGuang.Editor.exe --warp` 强制启用软件渲染，软件模式会限制分辨率和帧率。
 
-**源码**　使用 Windows 10/11 x64、.NET 8 SDK 和 Rust stable。初次构建需要还原 Cargo 与 NuGet 依赖。工具链要求见上方 Rust 编辑器说明。`Run.cmd` 优先启动本地发行包，开发时用 `RunRustStudio.cmd` 从源码构建并启动。未安装 Cargo 和本机发行包时，`Run.cmd` 直接打开完整编辑器。可用 `dotnet run -c Release --project src/CuiGuang.Editor -p:BuildRust=false` 单独启动纯 C# 兼容版本。
+**源码**　使用 Windows 10/11 x64、.NET 8 SDK 和 Rust stable。初次构建需要还原 Cargo 与 NuGet 依赖。工具链要求见上方 Rust 编辑器说明。
+
+双击根目录的 `启动.cmd` 会优先打开 `build/CuiGuang-Rust-Studio-win-x64` 中的发行版。若本地没有发行版，脚本会从源码构建并启动 Rust 编辑器。若也找不到 Cargo，则打开完整编辑器。
+
+在源码根目录运行 `.\启动.cmd --rust` 可直接从源码构建并启动 Rust 编辑器，运行 `.\启动.cmd --classic` 可打开完整编辑器。可用 `dotnet run -c Release --project src/CuiGuang.Editor -p:BuildRust=false` 单独启动纯 C# 兼容版本。
 
 ```powershell
 dotnet build CuiGuangEngine.sln -c Release

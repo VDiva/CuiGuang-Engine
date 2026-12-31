@@ -2,7 +2,7 @@
 
 Windows x64 发行包的入口是 `cuiguang-studio.exe`。场景编辑、层级和属性检查器使用 Rust 与 GPUI。默认在操作或场景变化时重绘，点「实时」后持续渲染。场景视口使用原生子窗口与 DXGI 翻转交换链，画面留在 GPU 上。窗口与渲染进程之间传递命令、场景信息和计数。
 
-Rust Studio 可以浏览项目、挂载脚本、编辑字段、运行、暂停、单步和停止。选择「框架工具」或「完整编辑器」进行工程转换、专用资源编辑和游戏导出。两个窗口独立工作。项目读写、C# 脚本、场景对象、D3D11 命令提交、完整编辑器与独立游戏窗口由 .NET 负责，发行包包含 Windows x64 所需的运行时。
+Rust Studio 可以浏览项目、挂载脚本、编辑字段、运行、暂停、单步和停止。选择「完整编辑器」进行工程转换、专用资源编辑和游戏导出。两个窗口独立工作。项目读写、C# 脚本、场景对象、D3D11 命令提交、完整编辑器与独立游戏窗口由 .NET 负责，发行包包含 Windows x64 所需的运行时。
 
 下方基准对应渲染优化阶段，早于项目浏览器、检视面板和游戏预览改版。新界面的窗口测试另见[迁移实测](unity-migration.md)。
 
@@ -68,8 +68,8 @@ dotnet run -c Release --project tests/RenderBench -- --profiles --require-rust
 dotnet run -c Release --project tests/RenderBench -- --require-rust
 dotnet run -c Release --project tests/SimulationBench -- --require-native
 dotnet run -c Release --project src/CuiGuang.Editor -- --check --motion
-.\RunRustStudio.cmd --check-motion work\motion-garden-01
-.\RunRustStudio.cmd --check-motion work\motion-sample-01 "Samples\LumenTrial\Assets\Scenes\拾光试炼.cgs"
+.\启动.cmd --rust --check-motion work\motion-garden-01
+.\启动.cmd --rust --check-motion work\motion-sample-01 "Samples\LumenTrial\Assets\Scenes\拾光试炼.cgs"
 ```
 
 若要单独评估 Rust 计算模块，将环境变量 `CUIGUANG_MANAGED` 设为 `1` 并去掉要求原生库的参数。此方式保留新版的阴影实例化和着色器优化，不能用于还原整套旧版。

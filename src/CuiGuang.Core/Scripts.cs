@@ -218,6 +218,7 @@ public sealed partial class ScriptRuntime
     readonly List<(U.Object Target, float At)> pending = [];
     readonly List<ScriptReferences.Assignment> references = [];
     Scene? scene;
+    internal Networking.NetworkManager? Network;
     ScriptLibrary? library;
     internal Type? AssetType(string name) => library?.AssetTypes.GetValueOrDefault(name);
     bool stopping;
@@ -243,12 +244,13 @@ public sealed partial class ScriptRuntime
             else Debug.Log("缺少脚本 " + spec.ClassName);
         }
     }
-    internal void AttachTree(GameObject root)
+    internal void AttachTree(GameObject root, Action? beforeAwake = null)
     {
         if (scene == null || stopping) return;
         AttachScripts(root);
         foreach (var child in scene.DescendantsOf(root).ToArray()) AttachScripts(child);
         ScriptReferences.Bind(scene,this,references);
+        beforeAwake?.Invoke();
         RefreshTree(root);
     }
     internal void DetachScene(HashSet<GameObject> removed)
@@ -270,10 +272,12 @@ public sealed partial class ScriptRuntime
     }
     public void Bind(Scene scene, ScriptLibrary? library)
     {
+        var network = this.scene != null ? Network : null;
+        network?.Reset();
         Stop();
         this.scene = scene;
         this.library = library;
-        if (library == null) return;
+        if (library == null) { network?.Configure(); return; }
         library.Initialize(false);
         foreach (var owner in scene.Objects.ToArray()) AttachScripts(owner);
         ScriptReferences.Bind(scene,this,references);
@@ -289,6 +293,7 @@ public sealed partial class ScriptRuntime
         library.Initialize(true);
         if (PlaySession.Current?.Scene == scene) PlaySession.Current.Scenes?.Initial();
         StartReady();
+        network?.Configure();
     }
     static void Sync(Instance item, bool awakeOnly=false)
     {

@@ -2,6 +2,8 @@ using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CuiGuang.Core;
 
 namespace CuiGuang.Editor;
@@ -27,7 +29,7 @@ partial class Studio
         var previousState = (tool, localSpace, centerPivot, snapEnabled, dirty, folded, gameView);
         var previousPrefs = (preferences, showGrid, gridStep, angleStep, scaleStep, mouseAction);
         var backupState = (projectBackups.Interval, projectBackups.IsEnabled);
-        var previousCamera = (camera.Position, camera.Yaw, camera.Pitch, camera.Orthographic, camera.OrthoHeight);
+        var previousCamera = (camera.Position, camera.Yaw, camera.Pitch, camera.Orthographic, camera.OrthoHeight, camera.FarPlane);
         var previousFilter = filter.Text;
         var oldBranches = collapsedBranches.ToArray();
         try
@@ -143,17 +145,23 @@ partial class Studio
             Click(CreationMenu(), "选择主摄像机");
             Verify(selected == MainCamera && future.Count == 1, "camera selection preserves redo");
             History(true);
+            FocusObject();
             DrawCanvasPreview(true, false); UpdateLayout(); DrawCanvasPreview(true, false); UpdateLayout();
             pressPoint = new(screen.ActualWidth * .5, screen.ActualHeight * .5);
             moved = false;
+            Verify(SceneUiView().TryProject(selected, out var buttonQuad) && !buttonQuad.Overlay &&
+                UiView.Game(scene, (float)screen.ActualWidth, (float)screen.ActualHeight).TryProject(selected, out var gameQuad) &&
+                gameQuad.Overlay && gameQuad.A != buttonQuad.A, "screen canvas projected only in scene");
             Verify(PickSceneObject(pressPoint) == selected && BeginCanvasDrag(pressPoint), "canvas preview selection");
-            DragCanvas(new(pressPoint.X + 20, pressPoint.Y - 10));
+            var targetPixel = buttonQuad.Pixel(buttonQuad.Pivot + buttonQuad.AxisX * 20 + buttonQuad.AxisY * 10);
+            DragCanvas(new(targetPixel.X, targetPixel.Y));
             EndCanvasDrag(true);
             mouseAction = "";
-            Verify(selected.Get<RectTransformComponent>()?.AnchoredPosition == new Vector2(20, 10), "drag UI in canvas coordinates");
+            Verify(Vector2.Distance(selected.Get<RectTransformComponent>()!.AnchoredPosition, new(20, 10)) < .001f, "drag UI in canvas coordinates");
             History(false);
             Verify(selected.Get<RectTransformComponent>()?.AnchoredPosition == Vector2.Zero, "undo canvas drag");
-            float width = (float)screen.ActualWidth, height = (float)screen.ActualHeight;
+            var layoutSize = CanvasSize();
+            float width = layoutSize.X, height = layoutSize.Y;
             UiLayout.TryResolve(selected, width, height, out var bounds);
             ApplyAnchors(selected, 3, 2, false);
             Verify(UiLayout.TryResolve(selected, width, height, out var anchored)
@@ -165,6 +173,66 @@ partial class Studio
             History(false); History(false);
             Verify(selected.Get<RectTransformComponent>()?.AnchorMin == new Vector2(.5f), "undo anchor presets");
             var canvas = selected.Parent!;
+            var view = canvas.Get<CanvasComponent>()!;
+            UiLayout.SetRenderMode(canvas, view, UnityEngine.RenderMode.WorldSpace);
+            canvas.Position = new(50, 50, 0);
+            FocusObject();
+            canvas.Rotation = new(0, 35, 0);
+            DrawCanvasPreview(true, false); UpdateLayout();
+            Verify(SceneUiView().TryProject(selected, out var tilted) && tilted.TopLeft.W != tilted.TopRight.W &&
+                PickCanvas(pressPoint) == selected, "tilted world button pick");
+            var uiFrame = new RenderTargetBitmap((int)screen.ActualWidth, (int)screen.ActualHeight, 96, 96, PixelFormats.Pbgra32);
+            uiFrame.Render(sceneUI);
+            byte[] pixelColor = new byte[4];
+            uiFrame.CopyPixels(new Int32Rect((int)pressPoint.X, (int)pressPoint.Y, 1, 1), pixelColor, 4, 0);
+            Verify(pixelColor[3] != 0, "projected world button drawn");
+            var caption = selected.Get<HudComponent>()!;
+            var originalCaption = caption.Text;
+            caption.Text = "<color=#ff0000><b>文字</b></color>";
+            bool RedCaption()
+            {
+                DrawCanvasPreview(true, false); UpdateLayout();
+                uiFrame.Clear();
+                uiFrame.Render(sceneUI);
+                int[] pixels = new int[uiFrame.PixelWidth*uiFrame.PixelHeight];
+                uiFrame.CopyPixels(pixels,uiFrame.PixelWidth*4,0);
+                return pixels.Any(p => ((p>>16)&255) > 155 && ((p>>8)&255) < 80 && (p&255) < 80);
+            }
+            Verify(RedCaption(), "rich text projected onto a tilted world button");
+            caption.Typography = caption.TextStyle() with { MaxVisibleCharacters=0 };
+            Verify(!RedCaption(), "live text visibility refreshes the cached WPF image");
+            caption.Text = originalCaption;
+            caption.Typography = null;
+            var blocker = World.Primitive("立方体");
+            blocker.Position = Vector3.Lerp(camera.Position, tilted.WorldCenter, .65f);
+            blocker.Scale = new(.2f, .4f, .05f);
+            scene.Objects.Add(blocker);
+            DrawCanvasPreview(true, false); UpdateLayout();
+            uiFrame.Clear();
+            uiFrame.Render(sceneUI);
+            uiFrame.CopyPixels(new Int32Rect((int)pressPoint.X, (int)pressPoint.Y, 1, 1), pixelColor, 4, 0);
+            Verify(pixelColor[3] == 0 && PickSceneObject(pressPoint) == blocker, "mesh hides only the blocked pixels of UI");
+            var edge = tilted.Pixel(Vector4.Lerp(Vector4.Lerp(tilted.TopLeft, tilted.BottomLeft, .5f), tilted.Pivot, .5f));
+            uiFrame.CopyPixels(new Int32Rect((int)edge.X, (int)edge.Y, 1, 1), pixelColor, 4, 0);
+            Verify(pixelColor[3] != 0 && PickCanvas(new(edge.X, edge.Y)) == selected, "uncovered UI remains visible and clickable");
+            scene.Objects.Remove(blocker);
+            UpdateHandles(EditorProjection(), selected.WorldPosition);
+            Verify(manipulator.IsVisible && (manipulator.Origin - pressPoint).Length < 1, "UI gizmo displayed at projected pivot");
+            var uiStart = new LocalPose(selected);
+            handleDrag = new HandleDrag(this, pressPoint, null);
+            handleDrag.Move(Vector3.TransformNormal(new(20, 10, 3), tilted.ParentToWorld));
+            Verify(Vector2.Distance(selected.Get<RectTransformComponent>()!.AnchoredPosition, new(20, 10)) < .001f &&
+                Math.Abs(selected.Position.Z - 3) < .001f, "XYZ gizmo moves anchored coordinates in rotated world canvas");
+            handleDrag.Rotate(Vector3.UnitY, 30);
+            handleDrag.Scale(3, 1.5f);
+            Verify(Math.Abs(selected.Rotation.Y - 30) < .001f && selected.Scale == new Vector3(1.5f), "UI rotation and scale handles");
+            CancelHandleDrag();
+            Verify(new LocalPose(selected) == uiStart, "cancel restores UI coordinates");
+            Select(canvas);
+            Verify(!EditingCanvas, "world canvas supports regular XYZ handles");
+            UiLayout.SetRenderMode(canvas, view, UnityEngine.RenderMode.ScreenSpaceCamera);
+            Verify(UiView.Game(scene, width, height).TryProject(canvas, out var cameraPlane) && !cameraPlane.Overlay &&
+                Vector2.Distance(cameraPlane.C, layoutSize) < .01f, "camera canvas fills game view");
             Click(CreationMenu(canvas), "UI", "面板");
             var panel = selected;
             Click(CreationMenu(panel), "UI", "滑动条");
@@ -206,7 +274,7 @@ partial class Studio
             (tool, localSpace, centerPivot, snapEnabled, dirty, folded, gameView) = previousState;
             (preferences, showGrid, gridStep, angleStep, scaleStep, mouseAction) = previousPrefs;
             (projectBackups.Interval, projectBackups.IsEnabled) = backupState;
-            (camera.Position, camera.Yaw, camera.Pitch, camera.Orthographic, camera.OrthoHeight) = previousCamera;
+            (camera.Position, camera.Yaw, camera.Pitch, camera.Orthographic, camera.OrthoHeight, camera.FarPlane) = previousCamera;
             objectClipboard = clipboard;
             past.Clear(); future.Clear();
             for (int i = oldPast.Length - 1; i >= 0; i--) past.Push(oldPast[i]);

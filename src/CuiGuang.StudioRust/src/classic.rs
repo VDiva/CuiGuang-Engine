@@ -67,12 +67,7 @@ impl Editor {
         Ok(command)
     }
 
-    fn for_document(
-        &self,
-        path: &Path,
-        project: Option<&Path>,
-        framework: bool,
-    ) -> io::Result<Command> {
+    fn for_document(&self, path: &Path, project: Option<&Path>) -> io::Result<Command> {
         let mut cmd = self.command(project.unwrap_or(path))?;
         if project.is_some() && !path.as_os_str().is_empty() {
             if !path.is_file() {
@@ -83,14 +78,11 @@ impl Editor {
             }
             cmd.arg(std::path::absolute(path)?);
         }
-        if framework {
-            cmd.arg("--framework");
-        }
         Ok(cmd)
     }
 
-    pub fn open(&self, path: &Path, project: Option<&Path>, framework: bool) -> io::Result<()> {
-        self.for_document(path, project, framework)?.spawn()?;
+    pub fn open(&self, path: &Path, project: Option<&Path>) -> io::Result<()> {
+        self.for_document(path, project)?.spawn()?;
         Ok(())
     }
 
@@ -124,7 +116,7 @@ mod tests {
         let command = editor.command(&path).unwrap();
         let manifest = path.with_extension("cgproject");
         drop(std::fs::File::create_new(&manifest).unwrap());
-        let both = editor.for_document(&path, Some(&manifest), true).unwrap();
+        let both = editor.for_document(&path, Some(&manifest)).unwrap();
         let edit = editor.for_asset(&manifest, &path).unwrap();
         assert_eq!(
             edit.get_args().collect::<Vec<_>>(),
@@ -136,11 +128,7 @@ mod tests {
         );
         assert_eq!(
             both.get_args().collect::<Vec<_>>(),
-            vec![
-                manifest.as_os_str(),
-                path.as_os_str(),
-                std::ffi::OsStr::new("--framework")
-            ]
+            vec![manifest.as_os_str(), path.as_os_str()]
         );
         std::fs::remove_file(&manifest).unwrap();
         std::fs::remove_file(&path).unwrap();

@@ -7,7 +7,10 @@ public sealed partial class PlaySession : IDisposable
     public event Action? SceneChanged;
     public static PlaySession? Current { get; private set; }
     readonly Physics physics = new();
+    readonly HashSet<GameObject> removedActors = [];
+    internal readonly HashSet<VideoPlayerComponent.VideoPlayback> VideoStreams = [];
     public ScriptRuntime Scripts { get; } = new();
+    public Networking.NetworkManager Network { get; }
     internal readonly Queue<(GameObject Owner,string Method)> AnimationEvents=new();
     public Scene Scene { get; }
     public ProjectSettings Settings { get; private set; } = new();
@@ -25,7 +28,17 @@ public sealed partial class PlaySession : IDisposable
     public PlaySession(Scene scene)
     {
         Scene = scene;
+        Network = new(this);
+        Scripts.Network = Network;
         Goal = scene.Objects.Where(o => o.ActiveInHierarchy).Sum(o => o.Get<PickupComponent>()?.Points ?? 0);
+    }
+    internal void RemoveNetworkTree(GameObject root)
+    {
+        removedActors.UnionWith(Scene.DescendantsOf(root));
+        removedActors.Add(root);
+        Scene.RemoveTree(root);
+        // ScriptRuntime reconciles removed objects before its next update. Removing
+        // entries from the active iteration here could skip another script's Update.
     }
     public void Start(ScriptLibrary? library = null, string? projectRoot = null)
     {
@@ -41,9 +54,14 @@ public sealed partial class PlaySession : IDisposable
         Scene.Start();
         Scripts.Bind(Scene, library);
         Scenes.Initial();
+        Network.Configure();
         foreach (var obj in Scene.Objects)
+        {
+            foreach (var component in obj.Components)
+                if (component is VideoPlayerComponent video) video.Playback?.TrackStream(this);
             if (obj.ActiveInHierarchy && obj.Get<AudioSourceComponent>() is {PlayOnStart:true} audio)
                 PlayAudio?.Invoke(audio);
+        }
     }
 
     /// <summary>Use the exact HUD component, even if a GameObject has multiple button actions.</summary>
@@ -100,6 +118,9 @@ public sealed partial class PlaySession : IDisposable
         dt=Math.Max(dt,0);
         global::FrameWork.ABMrg.AdvanceScene();
         Scenes?.Tick();
+        // A hidden object can disappear before any view has opened its stream.
+        foreach (var request in VideoStreams) request.StopStream(stopping:false);
+        Network.Poll();
         UiInput.EditFocused(this);
         if (Input.GetKeyDown("R") && Goal > 0) RestartRequested = true;
         if (Paused)
@@ -121,22 +142,37 @@ public sealed partial class PlaySession : IDisposable
         Scene.Update(dt);
         while(AnimationEvents.TryDequeue(out var marker)) Scripts.Event(marker.Method,marker.Owner);
         physics.Step(this, dt);
+        // A collision callback can despawn an actor while Physics is iterating its body arrays.
+        if (removedActors.Count != 0)
+        {
+            physics.Forget(removedActors);
+            removedActors.Clear();
+        }
         Scripts.Jobs("Frame");
         Scripts.Event("LateUpdate");
         global::FrameWork.FrameworkLauncher.LateUpdate(Scene);
         UiInput.Navigation(this);
         Scripts.EndFrame();
+        Network.Flush(Time.unscaledDeltaTime);
         TimelineComponent.ResolveCamera(Scene);
         if (Won) CompletionTime ??= Elapsed;
     }
 
     public void Dispose()
     {
-        Scenes?.Stop();
-        Scenes = null;
-        Scripts.Event("OnApplicationQuit");
-        Scripts.Stop();
-        global::FrameWork.FrameworkLauncher.Stop(Scene);
-        if (Current == this) Current = null;
+        try
+        {
+            Scenes?.Stop();
+            Scenes = null;
+            Scripts.Event("OnApplicationQuit");
+            Network.Reset();
+            Scripts.Stop();
+            global::FrameWork.FrameworkLauncher.Stop(Scene);
+        }
+        finally
+        {
+            foreach (var request in VideoStreams) request.StopStream(stopping:true);
+            if (Current == this) Current = null;
+        }
     }
 }

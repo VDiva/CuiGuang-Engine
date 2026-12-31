@@ -78,6 +78,7 @@ namespace UnityEngine.UI
         internal C.HudComponent Hud => (C.HudComponent)Backing!;
         internal C.UiWidget Widget => Hud.Widget!;
         public RectTransform rectTransform => (RectTransform)transform;
+        public Color color {get=>Color.FromArgb(Hud.Color);set=>Hud.Color=value.Argb();}
         public bool raycastTarget {get=>Widget.RaycastTarget;set=>Widget.RaycastTarget=value;}
     }
     [DisallowMultipleComponent]

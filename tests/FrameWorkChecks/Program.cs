@@ -3,6 +3,7 @@ using FrameWork;
 using FrameWork.Pathfinding;
 using FrameWork.Video;
 using CuiGuang.Runtime;
+using UnityEngine.Video;
 using Timer = FrameWork.Timer;
 using UiObject = UnityEngine.GameObject;
 
@@ -263,6 +264,8 @@ try
 
     var videoPath = Path.Combine(db.Folder("Video"),"开场.mp4");
     var streamPath = Path.Combine(db.Folder("StreamingAssets"),"credits.wmv");
+    var scriptedVideo = Path.Combine(db.Folder("Cutscenes"),"teaser.mp4");
+    File.WriteAllBytes(scriptedVideo,[7,8,9]);
     File.WriteAllBytes(videoPath,[1,2,3]);
     File.WriteAllBytes(streamPath,[4,5,6]);
     File.WriteAllText(Path.Combine(db.Folder("StreamingAssets"),"skip.txt"),"excluded");
@@ -278,17 +281,20 @@ try
         "file:///a.avi","https://example.invalid/a.mp4","Assets/FrameWork/Asset/Base/Hero.txt" })
         Check(VideoPlayerComponent.ResolveFile(db.Root,blocked) == null,"reject nonlocal or invalid video");
     Check(VideoPlayerComponent.ResolveFile(db.Root,"credits.wmv") == streamPath,"streaming asset alias");
+    Check(VideoPlayerComponent.ResolveFile(db.Root,"Cutscenes/teaser.mp4") == scriptedVideo,"video outside StreamingAssets");
     Check(ProjectAudit.Scan(movieScene,null,db.Root,db.Items.ToArray()).Any(
         row => row.Level == Finding.Link && row.AssetPath == videoPath), "project video dependencies");
     VideoPlayerComponent.ExportVideos(movieScene,db.Root,output);
     Check(File.ReadAllBytes(VideoPlayerComponent.ResolveFile(output,movie.File)!).SequenceEqual(new byte[] { 1,2,3 }) &&
         VideoPlayerComponent.ResolveFile(output,"credits.wmv") != null &&
+        VideoPlayerComponent.ResolveFile(output,"Cutscenes/teaser.mp4") != null &&
         !File.Exists(Path.Combine(output,"Assets","StreamingAssets","skip.txt")), "project video export");
     var sceneFile = Path.Combine(output,"Game.cgs");
     SceneFile.Save(movieScene,sceneFile);
     var savedMovie = SceneFile.Load(sceneFile).Objects.Single(x=>x.Name=="Opening").Get<VideoPlayerComponent>();
     Check(savedMovie is { PlayOnStart:true,Loop:true,Mute:true,Volume:.2f,PlaybackRate:1.5f,WidthPercent:50 } &&
         savedMovie.File == movie.File, "video scene roundtrip");
+    File.WriteAllBytes(Path.Combine(output,"Assets","Video","teaser.png"),[4,5,6]);
     using var intro = new PlaySession(movieScene);
     intro.Start(projectRoot:output);
     var player = UiObject.Wrap(owner).GetComponent<FrameworkVideoPlayer>()!;
@@ -319,6 +325,22 @@ try
     Check(player.IsPlaying, "resume video action");
     intro.Act(GameAction.StopVideo,"",owner);
     Check(!player.IsPlaying && movie.Playback == null, "stop video action");
+    const string teaserPath = "Assets/Cutscenes/teaser.mp4";
+    using (File.Open(Path.Combine(output,teaserPath),FileMode.Open,FileAccess.Read,FileShare.None))
+    {
+        var teaser = ABMrg.Load<VideoClip>("teaser");
+        Check(teaser.name == "teaser" && teaser.AssetPath == teaserPath &&
+            ReferenceEquals(teaser,await ABMrg.LoadAsync<VideoClip>(teaserPath)), "video aliases share a lightweight clip");
+        Check(UnityEngine.Resources.Load<VideoClip>("Video/teaser.png") == null &&
+            ReferenceEquals(UnityEngine.Resources.Load("Cutscenes/teaser"),UnityEngine.Resources.Load<VideoClip>(teaserPath)) &&
+            UnityEngine.Resources.LoadAll<VideoClip>("Video").Single().name == "开场", "Resources video type filter");
+        player.Play(teaser,isLoop:true);
+        Check(!ABMrg.ReleaseAsset<VideoClip>(teaserPath) && ABMrg.ReleaseAsset<VideoClip>("teaser") &&
+            player.CurrentSource == teaserPath && player.IsLooping, "play loaded video after releasing cache");
+    }
+    Check(ABMrg.Load<byte[]>(teaserPath).SequenceEqual(new byte[] { 7,8,9 }) &&
+        ABMrg.ReleaseAsset<byte[]>(teaserPath), "video raw byte access");
+    player.Stop();
     var newPlayer = new UiObject("another clip").AddComponent<FrameworkVideoPlayer>();
     newPlayer.Play("credits.wmv");
     intro.Step(.02f);
@@ -330,8 +352,26 @@ try
         return Task.CompletedTask;
     });
     Console.WriteLine("PASS  video path restrictions / staging / scene roundtrip / script playback");
+    using var detachedStream = ABMrg.LoadStream(teaserPath);
+    var detachedOwner = new GameObject("pending stream");
+    movieScene.Objects.Add(detachedOwner);
+    var detached = detachedOwner.Add(new VideoPlayerComponent { Enabled=false });
+    detached.Play(detachedStream);
+    intro.Step(.01f);
+    Check(detachedStream.CanRead,"disabled owner keeps pending stream");
+    movieScene.Objects.Remove(detachedOwner);
+    intro.Step(.01f);
+    Check(!detachedStream.CanRead && detached.Playback == null,"removed owner releases unbound stream");
+    using var lastStream = ABMrg.LoadStream(teaserPath);
+    using var replacedStream = ABMrg.LoadStream(teaserPath);
+    player.Play(replacedStream);
+    player.Play(lastStream);
+    Check(!replacedStream.CanRead && lastStream.CanRead,"replace pending video stream");
     intro.Dispose();
+    Check(!lastStream.CanRead && movie.Playback == null,"session cleanup before first video frame");
+    Console.WriteLine("PASS  release pending video streams on detach / replace / session shutdown");
     ExportChecks.Run(temp.FullName);
+    await ProjectAssetChecks.Run(temp.FullName);
 }
 finally { temp.Delete(true); }
 

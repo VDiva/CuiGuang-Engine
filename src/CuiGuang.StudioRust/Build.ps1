@@ -94,6 +94,8 @@ try {
         }
         $desktopVersion = ($config.runtimeOptions.includedFrameworks | Where-Object name -EQ 'Microsoft.WindowsDesktop.App').version
         Copy-Item -LiteralPath "$nuget\microsoft.windowsdesktop.app.runtime.win-x64\$desktopVersion\LICENSE" -Destination "$notices\WINDOWSDESKTOP-LICENSE.txt"
+        $aspnetVersion = ($config.runtimeOptions.includedFrameworks | Where-Object name -EQ 'Microsoft.AspNetCore.App').version
+        Copy-Item -LiteralPath "$nuget\microsoft.aspnetcore.app.runtime.win-x64\$aspnetVersion\THIRD-PARTY-NOTICES.TXT" -Destination "$notices\ASPNETCORE-THIRD-PARTY-NOTICES.txt"
         Write-Host "Studio published to $distribution"
     }
 } finally {

@@ -1,0 +1,13 @@
+{
+  "ProductName": "\u6DEC\u5149 \u00B7 \u8054\u673A\u8BAD\u7EC3\u573A",
+  "CompanyName": "",
+  "Version": "1.0.0",
+  "StartScene": "Assets/Scenes/Main.cgs",
+  "Width": 1024,
+  "Height": 660,
+  "Fullscreen": false,
+  "Resizable": true,
+  "Shadows": true,
+  "RenderHeight": 720,
+  "FrameRate": 60
+}

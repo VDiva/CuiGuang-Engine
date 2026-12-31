@@ -1,0 +1,2 @@
+// GPUI loads icon resource 1 for the native Windows title bar.
+1 ICON "../CuiGuang.Editor/CuiGuang.ico"

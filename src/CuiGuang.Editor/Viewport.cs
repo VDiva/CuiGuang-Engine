@@ -114,8 +114,15 @@ partial class Studio
             {
                 var point = e.GetPosition(screen);
                 var before = RayOriginAt(point);
-                camera.OrthoHeight = Math.Clamp(camera.OrthoHeight * MathF.Pow(.85f, e.Delta / 120f), .015f, 300);
+                camera.OrthoHeight = Math.Clamp(camera.OrthoHeight * MathF.Pow(.85f, e.Delta / 120f), .015f, camera.FarPlane);
                 camera.Position += before - RayOriginAt(point);
+            }
+            else if (SceneUiView().TryProject(selected, out var quad) && quad.Visible)
+            {
+                var ray = RayAt(e.GetPosition(screen));
+                float depth = Vector3.Dot(quad.WorldCenter - camera.Position, camera.Forward);
+                float target = Math.Clamp(depth * MathF.Pow(.85f, e.Delta / 120f), .06f, camera.FarPlane * .9f);
+                camera.Position += ray * ((depth - target) / Vector3.Dot(camera.Forward, ray));
             }
             else camera.Position += camera.Forward * (e.Delta / 120f) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 1.2f : .48f);
             screen.Focus();
@@ -150,6 +157,16 @@ partial class Studio
     void FocusObject()
     {
         if (selected.Source == World.Camera && SelectedObjects.Count == 1) { Home(); return; }
+        if (SelectedObjects.Count == 1 && selected.Get<RectTransformComponent>() != null)
+        {
+            SetView(false);
+            var view = SceneUiView();
+            if (view.TryProject(selected, out var quad))
+            {
+                view.Frame(camera, quad);
+                return;
+            }
+        }
         var (center, r) = SelectionBounds();
         camera.Position = center - camera.Forward * Math.Clamp(r * 2.3f, 1, 75);
         if (camera.Orthographic) camera.OrthoHeight = Math.Clamp(r * 2.4f, .015f, 300);
@@ -163,7 +180,7 @@ partial class Studio
         if (distance <= .05f) distance = 8;
         float span = 2 * MathF.Tan(FlyCamera.Fov / 2);
         if (camera.Orthographic) camera.Position += camera.Forward * (distance - camera.OrthoHeight / span);
-        else camera.OrthoHeight = Math.Clamp(distance * span, .015f, 300);
+        else camera.OrthoHeight = Math.Clamp(distance * span, .015f, camera.FarPlane);
         camera.Orthographic = !camera.Orthographic;
         overlayWidth = -1;
         SetView(false);
@@ -173,7 +190,7 @@ partial class Studio
     {
         if (handle == 6) { ToggleProjection(); return; }
         var center = SelectionBounds().Center;
-        float distance = Math.Clamp(Vector3.Distance(center, camera.Position), 1, 200);
+        float distance = Math.Clamp(Vector3.Distance(center, camera.Position), 1, camera.FarPlane * .8f);
         var direction = axes[handle % 3] * (handle < 3 ? -1 : 1);
         camera.Look(direction.Y != 0 ? 0 : MathF.Atan2(direction.X, -direction.Z),
             MathF.Asin(direction.Y));
@@ -202,13 +219,16 @@ partial class Studio
             pivot = SelectionBounds().Center;
             mouseAction = "orbit";
         }
-        else if (!BeginCanvasDrag(last))
+        else
         {
             var handle = manipulator.HandleHit(last, tool);
+            // Pull the centre along the UI plane. The arrows still move
+            // individual world or local axes, including the depth axis.
+            if (tool == 2 && handle == 3 && EditingCanvas) handle = -1;
             if (tool == 2 && Keyboard.IsKeyDown(Key.V) && FindSourceVertex(last) is { } vertex)
                 BeginHandleDrag(3, last, vertex.World);
             else if (handle >= 0) BeginHandleDrag(handle, last);
-            else mouseAction = "select";
+            else if (!BeginCanvasDrag(last)) mouseAction = "select";
         }
         screen.Cursor = mouseAction switch { "pan" => Cursors.Hand, "select" => Cursors.Arrow, _ => Cursors.SizeAll };
         if (!screen.CaptureMouse()) { canvasDrag = null; handleDrag = null; mouseAction = ""; screen.Cursor = null; }
@@ -251,7 +271,8 @@ partial class Studio
                 camera.Look(camera.Yaw + dx * speed, camera.Pitch + (preferences.InvertY ? dy : -dy) * speed);
                 break;
             case "pan": camera.Position += (-camera.Right * dx + up * dy) *
-                (camera.Orthographic ? camera.OrthoHeight / (float)screen.ActualHeight : .011f); break;
+                (SceneUiView().TryProject(selected, out var quad) && quad.Visible ? UnitsPerPixel(quad.WorldCenter) :
+                    camera.Orthographic ? camera.OrthoHeight / (float)screen.ActualHeight : .011f); break;
             case "orbit":
                 var distance = Vector3.Distance(camera.Position, pivot);
                 camera.Look(camera.Yaw - dx * .005f, camera.Pitch + dy * .005f);
@@ -276,7 +297,10 @@ partial class Studio
         if (dir != default)
         {
             moved = true;
-            camera.Position += Vector3.Normalize(dir) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 12 : 4) * delta;
+            float speed = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 12 : 4;
+            if (SceneUiView().TryProject(selected, out var quad) && quad.Visible)
+                speed *= Math.Max(1, UnitsPerPixel(quad.WorldCenter) * 80);
+            camera.Position += Vector3.Normalize(dir) * speed * delta;
         }
     }
 

@@ -61,7 +61,6 @@ pub enum Action {
     Backup,
     RestoreBackup,
     Classic,
-    Framework,
     Import,
     Home,
     Focus,
@@ -185,7 +184,7 @@ impl Studio {
                     Redo => self.doc.redo,
                     Paste => s.copied.is_some(),
                     Backup | RestoreBackup => self.doc.project_explicit,
-                    Classic | Framework => self.classic.is_some(),
+                    Classic => self.classic.is_some(),
                     Pause | Step => s.playing,
                     _ => true,
                 };
@@ -283,7 +282,6 @@ impl Studio {
                 Separator,
                 item("检查项目脚本\tF6", Diagnose),
                 item("完整编辑器", Classic),
-                item("框架工具", Framework),
             ],
             super::Menu::Help => vec![item("操作指南\tF1", Guide), item("关于淬光 Studio", About)],
             super::Menu::Projects => vec![
@@ -429,6 +427,17 @@ impl Studio {
         assets.files.get(self.session.selected_asset?)
     }
 
+    pub fn selected_media(&self) -> Option<&project::Entry> {
+        self.selected_file().filter(|file| file.media)
+    }
+
+    pub fn dismiss_media(&mut self) {
+        if self.selected_media().is_some() {
+            self.session.selected_asset = None;
+            self.viewport.hide_preview();
+        }
+    }
+
     pub fn refresh_assets(&mut self) {
         let file = self.selected_file().map(|e| e.path.clone());
         self.session.assets.refresh();
@@ -443,6 +452,8 @@ impl Studio {
         if entry.icon == "folder" {
             self.session.selected_asset = None;
             self.session.assets.go(entry.path);
+        } else if entry.media {
+            self.wide = false;
         } else if project::resource_extension(&entry.path) == Some(".prefab") {
             self.apply_asset(&entry.path);
         } else if entry.openable {
@@ -546,13 +557,13 @@ impl Studio {
         .detach();
     }
 
-    pub fn launch_classic(&mut self, framework: bool) {
+    pub fn launch_classic(&mut self) {
         if let Some(editor) = &self.classic {
             let project = self
                 .doc
                 .project_explicit
                 .then_some(self.doc.project_file.as_path());
-            match editor.open(&self.doc.path, project, framework) {
+            match editor.open(&self.doc.path, project) {
                 Ok(_) => self.log("已打开完整编辑器。两边的后续修改相互独立。"),
                 Err(e) => self.error(format!("启动失败   {e}")),
             }
@@ -561,7 +572,7 @@ impl Studio {
         }
     }
 
-    pub fn prompt_save(&mut self, launch: Option<bool>, close: bool, cx: &mut Context<Self>) {
+    pub fn prompt_save(&mut self, launch: bool, close: bool, cx: &mut Context<Self>) {
         let folder = self
             .doc
             .path
@@ -728,7 +739,7 @@ impl Studio {
             Save if !self.doc.path.as_os_str().is_empty() => {
                 self.save_copy(self.doc.path.clone(), true);
             }
-            Save | SaveAs => self.prompt_save(None, false, cx),
+            Save | SaveAs => self.prompt_save(false, false, cx),
             Backup | RestoreBackup if !self.doc.project_explicit => {
                 self.error("请先打开 .cgproject 项目。")
             }
@@ -738,18 +749,17 @@ impl Studio {
                 let owner = viewport::native_id(w) as isize;
                 self.request(json!({"op":"dialog", "page":page, "owner":owner}));
             }
-            Classic | Framework => {
-                let framework = matches!(action, Framework);
+            Classic => {
                 if !self.doc.dirty()
                     && (!self.doc.path.as_os_str().is_empty() || !self.doc.project_explicit)
                 {
-                    self.launch_classic(framework);
+                    self.launch_classic();
                 } else if confirm(w, "要先保存当前场景，再在完整编辑器中打开吗？")
                 {
                     if self.doc.path.as_os_str().is_empty() {
-                        self.prompt_save(Some(framework), false, cx);
+                        self.prompt_save(true, false, cx);
                     } else {
-                        self.open_after_save = Some(framework);
+                        self.open_after_save = true;
                         self.save_copy(self.doc.path.clone(), true);
                     }
                 }
@@ -769,7 +779,10 @@ impl Studio {
             Reset => self.change(|state| state.values = [0., 0., 0., 0., 0., 0., 1., 1., 1.]),
             Undo if self.doc.undo => self.request(json!({"op":"undo"})),
             Redo if self.doc.redo => self.request(json!({"op":"redo"})),
-            Expand => self.wide = !self.wide,
+            Expand => {
+                self.dismiss_media();
+                self.wide = !self.wide;
+            }
             Tool(mode) => {
                 self.session.tool = mode;
                 self.set_tool();
@@ -913,7 +926,12 @@ impl Studio {
                     }else{cx.reveal_path(&source.path);}
                 }
             }
-            Refresh => self.refresh_assets(),
+            Refresh => {
+                self.refresh_assets();
+                if self.doc.project_explicit {
+                    self.viewport.post(json!({"op":"refreshTables"}));
+                }
+            }
             Clear => self.session.logs.clear(),
             _ => {}
         }
@@ -933,6 +951,11 @@ impl Studio {
         }
         if self.session.text.is_some() {
             self.text_key(stroke, window, cx);
+            return;
+        }
+        if k == "escape" && self.selected_media().is_some() {
+            self.dismiss_media();
+            cx.notify();
             return;
         }
         if self.session.anchor_picker && k == "escape" {
@@ -1112,6 +1135,9 @@ impl Studio {
             if self.session.playing && !self.session.paused && event.button == MouseButton::Left {
                 let bounds = self.viewport.bounds.get();
                 let p = event.position - bounds.origin;
+                self.session.held.insert("Mouse0".into());
+                self.viewport
+                    .post(json!({"op":"key","key":"Mouse0","down":true}));
                 self.viewport.post(
                     json!({"op":"click","x":p.x/bounds.size.width,"y":p.y/bounds.size.height}),
                 );
@@ -1151,7 +1177,7 @@ impl Studio {
                     .session
                     .ui_rect
                     .filter(|_| self.session.tool == Tool::Move && self.doc.group.is_empty())
-                    .and_then(|rect| rect.hit(self.doc.id, x, y, dpi)),
+                    .and_then(|rect| rect.hit(self.doc.id, x, y, dpi, hit)),
                 start: event.position,
                 before: self.doc.nodes[self.doc.id].state,
                 changed: false,
@@ -1185,6 +1211,10 @@ impl Studio {
             self.session.orbit = false;
         }
         if e.button == MouseButton::Left {
+            if self.session.held.remove("Mouse0") {
+                self.viewport
+                    .post(json!({"op":"key","key":"Mouse0","down":false}));
+            }
             self.finish_slider(e.position.x);
             self.finish_scrub();
             self.session.hierarchy_drag = None;
@@ -1207,6 +1237,15 @@ impl Studio {
     pub fn motion(&mut self, event: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.benchmark.is_some() {
             return;
+        }
+        if self.session.game && self.session.playing && !self.session.paused {
+            let bounds = self.viewport.bounds.get();
+            if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                let p = event.position - bounds.origin;
+                self.viewport.post(
+                    json!({"op":"pointer","x":p.x/bounds.size.width,"y":p.y/bounds.size.height}),
+                );
+            }
         }
         if let Some(slider) = self.session.slider.as_mut() {
             if event.pressed_button == Some(MouseButton::Left) {
@@ -1292,10 +1331,19 @@ impl Studio {
                     self.session.gesture = None;
                     return;
                 }
-                let [x, y] = drag.position(dx, -dy);
+                let Some([x, y, z]) = drag.position(dx, -dy, steps[0]) else {
+                    return;
+                };
                 let record = !g.changed;
                 g.changed = true;
                 self.doc.dirty = true;
+                if !drag.anchored {
+                    self.doc.nodes[drag.id].state.values[..3].copy_from_slice(&[x, y, z]);
+                    self.sync(record);
+                    cx.notify();
+                    return;
+                }
+                self.doc.nodes[drag.id].state.values[2] = z;
                 if let Some(rect) = self.doc.nodes[drag.id]
                     .properties
                     .iter_mut()
@@ -1311,7 +1359,7 @@ impl Studio {
                     }
                 }
                 self.viewport
-                    .post(json!({"op":"uiMove","id":drag.id,"x":x,"y":y,"record":record}));
+                    .post(json!({"op":"uiMove","id":drag.id,"x":x,"y":y,"z":z,"record":record}));
                 cx.notify();
                 return;
             }

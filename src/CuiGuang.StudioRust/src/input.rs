@@ -1,4 +1,4 @@
-//! The currently active single-line field is also GPUI's platform input handler.
+//! The currently active field is also GPUI's platform input handler.
 //! Offsets crossing the Windows IME boundary count UTF-16 code units.
 use super::*;
 use gpui::{
@@ -20,6 +20,7 @@ pub enum Field {
 
 pub struct TextEdit {
     pub field: Field,
+    multiline: bool,
     value: String,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
@@ -49,10 +50,17 @@ impl TextEdit {
             .map(|r| self.bytes(r))
             .or(self.marked.take())
             .unwrap_or(self.selection.clone());
+        let normalized;
+        let text = if self.multiline && text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized[..]
+        } else {
+            text
+        };
         let filtered: String = text
             .chars()
-            .filter(|c| !c.is_control())
-            .take(1024)
+            .filter(|c| !c.is_control() || self.multiline && *c == '\n')
+            .take(if self.multiline { 16384 } else { 1024 })
             .collect();
         let end = replace.start + filtered.len();
         self.marked = (composition && !filtered.is_empty()).then_some(replace.start..end);
@@ -64,8 +72,11 @@ impl TextEdit {
 impl Studio {
     pub fn begin_text(&mut self, field: Field, value: String) {
         self.entry = None;
+        let multiline = matches!(field, Field::Property(i, j)
+            if self.doc.nodes[self.doc.id].properties[i].fields[j].kind == "uiText");
         self.session.text = Some(TextEdit {
             field,
+            multiline,
             selection: 0..value.len(),
             value,
             marked: None,
@@ -115,7 +126,7 @@ impl Studio {
                 0x275384
             }))
             .text_color(rgb(0xffffff))
-            .whitespace_nowrap()
+            .when(!text.multiline, |b| b.whitespace_nowrap())
             .child(value)
             .child(
                 canvas(
@@ -201,6 +212,9 @@ impl Studio {
             .map_or(0, |p| p.0);
         let right = end + text.value[end..].chars().next().map_or(0, char::len_utf8);
         match (key.modifiers.control, key.key.as_str()) {
+            (false, "enter") if text.multiline && key.modifiers.shift => {
+                text.replace(None, "\n", false);
+            }
             (_, "enter") => {
                 let edit = self.session.text.take().unwrap();
                 let id = self.doc.id;
@@ -370,6 +384,7 @@ mod tests {
     fn ime_replaces_marked_text_and_handles_surrogate_pairs() {
         let mut t = TextEdit {
             field: Field::Rename,
+            multiline: false,
             value: "灯🔆".into(),
             selection: 7..7,
             marked: None,
@@ -378,6 +393,23 @@ mod tests {
         t.replace(None, "笼", false);
         assert_eq!(t.value, "灯🔆笼");
         t.replace(Some(1..3), "", false);
+        assert_eq!(t.value, "灯笼");
+    }
+
+    #[test]
+    fn only_canvas_text_accepts_multiline_paste() {
+        let mut t = TextEdit {
+            field: Field::Property(1, 0),
+            multiline: true,
+            value: String::new(),
+            selection: 0..0,
+            marked: None,
+        };
+        t.replace(None, "<b>灯</b>\r\n笼\r山", false);
+        assert_eq!(t.value, "<b>灯</b>\n笼\n山");
+        t.multiline = false;
+        t.selection = 0..t.value.len();
+        t.replace(None, "灯\r\n笼", false);
         assert_eq!(t.value, "灯笼");
     }
 }

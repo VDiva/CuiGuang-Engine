@@ -37,8 +37,9 @@ public static class FrameworkLauncher
         ArgumentNullException.ThrowIfNull(scene);
         if (stopping) throw new InvalidOperationException("关闭场景时不能再次启动。");
         if (current != null) Stop(current);
-        ABMrg.Reset(new AssetIndex(projectRoot));
-        UnityEngine.Resources.Bind(projectRoot);
+        var assets = new AssetIndex(projectRoot);
+        ABMrg.Reset(assets);
+        UnityEngine.Resources.Bind(assets);
         current = scene;
         tasks = new GameContext();
         UiVersion++;

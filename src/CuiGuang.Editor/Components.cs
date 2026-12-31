@@ -30,6 +30,9 @@ partial class Studio
         ("音频与视频", "音频源", typeof(AudioSourceComponent)), ("音频与视频", "视频播放器", typeof(VideoPlayerComponent)),
         ("UI", "画布", typeof(CanvasComponent)), ("UI", "界面元素", typeof(HudComponent)),
         ("UI/布局", "矩形变换", typeof(RectTransformComponent)),
+        ("联机", "联机房间", typeof(Networking.NetworkRoomComponent)),
+        ("联机", "网络变换", typeof(Networking.NetworkTransform)),
+        ("联机", "网络动画", typeof(Networking.NetworkAnimator)),
         ("玩法", "导航代理", typeof(NavAgentComponent)), ("玩法", "收集物", typeof(PickupComponent)),
         ("玩法", "事件逻辑", typeof(VisualLogicComponent))
     ];
@@ -144,6 +147,7 @@ partial class Studio
 
     void OpenComponentPicker()
     {
+        CloseMediaPreview();
         ShowPane(Pane.Inspector);
         componentButton.BringIntoView();
         componentButton.UpdateLayout();
@@ -297,6 +301,11 @@ partial class Studio
 
     static string LabelFor(string name) => name switch
     {
+        "PlayerTemplate"=>"玩家模板名称","Address"=>"主机地址","Port"=>"端口","Capacity"=>"房间人数",
+        "WebSocketPath"=>"WebSocket 路径","WebSocketOrigin"=>"允许的网页来源",
+        "GameKey"=>"游戏版本标识","SteamAppId"=>"Steam App ID","LobbyId"=>"Steam 房间 ID",
+        "AllowLateJoin"=>"允许中途加入","InviteShortcut"=>"按 I 邀请","ShowStatus"=>"显示联机状态",
+        "Interpolation"=>"插值秒数","TeleportDistance"=>"瞬移距离",
         "Velocity"=>"速度向量","Drag"=>"阻力","Mass"=>"质量","Gravity"=>"使用重力","JumpSpeed"=>"跳跃速度","FaceMovement"=>"朝向移动",
         "Speed"=>"速度","Shape"=>"形状","Size"=>"尺寸","Center"=>"中心","Trigger"=>"触发器","Static"=>"静态","Bounce"=>"弹性",
         "Target"=>"目标名称","Offset"=>"偏移","Smoothing"=>"平滑度","Points"=>"分值","Collector"=>"收集者","Kind"=>"类型",
@@ -322,16 +331,29 @@ partial class Studio
         "Min"=>"最小值","Max"=>"最大值","Value"=>"当前值","Direction"=>"方向","WholeNumbers"=>"整数",
         "Checked"=>"选中","CharacterLimit"=>"字符上限","ReadOnly"=>"只读","Fill"=>"填充比例","PreserveAspect"=>"保持比例",_=>name
     };
-    void Field(StackPanel body, string name, object value, Action<object> save)
+    void Field(StackPanel body, string name, object value, Action<object> save, bool positive = false,
+        Func<object,object>? prepare = null)
     {
         string label = LabelFor(name);
-        void Apply(object result) { Remember(); save(result); RebuildInspector(); }
+        void Apply(object result)
+        {
+            if (prepare != null)
+            {
+                try { result = prepare(result); }
+                catch (InvalidDataException ex) { Log(ex.Message); RebuildInspector(); return; }
+            }
+            Remember();
+            save(result);
+            RebuildInspector();
+        }
         if (value is bool enabled) { Property(body,label,Tick(enabled,()=>Apply(!enabled))); return; }
         if (value is Enum option)
         {
-            var button = Btn(option.ToString() + "   ▾",label,()=>{});
+            string Title(object v) => v is UiTextAlignment or UiTextOverflow
+                ? UiTextInspector.Option(v.ToString()!) : v.ToString()!;
+            var button = Btn(Title(option) + "   ▾",label,()=>{});
             button.Click += (_,_) => Menu(button, Enum.GetValues(option.GetType()).Cast<object>()
-                .Select(v => (v.ToString()!, "", (Action)(() => Apply(v)))).ToArray());
+                .Select(v => (Title(v), "", (Action)(() => Apply(v)))).ToArray());
             Property(body,label,button); return;
         }
         if (value is Vector2 or Vector3 or Vector4)
@@ -346,7 +368,7 @@ partial class Studio
                     ToolTip = "XYZW"[i].ToString(), Foreground=B(i < 3 ? axisColors[i] : Soft) };
                 Commit(field,s =>
                 {
-                    if (!float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var f) || !float.IsFinite(f))
+                    if (!float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var f) || !float.IsFinite(f) || positive && f <= 0)
                     { field.Text = Format(initial); return; }
                     switch (value)
                     {
@@ -365,10 +387,73 @@ partial class Studio
         {
             if (value is string) Apply(s);
             else if (value is int && int.TryParse(s,out var i)) Apply(i);
-            else if (value is float && float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var x) && float.IsFinite(x)) Apply(x);
+            else if (value is float && float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var x) && float.IsFinite(x) && (!positive || x > 0)) Apply(x);
             else input.Text=value.ToString();
         });
+        if (name.EndsWith("颜色",StringComparison.Ordinal) && value is string color)
+        {
+            input.ToolTip = UiTextInspector.ColorHint;
+            if (color.StartsWith('#') && color.Length is 4 or 5 or 7 or 9 && color.Skip(1).All(char.IsAsciiHexDigit))
+            {
+                var chip = new Border { Width=18, Height=18, Background=B(color), Margin=new(0,0,5,0) };
+                Property(body,label,Docked(chip,null,input));
+                return;
+            }
+        }
         Property(body,label,input);
+    }
+
+    void InspectCanvas(GameObject owner, CanvasComponent canvas, StackPanel settings)
+    {
+        void Choice(string title, string[] options, int selected, Action<int> change)
+        {
+            var label = (uint)selected < options.Length ? options[selected] : "未识别";
+            var button = Btn(label + "   ▾",title,()=>{});
+            button.Click += (_,_) => Menu(button, options.Select((text,i) => (text,"",(Action)(() =>
+            {
+                if (i == selected) return;
+                Remember();
+                change(i);
+                RebuildInspector();
+            }))).ToArray());
+            Property(settings,title,button);
+        }
+        if (!UiRoot(owner))
+        {
+            settings.Children.Add(Text("渲染模式跟随根画布",Muted,11));
+            Field(settings,"OverrideSorting",canvas.OverrideSorting,v=>canvas.OverrideSorting=(bool)v);
+        }
+        else
+        {
+            Choice("渲染模式",["屏幕空间 - 覆盖","屏幕空间 - 摄像机","世界空间"],(int)canvas.RenderMode,mode =>
+            {
+                UiLayout.SetRenderMode(owner,canvas,(UnityEngine.RenderMode)mode);
+                if (!playing && screen.IsVisible) FrameNewCanvas(owner);
+            });
+            if (canvas.RenderMode == UnityEngine.RenderMode.ScreenSpaceCamera)
+            {
+                var cameras = scene.Objects.Where(UiLayout.HasCamera).ToList();
+                int index = canvas.CameraId == null ? 0 : cameras.FindIndex(o => o.ScriptId == canvas.CameraId) + 1;
+                if (canvas.CameraId != null && index == 0) index = -1;
+                Choice("渲染摄像机",["自动（主摄像机）", ..cameras.Select(o=>$"{o.Name}   #{scene.Objects.IndexOf(o)+1}")],
+                    index, i => canvas.CameraId = i == 0 ? null : ScriptLibrary.Reference(cameras[i-1])[3..]);
+                Field(settings,"PlaneDistance",canvas.PlaneDistance,v=>canvas.PlaneDistance=(float)v,true);
+            }
+            if (canvas.RenderMode != UnityEngine.RenderMode.WorldSpace)
+            {
+                Choice("缩放模式",["固定像素大小","随屏幕大小缩放"],canvas.ScaleMode,mode=>canvas.ScaleMode=mode);
+                if (canvas.ScaleMode == 1)
+                {
+                    Field(settings,"ReferenceResolution",canvas.ReferenceResolution,v=>canvas.ReferenceResolution=(Vector2)v,true);
+                    Choice("匹配模式",["匹配宽度或高度","扩展","收缩"],canvas.ScreenMatchMode,mode=>canvas.ScreenMatchMode=mode);
+                    if (canvas.ScreenMatchMode == 0)
+                        Range(settings,"宽高匹配",canvas.MatchWidthOrHeight,0,1,v=>canvas.MatchWidthOrHeight=v);
+                }
+                else Field(settings,"ScaleFactor",canvas.ScaleFactor,v=>canvas.ScaleFactor=(float)v,true);
+            }
+        }
+        if (UiRoot(owner) || canvas.OverrideSorting)
+            Field(settings,"SortingOrder",canvas.SortingOrder,v=>canvas.SortingOrder=(int)v);
     }
 
     void InspectFields(GameObject owner, Component component)
@@ -448,13 +533,28 @@ partial class Studio
         }
         AddLogicButtons(owner, component, settings);
         if (component is LogicAssetsComponent) return;
-        if (component is RectTransformComponent rect) Property(settings, "锚点预设", AnchorButton(owner, rect));
+        if (component is CanvasComponent canvas)
+        {
+            InspectCanvas(owner,canvas,settings);
+            return;
+        }
+        if (component is RectTransformComponent rect)
+        {
+            if (!UiRoot(owner))
+            {
+                Property(settings, "锚点预设", AnchorButton(owner, rect));
+                if (UiOnly(owner)) InspectTransform(owner,settings);
+            }
+            else if (!UiLayout.IsWorldRoot(owner))
+                settings.Children.Add(Text("位置和尺寸由画布模式与游戏视图决定",Muted,11));
+        }
         if (component is TimelineComponent) settings.Children.Add(Btn("编辑时间轴…","",OpenTimeline));
         if (component is WorldKitComponent) settings.Children.Add(Btn("编辑世界草图…","",OpenWorldTools));
         if (component is MaterialGraphComponent) settings.Children.Add(Btn("编辑材质节点…","",OpenMaterialGraph));
         if (component is HudComponent hud)
         {
-            settings.Children.Add(Btn("编辑游戏界面…","",OpenHudDesigner));
+            if (anchored && hud.HasCanvasText()) InspectText(settings,hud);
+            else settings.Children.Add(Btn("编辑游戏界面…","",OpenHudDesigner));
             if (hud.Widget is { } control) InspectWidget(settings, control);
         }
         if (component is VisualLogicComponent rule)
@@ -479,10 +579,10 @@ partial class Studio
             })));
         if (component is VideoPlayerComponent video)
         {
-            settings.Children.Add(Btn("选择并导入视频…","MP4 / M4V / WMV / AVI",()=>ProjectAction(() =>
+            settings.Children.Add(Btn("选择并导入视频…","MP4 / M4V / WMV / AVI / MOV / MKV / WebM / MPEG / MPG",()=>ProjectAction(() =>
             {
                 if (project == null) { Log("请先打开项目"); return; }
-                var dialog = new OpenFileDialog { Filter="本地视频|*.mp4;*.m4v;*.wmv;*.avi" };
+                var dialog = new OpenFileDialog { Filter="本地视频|*.mp4;*.m4v;*.wmv;*.avi;*.mov;*.mkv;*.webm;*.mpeg;*.mpg" };
                 if (dialog.ShowDialog(this) != true) return;
                 if (dialog.FileName.StartsWith(@"\\",StringComparison.Ordinal)) throw new IOException("请选择本地视频文件。");
                 var entry = project.Import(dialog.FileName,project.Folder("Video"));
@@ -496,9 +596,14 @@ partial class Studio
         }
         foreach (var prop in component.GetType().GetProperties())
             if (prop.Name != "Enabled" && prop.SetMethod?.IsPublic == true &&
-                SceneObjectFactory.ShowUIProperty(component, prop.Name, anchored) && prop.GetValue(component) is { } value)
-                Field(settings,component is VideoPlayerComponent && prop.Name == "File" ? "VideoFile" : prop.Name,
-                    value,v=>prop.SetValue(component,v));
+                SceneObjectFactory.ShowUIProperty(component, prop.Name, anchored, owner) && prop.GetValue(component) is { } value)
+            {
+                if (component is HudComponent text && anchored && text.HasCanvasText() && prop.Name is "Text" or "FontSize" or "Color") continue;
+                if (component is RectTransformComponent && prop.Name == "AnchoredPosition" && UiOnly(owner)) continue;
+                bool worldSize = component is RectTransformComponent && prop.Name == "SizeDelta" && UiLayout.IsWorldRoot(owner);
+                string key = worldSize ? "画布尺寸" : component is VideoPlayerComponent && prop.Name == "File" ? "VideoFile" : prop.Name;
+                Field(settings,key,value,v=>prop.SetValue(component,v),worldSize);
+            }
     }
 
     void InspectWidget(StackPanel body, UiWidget widget)

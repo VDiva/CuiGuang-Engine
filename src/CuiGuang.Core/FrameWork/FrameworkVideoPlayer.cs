@@ -2,11 +2,11 @@ using CuiGuang.Core;
 
 namespace FrameWork.Video;
 
-/// <summary>Script API for local project video. Playback runs on the host's media backend.</summary>
+/// <summary>Script API for project clips, seekable streams and in-memory video.</summary>
 public sealed class FrameworkVideoPlayer : UnityEngine.Component
 {
     public VideoPlayerComponent Player => (VideoPlayerComponent)Backing!;
-    public string BackendName => "WPF";
+    public string BackendName => "LibVLC";
     public bool IsPlaying => Player.IsPlaying;
     public bool IsLooping => Player.IsLooping;
     public bool IsPrepared => Player.IsPrepared;
@@ -24,7 +24,11 @@ public sealed class FrameworkVideoPlayer : UnityEngine.Component
     public event Action<double,double>? OnTimeChanged { add => Player.OnTimeChanged += value; remove => Player.OnTimeChanged -= value; }
     public event Action<string>? OnError { add => Player.OnError += value; remove => Player.OnError -= value; }
     public void Play() => Player.Play();
+    public void Play(UnityEngine.Video.VideoClip? clip, bool isLoop = false) => Player.Play(clip,isLoop);
     public void Play(string source, bool isLoop = false) => Player.Play(source,isLoop);
+    public void Play(byte[]? data, bool isLoop = false) => Player.Play(data,isLoop);
+    /// <summary>The player takes ownership of the stream, including while it is paused.</summary>
+    public void Play(Stream stream, bool isLoop = false) => Player.Play(stream,isLoop);
     public void Pause() => Player.Pause();
     public void Resume() => Player.Resume();
     public void Stop() => Player.Stop();

@@ -118,8 +118,6 @@ public static partial class UnityImport
             if (line[0] != ' ') { item.Class = line.TrimEnd(':'); continue; }
             if (item.Type is 21 or 23 or 1001) item.Lines.Add(line.Trim());
             if (item.Type==114) item.Lines.Add(line);
-            if (item.Type == 114 && line.StartsWith("    m_FontSize:",StringComparison.Ordinal))
-                item.Data["m_FontSize"]=line[(line.IndexOf(':')+1)..].Trim();
             if (line.Length < 4 || line[2] is ' ' or '-') continue;
             int colon = line.IndexOf(':');
             if (colon > 2) item.Data[line[2..colon]] = line[(colon+1)..].Trim();
@@ -150,11 +148,11 @@ public static partial class UnityImport
             for (var dir = Directory.GetParent(path); dir?.Parent != null; dir = dir.Parent)
                 if (dir.Name == "Assets" && Directory.Exists(Path.Combine(dir.Parent.FullName,"ProjectSettings")))
                 { index = Index(dir.FullName); break; }
-        return ConvertScene(path, index ?? new Dictionary<string,string>(), new(StringComparer.OrdinalIgnoreCase), new(), new());
+        return ConvertScene(path, index ?? new Dictionary<string,string>(), new(StringComparer.OrdinalIgnoreCase), new(), new(), new());
     }
 
     static UnityScene ConvertScene(string path, IReadOnlyDictionary<string,string> index, HashSet<string> stack,
-        Dictionary<string,GameObject> meshes, Dictionary<GameObject,Quaternion> rotations)
+        Dictionary<string,GameObject> meshes, Dictionary<GameObject,Quaternion> rotations, Dictionary<string,ImportedFont> fonts)
     {
         if (stack.Count > 12 || !stack.Add(path)) throw new InvalidDataException("嵌套预制体过深或存在循环。");
         var all = Parse(path);
@@ -253,12 +251,15 @@ public static partial class UnityImport
                             canvas.MatchWidthOrHeight=scaler.Number("m_MatchWidthOrHeight");
                             canvas.ScaleFactor=scaler.Number("m_ScaleFactor",1);
                         }
-                        if (canvas.RenderMode == UnityEngine.RenderMode.WorldSpace)
-                            notes.Add($"{node.Name} 保留世界空间布局字段，当前 HUD 以屏幕坐标显示。");
                         break;
                     }
                     case 20:
                         byObject[c.Id] = node;
+                        if (c.Bool("orthographic",false))
+                            node.Add(new CameraProjectionComponent
+                            {
+                                Orthographic=true, OrthographicSize=Math.Max(.0075f,c.Number("orthographic size",5))
+                            });
                         if (!asCamera && t.Type != 224) notes.Add($"{node.Name} 作为普通节点保留，未切换主摄像机。");
                         break;
                     case 33: case 137:
@@ -375,14 +376,9 @@ public static partial class UnityImport
                         }
                         else if (c.Data.ContainsKey("m_Text") || c.Data.ContainsKey("m_text") && c.Data.ContainsKey("m_fontSize"))
                         {
-                            var ink = c.Color(c.Data.ContainsKey("m_fontColor") ? "m_fontColor" : "m_Color");
-                            int Byte(float value) => (int)MathF.Round(Math.Clamp(value,0,1)*255);
-                            node.Add(new HudComponent
-                            {
-                                Enabled=enabled, Text=Text(c.Get("m_Text",c.Get("m_text"))),
-                                FontSize=c.Number("m_FontSize",c.Number("m_fontSize",18)),
-                                Color=$"#{Byte(ink.W):X2}{Byte(ink.X):X2}{Byte(ink.Y):X2}{Byte(ink.Z):X2}"
-                            });
+                            var label = ImportLabel(c, index, folder?.FullName ?? Path.GetDirectoryName(path)!, fonts, notes);
+                            label.Enabled = enabled;
+                            node.Add(label);
                         }
                         else if (script.EndsWith(".cs",StringComparison.OrdinalIgnoreCase))
                         {
@@ -416,7 +412,7 @@ public static partial class UnityImport
             if (!index.TryGetValue(instance.Part("m_SourcePrefab","guid"),out string? source) ||
                 !source.EndsWith(".prefab",StringComparison.OrdinalIgnoreCase))
             { notes.Add("无法定位预制体 " + instance.Part("m_SourcePrefab","guid")); continue; }
-            var nested = ConvertScene(source,index,stack,meshes,rotations);
+            var nested = ConvertScene(source,index,stack,meshes,rotations,fonts);
             var members = nested.Scene.Objects.Where(n => n.Source is not (World.Light or World.Camera)).ToArray();
             if (scene.Objects.Count + members.Length > 10000) throw new InvalidDataException("对象数量超过 10000。");
             var root = members.Single(n => n.Parent == null);

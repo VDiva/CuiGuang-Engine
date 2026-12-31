@@ -76,7 +76,6 @@ partial class Studio
         if (IsTextFile(item)) return EditText(item);
         var body = new Grid { Background = B(Dark) };
         var meta = Text(item.Name + "   ·   " + item.Size.ToString("N0") + " 字节", Soft).Margin(16,10);
-        Action? dispose = null;
         if (item.IsModel)
         {
             var model = (GameObject)Resource(item);
@@ -104,16 +103,8 @@ partial class Studio
             }));
             body.Children.Add(info);
         }
-        else if (item.Extension is ".wav" or ".mp3" or ".wma" or ".mp4" or ".m4a")
-        {
-            var media = new MediaElement { LoadedBehavior = MediaState.Manual, UnloadedBehavior = MediaState.Stop, Source = new(item.Path) };
-            var controls = Row(Tool("play","播放",media.Play),Tool("pause","暂停",media.Pause),Tool("stop","停止",media.Stop));
-            controls.HorizontalAlignment = HorizontalAlignment.Center;
-            body.Children.Add(Below(controls.Margin(10,12), media));
-            dispose = media.Close;
-        }
         else body.Children.Add(Text("文件位置    " + item.Path).Margin(24));
-        return new(Below(meta, body), () => false, _ => { }, dispose);
+        return new(Below(meta, body), () => false, _ => { });
     }
 
     FrameworkElement InspectGeometry(Func<(Scene scene, GameObject root)> get, out Action invalidate)

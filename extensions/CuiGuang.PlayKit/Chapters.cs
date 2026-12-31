@@ -288,10 +288,9 @@ public sealed class Campaign
                 if(Path.GetExtension(file).ToLowerInvariant() is ".txt" or ".md")
                     File.Copy(file,Path.Combine(folder,Path.GetFileName(file)));
         }
+        CuiGuang.Runtime.PlayerLibraries.CopyTo(source,dest);
         string player=Path.Combine(dest,"Game.exe");
         File.Copy(exe,player);
-        string native=Path.Combine(source,NativeEngine.Library+".dll");
-        if(File.Exists(native)) File.Copy(native,Path.Combine(dest,Path.GetFileName(native)));
         return player;
     }
 }

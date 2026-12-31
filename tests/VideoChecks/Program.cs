@@ -1,12 +1,14 @@
 using System.Diagnostics;
 using System.IO;
-using System.Text;
 using System.Windows;
 using CuiGuang;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
+using FrameWork;
+using FrameWork.Video;
+using UnityEngine.Video;
 
-// Windows-only smoke test. The fixture is generated locally, has no audio track,
-// and never requires downloading media or changing system sound settings.
+// Windows-only smoke test. Both fixtures are generated locally and silent.
 static class Program
 {
     static int result = 1;
@@ -26,7 +28,12 @@ static class Program
             var temp = Directory.CreateTempSubdirectory("CuiGuang-Video-");
             try
             {
+                var file = Path.Combine(temp.FullName,"Assets","Video","test.avi");
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                TestVideo.Write(file);
                 await Run(surface,temp.FullName);
+                await StudioGameVideoChecks.Run(temp.FullName);
+                await MediaPreviewChecks.Run(window,file);
                 result = 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }
@@ -43,9 +50,6 @@ static class Program
 
     static async Task Run(GameSurface surface,string folder)
     {
-        var file = Path.Combine(folder,"Assets","Video","test.avi");
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        WriteTestVideo(file);
         var scene = World.Create(false);
         var owner = new GameObject("intro");
         scene.Objects.Add(owner);
@@ -62,15 +66,15 @@ static class Program
         surface.Bind(game,folder);
         game.Start(projectRoot:folder);
         var camera = new FlyCamera();
-        var timer = Stopwatch.StartNew();
-        async Task Until(Func<bool> done, string stage)
+        async Task Until(Func<bool> done, string stage, bool expectError=false)
         {
+            var timer = Stopwatch.StartNew();
             do
             {
                 game.Step(.016f);
                 surface.Draw(camera,.016f);
                 await Task.Delay(16);
-                if (failure != null) throw new InvalidOperationException(failure);
+                if (failure != null && !expectError) throw new InvalidOperationException(failure);
                 if (timer.Elapsed.TotalSeconds > 15)
                     throw new TimeoutException($"{stage} at {clip.CurrentTimeSeconds:F2}, {clip.VideoWidth}×{clip.VideoHeight}");
             } while (!done());
@@ -79,7 +83,7 @@ static class Program
         await Until(() => prepared == 1 && times > 2,"prepare");
         if (clip.VideoWidth != 64 || clip.VideoHeight != 48 || Math.Abs(clip.DurationSeconds-2) > .1)
             throw new Exception("Unexpected decoded size or duration");
-        Console.WriteLine($"PASS  WPF MediaOpened {clip.VideoWidth}×{clip.VideoHeight} {clip.DurationSeconds:F2}s");
+        Console.WriteLine($"PASS  LibVLC video {clip.VideoWidth}×{clip.VideoHeight} {clip.DurationSeconds:F2}s");
         game.Act(GameAction.PauseVideo,owner.Name,owner);
         await Until(() => !clip.IsPlaying,"pause");
         clip.Seek(.6f);
@@ -108,63 +112,91 @@ static class Program
         await Until(() => !clip.IsPlaying,"stop");
         if (clip.Playback != null || clip.CurrentTimeSeconds != 0) throw new Exception("stop state");
         Console.WriteLine("PASS  replay / stop / cleanup");
+        var player = UnityEngine.GameObject.Wrap(owner).GetComponent<FrameworkVideoPlayer>()!;
+        var video = await ABMrg.LoadAsync<VideoClip>("Video/test");
+        player.Play(video);
+        ABMrg.ReleaseAsset<VideoClip>("Video/test");
+        await Until(() => prepared == 3 && player.CurrentTimeSeconds > .05,"loaded video");
+        player.Pause();
+        player.Seek(.5f);
+        await Until(() => seeks == 3,"loaded video seek");
+        if (player.IsPlaying || Math.Abs(player.CurrentTimeSeconds-1) > .15) throw new Exception("loaded clip position");
+        player.Resume();
+        await Until(() => player.CurrentTimeSeconds > 1.1,"loaded video resume");
+        player.Stop();
+        await Until(() => !player.IsPlaying,"loaded video stop");
+        Console.WriteLine("PASS  ABMrg.LoadAsync<VideoClip> / Play / pause / seek / resume / stop");
+
+        using var pending = ABMrg.LoadStream("Video/test.avi");
+        using var stream = ABMrg.LoadStream("Video/test.avi");
+        if (!pending.CanSeek || !pending.CanRead || !stream.CanSeek || !stream.CanRead ||
+            pending.Seek(8,SeekOrigin.Begin) != 8 || pending.ReadByte() != 'A' || stream.Position != 0)
+            throw new Exception("LoadStream should give each reader a separate position");
+        pending.Position = 0;
+        player.Play(pending);
+        player.Stop(); // No frame has been drawn to bind the decoder yet.
+        if (pending.CanRead || !stream.CanRead) throw new Exception("Unbound video stream ownership");
+        int previousLoops = loops;
+        player.Play(stream,isLoop:true);
+        await Until(() => player.IsPrepared && player.CurrentTimeSeconds > .05,"stream playback");
+        player.Pause();
+        player.Seek(.75f);
+        await Until(() => Math.Abs(player.CurrentTimeSeconds-1.5)<.15,"paused stream seek");
+        if (player.IsPlaying || !stream.CanRead || clip.Playback?.Data != null)
+            throw new Exception("Expected a paused stream, not a buffered copy");
+        player.Resume();
+        await Until(() => loops == previousLoops+1 && player.CurrentTimeSeconds is > .1 and < 1,"stream loop");
+        player.Stop();
+        await Until(() => clip.Playback == null && !stream.CanRead,"release stopped stream");
+        Console.WriteLine("PASS  ABMrg.LoadStream / independent readers / early stop / pause / seek / loop / stop");
+
+        string file = Path.Combine(folder,"Assets","Video","test.avi");
+        string packFile = Path.Combine(folder,"videos.cgpack");
+        await AssetPack.BuildAsync(packFile,new Dictionary<string,string> { [clip.File] = file });
+        var bytes = await ABMrg.LoadAsync<byte[]>("Video/test.avi");
+        using var fileLock = File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None);
+        if (player.BackendName != "LibVLC") throw new Exception("Expected LibVLC");
+        var beforeMemory = (prepared,seeks,loops);
+        player.Play(bytes,isLoop:true);
+        ABMrg.ReleaseAsset<byte[]>("Video/test.avi");
+        player.SetTimeMs(1300);
+        await Until(() => prepared == beforeMemory.prepared+1 && seeks == beforeMemory.seeks+1,"memory clip seek");
+        if (player.VideoWidth != 64 || player.VideoHeight != 48 || player.CurrentSource != "" ||
+            !ReferenceEquals(clip.Playback?.Data,bytes)) throw new Exception("Expected original memory clip");
+        await Until(() => loops == beforeMemory.loops+1,"memory clip loop");
+        player.SetLoop(false);
+        await Until(() => player.CurrentTimeSeconds is > .1 and < 1,"memory clip rewind");
+        player.Stop();
+        await Until(() => clip.Playback == null,"memory clip stop");
+        Console.WriteLine("PASS  LibVLC / ABMrg.LoadAsync<byte[]> / locked source / seek / loop / stop");
+
+        // The original file is still exclusively locked. Decode the pack entry directly.
+        var pack = new AssetPack(packFile);
+        using var packed = pack.OpenStream(clip.File);
+        if (!packed.CanRead || !packed.CanSeek || packed.CanWrite || packed.Length != fileLock.Length)
+            throw new Exception("Expected a bounded, read-only, seekable pack entry");
+        int priorEnds = ended;
+        player.Play(packed);
+        await Until(() => player.IsPrepared && player.CurrentTimeSeconds > .05,"packed stream playback");
+        if (player.VideoWidth != 64 || player.VideoHeight != 48 || clip.Playback?.Data != null)
+            throw new Exception("Unexpected packed video frame");
+        player.SetTimeMs(1600);
+        await Until(() => ended == priorEnds+1,"packed stream completion");
+        if (packed.CanRead || clip.Playback != null) throw new Exception("Completed clip retained pack stream");
+        Console.WriteLine("PASS  AssetPack.OpenStream / locked original / seek / completion / release");
+
+        using var broken = new MemoryStream("invalid media"u8.ToArray(),writable:false);
+        player.Play(broken);
+        await Until(() => failure != null,"stream decode error",expectError:true);
+        if (broken.CanRead || clip.Playback != null) throw new Exception("Failed decoder retained its stream");
+        failure = null;
+        using var closing = pack.OpenStream(clip.File);
+        player.Play(closing);
+        await Until(() => player.IsPrepared,"stream after decode error");
+        surface.Dispose();
+        if (closing.CanRead) throw new Exception("Closing game surface retained its stream");
+        using var packLock = File.Open(packFile,FileMode.Open,FileAccess.Read,FileShare.None);
+        Console.WriteLine("PASS  release streams on decode failure and game surface shutdown");
     }
 
-    // 24-bit uncompressed AVI, 2 seconds of moving color bands, 10 frames per second.
-    static void WriteTestVideo(string path)
-    {
-        const int width=64,height=48,frames=20,fps=10,size=width*height*3;
-        using var output = File.Create(path);
-        using var writer = new BinaryWriter(output);
-        void Tag(string name) => writer.Write(Encoding.ASCII.GetBytes(name));
-        void Ints(params int[] values) { foreach (int value in values) writer.Write(value); }
-        void Chunk(string name, Action data)
-        {
-            Tag(name);
-            long at = output.Position;
-            writer.Write(0);
-            data();
-            long end = output.Position;
-            output.Position=at;
-            writer.Write((int)(end-at-4));
-            output.Position=end;
-        }
-        Chunk("RIFF",() =>
-        {
-            Tag("AVI ");
-            Chunk("LIST",() =>
-            {
-                Tag("hdrl");
-                Chunk("avih",() => Ints(1000000/fps,size*fps,0,16,frames,0,1,size,width,height,0,0,0,0));
-                Chunk("LIST",() =>
-                {
-                    Tag("strl");
-                    Chunk("strh",() =>
-                    {
-                        Tag("vids"); Tag("DIB ");
-                        Ints(0,0,0,1,fps,0,frames,size,-1,0,0,width | height<<16);
-                    });
-                    Chunk("strf",() => Ints(40,width,height,1 | 24<<16,0,size,0,0,0,0));
-                });
-            });
-            Chunk("LIST",() =>
-            {
-                Tag("movi");
-                for (int i=0;i<frames;i++) Chunk("00db",() =>
-                {
-                    for (int y=0;y<height;y++)
-                    for (int x=0;x<width;x++)
-                    {
-                        writer.Write((byte)(x*4+i*12));
-                        writer.Write((byte)(y*5));
-                        writer.Write((byte)(255-i*12));
-                    }
-                });
-            });
-            Chunk("idx1",() =>
-            {
-                for (int i=0;i<frames;i++) { Tag("00db"); Ints(16,4+i*(size+8),size); }
-            });
-        });
-    }
 }

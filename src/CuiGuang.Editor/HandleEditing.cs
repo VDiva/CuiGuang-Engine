@@ -57,12 +57,13 @@ partial class Studio
 
     void SnapSelectionToGrid()
     {
-        var roots = SelectionRoots();
+        var roots = EditablePoses();
+        if (roots.Length == 0) return;
         Remember();
         foreach (var root in roots)
         {
-            var p = root.WorldPosition;
-            root.TrySetWorldPosition(new(RoundStep(p.X, gridStep), RoundStep(p.Y, gridStep), RoundStep(p.Z, gridStep)));
+            var p = root.Position;
+            root.MoveTo(new(RoundStep(p.X, gridStep), RoundStep(p.Y, gridStep), RoundStep(p.Z, gridStep)));
         }
         SyncNumbers();
     }
@@ -88,16 +89,54 @@ partial class Studio
         return new Vector3(MathF.Atan2(-z.Y, cosPitch), yaw, roll) / GameObject.Rad;
     }
 
-    readonly record struct LocalPose(Vector3 Position, Vector3 Rotation, Vector3 Scale)
+    readonly record struct LocalPose(Vector3 Position, Vector3 Rotation, Vector3 Scale, Vector2? Anchored)
     {
-        public LocalPose(GameObject obj) : this(obj.Position, obj.Rotation, obj.Scale) { }
-        public void Restore(GameObject obj) => (obj.Position, obj.Rotation, obj.Scale) = (Position, Rotation, Scale);
+        public LocalPose(GameObject obj) : this(obj.Position, obj.Rotation, obj.Scale, obj.Get<RectTransformComponent>()?.AnchoredPosition) { }
+        public void Restore(GameObject obj)
+        {
+            (obj.Position, obj.Rotation, obj.Scale) = (Position, Rotation, Scale);
+            if (Anchored is {} anchor) obj.Get<RectTransformComponent>()!.AnchoredPosition = anchor;
+        }
     }
 
-    readonly record struct DragPose(GameObject Object, LocalPose Local, Vector3 Position, Matrix4x4 Orientation, Matrix4x4 ToParent)
+    readonly record struct DragPose(GameObject Object, LocalPose Local, Vector3 Position, Matrix4x4 Orientation,
+        Matrix4x4 ToParent, Matrix4x4? CanvasInverse = null)
     {
         public DragPose(GameObject obj) : this(obj, new LocalPose(obj), obj.WorldPosition, OrientationOf(obj),
             Matrix4x4.Transpose(OrientationOf(obj.Parent))) { }
+
+        public void MoveTo(Vector3 world)
+        {
+            if (CanvasInverse is not {} inverse) { Object.TrySetWorldPosition(world); return; }
+            // X/Y on a RectTransform are offsets from its anchors. Only Z
+            // belongs to the object's ordinary local position.
+            var delta = Vector3.TransformNormal(world - Position, inverse);
+            Object.Get<RectTransformComponent>()!.AnchoredPosition = Local.Anchored!.Value + new Vector2(delta.X, delta.Y);
+            Object.Position = Local.Position + Vector3.UnitZ * delta.Z;
+        }
+    }
+
+    static Matrix4x4 CanvasOrientation(Matrix4x4 world)
+    {
+        var up = Vector3.TransformNormal(Vector3.UnitY, world);
+        var right = Vector3.TransformNormal(Vector3.UnitX, world);
+        return Matrix4x4.CreateWorld(Vector3.Zero, Vector3.Cross(up, right), up);
+    }
+
+    DragPose[] EditablePoses()
+    {
+        var view = SceneUiView();
+        var poses = new List<DragPose>();
+        foreach (var obj in SelectionRoots())
+        {
+            if (obj.Get<RectTransformComponent>() == null || UiLayout.IsWorldRoot(obj))
+                poses.Add(new(obj));
+            else if (UiLayout.CanEditAnchors(obj) && view.TryProject(obj, out var quad) &&
+                Matrix4x4.Invert(quad.ParentToWorld, out var inverse))
+                poses.Add(new(obj, new(obj), quad.LocalToWorld.Translation, CanvasOrientation(quad.LocalToWorld),
+                    Matrix4x4.Transpose(CanvasOrientation(quad.ParentToWorld)), inverse));
+        }
+        return poses.ToArray();
     }
 
     sealed class HandleDrag
@@ -116,9 +155,9 @@ partial class Studio
 
         public HandleDrag(Studio studio, Point pointer, Vector3? vertex)
         {
-            Start = studio.SelectionRoots().Select(o => new DragPose(o)).ToArray();
+            Start = studio.EditablePoses();
             Pivot = studio.EditPivot();
-            Basis = studio.localSpace ? OrientationOf(studio.selected) : Matrix4x4.Identity;
+            Basis = studio.localSpace ? studio.HandleOrientation() : Matrix4x4.Identity;
             Center = studio.centerPivot;
             Pixel = studio.UnitsPerPixel(Pivot);
             Origin = studio.manipulator.Origin;
@@ -131,7 +170,7 @@ partial class Studio
         public void Move(Vector3 delta)
         {
             Translation = delta;
-            foreach (ref readonly var item in Start.AsSpan()) item.Object.TrySetWorldPosition(item.Position + delta);
+            foreach (ref readonly var item in Start.AsSpan()) item.MoveTo(item.Position + delta);
         }
 
         public void Rotate(Vector3 normal, float degrees)
@@ -140,7 +179,7 @@ partial class Studio
             foreach (ref readonly var item in Start.AsSpan())
             {
                 item.Object.Rotation = degrees == 0 ? item.Local.Rotation : ToEuler(item.Orientation * delta * item.ToParent);
-                if (Center) item.Object.TrySetWorldPosition(Pivot + Vector3.TransformNormal(item.Position - Pivot, delta));
+                if (Center) item.MoveTo(Pivot + Vector3.TransformNormal(item.Position - Pivot, delta));
             }
         }
 
@@ -162,7 +201,7 @@ partial class Studio
                 if (!Center) continue;
                 var radius = item.Position - Pivot;
                 var alongAxis = uniform ? radius : Vector3.Dot(normal, radius) * normal;
-                item.Object.TrySetWorldPosition(item.Position + alongAxis * (factor - 1));
+                item.MoveTo(item.Position + alongAxis * (factor - 1));
             }
         }
     }

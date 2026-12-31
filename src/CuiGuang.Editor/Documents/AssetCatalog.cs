@@ -92,7 +92,8 @@ partial class Studio
         ProjectAction(() =>
         {
             directory ??= CurrentFolder;
-            string stem = kind.Extension == ".cs" ? "PlayerController" : parentMaterial != null
+            string stem = kind.Extension == ".cs" ? "PlayerController" :
+                kind.Extension == ".xlsx" && ProjectTables.InFolder(project.Root, directory) ? "Test" : parentMaterial != null
                 ? Path.GetFileNameWithoutExtension(parentMaterial.Path) + "_实例" : "新建" + kind.Label;
             string proposed = stem;
             for (int i = 1; Path.Exists(Path.Combine(directory, proposed + kind.Extension)); i++) proposed = stem + i;
@@ -136,6 +137,8 @@ partial class Studio
                 tree.Objects.Add(root); PrefabAsset.Save(tree, root, path); break;
             case ".cs": WriteNewScript(path); break;
             case ".cg2d": Create2DAsset(path); break;
+            case ".xlsx" when project != null && ProjectTables.InFolder(project.Root, path):
+                CuiGuang.Tables.FrameworkSheet.CreateTemplate(path); break;
             case ".csv" or ".xlsx": CreateSheetAsset(path); break;
             case ".cgmi" when parent != null: new MaterialInstanceAsset { ParentId = parent.Id }.Save(path); break;
             default:

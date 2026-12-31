@@ -65,6 +65,48 @@ public sealed partial class TablesPanel
         }
         var loaded = Formats.Load(workbook);
         Require(loaded.Count == 2 && (int)Catalog.Validate(loaded)["Two"][0]["数量"] == 2 && loaded[0].Rows().Single()[1] == "", "多表、跳列和公式缓存值");
+        Require(FrameworkSheet.Read(workbook)[1].Rows.Single()[2] == "2", "单行字段类型表头转换");
+        var native = Path.Combine(dir, "Native.xlsx");
+        Workbook.Save([Sheet.FromRows("Words", [["Key:string"], ["string"], ["Value"]])], native);
+        Require(FrameworkSheet.Read(native).Single().Rows.Length == 2, "单行表头后的类型名称保留为数据");
+
+        var template = Path.Combine(dir, "Test.xlsx");
+        FrameworkSheet.CreateTemplate(template);
+        var test = FrameworkSheet.Read(template).Single();
+        Require(test.Names[0] == "Key" && test.Rows.Single()[0] == "Test" && test.Descriptions[0] == "主键", "配置表模板");
+        var sheetPanel = new TablesPanel(template);
+        Require(!sheetPanel.ReadOnlyAsset && sheetPanel.current!.Data.Rows.Count == 1, "三行表头不作为数据");
+        sheetPanel.schema.Text += ",Level:long,Cost:double,Pos:Vector2,Scale:Vector3,Tags:string[],Steps:int[],Weights:float[]";
+        sheetPanel.Apply();
+        sheetPanel.UndoAsset();
+        Require(sheetPanel.current!.Descriptions![0] == "主键" && sheetPanel.current.Schema.Length == 5, "模板撤销后保留说明");
+        sheetPanel.RedoAsset();
+        var data = sheetPanel.current!.Data;
+        data.Rows[0]["Level"] = "9000000000";
+        data.Rows[0]["Cost"] = "0.125";
+        data.Rows[0]["Pos"] = "1, 2";
+        data.Rows[0]["Tags"] = "A, B";
+        data.Rows[0]["Steps"] = "3, 4";
+        data.Rows[0]["Weights"] = "0.2,0.8";
+        data.Rows.Add("Test");
+        sheetPanel.Check();
+        sheetPanel.SaveAsset(template);
+        using (var editing = new FileStream(template, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            test = FrameworkSheet.Read(template).Single();
+        Require(test.Rows.Length == 2 && test.Types[7] == "Vector2" &&
+            test.Rows[0].Skip(5).SequenceEqual(["9000000000", "0.125", "1,2", "0,0,0", "A, B", "3,4", "0.2,0.8"]) &&
+            test.Rows[1][2] == "0" && test.Descriptions[5] == "Level", "Unity 类型、空值、重复主键、保存与文件共享");
+        Require(!new TablesPanel(template).ReadOnlyAsset, "模板增改字段后可再次编辑");
+        var invalid = Path.Combine(dir, "Invalid.xlsx");
+        var monster = new Sheet("Monster", ["Id:string", "Point:Vector3"], ["Key:主键", "坐标:说明"]);
+        monster.Data.Rows.Add("Boss", "1,2");
+        Workbook.Save([monster], invalid);
+        try { FrameworkSheet.Read(invalid); throw new InvalidOperationException("应拒绝错误的向量长度"); }
+        catch (InvalidDataException e) { Require(e.Message.Contains("Monster 第 4 行、第 2 列"), "转换错误定位"); }
+        monster.Data.Rows[0][1] = "1,2,3";
+        Workbook.Save([monster], invalid, true);
+        Require(FrameworkSheet.Read(invalid).Single().Descriptions[0] == "Key:主键", "说明中可含冒号");
+        Reject(() => new Sheet("Bad", ["Key:string", "X:Foo<int>"], []), "模板类型白名单");
 
         var sample = Catalog.Sample().ToList();
         var saved = Path.Combine(dir, "Saved.xlsx");

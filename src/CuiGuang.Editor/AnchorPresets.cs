@@ -102,11 +102,11 @@ partial class Studio
 
     void ApplyAnchors(GameObject owner, int horizontal, int vertical, bool reset)
     {
-        var surface = screen.IsVisible ? screen : gameScreen;
+        var layout = CanvasSize();
         var before = playing ? null : scene.Clone();
         try
         {
-            if (!UiLayout.ApplyAnchorPreset(owner, horizontal, vertical, (float)surface.ActualWidth, (float)surface.ActualHeight, reset)) return;
+            if (!UiLayout.ApplyAnchorPreset(owner, horizontal, vertical, layout.X, layout.Y, reset)) return;
         }
         catch (Exception ex) { Log(ex.GetBaseException().Message); return; }
         if (before != null) RecordUndo(before, scene.Objects.IndexOf(selected));

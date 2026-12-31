@@ -20,6 +20,7 @@ public static class StudioHubTest {
     [DllImport("user32.dll")] static extern int GetWindowTextW(IntPtr hwnd, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder title, int length);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, nint w, nint l);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll", ExactSpelling=true)] public static extern IntPtr GetClassLongPtrW(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
     public static IntPtr Find(int id, string title) {
         IntPtr result = IntPtr.Zero;
@@ -42,6 +43,8 @@ function Wait-StudioWindow([string]$Title) {
         if ($instance.HasExited) { throw "Unexpected Studio exit $($instance.ExitCode)" }
         $found = [StudioHubTest]::Find($instance.Id, $Title)
         if ($found -ne [IntPtr]::Zero) {
+            # GPUI registers the Studio icon on the window class (GCLP_HICON).
+            if ([StudioHubTest]::GetClassLongPtrW($found, -14) -eq [IntPtr]::Zero) { throw "Missing Studio window icon on $Title" }
             [void][StudioHubTest]::ShowWindow($found, 8)
             Start-Sleep -Milliseconds 450
             return $found

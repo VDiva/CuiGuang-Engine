@@ -1,6 +1,7 @@
 using CuiGuang.Core;
 using CuiGuang.Editor;
 using U = UnityEngine;
+using System.Numerics;
 
 static class RectChecks
 {
@@ -138,5 +139,78 @@ static class RectChecks
         added.AddComponent<U.Canvas>();
         Check(added.transform is U.RectTransform && added.GetComponent<U.Canvas>() != null,"runtime canvas dependency");
         Console.WriteLine("PASS RectTransform anchors / Canvas HUD / prefab camera / script reference remapping");
+        CheckCanvasCoordinates(scene);
+    }
+
+    static void CheckCanvasCoordinates(Scene scene)
+    {
+        var board = SceneObjectFactory.Create(scene,"worldCanvas");
+        var panel = SceneObjectFactory.Create(scene,"panel",board);
+        var button = SceneObjectFactory.Create(scene,"button",panel);
+        var root = (U.RectTransform)U.GameObject.Wrap(board).transform;
+        var rect = (U.RectTransform)U.GameObject.Wrap(button).transform;
+        root.position = new(0,2,0);
+        root.localEulerAngles = new(10,35,-8);
+        panel.Rotation = new(0,0,18);
+        panel.Scale = new(.75f,1.3f,1);
+        rect.anchorMin = rect.anchorMax = new(.4f,.6f);
+        rect.anchoredPosition3D = new(80,-60,3);
+        rect.pivot = new(.35f,.7f);
+        var view = UiView.Game(scene,1600,900);
+        Check(view.TryProject(button,out var quad) && quad.Visible && !quad.Overlay &&
+            root.rect.width == 800 && root.rect.height == 600 && root.localPosition.y == 2,
+            "world canvas uses authored dimensions and position");
+        var corners = new U.Vector3[4];
+        rect.GetWorldCorners(corners);
+        Check(Vector3.Distance((corners[0]+corners[2])*.5f,quad.WorldCenter) < .0001f &&
+            U.Vector3.Distance(rect.position,quad.LocalToWorld.Translation) < .0001f,
+            "script corners, pivot and renderer agree for tilted nested UI");
+        var start = quad.Pixel(quad.Pivot);
+        var end = quad.Pixel(quad.Pivot + quad.AxisX * 25 + quad.AxisY * 11);
+        Check(quad.TryDrag(start,end,out var delta) && Vector2.Distance(delta,new(25,11)) < .001f,
+            "perspective drag in scaled rotated parent");
+        var eye = U.Camera.main!;
+        var pixel = eye.WorldToScreenPoint(rect.position);
+        Check(U.Screen.width==1600 && U.Screen.height==900 &&
+            U.Vector3.Distance(eye.ScreenToWorldPoint(pixel),rect.position) < .001f &&
+            U.RectTransformUtility.ScreenPointToLocalPointInRectangle(rect,pixel,eye,out var point) &&
+            point.magnitude < .002f && U.RectTransformUtility.RectangleContainsScreenPoint(rect,pixel,eye),
+            "screen point to rotated canvas and back");
+        var requested = rect.position + new U.Vector3(.25f,.1f,.04f);
+        rect.position = requested;
+        Check(view.TryProject(button,out var moved) && Vector3.Distance(requested,moved.LocalToWorld.Translation) < .0001f,
+            "Transform.position writes through anchors");
+        var native = new CuiGuang.Transform(button);
+        native.Translate(new(.45f,0,0));
+        Check(U.Vector3.Distance(rect.position,requested+new U.Vector3(.45f,0,0)) < .0001f,
+            "native and compatibility transforms agree");
+        var camera = new FlyCamera();
+        view.Frame(camera,quad);
+        var edit = new UiView(scene,1600,900,camera.View,camera.Projection(1600f/900),true);
+        Check(edit.TryProject(button,out var framed) && framed.Visible,"frame oblique canvas");
+
+        var canvas = root.GetComponent<U.Canvas>()!;
+        canvas.renderMode = U.RenderMode.ScreenSpaceCamera;
+        canvas.worldCamera = U.Camera.main;
+        canvas.planeDistance = 6;
+        Check(view.TryProject(board,out var cameraPlane) && !cameraPlane.Overlay &&
+            cameraPlane.A.Length() < .001f && Vector2.Distance(cameraPlane.C,new(1600,900)) < .001f &&
+            Math.Abs(root.position.z-3) < .001f,"camera canvas fits actual frustum");
+        canvas.worldCamera!.orthographic = true;
+        canvas.worldCamera.orthographicSize = 4;
+        var ortho = UiView.Game(scene,800,600);
+        Check(ortho.TryProject(board,out cameraPlane) && Math.Abs(cameraPlane.WorldSize.Y-8) < .001f &&
+            Vector2.Distance(cameraPlane.C,new(800,600)) < .001f,"orthographic canvas plane");
+        canvas.renderMode = U.RenderMode.ScreenSpaceOverlay;
+        Check(ortho.TryProject(board,out var overlay) && overlay.Overlay && overlay.A.Length() < .001f,
+            "overlay ignores camera");
+        CuiGuang.Input.PointerMoved(new(175,230));
+        Check(U.RectTransformUtility.ScreenPointToWorldPointInRectangle(root,U.Input.mousePosition,null,out var hit) &&
+            hit == new U.Vector3(175,370,0),"overlay pointer origin and plane intersection");
+        ortho.Frame(camera,overlay);
+        edit = new UiView(scene,800,600,camera.View,camera.Projection(4f/3),true);
+        Check(edit.TryProject(board,out var plane) && plane.Visible && !plane.Overlay &&
+            plane.A.X > 0 && plane.C.X < 800, "frame pixel-sized scene canvas beyond game far plane");
+        Console.WriteLine("PASS world/overlay/camera UI coordinates, tilted parent, perspective drag, script transforms and framing");
     }
 }

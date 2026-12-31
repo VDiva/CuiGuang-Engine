@@ -6,6 +6,14 @@ Rust Studio 使用 GPUI、gpui_platform 和 Windows 系统接口。解析后的�
 
 编辑器的物理场景使用 BepuPhysics 和 BepuUtilities 2.4.0，发布包附带 `AssetEditors/Licenses/Apache-2.0.txt` 和 `README.md`。音频编辑和 Rust Studio 游戏预览使用 [NAudio.Core 和 NAudio.WinMM 2.2.1](https://github.com/naudio/NAudio)，Copyright (c) Mark Heath 2023。适用下方的 MIT 许可，发布包另附 `AssetEditors/Licenses/NAudio.txt`。
 
+WebSocket 服务端使用 .NET 8 的 ASP.NET Core Kestrel（Microsoft.AspNetCore.App）。发布包包含 .NET 的 MIT 许可与 ASPNETCORE-THIRD-PARTY-NOTICES.txt。
+
+## 音视频播放
+
+编辑器和播放器通过 [LibVLCSharp 3.10.2](https://code.videolan.org/videolan/LibVLCSharp/-/tree/3082c09ca955131c705fc4767fde03e9c4a14999) 动态加载 [LibVLC 3.0.24](https://code.videolan.org/videolan/vlc/-/tree/3.0.24)。LibVLC 版权所有 © 1996–2026 VideoLAN and VLC Authors。
+
+VideoLAN 在这两个 NuGet 包中均声明采用 LGPL 2.1 或更高版本。Windows x64 发布目录中的 `libvlc/win-x64/` 包含原生动态库、插件和许可正文 `LGPL-2.1.txt`。
+
 ## 编译器
 
 编辑器包含 .NET 8 SDK 提供的 Microsoft.CodeAnalysis 与 Microsoft.CodeAnalysis.CSharp。Roslyn 编译器的版权声明为 Copyright (c) .NET Foundation and Contributors。许可正文见下方 MIT 文本以及随包附带的 .NET 声明。
@@ -14,7 +22,12 @@ Rust Studio 使用 GPUI、gpui_platform 和 Windows 系统接口。解析后的�
 
 | 组件 | 版本 | 引用方式 | 对应版本的许可证 |
 | --- | --- | --- | --- |
+| Kcp | 2.7.1 | 直接 | [Kcp](https://github.com/KumoKyaku/kcp/blob/b2a967737318aec81c08ba317fd727d5891ed4e8/LICENSE) |
+| [LibVLCSharp](https://www.nuget.org/packages/LibVLCSharp/3.10.2) | 3.10.2 | 直接 | [LGPL-2.1-or-later](https://licenses.nuget.org/LGPL-2.1-or-later) |
+| [VideoLAN.LibVLC.Windows](https://www.nuget.org/packages/VideoLAN.LibVLC.Windows/3.0.24) | 3.0.24 | 直接 | [LGPL-2.1-or-later](https://licenses.nuget.org/LGPL-2.1-or-later) |
+| Steamworks.NET | 2024.8.0 | 直接 | [Steamworks.NET](https://github.com/rlabrecque/Steamworks.NET/blob/2024.8.0/LICENSE.txt) |
 | SharpGLTF.Core | 1.0.6 | 直接 | [SharpGLTF](https://github.com/vpenades/SharpGLTF/blob/5153478a209ca2e276d8092f7166ff9d7ae4974f/LICENSE) |
+| SharpZipLib | 1.4.2 | 直接 | [SharpZipLib](https://github.com/icsharpcode/SharpZipLib/blob/33f64eb0f28cdd2b084cb822fcc224c7c5aba553/LICENSE.txt) |
 | Vortice.Direct3D11 | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
 | Vortice.Direct3D9 | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
 | Vortice.D3DCompiler | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
@@ -28,10 +41,25 @@ Rust Studio 使用 GPUI、gpui_platform 和 Windows 系统接口。解析后的�
 
 上游许可证及 NuGet 元数据中的版权年份有差异时，两份声明均予保留。
 
+### Kcp
+
+Copyright (c) 2019 云却
+
+### Steamworks.NET
+
+Copyright (c) 2013-2022 Riley Labrecque
+
+Steamworks.NET 使用下方的 MIT 许可。引擎不附带 Valve 的 `steam_api64.dll`，Steam 游戏由开发者从自己的 Steamworks SDK 提供该文件。
+
 ### SharpGLTF.Core
 
 - Copyright (c) 2019 Vicente Penades
 - Copyright (c) 2025 Vicente Penades
+
+### SharpZipLib
+
+- Copyright © 2000-2018 SharpZipLib Contributors
+- Copyright © 2000-2022 SharpZipLib Contributors
 
 ### Vortice.Direct3D11, Vortice.Direct3D9, Vortice.D3DCompiler, Vortice.DirectX, Vortice.DXGI, Vortice.Mathematics
 

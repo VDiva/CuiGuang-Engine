@@ -33,12 +33,23 @@ public static class SceneObjectFactory
 
         GameObject result;
         if (shape == "eventSystem") result = EventSystem();
-        else if (shape == "canvas")
+        else if (shape is "canvas" or "cameraCanvas" or "worldCanvas")
         {
-            result = Place(Canvas(), parent);
+            var canvas = Canvas();
+            if (shape != "canvas")
+            {
+                // A nested Canvas inherits the parent mode. Explicit modes need a
+                // separate root, while keeping the same non-UI scene parent.
+                while (parent?.Get<RectTransformComponent>() != null) parent = parent.Parent;
+                bool world = shape == "worldCanvas";
+                canvas.Name = world ? "World Canvas" : "Camera Canvas";
+                UiLayout.SetRenderMode(canvas,canvas.Get<CanvasComponent>()!,world
+                    ? UnityEngine.RenderMode.WorldSpace : UnityEngine.RenderMode.ScreenSpaceCamera);
+            }
+            result = Place(canvas, parent);
             EventSystem();
         }
-        else if (shape is "panel" or "text" or "image" or "rawImage" or "button" or "slider" or "toggle" or "inputField")
+        else if (shape is "panel" or "text" or "tmpText" or "image" or "rawImage" or "button" or "slider" or "toggle" or "inputField")
         {
             // A context click inside a canvas keeps that exact parent. Otherwise prefer a
             // live canvas, even when a hidden canvas occurs first in the hierarchy.
@@ -74,6 +85,15 @@ public static class SceneObjectFactory
 
     static GameObject Control(string shape)
     {
+        if (shape == "tmpText")
+            return new GameObject("TMP Text")
+            {
+                Components = [
+                    new RectTransformComponent { SizeDelta = new(320,80) },
+                    new HudComponent { Kind=HudKind.Label, Text="New Text", FontSize=36, Color="#FFFFFF",
+                        Typography=UiTextStyle.Default with { Alignment=UiTextAlignment.Center } }
+                ]
+            };
         string type = char.ToUpperInvariant(shape[0]) + shape[1..];
         var obj = new GameObject(type);
         if (shape == "panel")
@@ -139,9 +159,28 @@ public static class SceneObjectFactory
 
     // Several independently editable UI components share a storage class. Only expose
     // properties the selected kind actually consumes, and keep its identity stable.
-    public static bool ShowUIProperty(Component component, string property, bool anchored)
+    public static bool ShowUIProperty(Component component, string property, bool anchored, GameObject? owner = null)
     {
         if (property == "Enabled") return true;
+        if (owner != null && component is RectTransformComponent &&
+            owner.Parent?.Get<RectTransformComponent>() == null && owner.Components.Any(c => c is CanvasComponent))
+            return property == "Pivot" || (property == "SizeDelta" && UiLayout.IsWorldRoot(owner));
+        if (owner != null && component is CanvasComponent canvas)
+        {
+            if (owner.Parent?.Get<RectTransformComponent>() != null)
+                return property == "OverrideSorting" || (property == "SortingOrder" && canvas.OverrideSorting);
+            bool screen = canvas.RenderMode != UnityEngine.RenderMode.WorldSpace;
+            return property switch
+            {
+                "RenderMode" or "SortingOrder" => true,
+                "PlaneDistance" => canvas.RenderMode == UnityEngine.RenderMode.ScreenSpaceCamera,
+                "ScaleMode" => screen,
+                "ScaleFactor" => screen && canvas.ScaleMode != 1,
+                "ReferenceResolution" or "ScreenMatchMode" => screen && canvas.ScaleMode == 1,
+                "MatchWidthOrHeight" => screen && canvas.ScaleMode == 1 && canvas.ScreenMatchMode == 0,
+                _ => false
+            };
+        }
         if (component is UiControllerComponent ui) return ui.Kind switch
         {
             UiControllerKind.GraphicRaycaster => property == "IgnoreReversedGraphics",

@@ -115,6 +115,7 @@ catch(InvalidDataException) { Console.WriteLine("PASS cyclic hierarchy rejected"
 
 MediaChecks.Run(temp);
 RectChecks.Run(temp);
+LabelChecks.Run(temp);
 WidgetChecks.Run(temp);
 if (args.Length == 0) return;
 string dest = args.Length > 1 ? Path.GetFullPath(args[1]) : Path.Combine(temp,"FrameWork");

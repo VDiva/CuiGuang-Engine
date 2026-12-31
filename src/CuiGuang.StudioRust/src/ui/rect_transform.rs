@@ -35,6 +35,8 @@ impl Studio {
         &self,
         component: usize,
         info: &ComponentInfo,
+        ui: bool,
+        root_mode: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Div {
         let prop = |name: &str| info.fields.iter().enumerate().find(|(_, p)| p.name == name);
@@ -46,6 +48,11 @@ impl Studio {
         let h = axis_preset(read("AnchorMin.X"), read("AnchorMax.X"));
         let v = axis_preset(read("AnchorMin.Y"), read("AnchorMax.Y"));
         let mut layout = column().flex_none().gap_1().px_3();
+        let anchored = ui && root_mode.is_none();
+        if matches!(root_mode, Some("ScreenSpaceOverlay" | "ScreenSpaceCamera")) {
+            layout =
+                layout.child(label("位置和尺寸由画布模式与游戏视图决定", MUTED).text_size(px(11.)));
+        }
         if self.doc.nodes[self.doc.id].can_edit_anchors
             && self.doc.group.is_empty()
             && !self.session.playing
@@ -129,11 +136,21 @@ impl Studio {
         }
         for (key, title) in [
             ("AnchoredPosition", "锚点位置"),
-            ("SizeDelta", "尺寸增量"),
+            (
+                "SizeDelta",
+                if root_mode == Some("WorldSpace") {
+                    "画布尺寸"
+                } else {
+                    "尺寸增量"
+                },
+            ),
             ("Pivot", "轴心"),
             ("AnchorMin", "最小锚点"),
             ("AnchorMax", "最大锚点"),
         ] {
+            if prop(&format!("{key}.X")).is_none() {
+                continue;
+            }
             let mut line = row()
                 .h(px(23.))
                 .gap_1()
@@ -181,7 +198,22 @@ impl Studio {
                         ),
                 );
             }
+            if anchored && key == "AnchoredPosition" {
+                line = line.child(self.transform_axis(2, cx));
+            }
             layout = layout.child(line);
+        }
+        if anchored {
+            for (first, title) in [(3, "旋转"), (6, "缩放")] {
+                let mut line = row()
+                    .h(px(23.))
+                    .gap_1()
+                    .child(label(title, SOFT).w(px(68.)));
+                for axis in first..first + 3 {
+                    line = line.child(self.transform_axis(axis, cx));
+                }
+                layout = layout.child(line);
+            }
         }
         layout
     }

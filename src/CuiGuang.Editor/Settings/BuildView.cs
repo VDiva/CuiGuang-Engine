@@ -5,6 +5,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using CuiGuang.Core;
+using CuiGuang.Updates;
 using Microsoft.Win32;
 using static CuiGuang.Editor.Kit;
 
@@ -45,25 +46,47 @@ internal sealed partial class StudioSettingsWindow
         var destination = Input(root != null ? Path.Combine(root,"Build") :
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),"CuiGuangBuilds"));
         AutomationProperties.SetName(destination,"输出目录");
+        bool canExportDelta = includeScripts && exportDelta != null;
         var browse = Command("浏览…",() =>
         {
-            var picker = new OpenFolderDialog { Title = "选择导出位置，将在目录内新建游戏文件夹" };
+            var picker = new OpenFolderDialog { Title = "选择输出目录" };
             if (Directory.Exists(destination.Text)) picker.InitialDirectory = destination.Text;
             else if (root != null) picker.InitialDirectory = root;
             if (picker.ShowDialog(this) == true) destination.Text = picker.FolderName;
         },width:80);
         panel.Children.Add(Docked(null,browse,destination.Margin(0,0,8)).Margin(0,10,0,6));
-        panel.Children.Add(Note("每次构建都会新建游戏文件夹，保留之前的版本。",Muted));
-        var autoOpen = Toggle(page == SettingsPage.Build,"构建后打开输出文件夹");
+        panel.Children.Add(Note(canExportDelta ? "构建会新建游戏文件夹。单独导出增量包只生成发布目录，保留之前的版本。" :
+            "每次构建都会新建游戏文件夹，保留之前的版本。",Muted));
+        if (root != null)
+            panel.Children.Add(Note("构建会包含 Assets 下所有支持的运行时资源，包括未引用的文本和配置。请将私密文件移出 Assets。",Soft));
+        var autoOpen = Toggle(page == SettingsPage.Build,canExportDelta ? "完成后打开输出文件夹" : "构建后打开输出文件夹");
+        AutomationProperties.SetName(autoOpen,"构建后打开输出文件夹");
         panel.Children.Add(autoOpen.Margin(0,7,0,0));
+        HotUpdateView? updates = null;
+        if (includeScripts && root != null)
+        {
+            try { updates = new HotUpdateView(this,panel,root); }
+            catch (Exception e)
+            {
+                panel.Children.Add(Note("无法读取热更新配置，本次构建将关闭热更新。" + e.Message,Warning).Margin(0,8,0,0));
+            }
+        }
         var result = new StackPanel { Visibility = Visibility.Collapsed };
         panel.Children.Add(result);
         var progress = new ProgressBar { Height = 3, IsIndeterminate = true, Visibility = Visibility.Collapsed };
         AddBar(progress,Dock.Bottom);
         bool trusted = false;
-        var buildOnly = Command("构建",() => Start(false),page == SettingsPage.Build);
+        var buildOnly = Command("构建",() => Start(false),page == SettingsPage.Build,canExportDelta ? 70 : 88);
         var buildAndRun = Command("构建并运行",() => Start(true),page == SettingsPage.Run,112);
-        actions.Children.Add(Command("关闭",Close).Margin(0,0,12));
+        actions.Children.Add(Command("关闭",Close,width:canExportDelta ? 66 : 88).Margin(0,0,12));
+        Button? deltaButton = null;
+        if (canExportDelta)
+        {
+            deltaButton = Command("导出热更新增量包",() => Start(false,deltaOnly:true),width:134);
+            AutomationProperties.SetName(deltaButton,"导出热更新增量包");
+            deltaButton.ToolTip = "与上一版发布目录对比，仅导出变更文件和 latest.json。";
+            actions.Children.Add(deltaButton.Margin(0,0,8));
+        }
         actions.Children.Add(buildOnly.Margin(0,0,8));
         actions.Children.Add(buildAndRun);
         scenes.SelectionChanged += (_,_) =>
@@ -74,6 +97,7 @@ internal sealed partial class StudioSettingsWindow
                 snapshot ? "使用当前编辑状态，包括尚未保存的改动。" : "使用磁盘上的场景文件。未保存的改动不会写入此场景。";
             hint.Foreground = B(valid ? Soft : Warning);
             buildOnly.IsEnabled = buildAndRun.IsEnabled = valid;
+            if (deltaButton != null) deltaButton.IsEnabled = valid && updates != null;
         };
 
         void Refresh()
@@ -82,6 +106,7 @@ internal sealed partial class StudioSettingsWindow
             scenes.Items.Clear();
             summary.Children.Add(Text("游戏信息",Muted,12,true));
             var settings = ProjectSettings.Load(root);
+            updates?.RefreshVersion(settings.Version);
             var files = ProjectSettings.Scenes(root);
             sceneCount.Text = files.Length == 0 ? "场景快照" : $"随包包含 {files.Length} 个项目场景";
             string title = settings.ProductName == "" ? "跟随场景名称" : settings.ProductName;
@@ -133,9 +158,12 @@ internal sealed partial class StudioSettingsWindow
         }
         Refresh();
 
-        async void Start(bool run)
+        async void Start(bool run, bool deltaOnly = false)
         {
-            if (building || scenes.SelectedItem is not ListBoxItem { Tag: string choice } || build == null) return;
+            if (building || scenes.SelectedItem is not ListBoxItem { Tag: string choice }) return;
+            if (deltaOnly ? exportDelta == null || updates == null : build == null) return;
+            ResultMessage = "";
+            result.Visibility = Visibility.Collapsed;
             try
             {
                 string folder = destination.Text.Trim();
@@ -145,6 +173,7 @@ internal sealed partial class StudioSettingsWindow
                 if (root != null && (Path.TrimEndingDirectorySeparator(folder)+Path.DirectorySeparatorChar)
                     .StartsWith(Path.Combine(root,"Assets")+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
                     throw new IOException("请选择项目 Assets 以外的目录。");
+                var baseline = updates?.Validate(deltaOnly);
                 if (includeScripts && !trusted)
                 {
                     if (MessageBox.Show(this,"构建会编译并加载项目的 C# 脚本。请确认此项目来自可信来源。\n\n" + root,
@@ -152,32 +181,64 @@ internal sealed partial class StudioSettingsWindow
                     trusted = true;
                 }
                 building = true;
-                result.Visibility = Visibility.Collapsed;
+                updates?.Save();
                 actions.IsEnabled = body.IsEnabled = false;
                 progress.Visibility = Visibility.Visible;
-                Status("正在编译脚本、检查资源并生成 Windows 游戏…",Accent);
-                var output = await build(folder,choice);
-                ResultMessage = "已构建游戏  ·  " + output;
-                Status("构建成功，请分发整个游戏文件夹。",Success);
+                string? output = null;
+                PublishedUpdate? release = null;
+                if (deltaOnly)
+                {
+                    if (baseline == null) throw new InvalidDataException("请选择包含 latest.json 的上一版发布目录。");
+                    Status("正在对比上一版并导出热更新增量包…",Accent);
+                    release = await exportDelta!(folder,choice,baseline);
+                    ResultMessage = $"已导出热更新增量包  ·  {release.Changed} 个变更文件  ·  {release.Directory}";
+                    Status($"增量包已导出，变更文件 {release.Changed} 个。",Success);
+                }
+                else
+                {
+                    Status("正在编译脚本、检查资源并生成 Windows 游戏…",Accent);
+                    output = await build!(folder,choice);
+                    if (updates?.Enabled == true && root != null)
+                    {
+                        Status("正在校验游戏文件并生成签名发布目录…",Accent);
+                        try { release = await Task.Run(() => UpdatePublisher.Publish(root,output,baseline)); }
+                        catch (Exception e)
+                        {
+                            ResultMessage = "热更新发布失败，请勿分发本次构建。" + e.GetBaseException().Message;
+                            Status(ResultMessage,Warning);
+                            return;
+                        }
+                    }
+                    ResultMessage = "已构建游戏  ·  " + output + (release == null ? "" : "    热更新发布目录  ·  " + release.Directory);
+                    Status(release == null ? "构建成功，请分发整个游戏文件夹。" : "构建成功。请先上传 files，再上传 latest.json。",Success);
+                }
                 result.Children.Clear();
-                void Open(bool play)
+                void Open(string directory, bool play = false)
                 {
                     try
                     {
                         Process.Start(new ProcessStartInfo
                         {
-                            FileName = play ? Path.Combine(output,"Game.exe") : output,
-                            WorkingDirectory = output, UseShellExecute = !play
+                            FileName = play ? Path.Combine(directory,"Game.exe") : directory,
+                            WorkingDirectory = directory, UseShellExecute = !play
                         });
                     }
-                    catch (Exception e) { Status("已构建，但未能打开" + (play ? "游戏" : "目录") + "。" + e.Message,Warning); }
+                    catch (Exception e) { Status("未能打开" + (play ? "游戏" : "目录") + "。" + e.Message,Warning); }
                 }
-                result.Children.Add(Docked(null,Command("打开目录",() => Open(false)),
-                    Note(output,Success).Margin(0,0,10)).Margin(0,8,0,0));
+                if (output != null)
+                    result.Children.Add(Docked(null,Command(release == null ? "打开目录" : "游戏目录",() => Open(output)),
+                        Note(output,Success).Margin(0,0,10)).Margin(0,8,0,0));
+                if (release != null)
+                {
+                    result.Children.Add(Docked(null,Command("发布目录",() => Open(release.Directory)),
+                        Note(release.Directory,Success).Margin(0,0,10)).Margin(0,6,0,0));
+                    result.Children.Add(Note($"发布序号 {release.Revision}    ·    共 {release.Files} 个文件，本次生成 {release.Changed} 个。",Soft).Margin(0,6,0,0));
+                    result.Children.Add(Note("先上传 files 并保留已有文件，再上传 latest.json。",Success));
+                }
                 result.Visibility = Visibility.Visible;
                 result.BringIntoView();
-                if (autoOpen.IsChecked == true) Open(false);
-                if (run) Open(true);
+                if (autoOpen.IsChecked == true) Open(output ?? release!.Directory);
+                if (run && output != null) Open(output,true);
             }
             catch (Exception e) { Status(e.GetBaseException().Message,Warning); }
             finally

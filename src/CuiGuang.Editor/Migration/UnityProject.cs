@@ -1,7 +1,5 @@
 using System.IO;
-using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using CuiGuang.Core;
 using CuiGuang.Tables;
 using Microsoft.CodeAnalysis;
@@ -60,7 +58,7 @@ internal static class UnityProject
             string relative = Path.GetRelativePath(source,path).Replace('\\','/');
             string[] pieces = relative.Split('/');
             var ext = Path.GetExtension(path).ToLowerInvariant();
-            bool video = ext is ".mp4" or ".m4v" or ".wmv" or ".avi";
+            bool video = CuiGuang.Runtime.RuntimeAssets.Video(ext);
             if (pieces.Any(p => p is "Editor" or "Plugins" or "Generated" or "Editor Default Resources" ||
                 (!video && p == "StreamingAssets") || p.StartsWith('.'))) continue;
             if (ext == ".cs" && relative.StartsWith("Assets/FrameWork/Scripts/", StringComparison.OrdinalIgnoreCase))
@@ -109,27 +107,15 @@ internal static class UnityProject
                     File.WriteAllText(config,JsonSerializer.Serialize(fields,new JsonSerializerOptions{WriteIndented=true}));
                     Record(config,fields.Count,[]);
                 }
-                else if (ext == ".xlsx" && relative.StartsWith("Assets/FrameWork/Xlsx/",StringComparison.OrdinalIgnoreCase)
-                    && !Path.GetFileName(path).StartsWith("~$"))
+                else if (ext == ".xlsx" && (relative.StartsWith("Assets/FrameWork/Xlsx/",StringComparison.OrdinalIgnoreCase)
+                    || relative.StartsWith("Assets/Xlsx/",StringComparison.OrdinalIgnoreCase)) && !Path.GetFileName(path).StartsWith("~$"))
                 {
+                    string subpath = relative.StartsWith("Assets/Xlsx/", StringComparison.OrdinalIgnoreCase)
+                        ? relative["Assets/Xlsx/".Length..] : relative["Assets/FrameWork/Xlsx/".Length..];
+                    string workbook = Target("Assets/Xlsx/" + subpath);
                     var sheets = FrameworkSheet.Read(path);
-                    foreach (var sheet in sheets)
-                    {
-                        string name = Path.GetFileNameWithoutExtension(path)+(sheets.Length>1?"_"+sheet.Name:"");
-                        if (!Regex.IsMatch(name,@"\A[\p{L}_0-9]{1,80}\z")) throw new InvalidDataException("表名需要为字母、数字或下划线。");
-                        var table = new TableAsset
-                        {
-                            Columns = sheet.Names.Select((n,i)=> new TableColumn{Name=n,Kind=sheet.Types[i] switch
-                            { "int" or "float" => CellKind.Number, "bool" => CellKind.Flag, _=>CellKind.Text }}).ToList(),
-                            Rows = sheet.Rows.Select(r=>new TableRow{Id=r[0], Cells=r.ToList()}).ToList()
-                        };
-                        string target = Target($"Assets/FrameWork/Asset/Xlsx/XlsxAsset_{name}.cgtable");
-                        string query = Target($"Assets/FrameWork/Scripts/Xlsx/Xlsx_{name}_Query.cs");
-                        table.Save(target,false);
-                        File.WriteAllText(query, GenerateQuery(name,sheet));
-                        if (sheets.Length == 1) Record(target,table.Rows.Count,[]);
-                        else converted.Add(new(relative,Path.GetRelativePath(db.Root,target),"",table.Rows.Count,[]));
-                    }
+                    File.Copy(path, workbook, false);
+                    Record(workbook, sheets.Sum(s => s.Rows.Length), []);
                 }
                 else if (video || ext is ".obj" or ".glb" or ".gltf" or ".bin" or ".wav" or ".mp3" or ".m4a" or ".wma"
                     or ".png" or ".jpg" or ".jpeg" or ".bmp" or ".ogg" or ".webp" or ".csv" or ".tsv")
@@ -141,6 +127,8 @@ internal static class UnityProject
             }
             catch (Exception ex) { errors.Add(relative+"   "+ex.GetBaseException().Message); }
         }
+        try { ProjectTables.Sync(db.Root); }
+        catch (Exception ex) { errors.Add(ex.GetBaseException().Message); }
         // Unknown source syntax falls back to the generated data adapters.
         var boot = converted.FirstOrDefault(x => x.Source.Equals("Assets/FrameWork/Scenes/Boot.unity", StringComparison.OrdinalIgnoreCase));
         if (boot != null && File.Exists(Path.Combine(db.Root, FrameWork.Config.AssetPath)) &&
@@ -396,42 +384,4 @@ internal static class UnityProject
             }
         }
         """;
-
-    static string GenerateQuery(string name, FrameworkSheet sheet)
-    {
-        // Names and scalar types were validated by FrameworkSheet. Never emit data values into source.
-        var result = new StringBuilder("using System.Collections.Generic;\nusing System.Globalization;\nusing FrameWork;\nnamespace Xlsx;\n");
-        string row = "Xlsx_"+name;
-        string keyType = sheet.Types[0], keyName = sheet.Names[0];
-        var symbols = sheet.Rows.Select(r=>r[0]).Where(k=>Regex.IsMatch(k,@"\A[\p{L}_][\p{L}_0-9]{0,79}\z"))
-            .Where(k=>k!=row+"_Key" && k!="value__").Distinct(StringComparer.Ordinal);
-        result.AppendLine($"public enum {row}_Key {{ {string.Join(", ", symbols.Select(k=>"@"+k))} }}");
-        result.AppendLine($"public enum {row}_Type {{ {string.Join(", ",sheet.Names.Where(n=>n!="value__" && n!=row+"_Type").Select(n=>"@"+n))} }}");
-        result.AppendLine($"public sealed class {row} : UnityEngine.ScriptableObject {{");
-        for(int i=0;i<sheet.Names.Length;i++) result.AppendLine($"    public {sheet.Types[i]} @{sheet.Names[i]};");
-        result.AppendLine("}");
-        result.AppendLine($"public sealed class XlsxAsset_{name} : UnityEngine.ScriptableObject, IXlsxAsset {{");
-        result.AppendLine($"    public List<{row}> Rows = new();");
-        result.AppendLine("    public void Read(CuiGuang.Core.TableAsset table) {");
-        result.AppendLine($"        var next = new List<{row}>(table.Rows.Count);");
-        result.AppendLine($"        foreach (var r in table.Rows) next.Add(new {row} {{");
-        for(int i=0;i<sheet.Names.Length;i++)
-        {
-            var value=sheet.Types[i] switch {
-                "string"=>$"r.Cells[{i}]", "bool"=>$"bool.Parse(r.Cells[{i}])",
-                var kind=>$"{kind}.Parse(r.Cells[{i}], CultureInfo.InvariantCulture)" };
-            result.AppendLine($"            @{sheet.Names[i]} = {value},");
-        }
-        result.AppendLine("        });");
-        result.AppendLine("        Rows = next;\n    }\n}");
-        result.AppendLine($"public static class {row}_Query {{");
-        result.AppendLine($"    public static List<{row}> data {{ get; private set; }}");
-        result.AppendLine($"    public static XlsxData<{keyType},{row}> XlsxDataAsOneKey {{ get; private set; }}");
-        result.AppendLine($"    static {row}_Query() => Update();");
-        result.AppendLine("    public static void Update() {");
-        result.AppendLine($"        var next = Tool.LoadXlsxAsset<XlsxAsset_{name}>(\"XlsxAsset_{name}\").Rows;");
-        result.AppendLine($"        XlsxDataAsOneKey = new XlsxData<{keyType},{row}>(r => r.@{keyName}, next);");
-        result.AppendLine("        data = next;\n    }\n}");
-        return result.ToString();
-    }
 }

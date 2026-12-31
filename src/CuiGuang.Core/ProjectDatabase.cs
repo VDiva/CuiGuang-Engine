@@ -36,7 +36,7 @@ public sealed class ProjectDatabase
         Template = Names.Equals(manifest.Template, "2d") ? "2d" : "3d";
         AssetRoot = Path.Combine(Root, "Assets");
         Library = Path.Combine(Root, "Library");
-        foreach (var dir in new[] { AssetRoot, Library, Local("Trash"), Local("Thumbnails"), Local("Backups") })
+        foreach (var dir in new[] { AssetRoot, Path.Combine(AssetRoot, "Xlsx"), Library, Local("Trash"), Local("Thumbnails"), Local("Backups") })
         {
             Inside(Root, dir);
             Directory.CreateDirectory(dir);
@@ -56,7 +56,7 @@ public sealed class ProjectDatabase
     }
 
     // Fail closed on symlinks and junctions. Never follow one while indexing or moving user data.
-    internal static string Inside(string root, string path, bool allowRoot = false)
+    public static string Inside(string root, string path, bool allowRoot = false)
     {
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         string relative = Path.GetRelativePath(root, path);
@@ -127,7 +127,8 @@ public sealed class ProjectDatabase
     }
 
     static bool Ignore(string name) => name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)
-        || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.StartsWith('.');
+        || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.StartsWith('.')
+        || (name.StartsWith("~$", StringComparison.Ordinal) && name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase));
 
     // Reuse parsed sidecars when unchanged. Keep the original owner of a GUID if
     // somebody duplicated a file and its .meta together in the file manager.

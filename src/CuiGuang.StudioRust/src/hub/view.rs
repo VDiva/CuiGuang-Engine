@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::icon;
+use crate::ui::{icon, logo};
 use gpui::{Div, FontWeight, ObjectFit, Stateful, div, img, rgb, rgba};
 
 const BG: u32 = 0x191c22;
@@ -79,7 +79,7 @@ impl Hub {
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let title = row()
             .gap(px(11.))
-            .child(icon("logo", BLUE, 32.))
+            .child(logo(32.))
             .child(text("淬光 Studio", 20., TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(div().w(px(1.)).h(px(19.)).mx(px(5.)).bg(rgb(0x3c434e)))
             .child(text("项目中心", 15., MUTED));

@@ -1,0 +1,24 @@
+<Project>
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <VlcNativeRoot>$(PkgVideoLAN_LibVLC_Windows)\build\x64</VlcNativeRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)VlcPlayback.cs" Link="VlcPlayback.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)VlcMediaView.cs" Link="VlcMediaView.cs" />
+    <PackageReference Include="LibVLCSharp" Version="3.10.2" />
+    <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24"
+                      GeneratePathProperty="true" ExcludeAssets="build" PrivateAssets="all" />
+    <!-- Only local file and callback inputs. Keep the native libraries and plugins
+         together outside the managed single-file host, including in exported games. -->
+    <Content Include="$(VlcNativeRoot)\**\*.dll"
+             Exclude="$(VlcNativeRoot)\plugins\access\**;$(VlcNativeRoot)\plugins\demux\libadaptive_plugin.dll;$(VlcNativeRoot)\plugins\demux\libplaylist_plugin.dll"
+             Link="libvlc\win-x64\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="$(VlcNativeRoot)\plugins\access\libfilesystem_plugin.dll;$(VlcNativeRoot)\plugins\access\lib*imem_plugin.dll"
+             Link="libvlc\win-x64\plugins\access\%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="$(MSBuildThisFileDirectory)LGPL-2.1.txt" Link="libvlc\win-x64\LGPL-2.1.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+</Project>

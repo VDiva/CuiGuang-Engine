@@ -260,6 +260,7 @@ internal sealed class SceneSession
     {
         var next = new Loaded(this,data,Catalog[index],index);
         var before = Active;
+        if (mode == Mode.Single) session.Network.Reset();
         var removed = mode == Mode.Single ? Remove(LoadedScenes.ToArray()) : [];
         var nodes = data.Objects.ToArray();
         if (WorldData.Objects.Count != 0) ScriptReferences.Remap(nodes);
@@ -278,6 +279,7 @@ internal sealed class SceneSession
         if (mode == Mode.Single) Manager.NotifyActive(before,next);
         Manager.NotifyLoaded(next,mode);
         session.Scripts.StartReady();
+        if (mode == Mode.Single) session.Network.Configure();
         foreach (var obj in nodes)
             if (obj.ActiveInHierarchy && obj.Get<AudioSourceComponent>() is { PlayOnStart:true } audio)
                 session.PlayAudio?.Invoke(audio);

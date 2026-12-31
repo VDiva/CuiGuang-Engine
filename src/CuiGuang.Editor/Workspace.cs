@@ -31,7 +31,8 @@ partial class Studio
         panels[Pane.Game] = new("游戏", "game", gameScreen, Row(Text("主摄像机", Soft, 11.5).Margin(8),
             Tool("expand", "最大化游戏视口", () => ToggleZoom(Pane.Game))));
         panels[Pane.Hierarchy] = new("层级", "tree", BuildHierarchyBody(), plus);
-        panels[Pane.Inspector] = new("属性检查器", "sliders", Scroll(inspector), Tool("more", "对象操作", ObjectMenu));
+        inspectorScroll = Scroll(inspector);
+        panels[Pane.Inspector] = new("属性检查器", "sliders", inspectorScroll, Tool("more", "对象操作", ObjectMenu));
         panels[Pane.Project] = new("项目", "folder", BuildProjectBody(), ProjectActions());
         panels[Pane.Console] = new("控制台", "console", Scroll(console),
             Tool("trash", "清空控制台", ClearConsole));
