@@ -48,6 +48,7 @@ internal sealed partial class ModelDocument
         var copy = new ModelDocument
         {
             Vertices = [.. Vertices], UV = [.. UV], Indices = [.. Indices],
+            Materials = [.. Materials], FaceMaterials = [.. FaceMaterials],
             Weights = [.. Weights], Bones = [.. Bones], Fps = Fps
         };
         foreach (var (frame, pose) in Keys) copy.Keys.Add(frame, [.. pose]);
@@ -83,6 +84,7 @@ internal sealed partial class ModelDocument
         if (Vertices == null || UV == null || Indices == null || Weights == null || Bones == null || Keys == null)
             throw new InvalidDataException("模型数据不完整。");
         CheckSize(Vertices.Count, FaceCount);
+        CheckMaterials();
         if (UV.Count != Vertices.Count || Weights.Count != Vertices.Count || Indices.Count % 3 != 0 ||
             Indices.Any(i => (uint)i >= Vertices.Count))
             throw new InvalidDataException("模型顶点、纹理坐标、权重或面索引不匹配。");

@@ -14,11 +14,12 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 internal sealed partial class ModelStudio : Window
 {
-    enum Stage { Mesh, Sculpt, Rig, Weight, Pose }
+    enum Stage { Mesh, Shape, Sculpt, Material, Rig, Weight, Pose }
     readonly ModelView view = new();
     ModelDocument model = new();
     Stage stage;
-    int frame, endFrame=48;
+    int frame, endFrame=48, activeSlot;
+    bool SelectsFaces => stage is Stage.Mesh or Stage.Material or Stage.Shape;
     string? path;
     string? originalFile;
     readonly string? projectRoot;
@@ -31,7 +32,7 @@ internal sealed partial class ModelStudio : Window
     double radius=.55, power=.38, extrusion=.35;
     int axis;
     long version, savedVersion, serial;
-    record Snapshot(ModelDocument Model, long Version, int Face, int Vertex, int Bone, int Frame, int EndFrame, bool PartMode, bool PointMode);
+    record Snapshot(ModelDocument Model, long Version, int Face, int Vertex, int Bone, int Frame, int EndFrame, bool PartMode, bool PointMode, int Slot);
     readonly List<Snapshot> undo=[], redo=[];
     readonly DispatcherTimer timer=new() {Interval=TimeSpan.FromMilliseconds(16)};
     readonly Stopwatch playTime=new();
@@ -72,6 +73,8 @@ internal sealed partial class ModelStudio : Window
                     try
                     {
                         if(remote && args[3]=="empty") window.Replace(new(),"新模型");
+                        if(remote && args[3]=="robot") window.OpenRobot();
+                        if(remote && args[3]=="arm") window.Replace(Demo(),"机械臂");
                         if(!string.IsNullOrEmpty(file)) await window.OpenPath(file,remote && args[3]=="static");
                         if(!window.IsLoaded) return;
                         endpoint.Refresh();
@@ -110,6 +113,14 @@ internal sealed partial class ModelStudio : Window
     ModelStudio(string root)
     {
         if(root.Length>0 && Directory.Exists(Path.Combine(root,"Assets"))) projectRoot=Path.GetFullPath(root);
+        var settings=ProjectRendering.LoadSettings(projectRoot);
+        view.Configure(settings?.RenderPipeline);
+        view.Shadows=settings?.Shadows??true;
+        view.RenderFailed+=error=>
+        {
+            RefreshPanel();
+            Tell("引擎预览失败，已切换到简易显示。"+error,true);
+        };
         assets = projectRoot!=null ? Path.Combine(projectRoot,"Assets") : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         Width=Math.Min(SystemParameters.WorkArea.Width*.95,1392);
         Height=Math.Min(SystemParameters.WorkArea.Height*.94,890);
@@ -151,20 +162,21 @@ internal sealed partial class ModelStudio : Window
     }
     bool MayDiscard()=>!Modified || MessageBox.Show(this,"放弃当前模型尚未保存的修改？","模型工作台",
         MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
-    Snapshot Capture()=>new(model.Clone(),version,view.Face,view.Vertex,view.Bone,frame,endFrame,view.PartMode,pointMode);
+    Snapshot Capture()=>new(model.Clone(),version,view.Face,view.Vertex,view.Bone,frame,endFrame,view.PartMode,pointMode,activeSlot);
     void Restore(Snapshot saved)
     {
         model=saved.Model;
         version=saved.Version;
-        view.PartMode=saved.PartMode;
-        pointMode=saved.PointMode;
+        view.PartMode=stage==Stage.Shape || saved.PartMode;
+        pointMode=stage==Stage.Mesh && saved.PointMode;
+        activeSlot=saved.Slot;
         view.Vertex=stage==Stage.Mesh?saved.Vertex:-1;
         view.Bone=saved.Bone;
         frame=saved.Frame;
         endFrame=Math.Max(saved.EndFrame,Math.Max(frame,model.Keys.Keys.LastOrDefault()));
         view.SelectFace(-1);
         Render();
-        if(stage==Stage.Mesh) view.SelectFace(saved.Face);
+        if(SelectsFaces) view.SelectFace(saved.Face);
         RefreshPanel();
     }
     void Commit(Snapshot previous)
@@ -172,24 +184,28 @@ internal sealed partial class ModelStudio : Window
         model.Validate();
         undo.Add(previous);
         long budget=0;
+        var maps=new HashSet<ModelTexture>();
         for (int i=undo.Count-1;i>=0;i--)
         {
             var m=undo[i].Model;
-            budget+=m.Vertices.Count*40L+m.Indices.Count*4L+m.Bones.Count*m.Keys.Count*16L;
+            budget+=m.Vertices.Count*40L+m.FaceCount*16L+m.Bones.Count*m.Keys.Count*16L;
+            foreach (var map in m.Materials.SelectMany(material=>material.Textures()))
+                if(maps.Add(map)) budget+=map.Data.LongLength;
             if(i<undo.Count-1 && (budget>96*1024*1024 || undo.Count-i>48))
             { undo.RemoveRange(0,i+1); break; }
         }
         redo.Clear();
         version=++serial;
     }
-    void Edit(Action change,string label)
+    void Edit(Action change,string label,bool materialOnly=false)
     {
         Stop();
         var saved=Capture();
         try { change(); Commit(saved); }
         catch { Restore(saved); throw; }
         Tell(label);
-        Refresh();
+        if(materialOnly) { view.RefreshMaterials(); RefreshPanel(); }
+        else Refresh();
     }
     void History(bool forward)
     {
@@ -206,6 +222,8 @@ internal sealed partial class ModelStudio : Window
     {
         Stop();
         model=doc;
+        activeSlot=0;
+        inputs.Clear();
         undo.Clear(); redo.Clear();
         version=savedVersion=++serial;
         path=originalFile=null;stem=name;
@@ -217,18 +235,20 @@ internal sealed partial class ModelStudio : Window
         view.Yaw=.60f;view.Pitch=.32f;
         if(stage==Stage.Pose) {view.Yaw=.44f;view.Pitch=.24f;}
         Refresh();
+        if(IsLoaded) UpdateLayout();
         view.Fit();
         Tell("左键选取并拖动  ·  右键环绕  ·  中键平移  ·  滚轮缩放  ·  F 聚焦");
     }
 
     void Render()
     {
+        view.ShowGround=stage!=Stage.Material;
         view.ShowRig=stage is Stage.Rig or Stage.Weight or Stage.Pose;
         view.Radius=stage is Stage.Sculpt or Stage.Weight ? radius : 0;
         view.UpdateMesh(model,stage==Stage.Pose && model.Bones.Count>0 ? model.Sample(frame) : null,
             smooth || stage==Stage.Sculpt, stage==Stage.Weight);
-        if(view.Wire && model.Indices.Count>90000)
-            Tell("超过三万面，已暂停线框叠加。",true);
+        if(view.Wire && model.FaceCount>ModelView.MaxWireFaces)
+            Tell($"超过 {ModelView.MaxWireFaces:N0} 面，已暂停线框叠加。",true);
         UpdateTimeline();
     }
     void Refresh()
@@ -339,8 +359,8 @@ internal sealed partial class ModelStudio : Window
             else
             {
                 originalFile=file;
-                Tell(staticOnly?"已打开静态网格副本。未导入骨骼、动作、形态键和材质。":
-                    "已打开副本。保留几何、UV 和支持的骨骼动作，材质与贴图需另行设置。原件保持不变。");
+                Tell(staticOnly?"已打开静态网格副本。未导入骨骼、动作和形态键。":
+                    $"已打开副本 · {model.Materials.Count} 个材质槽。另存 GLB 保留材质、贴图和骨骼动作。");
             }
         });
     }
@@ -376,8 +396,8 @@ internal sealed partial class ModelStudio : Window
         if(EditingFbx && continueInBlender) choose=true;
         extension??=EditingFbx && !choose?"fbx":"glb";
         if(model.Vertices.Count==0 || model.Indices.Count==0) {Tell("请先创建网格。",true);return;}
-        if(extension=="obj" && model.Bones.Count!=0 && MessageBox.Show(this,
-            "OBJ 仅导出静止网格和 UV，骨骼与动画请保存为 GLB。继续导出？","导出 OBJ",
+        if(extension=="obj" && MessageBox.Show(this,
+            "OBJ 仅导出静止网格和 UV。材质、贴图、骨骼与动画请保存为 GLB。继续导出？","导出 OBJ",
             MessageBoxButton.YesNo,MessageBoxImage.Information)!=MessageBoxResult.Yes) return;
         string target=path??"";
         if(target.Length==0 || choose || !saveDocument)

@@ -48,7 +48,7 @@ internal sealed partial class StudioDocument
         Commit(before);
     }
 
-    static TextureMap ReadSkyTexture(string path, bool resize)
+    internal static TextureMap ReadSkyTexture(string path, bool resize)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
         if (ext is not (".hdr" or ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff"))

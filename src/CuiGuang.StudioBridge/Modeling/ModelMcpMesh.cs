@@ -16,22 +16,18 @@ namespace CuiGuang.StudioBridge.Modeling
             switch (tool)
             {
                 case "model_primitive":
+                    McpPrimitive(a);
+                    return;
+                case "model_copy_part":
+                    McpCopyPart(a);
+                    return;
+                case "model_round_box":
                 {
-                    a.Only("shape", "center", "size");
-                    string shape = a.Text("shape");
-                    float size = a.Float("size", 2, 1e-5f, 1e6f);
-                    var center = a.Has("center") ? a.Vec("center") : model.Vertices.Count == 0 ? Vector3.Zero :
-                        new Vector3(model.Vertices.Max(v => v.X) + size * .5f + .2f, 0, 0);
-                    Edit(() =>
-                    {
-                        int face = model.AddPrimitive(shape, center, size);
-                        pointMode = false;
-                        view.PartMode = true;
-                        view.Vertex = -1;
-                        view.SelectFace(face);
-                    }, "已添加并选中网格部件。");
-                    if (stage != Stage.Mesh) SetStage(Stage.Mesh);
-                    view.Fit();
+                    a.Only("face", "radius", "segments");
+                    int face = McpFace(a);
+                    float radius = Required("radius", 1e-5f, 1e6f);
+                    int segments = McpInteger(a, "segments", 1, 64, 4);
+                    McpPartEdit(() => model.RoundBoxPart(face, radius, segments), "已为长方体添加圆角。");
                     return;
                 }
                 case "model_select":
@@ -70,11 +66,16 @@ namespace CuiGuang.StudioBridge.Modeling
                 }
                 case "model_extrude":
                 {
-                    a.Only("distance");
+                    a.Only("distance", "inset");
                     float distance = Required("distance", -1e6f, 1e6f);
                     if (pointMode || view.PartMode || (uint)view.Face >= model.FaceCount)
                         throw new InvalidOperationException("请先通过 model_select 选择一个面（mode=face）。");
-                    Edit(() => model.Extrude(view.Face, distance), "已沿法线挤出选中面。");
+                    if (a.Has("inset"))
+                    {
+                        float inset = a.Float("inset", 0, 0, 1);
+                        Edit(() => model.Inset(view.Face, inset, distance), "已内插并挤出选中面。");
+                    }
+                    else Edit(() => model.Extrude(view.Face, distance), "已沿法线挤出选中面。");
                     return;
                 }
                 case "model_delete":
@@ -82,8 +83,24 @@ namespace CuiGuang.StudioBridge.Modeling
                     DeleteFace();
                     return;
                 case "model_subdivide":
-                    a.Only();
-                    Subdivide();
+                    if (a.Flag("smooth", false))
+                    {
+                        a.Only("smooth", "face");
+                        int face = a.Has("face") ? McpFace(a) : -1;
+                        Edit(() =>
+                        {
+                            model.SmoothSubdivide(face);
+                            view.Vertex = -1;
+                            view.PartMode = face >= 0;
+                            pointMode = false;
+                            view.SelectFace(face);
+                        }, "已平滑细分网格。");
+                    }
+                    else
+                    {
+                        a.Only("smooth");
+                        Subdivide();
+                    }
                     if (stage is not (Stage.Mesh or Stage.Sculpt)) SetStage(Stage.Mesh);
                     return;
                 case "model_sculpt":
@@ -152,12 +169,45 @@ namespace CuiGuang.StudioBridge
         {
             var number = new { type = "number", minimum = -1e6, maximum = 1e6 };
             var vector = new { type = "array", items = number, minItems = 3, maxItems = 3 };
-            yield return new("model_primitive", "Append a primitive and select its connected part. Center defaults to the right of the mesh, or the origin on an empty mesh. Size is the full width.",
+            var unit = new { type = "number", minimum = 0, maximum = 1 };
+            var length = new { type = "number", minimum = 1e-5, maximum = 1e6 };
+            var axis = new { type = "string", @enum = new[] { "x", "y", "z" } };
+            var slot = new { type = "integer", minimum = 0, maximum = Modeling.ModelDocument.MaxMaterials - 1 };
+            var face = new { type = "integer", minimum = 0, maximum = Modeling.ModelDocument.MaxFaces - 1 };
+            yield return new("model_material",
+                "Add a material (omit slot) or edit, select, assign or remove an existing slot. New and edited materials become active. Assign requires mode: whole omits face, part or face uses a triangle index or current selection. Colors are #RRGGBB or #AARRGGBB. Opacity overrides color alpha. Removal reassigns faces to slot 0.",
                 new
                 {
-                    shape = new { type = "string", @enum = new[] { "cube", "sphere", "cylinder", "plane" } },
-                    center = vector, size = new { type = "number", minimum = 1e-5, maximum = 1e6, @default = 2 }
+                    action = new { type = "string", @enum = new[] { "add", "edit", "select", "assign", "remove" } },
+                    slot, face, mode = new { type = "string", @enum = new[] { "face", "part", "whole" } },
+                    name = new { type = "string", minLength = 1, maxLength = 96 },
+                    color = new { type = "string", pattern = "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$" },
+                    metallic = unit, roughness = unit, opacity = unit, emission = new { type = "number", minimum = 0, maximum = 16 },
+                    doubleSided = new { type = "boolean" }, alphaCutoff = unit,
+                    weathered = new { type = "boolean", description = "Generate worn paint textures on add/edit, replacing the corresponding maps." },
+                    alphaMode = new { type = "string", @enum = new[] { "opaque", "mask", "blend" } }
+                }, ["action"], Destructive: true);
+            yield return new("model_primitive",
+                "Append and select a part using the active slot unless slot is given. Center defaults to the right or to the origin on an empty mesh. Basic shapes use full size. roundedBox takes full XYZ dimensions and corner radius. Y-axis roundCylinder takes radius, height, bevel. Y-axis torus takes major radius and smaller tube radius. tube uses model-space points OR a quadratic curve [start,control,end], radius and optional ribs. No center for tube.",
+                new
+                {
+                    shape = new { type = "string", @enum = new[] { "cube", "sphere", "cylinder", "plane", "roundedBox", "roundCylinder", "torus", "tube" } },
+                    center = vector, size = length, dimensions = new { type = "array", items = length, minItems = 3, maxItems = 3 },
+                    radius = new { type = "number", minimum = 0, maximum = 1e6 }, height = length,
+                    bevel = new { type = "number", minimum = 0, maximum = 1e6 }, tube = length,
+                    sides = new { type = "integer", minimum = 3, maximum = 256 },
+                    segments = new { type = "integer", minimum = 1, maximum = 256, description = "Bevel 1–64, torus cross section 3–256, quadratic curve 2–256." },
+                    points = new { type = "array", items = vector, minItems = 2, maxItems = 1024 },
+                    curve = new { type = "array", items = vector, minItems = 3, maxItems = 3 },
+                    ribs = new { type = "integer", minimum = 0, maximum = 128 }, slot
                 }, ["shape"]);
+            yield return new("model_copy_part",
+                "Duplicate a connected part identified by face or selection. count is extra copies. Supply a per-copy XYZ offset, mirrorAxis or rotationAxis. Mirror about pivot, rotate by stepDegrees per copy (defaults to a full evenly spaced array), then translate. Pivot defaults to origin. Selects first copy.",
+                new { face, offset = vector, count = new { type = "integer", minimum = 1, maximum = 256, @default = 1 },
+                    mirrorAxis = axis, rotationAxis = axis, stepDegrees = new { type = "number", minimum = -360, maximum = 360 }, pivot = vector }, []);
+            yield return new("model_round_box",
+                "Round edges of an unmodified rectangular box part identified by face or selection. Requires uniform skin weights and one material per side. Radius must fit within half the shortest side.",
+                new { face, radius = length, segments = new { type = "integer", minimum = 1, maximum = 64, @default = 4 } }, ["radius"]);
             yield return new("model_select", "Select a coplanar face group or connected part by triangle index, a vertex by vertex index, or all geometry. Indices are zero based. Omit index only for all.",
                 new
                 {
@@ -170,11 +220,12 @@ namespace CuiGuang.StudioBridge
                     position = vector, rotation = vector,
                     scale = new { type = "array", items = new { type = "number", exclusiveMinimum = 0, maximum = 1e6 }, minItems = 3, maxItems = 3 }
                 }, []);
-            yield return new("model_extrude", "Extrude the selected coplanar face along its normal. Use mode=face first. Signed distance must have magnitude at least 1e-7.",
-                new { distance = number }, ["distance"]);
+            yield return new("model_extrude", "Extrude the selected coplanar face along its normal. Use mode=face first. Optional inset shrinks the cap toward its center (0.2 means shrink by 20%). Use negative distance for a recess.",
+                new { distance = number, inset = new { type = "number", exclusiveMinimum = 0, exclusiveMaximum = 1 } }, ["distance"]);
             yield return new("model_delete", "Delete the selected face group or connected part. Refresh indices after deletion.",
                 new { }, [], Destructive: true);
-            yield return new("model_subdivide", "Split every triangle in the mesh into four. Refresh face indices after subdivision.", new { }, []);
+            yield return new("model_subdivide", "Split triangles into four. smooth=true applies Loop subdivision, optionally limited to a connected part by face index. Omit face for the whole mesh. Refresh face indices after subdivision.",
+                new { smooth = new { type = "boolean", @default = false }, face }, []);
             yield return new("model_sculpt", "Sculpt one center or an ordered list of points in model space, in one undo step. Supply exactly one of center or points. Draw and inflate take a nonzero signed displacement per point. Smooth takes a strength above 0 and up to 1.",
                 new
                 {

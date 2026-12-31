@@ -70,12 +70,15 @@ args = ["--mcp"]
 | 功能 | 工具与用法 |
 | --- | --- |
 | 新建与打开 | `model_create` 默认打开未保存的立方体。传 `empty:true` 从空网格开始，或传新路径 `path` 直接创建立方体 FBX。`model_open` 按 `path` 打开 FBX、OBJ、GLB 或 glTF。骨架或动画不兼容时，可传 `staticOnly:true` 仅打开静态网格副本。 |
-| 查询 | `model_get` 读文档版本、选区、包围盒、帧和保存状态。`model_geometry` 的 `kind` 选 `vertices`、`faces`、`bones` 或 `keys`。按 `offset`、`limit` 分页，每页最多 200 项。读关键帧时可指定 `bone`，默认 0。 |
+| 查询 | `model_get` 读文档版本、选区、当前材质槽 `activeSlot`、包围盒、帧和保存状态。`model_geometry` 的 `kind` 选 `vertices`、`faces`、`parts`、`materials`、`bones` 或 `keys`。按 `offset`、`limit` 分页，每页最多 200 项。面数据包含材质槽 `slot`，材质数据包含参数、贴图名和面数。读关键帧时可指定 `bone`，默认 0。 |
 | 网格 | `model_primitive` 添加并选中部件。`model_select` 的 `mode` 可选 `face`、`part`、`vertex`、`all`。面和连通部件用三角面编号作 `index`，全选省略编号。`model_transform` 对选区缩放、旋转或平移，`position` 是位移量。 |
-| 改形 | `model_extrude` 沿法线挤出选中面，`model_delete` 删除面或部件，`model_subdivide` 细分整个网格。`model_sculpt` 支持 `draw`、`inflate`、`smooth` 和 `mirrorX` 对称绘制。 |
+| 材质 | `model_material` 用 `action` 新增、修改、选取、分配或移除材质槽。新建部件默认使用当前槽，也可传 `slot`。 |
+| 改形 | `model_extrude` 沿法线挤出选中面。传 `inset:0.2` 会让新面向中心收缩 20%，用负的 `distance` 做凹槽。`model_delete` 删除面或部件。`model_sculpt` 支持 `draw`、`inflate`、`smooth` 和 `mirrorX` 对称绘制。 |
+| 细分 | `model_subdivide` 默认将整模每个三角形平分为四个。传 `smooth:true` 做一次 Loop 平滑细分，同时指定 `face` 则只细分该面所属部件。 |
 | 骨骼与权重 | `model_bone_add` 用 `parent`、`head`、`tail` 建骨，根骨的 `parent` 为 -1。`model_bone_edit` 调整名称和端点。`model_bind` 支持快速双骨 `quick`、自动权重 `auto`、整模刚性绑定 `rigid` 和部件绑定 `part`。后两者需传 `bone`，部件还需传 `face`。`model_weight` 为指定骨骼绘制权重。 |
 | 动画 | `model_keyframe` 用 `set` 记录姿态或 `delete` 删除整帧。传 `bone` 和 `rotation` 可指定该骨骼的绝对局部 XYZ 角度。`model_animation` 支持 `seek`、`play`、`pause`，以及用 `settings` 设置 `fps` 和预览结束帧 `endFrame`。 |
-| 查看与撤销 | `model_view` 切换模式、调整镜头或线框。`model_capture` 返回模型视口 PNG。`model_undo`、`model_redo` 与工作台手工编辑共用历史。 |
+| 查看与撤销 | `model_view` 用 `mode: "shape"` 或 `mode: "material"` 切到曲面或材质面板，用布尔值 `sky`、`smooth`、`wire` 控制天空球、平滑着色和线框。预览设置不会改动模型。`model_capture` 返回当前模型视口 PNG。`model_undo`、`model_redo` 与工作台手工编辑共用历史。 |
+| 引擎预览 | `model_view.shading` 可选 `lit`（默认，项目渲染管线）、`unlit`（基础色）、`normal`（世界法线）、`simple`（简易显示）。`exposure` 是 –3 到 3 的曝光补偿，`shadows` 和 `highQuality` 为布尔值。`model_get.camera` 返回 `pipeline`、`renderPath` 和实际显示模式，权重绘制期间为 `weights`。 |
 
 **核对编辑版本。** 工作台写操作可带上最近一次读取或编辑返回的 `version` 作为 `ifVersion`。版本不符时请求会被拒绝，先用 `model_get` 重新核对。撤销可能恢复旧版本，单纯改变选区或视角不会更新文档版本。顶点、三角面和骨骼编号从 0 开始，修改网格结构后重新查询。雕刻和权重工具都需传 `radius`、`strength`，并在模型空间中指定一个 `center` 或 1 到 128 个 `points`。
 
@@ -84,6 +87,52 @@ args = ["--mcp"]
 - `model_save` 传新路径会另存为 GLB 或 FBX，后续保存将写回该文件。仅在 `canSave:true` 时可省略路径。导入副本不能覆盖原件。
 - `model_export` 需指定新路径，可写 GLB、FBX 或静态 OBJ，保留原来的保存位置。读外部 FBX 和写出 FBX 需要本机 Blender。
 - 保存模型不会自动在场景中创建对象。用同一项目的 `sessionId` 和 GLB 路径调用 `asset_apply` 即可放入场景。参见[完整调用示例](modeling-plan.md#通过-mcp-制作动作)。
+
+### 让 AI 编辑现成的机器人
+
+用 `model_create` 传入 `sessionId` 和 `"template":"robot"` 即可打开一份未保存的修理机器人。也可传 `"template":"arm"` 打开带动作的机械臂。使用模板时省略 `path` 和 `empty`。
+
+调用 `model_geometry` 时传入返回的 `modelId` 和 `"kind":"parts"`，可以分页读取每个连通部件的包围盒、面数、材质槽和代表面 `face`。用这个 `face` 作为 `model_select` 的 `index`，并指定 `"mode":"part"`，即可变换部件。也可以直接把 `face` 传给 `model_material` 或 `model_copy_part`。改变拓扑后需重新查询。
+
+### 材质和曲面部件
+
+`model_material` 的 `action: "add"` 新建并选中一个槽，返回的 `activeSlot` 就是新槽编号。其余操作都传 `slot`，编号从 0 开始，最多 256 个槽。
+
+- `edit` 只修改传入的字段。新增和修改均支持 `name`、`color`（`#RRGGBB` 或 `#AARRGGBB`）、`metallic`、`roughness`、`opacity`、`emission`、`doubleSided`。金属度、粗糙度和不透明度范围为 0 到 1，自发光强度为 0 到 16。单独传入的 `opacity` 优先于颜色中的透明度。`alphaMode` 可选 `opaque`、`blend` 或 `mask`，裁剪阈值 `alphaCutoff` 为 0 到 1。传 `weathered:true` 可生成斑驳旧漆，替换对应贴图。
+- `select` 只改变当前槽。`assign` 需要指定 `mode`，用 `face` 或 `part` 给共面选区或连通部件分配材质。可指定三角面编号 `face`，省略时使用当前所选面。用 `whole` 给整模分配材质时省略面编号。
+- `remove` 移除指定槽，受影响的面改用新的首槽，至少保留一个槽。多个面共用一个槽时，编辑参数会同时改变这些面的材质。GLB 会保留槽和贴图，静态 OBJ 仅导出网格、UV 和法线。
+
+`model_primitive` 返回的 `selection.face` 可直接用于复制、绑骨或局部细分。除管道外，省略 `center` 时新部件放在已有模型的右边，空模型从原点开始。
+
+| `shape` | 参数 |
+| --- | --- |
+| `cube`、`sphere`、`cylinder`、`plane` | `size` 是全宽，默认 2。 |
+| `roundedBox` | `dimensions` 是 XYZ 三个方向的完整边长。`radius` 最大为最短边的一半，默认取最短边的 10%。圆角 `segments` 为 1 到 64，默认 4。 |
+| `roundCylinder` | 轴向为 Y，`radius` 是半径，`height` 是总高度。`bevel` 最大为半径与半高中的较小值，默认取该上限的 10%。圆角 `segments` 为 1 到 64，默认 3。 |
+| `torus` | 环平面平行于 XZ，管半径 `tube` 要小于主半径 `radius`。管截面 `segments` 为 3 到 256，默认 12。 |
+| `tube` | 传 2 到 1024 个模型空间坐标 `points`，或传 `curve: [起点, 控制点, 终点]` 生成二次贝塞尔曲线。曲线 `segments` 为 2 到 256，默认 24。`radius` 为管半径，`ribs` 为波纹数量，0 到 128，默认 0。 |
+
+圆柱、圆环和管道的圆周分段数 `sides` 为 3 到 256。已有长方体可用 `model_round_box` 设置 `radius` 和 `segments`。该操作重建选中部件和 UV，要求原长方体未经挤出、细分或变形，顶点权重一致，每个平面只用一种材质。可传 `face` 指定部件。
+
+`model_copy_part` 复制当前部件或 `face` 所在部件，`count` 是额外副本数，1 到 256，默认 1。用 `offset` 指定每份位移，用 `mirrorAxis` 镜像，用 `rotationAxis` 创建环形阵列，轴名可选 `x`、`y`、`z`。镜像和旋转中心 `pivot` 默认为原点。旋转步长 `stepDegrees` 默认将原件和副本均匀分布一圈，可同时使用位移做螺旋排列。一次调用可整体撤销。
+
+### 示例：机器人头部
+
+先调用 `model_create` 并传 `empty:true` 和场景的 `sessionId`。下表每行调用一次，实际使用时在每个参数对象里加上返回的 `modelId`。两只眼睛共用发光材质，镜像时保留了材质槽。
+
+| 工具 | arguments |
+| --- | --- |
+| `model_material` | `{"action":"edit","slot":0,"name":"金属外壳","color":"#D8DFE8","metallic":0.7,"roughness":0.3}` |
+| `model_primitive` | `{"shape":"roundedBox","dimensions":[2,1.4,1.2],"radius":0.26,"segments":6}` |
+| `model_material` | `{"action":"add","name":"深色橡胶","color":"#18232F","roughness":0.7}` |
+| `model_primitive` | `{"shape":"roundedBox","dimensions":[1.7,0.8,0.22],"center":[0,0.04,0.54],"radius":0.11}` |
+| `model_material` | `{"action":"add","name":"蓝光","color":"#30BDFF","emission":3}` |
+| `model_primitive` | `{"shape":"roundedBox","dimensions":[0.18,0.42,0.1],"center":[0.38,0.04,0.65],"radius":0.05}` |
+| `model_copy_part` | `{"mirrorAxis":"x"}` |
+| `model_primitive` | `{"shape":"tube","slot":1,"curve":[[-0.6,0.62,0],[-1,1.55,0],[0.1,0.65,0]],"radius":0.07,"ribs":10}` |
+| `model_select` | `{"mode":"all"}` |
+| `model_view` | `{"mode":"material","fit":true,"yaw":20,"pitch":10,"sky":true,"smooth":true,"shading":"lit","exposure":0,"shadows":true}` |
+| `model_capture` | `{}` |
 
 ## 权限和边界
 

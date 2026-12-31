@@ -1,0 +1,251 @@
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using CuiGuang.Core;
+using CuiGuang.Rendering;
+
+namespace CuiGuang.StudioBridge.Modeling;
+
+internal sealed partial class ModelView
+{
+    readonly Image engineImage = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
+    readonly DispatcherTimer poll = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(5) };
+    readonly ModelEngineMesh engineMesh = new();
+    readonly Scene scene = new();
+    readonly GameObject rim = new("轮廓光");
+    readonly GameObject fill = new("补光");
+    readonly GameObject key = new("主光") { Source = World.Light };
+    EnvironmentComponent lighting = null!;
+    Renderer? renderer;
+    WriteableBitmap? bitmap;
+    RenderFrame? pending;
+    byte[] scratch = [];
+    bool smoothMesh, meshDirty, redraw, queued;
+    ModelMaterial[]? pendingMaterials;
+    Vector3 pivot;
+    float scale = 1;
+    public bool EngineEnabled { get; set; } = true;
+    public bool EngineActive => EngineEnabled && !showingWeights;
+    public bool Shadows { get; set; } = true;
+    public bool HighQuality { get; set; } = true;
+    public float Exposure { get; set; }
+    public SceneViewMode Shading { get; set; }
+    public RenderPipelineAsset Pipeline { get; private set; } = new();
+    public string? RenderError { get; private set; }
+    public event Action<string>? RenderFailed;
+    internal WriteableBitmap? EngineBitmap => EngineActive ? bitmap : null;
+    internal string? DeviceName => renderer?.DeviceName;
+
+    void InitializeEngineView()
+    {
+        scene.Objects.Add(engineMesh.Actor);
+        scene.Objects.Add(key);
+        rim.Add(new PointLightComponent { Color = new(.65f,.8f,1), Intensity = 32, Range = 10 });
+        scene.Objects.Add(rim);
+        fill.Add(new PointLightComponent { Color = new(1,.72f,.49f), Intensity = 115, Range = 16 });
+        scene.Objects.Add(fill);
+        RenderOptions.SetBitmapScalingMode(engineImage, BitmapScalingMode.HighQuality);
+        poll.Tick += (_,_) => DrawFrame(false);
+        Sky.PanoramaChanged += RequestFrame;
+        Loaded += (_,_) => RequestFrame();
+        Unloaded += (_,_) => ReleaseRenderer();
+    }
+
+    public void Configure(RenderPipelineAsset? pipeline)
+    {
+        Pipeline = pipeline ?? new();
+        key.Components.Clear();
+        lighting = EnvironmentComponent.ForPreset(Pipeline.Preset);
+        lighting.SunRadiance = new(3.55f,3.2f,2.91f);
+        lighting.FogDensity = 0;
+        lighting.Cascades = false;
+        lighting.Vignette = .1f;
+        lighting.Ambient = .73f;
+        lighting.Bloom *= .13f;
+        key.Add(lighting);
+        RequestFrame();
+    }
+
+    public void RequestFrame()
+    {
+        if (!EngineActive || !IsLoaded) return;
+        redraw = true;
+        if (queued || poll.IsEnabled) return;
+        queued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+        {
+            queued = false;
+            DrawFrame(false);
+        }));
+    }
+
+    void ReleaseRenderer()
+    {
+        poll.Stop();
+        renderer?.Dispose();
+        renderer = null;
+        pending = null;
+        engineImage.Source = bitmap = null;
+        scratch = [];
+    }
+
+    // One in-flight GPU readback. Edits between two presents collapse into a
+    // single most-recent submission. No rendering or polling while idle.
+    void DrawFrame(bool capture)
+    {
+        if (!EngineActive || !IsLoaded || doc == null || ActualWidth < 2 || ActualHeight < 2)
+        {
+            poll.Stop();
+            return;
+        }
+        try
+        {
+            if (pending != null && !capture)
+            {
+                if (!renderer!.TryReadLatest(scratch, pending.Width*4, out var result))
+                {
+                    poll.Start();
+                    return;
+                }
+                Present(result.Frame, scratch);
+                pending = null;
+                poll.Stop();
+            }
+            if (!redraw && !capture) return;
+            redraw = false;
+            renderer ??= new Renderer(Environment.GetCommandLineArgs().Contains("--warp")) { StreamedModel = engineMesh.Actor };
+            if (meshDirty)
+            {
+                engineMesh.Update(doc, vertices, smoothMesh);
+                NormalizeModel();
+            }
+            if (pendingMaterials != null) engineMesh.RefreshMaterials(pendingMaterials);
+            pendingMaterials = null;
+            meshDirty = false;
+            var frame = MakeFrame();
+            if (capture)
+            {
+                poll.Stop();
+                pending = null;
+                Present(frame, renderer.Render(scene, frame));
+            }
+            else
+            {
+                if (!renderer.TrySubmit(scene, frame)) throw new InvalidOperationException("渲染队列未释放。");
+                int bytes = frame.Width * frame.Height * 4;
+                if (scratch.Length < bytes) scratch = new byte[bytes];
+                pending = frame;
+                poll.Start();
+            }
+        }
+        catch (Exception e)
+        {
+            ReleaseRenderer();
+            EngineEnabled = false;
+            RenderError = e.GetBaseException().Message;
+            UpdateSimpleMesh();
+            RenderFailed?.Invoke(RenderError);
+        }
+    }
+
+    // MCP and PNG exports require this exact camera and pose, even immediately
+    // after a slider change. Renderer.Render discards any older queued readback.
+    public void FlushFrame() => DrawFrame(true);
+
+    void Present(RenderFrame frame, byte[] data)
+    {
+        if (bitmap == null || bitmap.PixelWidth != frame.Width || bitmap.PixelHeight != frame.Height)
+        {
+            bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+            engineImage.Source = bitmap;
+        }
+        bitmap.WritePixels(new Int32Rect(0,0,frame.Width,frame.Height), data, frame.Width*4, 0);
+        engineImage.Visibility = Visibility.Visible;
+        RenderError = null;
+    }
+
+    // The scene renderer works in metres. Normalize only the preview transform so
+    // the near shadow cascade, SSAO and studio lights also fit tiny or huge assets.
+    void NormalizeModel()
+    {
+        if (vertices.Length == 0) return;
+        var min = vertices[0];
+        var max = min;
+        foreach (var p in vertices)
+        {
+            min = Vector3.Min(min,p);
+            max = Vector3.Max(max,p);
+        }
+        pivot = (min+max)*.5f;
+        scale = 8 / Math.Max((max-min).Length(),.0001f);
+        engineMesh.Actor.Scale = new(scale);
+        engineMesh.Actor.Position = -pivot*scale;
+    }
+
+    RenderFrame MakeFrame()
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double density = renderer!.IsSoftware ? 1 : HighQuality ? Math.Max(dpi.DpiScaleX,2) : dpi.DpiScaleX;
+        double pixels = Math.Min(density,(renderer.IsSoftware ? 960 : 2200) / Math.Max(ActualWidth,ActualHeight));
+        int width = Math.Max(2,(int)Math.Round(ActualWidth*pixels));
+        int height = Math.Max(2,(int)Math.Round(ActualHeight*pixels));
+        // Use the actual aspect, even if DPI scaling rounded the buffer dimensions.
+        float span = Span*scale;
+        var delta = (Center-pivot)*scale;
+        var target = delta - eye*Vector3.Dot(delta,eye);
+        var camera = target + eye*7;
+        var sun = Vector3.Normalize(-.54f*right + .82f*up + .68f*eye);
+        rim.Position = 4*right + 3*up - 2*eye;
+        fill.Position = 3*right - up + 7*eye;
+        lighting.Exposure = Exposure - .28f;
+        lighting.Panorama = Sky.LightingMap;
+        lighting.SkyBrightness = Sky.BuiltIn ? 4.5f : 1;
+        lighting.Temperature = Sky.BuiltIn ? .55f : 0;
+        return new RenderFrame(width,height,Matrix4x4.CreateLookAt(camera,target,up),
+            Matrix4x4.CreateOrthographic(span,span*(float)(ActualHeight/ActualWidth),.01f,24),
+            camera,sun,1,0,Shadows,false,false,null)
+            { Pipeline=Pipeline, TransparentBackground=true, ViewMode=Shading };
+    }
+
+    // Test the displayed triangles directly. This avoids keeping a duplicate
+    // WPF mesh alive or relying on engine batch order for face/part selection.
+    (int Face,int Vertex,Vector3 Position)? PickEngine(Point point)
+    {
+        if (doc == null) return null;
+        var origin = Unproject(point);
+        float nearest = float.NegativeInfinity;
+        int face = -1;
+        for (int i=0; i<doc.Indices.Count; i+=3)
+        {
+            var a = vertices[doc.Indices[i]];
+            var ab = vertices[doc.Indices[i+1]] - a;
+            var ac = vertices[doc.Indices[i+2]] - a;
+            var h = Vector3.Cross(-eye,ac);
+            float det = Vector3.Dot(ab,h);
+            if (det == 0) continue;
+            var offset = origin-a;
+            float u = Vector3.Dot(offset,h)/det;
+            if (u < 0 || u > 1) continue;
+            var q = Vector3.Cross(offset,ab);
+            float v = Vector3.Dot(-eye,q)/det;
+            if (v < 0 || u+v > 1) continue;
+            float depth = -Vector3.Dot(ac,q)/det;
+            if (depth <= nearest) continue;
+            var material = doc.Materials[doc.FaceMaterials[i/3]];
+            if (det < 0 && !material.DoubleSided) continue;
+            if (material.Alpha != SharpGLTF.Schema2.AlphaMode.OPAQUE)
+            {
+                var uv = doc.UV[doc.Indices[i]]*(1-u-v) + doc.UV[doc.Indices[i+1]]*u + doc.UV[doc.Indices[i+2]]*v;
+                if (!engineMesh.Covers(material,uv)) continue;
+            }
+            nearest = depth;
+            face = i/3;
+        }
+        if (face < 0) return null;
+        int vertex = Enumerable.Range(3*face,3).Select(i=>doc.Indices[i]).MinBy(i=>(Project(vertices[i])-point).LengthSquared);
+        return (face,vertex,origin+eye*nearest);
+    }
+}

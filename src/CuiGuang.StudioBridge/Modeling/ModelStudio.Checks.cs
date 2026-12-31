@@ -10,7 +10,7 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 internal sealed partial class ModelStudio
 {
-    // Exercise the real WPF geometry hit test, overlays, gesture history and
+    // Exercise the engine output, geometry hit test, overlays, gesture history and
     // file codecs without sending desktop input or touching an open project.
     static void Check(string folder)
     {
@@ -18,6 +18,8 @@ internal sealed partial class ModelStudio
         if(Directory.Exists(folder) || File.Exists(folder)) throw new IOException("模型检查需要新目录。");
         Directory.CreateDirectory(folder);
         ModelGeometryChecks.Run();
+        ModelShapesChecks.Run();
+        ModelModifiersChecks.Run();
         ModelFiles.Check(folder);
         var scene=new StudioDocument();
         scene.CreateProject(Path.Combine(folder,"模型项目"));
@@ -65,8 +67,11 @@ internal sealed partial class ModelStudio
         void Image(string file)
         {
             Layout();
-            var image=new RenderTargetBitmap((int)w.ActualWidth,(int)w.ActualHeight,96,96,PixelFormats.Pbgra32);
-            image.Render(w);
+            w.view.FlushFrame();
+            w.UpdateLayout();
+            var client=(FrameworkElement)w.Content;
+            var image=new RenderTargetBitmap((int)client.ActualWidth,(int)client.ActualHeight,96,96,PixelFormats.Pbgra32);
+            image.Render(client);
             var png=new PngBitmapEncoder();
             png.Frames.Add(BitmapFrame.Create(image));
             using var output=File.Open(Path.Combine(folder,file+".png"),FileMode.CreateNew);
@@ -82,15 +87,53 @@ internal sealed partial class ModelStudio
         try
         {
             w.Show();Layout();
+            w.CheckEnginePreview();
             w.CheckMcpMesh();
+            w.CheckMcpMaterials();
             w.CheckMcpRig();
             Complete(w.OpenPath(projectFile));
             Require(w.EditingFbx && w.path==projectFile && w.model.FaceCount==12,"open new FBX in place");
             Image("project-fbx");
+            w.SetSky(Path.Combine(folder,"project-fbx.png"));
+            try { w.SetSky(Path.Combine(folder,"unknown.png")); throw new Exception("missing panorama accepted"); }
+            catch(InvalidDataException) { Require(w.skyFile!=null,"invalid sky keeps previous panorama"); }
+            w.SetSky(null);
+            view.Reference.SetImage(Path.Combine(folder,"project-fbx.png"));
+            view.Reference.Split=true;
+            view.Reference.Spacing=.95;
+            w.Look(0,0);Layout();
+            Require(view.Pick(view.Project(default))!=null && view.Pick(new Point(6,6))==null,"guides don't affect picking");
+            view.Reference.SetImage(null);
+            w.Look(.60f,.32f);
+            Require(!w.Modified && view.Sky.Visibility==Visibility.Visible,"sky is preview only");
+            w.SetStage(Stage.Shape);
+            Image("shapes");
+            w.SetStage(Stage.Mesh);
+            w.ChooseSelection();
             view.Fit();Layout();
             var center=view.Project(Vector3.Zero);
             w.Begin(center,MouseButton.Left,false);w.Finish(false);
             Require(view.Face>=0,"pick visible cube face");
+            int picked=view.Face;
+            w.SetStage(Stage.Material);
+            w.NewSlot(RobotModel.Finishes[1]);
+            Layout();
+            Require(w.model.FaceMaterials.Count(i=>i==1)==2 && view.Pick(center)?.Face==picked,
+                "material on selected face group and original hit index");
+            var gold=w.CurrentMaterial;
+            var goldPixel=w.CenterPixel();
+            w.PreviewMaterial(gold with { Metallic=.3f });
+            Require(w.CenterPixel()!=goldPixel,"material slider affected the GPU frame before commit");
+            Require(w.CurrentMaterial==gold && w.undo.Count==1,"material preview leaves document and undo intact");
+            w.ChangeMaterial(gold with { Metallic=.3f });
+            w.History(false);
+            Require(w.CurrentMaterial==gold && view.Face==picked,"material change undoes independently");
+            string projectSurface=Path.Combine(folder,"项目材质.cgmat");
+            Core.MaterialAsset.Create().Save(projectSurface);
+            ModelMaterial.FromAsset(projectSurface,scene.ProjectRoot).Validate();
+            w.History(false);
+            Require(w.activeSlot==0 && w.model.Materials.Count==1 && !w.Modified,"undo new material assignment");
+            w.SetStage(Stage.Mesh);
             w.Extrude();
             Require(w.model.FaceCount==20,"extrude coplanar region");
             Image("mesh");
@@ -177,6 +220,24 @@ internal sealed partial class ModelStudio
             Complete(w.OpenPath(obj));
             Require(w.path==null && w.originalFile==obj && w.model.Bones.Count==0 && w.model.FaceCount>0,
                 "external OBJ opens as static copy");
+            w.Width=1392;
+            w.Height=890;
+            Layout();
+            w.OpenRobot();
+            Image("materials");
+            Require(view.EngineBitmap!=null, "engine renderer " + (view.RenderError ?? view.DeviceName));
+            w.Look(0,0);view.Fit();Image("robot-front");
+            w.Look(MathF.PI/2,0);Image("robot-side");
+            w.Look(MathF.PI,0);Image("robot-back");
+            string robot=Path.Combine(folder,"发条修理工.glb");
+            WriteChecked(w.model,robot,File.GetLastWriteTimeUtc(robot));
+            var loaded=ModelFiles.Load(robot);
+            var runtime=Core.ModelLoader.Load(robot,out var report);
+            Require(loaded.Materials.Count==w.model.Materials.Count && loaded.FaceMaterials.SequenceEqual(w.model.FaceMaterials)
+                && loaded.Parts().Length==w.model.Parts().Length
+                && loaded.Indices.SequenceEqual(w.model.Indices) && report.MissingImages==0
+                && runtime.Meshes.Any(m=>m.Material.Emission>1) && runtime.Meshes.Any(m=>m.BaseColorBgra!=null),
+                $"robot GLB, {loaded.Vertices.Count} vertices, {loaded.FaceCount} triangles, {loaded.Materials.Count} materials");
         }
         finally {w.savedVersion=w.version;w.Close();}
     }

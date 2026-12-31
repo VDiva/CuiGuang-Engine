@@ -17,6 +17,8 @@ internal sealed partial class ModelStudio
     readonly TextBlock status=Text(""),stats=Text("",Soft),sceneTitle=Text("",Fg,13,true);
     readonly TextBlock tick=Text("",Blue,13,true);
     readonly List<Button> tabs=[];
+    ScrollViewer leftScroll=null!, rightScroll=null!;
+    Border timelinePanel=null!;
     readonly Canvas timeline=new() { Height=50, Background=B("#181C22"), ClipToBounds=true };
     Button play=null!,back=null!,forward=null!,save=null!,saveAs=null!;
     TextBox? frameInput;
@@ -62,14 +64,16 @@ internal sealed partial class ModelStudio
             save=Command("保存 GLB","save",()=>_=Save(),true,"Ctrl+S"),
             saveAs=Wrap("另存 GLB",()=>_=Save(choose:true)),Line(),
             Wrap("导出 OBJ",()=>_=Save("obj")),Wrap("导出 FBX",()=>_=Save("fbx")),
-            Wrap("在 Blender 中继续",()=>_=Save(continueInBlender:true)));
+            Wrap("在 Blender 中继续",()=>_=Save(continueInBlender:true)),Line(),
+            Text("示例",Soft).Margin(4), Wrap("机器人",OpenRobot),
+            Wrap("机械臂",()=>{if(MayDiscard()){Replace(Demo(),"机械臂"); SetStage(Stage.Pose);}}));
         back=Tool("undo","撤销   Ctrl+Z",()=>Guard(()=>History(false)));
         forward=Tool("redo","重做   Ctrl+Y",()=>Guard(()=>History(true)));
         Bar(Box(Docked(commands,Row(back,forward).Margin(9),new Border()),Head,46),Dock.Top);
 
         var modes=Row();
-        string[] labels=["网格建模","雕刻","骨骼绑定","权重绘制","关键帧动画"];
-        string[] symbols=["cube","hand","tree","material","clock"];
+        string[] labels=["网格建模","造型","雕刻","材质","骨骼绑定","权重绘制","关键帧动画"];
+        string[] symbols=["cube","sphere","hand","material","tree","sliders","clock"];
         for(int i=0;i<labels.Length;i++)
         {
             var mode=(Stage)i;
@@ -77,7 +81,7 @@ internal sealed partial class ModelStudio
             tabs.Add(tab);
             modes.Children.Add(tab);
         }
-        var views=Row(Wrap("正视",()=>Look(0,0)), Wrap("侧视",()=>Look(1.5708f,0)),Wrap("顶视",()=>Look(0,1.569f)),
+        var views=Row(Wrap("正视",()=>Look(0,0)), Wrap("侧视",()=>Look(1.5708f,0)),Wrap("后视",()=>Look(MathF.PI,0)),Wrap("顶视",()=>Look(0,1.569f)),
             Wrap("斜视",()=>Look(.60f,.32f)),Tool("target","聚焦全部   F",view.Fit));
         Bar(Box(Docked(modes,views,new Border()).Margin(8,0),PanelBg,43),Dock.Top);
         Bar(Box(Docked(null,stats.Margin(10,0),status.Margin(12,0)),Head,30),Dock.Bottom);
@@ -95,9 +99,9 @@ internal sealed partial class ModelStudio
         timeline.MouseLeftButtonDown+=(_,e)=> {timeline.CaptureMouse();Guard(()=>ClickTime(e));};
         timeline.MouseMove+=(_,e)=> { if(timeline.IsMouseCaptured) Guard(()=>ClickTime(e)); };
         timeline.MouseLeftButtonUp+=(_,_)=>timeline.ReleaseMouseCapture();
-        Bar(Box(Below(transport.Margin(9,4),timeline),PanelBg,89),Dock.Bottom);
-        Bar(new Border { Width=163,Background=B(PanelBg),Child=Scroll(actions.Margin(8,2,8,12)) },Dock.Left);
-        Bar(new Border { Width=237,Background=B(PanelBg),Child=Scroll(inspector.Margin(11,2,11,15)) },Dock.Right);
+        Bar(timelinePanel=Box(Below(transport.Margin(9,4),timeline),PanelBg,89),Dock.Bottom);
+        Bar(new Border { Width=180,Background=B(PanelBg),Child=leftScroll=Scroll(actions.Margin(8,2,8,12)) },Dock.Left);
+        Bar(new Border { Width=250,Background=B(PanelBg),Child=rightScroll=Scroll(inspector.Margin(11,2,11,15)) },Dock.Right);
         var central=new Grid();
         central.Children.Add(view);
         var caption=new Border {Background=B("#B91E242B"),CornerRadius=new(4),Margin=new(12),
@@ -113,12 +117,18 @@ internal sealed partial class ModelStudio
         Stop();
         stage=mode;
         drawingBone=false;
-        if(stage!=Stage.Mesh) { view.SelectFace(-1);view.Vertex=-1; }
+        if(!SelectsFaces) view.SelectFace(-1);
+        if(stage!=Stage.Mesh) { view.Vertex=-1; pointMode=false; }
+        if(stage==Stage.Material && view.Face>=0) activeSlot=model.FaceMaterials[view.Face];
+        if(stage==Stage.Shape) view.PartMode=true;
+        leftScroll.ScrollToTop();rightScroll.ScrollToTop();
         if(view.Bone<0 && model.Bones.Count>0) view.Bone=0;
         Refresh();
         Tell(stage switch
         {
             Stage.Mesh=>"拖动选中面或顶点  ·  E 挤出  ·  X / Y / Z 限制轴向",
+            Stage.Shape=>"左侧创建曲面部件  ·  在视口选择部件后可倒圆角、镜像或阵列",
+            Stage.Material=>"点选网格查看材质  ·  新建材质可单独为选区上色  ·  点击色块打开色盘",
             Stage.Sculpt=>"按住左键雕刻  ·  Ctrl 反向  ·  Shift 平滑  ·  [ ] 改变半径",
             Stage.Rig=>"选择「绘制骨链」后拖动鼠标创建骨骼，完成后使用自动权重。",
             Stage.Weight=>"蓝色表示权重低，红色表示权重高。左键增加，Ctrl 减少。",
@@ -162,18 +172,23 @@ internal sealed partial class ModelStudio
         Title=$"{(Modified?"* ":"")}{stem}{(EditingFbx?".fbx":"")}    /    淬光 Studio · 模型工作台";
         save.Content=Caption("save",EditingFbx?"保存 FBX":"保存 GLB","#F5FAFF");
         saveAs.Content=Text(EditingFbx?"另存 GLB":"另存为",Fg);
-        sceneTitle.Text=stem+"    /    "+new[]{"网格","雕刻","骨架","权重","姿态"}[(int)stage];
+        sceneTitle.Text=stem+"    /    "+new[]{"网格","造型","雕刻","材质","骨架","权重","姿态"}[(int)stage];
         stats.Text=$"{model.Vertices.Count:N0} 顶点     {model.FaceCount:N0} 三角形     {model.Bones.Count} 骨骼     {model.Keys.Count} 关键帧";
         back.IsEnabled=undo.Count>0;
         forward.IsEnabled=redo.Count>0;
+        timelinePanel.Visibility=model.Bones.Count!=0 || stage is Stage.Rig or Stage.Weight or Stage.Pose
+            ? Visibility.Visible : Visibility.Collapsed;
         for(int i=0;i<tabs.Count;i++) Highlight(tabs[i],(int)stage==i);
         actions.Children.Clear();inspector.Children.Clear();frameInput=null;angles=null;
+        if(stage==Stage.Shape) ShapePanel();
+        if(stage==Stage.Material) MaterialPanel();
         if(stage==Stage.Mesh)
         {
             Section(actions,"添加网格");
             foreach(var (kind,name,icon) in new[]{("cube","立方体","cube"),("sphere","球体","sphere"),
                 ("cylinder","圆柱体","material"),("plane","平面","grid")})
                 actions.Children.Add(Command(name,icon,()=>AddShape(kind)));
+            actions.Children.Add(Command("圆角与曲管","sphere",()=>SetStage(Stage.Shape)));
             Section(actions,"编辑");
             var selection=new UniformGrid { Columns=3 };
             selection.Children.Add(Wrap("面",()=>ChooseSelection(),!pointMode && !view.PartMode));
@@ -183,6 +198,8 @@ internal sealed partial class ModelStudio
             if(!view.PartMode && !pointMode) actions.Children.Add(Command("挤出面   E","plus",Extrude));
             if(!pointMode) actions.Children.Add(Command(view.PartMode?"删除部件":"删除面","trash",DeleteFace));
             actions.Children.Add(Command("细分网格","grid",Subdivide));
+            actions.Children.Add(Command("平滑细分","sphere",SmoothSelection));
+            actions.Children.Add(Command("编辑材质","material",()=>SetStage(Stage.Material)));
             Section(inspector,view.Vertex>=0?$"顶点  {view.Vertex}":view.Face<0?"网格工具":view.PartMode?"连通部件":$"面  {view.Face}");
             var axes=new UniformGrid {Columns=4};
             for(int i=0;i<4;i++)
@@ -191,7 +208,12 @@ internal sealed partial class ModelStudio
                 axes.Children.Add(Wrap(new[]{"自由","X","Y","Z"}[i],()=>SetAxis(selectedAxis),axis==i));
             }
             inspector.Children.Add(axes);
-            if(!view.PartMode && !pointMode) Range(inspector,"挤出距离",extrusion,-3,3,v=>extrusion=v);
+            if(!view.PartMode && !pointMode)
+            {
+                Range(inspector,"挤出距离",extrusion,-3,3,v=>extrusion=v);
+                InsetPanel();
+            }
+            if(view.PartMode) inspector.Children.Add(Wrap("圆角、镜像与阵列",()=>SetStage(Stage.Shape)));
             if(view.PartMode && model.Bones.Count!=0)
             {
                 var bones=new ComboBox {ItemsSource=model.Bones.Select(b=>b.Name).ToArray(),
@@ -266,10 +288,11 @@ internal sealed partial class ModelStudio
         }
         if(stage is Stage.Rig or Stage.Weight or Stage.Pose) BonesPanel();
         Section(actions,"显示");
+        EnginePanel();
         Duo(actions,Wrap("线框",()=>{view.Wire=!view.Wire;Refresh();},view.Wire),
             Wrap("平滑",()=>{smooth=!smooth;Refresh();},smooth || stage==Stage.Sculpt));
-        Section(actions,"示例");
-        actions.Children.Add(Command("机械臂","play",()=>{if(MayDiscard()){Replace(Demo(),"机械臂"); SetStage(Stage.Pose);}}));
+        SkyPanel();
+        if(stage is Stage.Mesh or Stage.Shape) ReferencePanel();
         UpdateTimeline();
     }
 

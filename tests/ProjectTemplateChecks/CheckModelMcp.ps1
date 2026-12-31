@@ -81,8 +81,9 @@ function Open-TestProject {
     throw "Studio session not found. Check MCP preferences. Test folder $project"
 }
 
-function Open-TestModel([string]$Tool, [string]$Path) {
-    $opened = Invoke-StudioTool $Tool ($scene + @{path=$Path})
+function Open-TestModel([string]$Tool, [string]$Path, [string]$Template) {
+    $source = if ($Template) { @{template=$Template} } else { @{path=$Path} }
+    $opened = Invoke-StudioTool $Tool ($scene + $source)
     if ($opened.modelId -le 0) { throw "$Tool did not return a modelId" }
     $target = @{modelId=$opened.modelId}
     $state = Invoke-StudioTool 'model_get' $target
@@ -178,7 +179,8 @@ try {
     $tools = (Invoke-McpRequest 'tools/list' @{}).tools
     foreach ($tool in 'model_list','model_create','model_open','model_get','model_primitive','model_select',
         'model_extrude','model_undo','model_redo','model_subdivide','model_sculpt','model_bind','model_keyframe',
-        'model_animation','model_capture','model_save','model_export','asset_apply') {
+        'model_animation','model_capture','model_save','model_export','asset_apply',
+        'model_material','model_round_box','model_copy_part') {
         if ($tools.name -notcontains $tool) { throw "Missing MCP tool $tool" }
     }
 
@@ -285,6 +287,25 @@ try {
     Invoke-StudioTool 'model_save' ($second + @{path=$glb}) -Reject
     if ((Get-FileHash -LiteralPath "$project\$glb").Hash -ne $glbHash) { throw 'Imported GLB was overwritten' }
     $null = Invoke-StudioTool 'model_undo' $second
+    Invoke-StudioTool 'model_create' ($scene + @{template='robot'; empty=$true}) -Reject
+    $robot = Open-TestModel 'model_create' -Template 'robot'
+    $lit = Invoke-StudioTool 'model_view' ($robot + @{mode='material';shading='lit';shadows=$true;exposure=-0.2;fit=$true})
+    $preview = Invoke-StudioTool 'model_capture' $robot
+    $current = Invoke-StudioTool 'model_get' $robot
+    if ($lit.camera.exposure -ne -0.2 -or $current.camera.shading -ne 'lit' -or !$current.camera.pipeline -or !$preview.data) {
+        throw 'Engine material preview or capture failed'
+    }
+    $parts = Invoke-StudioTool 'model_geometry' ($robot + @{kind='parts'; limit=4})
+    $surfaces = Invoke-StudioTool 'model_geometry' ($robot + @{kind='materials'})
+    if ($parts.total -lt 50 -or $surfaces.total -lt 8 -or !$surfaces.items[0].albedo) {
+        throw 'Missing robot parts or paint texture'
+    }
+    $null = Invoke-StudioTool 'model_material' ($robot + @{action='add'; name='紫铜'; color='#B56A50'; metallic=0.8})
+    $null = Invoke-StudioTool 'model_material' ($robot + @{action='assign'; mode='part'; face=$parts.items[0].face; slot=$surfaces.total})
+    $head = Invoke-StudioTool 'model_geometry' ($robot + @{kind='parts'; limit=1})
+    if ($head.items[0].slots[0] -ne $surfaces.total) { throw 'Material not assigned to head' }
+    $null = Invoke-StudioTool 'model_save' ($robot + @{path='Assets/Models/修理工.glb'})
+    Write-Host "PASS Robot template, $($parts.total) editable parts, material assignment and GLB"
     Test-ManualWorkbench
     $client.StandardInput.Close()
     if (!$client.WaitForExit(10000) -or $client.ExitCode) { throw 'stdio server did not exit cleanly' }

@@ -49,8 +49,17 @@ static partial class Program
             }
             else
             {
-                a.Only("path","empty");
+                a.Only("path","empty","template");
                 if(a.Flag("empty",false)) mode="empty";
+                if(a.Has("template"))
+                {
+                    if(mode=="empty" || a.Has("path"))
+                        throw new InvalidDataException("使用示例模板时请省略 empty 和 path，完成后另存 GLB。");
+                    mode=a.Text("template") switch
+                    {
+                        "robot"=>"robot", "arm"=>"arm", _=>throw new InvalidDataException("模型模板可选 robot 或 arm。")
+                    };
+                }
                 if(a.Has("path"))
                 {
                     file=ModelAssetPath(root,a.Text("path",1024),false);

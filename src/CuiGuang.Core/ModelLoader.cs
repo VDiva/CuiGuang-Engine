@@ -39,6 +39,21 @@ public static class ModelLoader
         return obj;
     }
 
+    // The engine modulates albedo by a scalar emission. Recover that scalar
+    // exactly for our own files and approximate a separately tinted glTF glow.
+    internal static float ReadEmission(SharpGLTF.Schema2.Material? material, Vector4 baseColor)
+    {
+        if (material?.Extras is System.Text.Json.Nodes.JsonObject extras &&
+            extras["cuiguangEmission"] is System.Text.Json.Nodes.JsonValue value &&
+            value.TryGetValue<float>(out var saved) && saved is >= 0 and <= 16) return saved;
+        if (material?.FindChannel("Emissive") is not { } channel) return 0;
+        var rgb = channel.Color;
+        float peak = Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z));
+        if (peak <= 0) return 0;
+        float albedo = Math.Max(baseColor.X, Math.Max(baseColor.Y, baseColor.Z));
+        return Math.Clamp(peak * channel.GetFactor("EmissiveStrength") / Math.Max(.001f, albedo), 0, 16);
+    }
+
     static void LoadGltf(string path, GameObject obj, DecodeImage? decode, out bool repaired, out int missing, out int clips)
     {
         ModelRoot model;
@@ -113,7 +128,8 @@ public static class ModelLoader
                 }
                 if (indices.Count == 0) continue;
                 var material = new Material(prim.Material?.Name ?? "glTF",
-                    mr?.GetFactor("RoughnessFactor") ?? .65f, mr?.GetFactor("MetallicFactor") ?? 0);
+                    mr?.GetFactor("RoughnessFactor") ?? .65f, mr?.GetFactor("MetallicFactor") ?? 0,
+                    ReadEmission(prim.Material, albedo));
                 if (ns == null) MakeNormals(vertices, indices);
                 var albedoMap = Decode(baseColor);
                 var normalMap = Decode(normal);
@@ -155,7 +171,7 @@ public static class ModelLoader
 
     // glTF stores metallic in blue and roughness in green. Occlusion can use
     // a separate, differently sized image. Missing channels are neutral (1).
-    static TextureMap CombineOrm(TextureMap? mr, TextureMap? ao, float strength)
+    internal static TextureMap CombineOrm(TextureMap? mr, TextureMap? ao, float strength)
     {
         if (mr != null && mr == ao && strength == 1) return mr;
         var size = mr ?? ao!;

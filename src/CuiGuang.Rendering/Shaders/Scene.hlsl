@@ -34,7 +34,7 @@ cbuffer Frame : register(b0)
     float4 TileScale;
     uint4 TileLights[72];
     float4 PipelineStyle; // x: lightweight shadows, y: filmic, z: cel shading, w: cel wave depth
-    float4 ViewMode;      // x: SceneViewMode (0 lit, 1 unlit, 2 world normals)
+    float4 ViewMode;      // x: SceneViewMode (0 lit, 1 unlit, 2 world normals), y: composite over external background
 };
 cbuffer ObjectData : register(b1)
 {
@@ -289,6 +289,11 @@ SceneOutput PSSky(SkyVertex input)
 {
     SceneOutput output;
     output.Mask = float2(0, 0);
+    if (ViewMode.y > .5)
+    {
+        output.Color = 0;
+        return output;
+    }
     if (CameraTime.w < -5)
     {
         output.Color = float4(fromSRGB(float3(48,52,58) / 255.0), 1);
@@ -1063,9 +1068,13 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     float2 texel = 1/float2(width,height);
     float2 uv = s.Position.xy * texel;
     float4 sample = PostColor.Load(int3(s.Position.xy,0));
+    // MSAA resolves and source-over blending give premultiplied linear RGB.
+    // Undo coverage before nonlinear tone mapping for a straight-alpha bitmap.
+    float coverage = ViewMode.y > .5 ? saturate(sample.a) : 1;
+    if (coverage <= 0) return 0;
     float2 maskSample = PostMask.Load(int3(s.Position.xy,0));
-    float3 color = max(sample.rgb, 0);
-    if (CameraTime.w < -5 && ViewMode.x < .5) return float4(toneMap(color * Effects.x), 1);
+    float3 color = max(sample.rgb, 0) / coverage;
+    if (CameraTime.w < -5 && ViewMode.x < .5) return float4(toneMap(color * Effects.x), coverage);
     float edge = 0;
     [branch] if (SceneFlags.z > 0) edge = saturate(outline(uv,texel,maskSample.r));
     float3 selectionColor = float3(1,.515,.068);
@@ -1076,9 +1085,9 @@ float4 PSPost(SkyVertex s) : SV_TARGET
         color = saturate(color);
         if (ViewMode.x == 1)
             color = lerp(12.92*color,1.055*pow(color,1/2.4)-.055,step(.0031308,color));
-        return float4(lerp(color,selectionColor,edge), 1);
+        return float4(lerp(color,selectionColor,edge), coverage);
     }
-    if (Lens.z > .5) return float4(lerp(toneMap(color * Effects.x), selectionColor, edge), 1);
+    if (Lens.z > .5) return float4(lerp(toneMap(color * Effects.x), selectionColor, edge), coverage);
     float3 p = reconstruct(s.Position.xy,texel);
     float range = length(p-CameraTime.xyz);
     [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
@@ -1179,5 +1188,5 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     color = (color-.5)*Grade.y+.5;
     [branch] if (PipelineStyle.z > .5)
         color = lerp(color,color*.11+float3(.03,.022,.06),celOutline(s.Position.xy,texel));
-    return float4(lerp(saturate(color),selectionColor,edge),1);
+    return float4(lerp(saturate(color),selectionColor,edge),coverage);
 }

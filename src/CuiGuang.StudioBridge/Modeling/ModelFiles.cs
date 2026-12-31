@@ -12,8 +12,8 @@ namespace CuiGuang.StudioBridge.Modeling;
 // to open a static copy. Invalid files and resource limits remain hard errors.
 internal sealed class ModelFeaturesException(string message) : Exception(message);
 
-// Geometry, skin and animation are standard glTF. Only the editing frame rate
-// and bone endpoints need extras, so the player never needs a second importer.
+// Geometry, materials, skin and animation are standard glTF. Editor extras
+// preserve frame rate, bone endpoints and topology across material boundaries.
 internal static partial class ModelFiles
 {
     public static ModelDocument Load(string path) => Load(path, staticMesh: false);
@@ -50,7 +50,12 @@ internal static partial class ModelFiles
             using (stream)
             {
                 if (extension == ".obj") WriteObj(model, stream);
-                else BuildGlb(model).WriteGLB(stream);
+                else
+                {
+                    BuildGlb(model).WriteGLB(stream);
+                    if (stream.Length > 128L << 20)
+                        throw new InvalidDataException("GLB 超过 128 MiB，请减小贴图或网格后再保存。");
+                }
             }
         }
         catch
@@ -75,6 +80,7 @@ internal static partial class ModelFiles
             }
             foreach (int id in mesh.Indices) doc.Indices.Add(offset + id);
         }
+        doc.FaceMaterials.AddRange(Enumerable.Repeat(0, doc.FaceCount));
         return doc;
     }
 
@@ -92,6 +98,87 @@ internal static partial class ModelFiles
         }
     }
 
+    const string OrderKey = "cuiguangMeshOrder";
+
+    static void WriteMesh(ModelDocument doc, SharpGLTF.Schema2.Mesh mesh)
+    {
+        var glb = mesh.LogicalParent;
+        WriteMaterials(glb, doc);
+        var normals = doc.Normals();
+        BufferView View<T>(T[] values) where T : unmanaged =>
+            glb.UseBufferView(new ArraySegment<byte>(MemoryMarshal.AsBytes(values.AsSpan()).ToArray()));
+        // The player builds a vertex stream per primitive. Keep each compact,
+        // including the skin attributes, even when a slot only paints one face.
+        var groups = Enumerable.Range(0, doc.FaceCount).GroupBy(f => doc.FaceMaterials[f]).OrderBy(g => g.Key).ToArray();
+        var order = new List<int>();
+        var faces = new List<int>();
+        foreach (var group in groups)
+        {
+            var prim = mesh.CreatePrimitive();
+            prim.Material = glb.LogicalMaterials[group.Key];
+            int[] vertices, indices;
+            if (groups.Length == 1)
+            {
+                vertices = Enumerable.Range(0, doc.Vertices.Count).ToArray();
+                indices = doc.Indices.ToArray();
+            }
+            else
+            {
+                var local = new Dictionary<int, int>();
+                indices = new int[group.Count() * 3];
+                int i = 0;
+                foreach (int face in group)
+                {
+                    faces.Add(face);
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        int vertex = doc.Indices[3 * face + k];
+                        local.TryAdd(vertex, local.Count);
+                        indices[i++] = local[vertex];
+                    }
+                }
+                if (group == groups[0])
+                    foreach (int id in Enumerable.Range(0, doc.Vertices.Count).Except(doc.Indices))
+                        local.Add(id, local.Count); // Retain loose vertices once.
+                vertices = new int[local.Count];
+                foreach (var (id, index) in local) vertices[index] = id;
+                order.AddRange(vertices);
+            }
+            void Attribute<T>(string name, T[] values, DimensionType type, EncodingType encoding = EncodingType.FLOAT) where T : unmanaged
+            {
+                var data = glb.CreateAccessor();
+                data.SetVertexData(View(values), 0, vertices.Length, new AttributeFormat(type, encoding));
+                prim.SetVertexAccessor(name, data);
+            }
+            Attribute("POSITION", vertices.Select(i => doc.Vertices[i]).ToArray(), DimensionType.VEC3);
+            Attribute("NORMAL", vertices.Select(i => normals[i]).ToArray(), DimensionType.VEC3);
+            Attribute("TEXCOORD_0", vertices.Select(i => doc.UV[i]).ToArray(), DimensionType.VEC2);
+            prim.IndexAccessor = glb.CreateAccessor();
+            prim.IndexAccessor.SetIndexData(View(indices), 0, indices.Length, IndexEncodingType.UNSIGNED_INT);
+            if (doc.Bones.Count == 0) continue;
+            var ids = new ushort[vertices.Length * 4];
+            var weights = new Vector4[vertices.Length];
+            for (int i = 0; i < weights.Length; i++)
+            {
+                var w = doc.Weights[vertices[i]];
+                ids[i*4] = checked((ushort)w.Joint0);
+                ids[i*4+1] = checked((ushort)w.Joint1);
+                float a = w.Joint0 == w.Joint1 ? 1 : w.Weight0;
+                weights[i] = new(a, 1-a, 0, 0);
+            }
+            Attribute("JOINTS_0", ids, DimensionType.VEC4, EncodingType.UNSIGNED_SHORT);
+            Attribute("WEIGHTS_0", weights, DimensionType.VEC4);
+        }
+        if (groups.Length > 1)
+        {
+            // Only the editor needs to weld shared IDs (never by position) and
+            // recover the original triangle order after splitting by material.
+            var view = View<int>([doc.Vertices.Count, doc.FaceCount, .. order, .. faces]);
+            view.Name = OrderKey;
+            mesh.Extras = new JsonObject { [OrderKey] = view.LogicalIndex };
+        }
+    }
+
     static ModelRoot BuildGlb(ModelDocument doc)
     {
         var glb = ModelRoot.CreateModel();
@@ -99,21 +186,7 @@ internal static partial class ModelFiles
         var scene = glb.UseScene(0);
         var shape = scene.CreateNode();
         shape.Mesh = glb.CreateMesh();
-        var prim = shape.Mesh.CreatePrimitive();
-        BufferView View<T>(T[] values) where T : unmanaged =>
-            glb.UseBufferView(new ArraySegment<byte>(MemoryMarshal.AsBytes(values.AsSpan()).ToArray()));
-        void Attribute<T>(string name, T[] values, DimensionType type, EncodingType encoding = EncodingType.FLOAT) where T : unmanaged
-        {
-            var data = glb.CreateAccessor();
-            data.SetVertexData(View(values), 0, doc.Vertices.Count, new AttributeFormat(type, encoding));
-            prim.SetVertexAccessor(name, data);
-        }
-        Attribute("POSITION", doc.Vertices.ToArray(), DimensionType.VEC3);
-        Attribute("NORMAL", doc.Normals(), DimensionType.VEC3);
-        Attribute("TEXCOORD_0", doc.UV.ToArray(), DimensionType.VEC2);
-        var indices = glb.CreateAccessor();
-        indices.SetIndexData(View(doc.Indices.ToArray()), 0, doc.Indices.Count, IndexEncodingType.UNSIGNED_INT);
-        prim.IndexAccessor = indices;
+        WriteMesh(doc, shape.Mesh);
         if (doc.Bones.Count == 0) return glb;
 
         var rig = scene.CreateNode();
@@ -133,18 +206,6 @@ internal static partial class ModelFiles
         var skin = glb.CreateSkin();
         skin.BindJoints(Matrix4x4.Identity, joints);
         shape.Skin = skin;
-        var ids = new ushort[doc.Vertices.Count * 4];
-        var weights = new Vector4[doc.Vertices.Count];
-        for (int i = 0; i < weights.Length; i++)
-        {
-            var w = doc.Weights[i];
-            ids[i*4] = checked((ushort)w.Joint0);
-            ids[i*4+1] = checked((ushort)w.Joint1);
-            float a = w.Joint0 == w.Joint1 ? 1 : w.Weight0;
-            weights[i] = new(a, 1-a, 0, 0);
-        }
-        Attribute("JOINTS_0", ids, DimensionType.VEC4, EncodingType.UNSIGNED_SHORT);
-        Attribute("WEIGHTS_0", weights, DimensionType.VEC4);
         if (doc.Keys.Count > 0)
         {
             var clip = glb.CreateAnimation("Action");

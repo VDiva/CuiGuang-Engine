@@ -713,6 +713,9 @@ public sealed record RenderFrame(int Width, int Height, Matrix4x4 View, Matrix4x
     bool Wireframe, bool Grid, GameObject? Selected)
 {
     public SceneViewMode ViewMode { get; init; }
+    /// <summary>Return straight-alpha BGRA for compositing over an editor background.
+    /// The environment still contributes light and reflections.</summary>
+    public bool TransparentBackground { get; init; }
     public IReadOnlyCollection<GameObject>? Selection { get; init; }
     /// <summary>Use this lens's background settings when previewing a specific scene camera.</summary>
     public GameObject? CameraOverride { get; init; }

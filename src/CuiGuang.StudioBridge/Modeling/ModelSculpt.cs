@@ -4,17 +4,18 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 internal sealed partial class ModelDocument
 {
-    public Vector3[] Normals()
+    public Vector3[] Normals(IReadOnlyList<Vector3>? positions = null)
     {
+        positions ??= Vertices;
         // Weight by the corner angle. Splitting a planar quad on either diagonal
         // must give the same normal at the original corners.
-        var result = new Vector3[Vertices.Count];
+        var result = new Vector3[positions.Count];
         for (int k = 0; k < Indices.Count; k += 3)
         {
             int a = Indices[k], b = Indices[k + 1], c = Indices[k + 2];
-            var ab = Vertices[b] - Vertices[a];
-            var bc = Vertices[c] - Vertices[b];
-            var ca = Vertices[a] - Vertices[c];
+            var ab = positions[b] - positions[a];
+            var bc = positions[c] - positions[b];
+            var ca = positions[a] - positions[c];
             var n = Vector3.Cross(ab, -ca);
             float area = n.Length();
             if (area <= 0 || !float.IsFinite(area)) continue;

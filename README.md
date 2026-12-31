@@ -66,7 +66,7 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 | 模型工作台 | 从资源到场景 |
 | --- | --- |
 | [![模型工作台中的机械臂、骨骼和关键帧时间轴](docs/model-studio.png)](docs/model-studio.png) | [![材质实例、父材质、场景和预制体的引用关系](docs/asset-references.png)](docs/asset-references.png) |
-| 在内容浏览器点「＋ → 新建 FBX 模型…」，输入名称按 Enter 即可开始建模。双击 FBX、OBJ、GLB 或 glTF 可打开工作台进行雕刻、绑骨、绘制权重和制作关键帧动画。写入 FBX 和导入外部 FBX 需要本机 Blender。另存 GLB 可拖入场景。[操作与格式限制](docs/modeling-plan.md) · [新建 FBX](docs/model-project-fbx.png) | 内容浏览器会在后台生成模型、材质球、动画、预制体和粒子缩略图。把模型或预制体拖入关卡视口，按住 Ctrl 吸附，Esc 取消。把材质拖到高亮的模型上即可应用。右键资源打开[引用关系图](docs/asset-references.png)，可逐级查看场景、预制体和父材质。 |
+| 在内容浏览器点「＋ → 新建 FBX 模型…」，或双击 FBX、OBJ、GLB、glTF 打开工作台。点击顶部「机器人」体验[圆角、曲线管、镜像阵列和材质编辑](docs/modeling-plan.md#先试机器人)。工作台默认用[项目渲染管线](docs/modeling-plan.md#引擎预览)显示材质、阴影和全景反射。可对照三视图建模，另存 GLB 后拖入场景。写入 FBX 和导入外部 FBX 需要本机 Blender。[工作台截图](docs/model-materials.png) · [新建 FBX](docs/model-project-fbx.png) | 内容浏览器会在后台生成模型、材质球、动画、预制体和粒子缩略图。把模型或预制体拖入关卡视口，按住 Ctrl 吸附，Esc 取消。把材质拖到高亮的模型上即可应用。右键资源打开[引用关系图](docs/asset-references.png)，可逐级查看场景、预制体和父材质。 |
 
 | 预制体编辑器 | 预制体同步与覆写 |
 | --- | --- |

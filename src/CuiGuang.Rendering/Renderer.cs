@@ -112,6 +112,8 @@ public sealed partial class Renderer : IDisposable
     public int DeviceRemovedReason { get; private set; }
     /// <summary>Optional linear RGB override for directional sunlight.</summary>
     public Vector3? SunColor { get; set; }
+    /// <summary>Use the dynamic vertex stream for an interactively edited mesh.</summary>
+    public GameObject? StreamedModel { get; set; }
 
     public Renderer() : this(false) { }
 
@@ -555,7 +557,7 @@ public sealed partial class Renderer : IDisposable
         ArgumentNullException.ThrowIfNull(actor);
         if ((uint)firstMesh > (uint)actor.Meshes.Count) throw new ArgumentOutOfRangeException(nameof(firstMesh));
         if (maxMeshes <= 0) throw new ArgumentOutOfRangeException(nameof(maxMeshes));
-        bool animated = actor.Get<AnimatorComponent>() is { Data.Length: > 0 };
+        bool animated = actor.Get<AnimatorComponent>() is { Data.Length: > 0 } || ReferenceEquals(actor, StreamedModel);
         int end = firstMesh + Math.Min(actor.Meshes.Count - firstMesh, maxMeshes);
         for (int i = firstMesh; i < end; i++)
         {
@@ -638,7 +640,7 @@ public sealed partial class Renderer : IDisposable
             {
                 var mesh = obj.Meshes[index];
                 if (mesh.VertexCount == 0 || mesh.Indices.Length < 3) continue;
-                bool stream = entity.Animated || mesh.Skin != null;
+                bool stream = entity.Animated || mesh.Skin != null || ReferenceEquals(obj, StreamedModel);
                 var slot = obj.MaterialSlots.GetValueOrDefault(index);
                 float alpha = (slot?.Tint ?? obj.Tint).W;
                 var model = ResolveSurface(mesh.Material, slot);
@@ -777,7 +779,7 @@ public sealed partial class Renderer : IDisposable
             CameraTime = new Vector4(frame.CameraPosition, frame.Time),
             SunIntensity = new Vector4(sun, frame.SunIntensity),
             WaterMirror = new(0, 0, 1f / _width, 1f / _height),
-            ViewMode = new((float)frame.ViewMode, 0, 0, 0),
+            ViewMode = new((float)frame.ViewMode, frame.TransparentBackground ? 1 : 0, 0, 0),
             Flags = new Vector4(1f / ShadowSize, frame.Shadows && frame.ViewMode == SceneViewMode.Lit ? 1 : 0,
                 frame.Grid ? 1 : 0, (float)_width / _height)
         };

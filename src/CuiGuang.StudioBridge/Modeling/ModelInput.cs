@@ -34,6 +34,7 @@ internal sealed partial class ModelStudio
         {
             var center=model.Vertices.Count==0?Vector3.Zero:new(model.Vertices.Max(v=>v.X)+1.2f,0,0);
             int face=model.AddPrimitive(kind,center);
+            if(activeSlot!=0) model.AssignMaterial(activeSlot,face,true);
             view.Vertex=-1;
             view.SelectFace(view.PartMode ? face : -1);
         },"已添加网格。");
@@ -191,13 +192,14 @@ internal sealed partial class ModelStudio
                 ChooseBone(bone);
                 if(stage==Stage.Pose)drag=Gesture.Pose;
             }
-            else if(stage==Stage.Mesh)
+            else if(SelectsFaces)
             {
                 var pick=view.Pick(point);
                 view.Vertex=pointMode?pick?.Vertex??-1:-1;
                 view.SelectFace(pointMode?-1:pick?.Face??-1);
+                if(stage==Stage.Material && view.Face>=0) activeSlot=model.FaceMaterials[view.Face];
                 RefreshPanel();
-                if(pick!=null)drag=Gesture.Move;
+                if(pick!=null && stage==Stage.Mesh)drag=Gesture.Move;
             }
             else
             {
@@ -294,7 +296,7 @@ internal sealed partial class ModelStudio
         view.MouseWheel+=(_,e)=> {view.Span=Math.Clamp(view.Span*(e.Delta>0?.85f:1.18f),.03f,100000);view.Camera();};
         PreviewKeyDown+=(_,e)=>
         {
-            if(busy)return;
+            if(busy || adjustingMaterial)return;
             if(drag!=Gesture.None)
             {
                 if(e.Key==Key.Escape)Finish(true);
@@ -307,6 +309,7 @@ internal sealed partial class ModelStudio
                 (true,Key.O)=>Open, (true,Key.S)=>()=>_=Save(choose:Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)),
                 (true,Key.Z)=>()=>History(false), (true,Key.Y)=>()=>History(true),
                 (false,Key.F)=>view.Fit, (false,Key.I)=>InsertKey,(false,Key.Space)=>TogglePlay,
+                (false,Key.M)=>()=>SetStage(Stage.Material),
                 (false,Key.Delete) when stage==Stage.Pose =>RemoveKey,
                 (false,Key.Delete) when stage==Stage.Mesh =>DeleteFace,
                 (false,Key.E) when stage==Stage.Mesh=>Extrude,

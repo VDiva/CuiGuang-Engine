@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using SharpGLTF.Schema2;
 
@@ -41,6 +42,7 @@ internal static partial class ModelFiles
         if (fps != null) doc.Fps = fps.GetValue<int>();
         var scene = glb.DefaultScene ?? glb.LogicalScenes.FirstOrDefault() ?? throw new InvalidDataException("缺少模型场景。");
         var meshes = Node.Flatten(scene).Where(n => n.Mesh != null).ToArray();
+        var uvSets = ReadMaterials(glb, doc, meshes.Any(n => n.Mesh.Primitives.Any(p => p.Material == null)));
         var skin = staticMesh ? null : meshes.FirstOrDefault()?.Skin;
         if (!staticMesh)
         {
@@ -57,25 +59,40 @@ internal static partial class ModelFiles
             if (node.GetGpuInstancing() != null) throw new InvalidDataException("请先将实例转换为独立网格。");
             var transform = skin == null ? node.WorldMatrix : bind;
             bool reverse = transform.GetDeterminant() < 0;
+            var order = ReadOrder(node.Mesh);
+            int firstVertex = doc.Vertices.Count, firstFace = doc.FaceCount;
+            int limit = order.IsEmpty ? ModelDocument.MaxVertices : ModelDocument.MaxVertices + 3 * ModelDocument.MaxFaces;
+            var shared = new Dictionary<(Accessor, Accessor?, Accessor?, Accessor?), int>();
             foreach (var prim in node.Mesh.Primitives)
             {
                 if (!staticMesh && prim.MorphTargetsCount != 0) throw new ModelFeaturesException("请先将形态键烘焙为网格。");
                 if (!staticMesh && prim.GetVertexAccessor("JOINTS_1") != null)
                     throw new ModelFeaturesException("工作台只支持一组关节索引和每顶点最多两根骨骼。");
-                var positions = prim.GetVertexAccessor("POSITION")?.AsVector3Array()
+                int slot = prim.Material?.LogicalIndex ?? doc.Materials.Count - 1;
+                var position = prim.GetVertexAccessor("POSITION")
                     ?? throw new InvalidDataException("网格缺少顶点坐标。");
-                int start = doc.Vertices.Count;
-                if (positions.Count > ModelDocument.MaxVertices - start) throw new InvalidDataException("导入模型超过 25 万顶点。");
-                var uv = prim.GetVertexAccessor("TEXCOORD_0")?.AsVector2Array();
-                var joints = skin == null ? null : prim.GetVertexAccessor("JOINTS_0")?.AsVector4Array();
-                var weights = skin == null ? null : prim.GetVertexAccessor("WEIGHTS_0")?.AsVector4Array();
-                if (skin != null && (joints == null || weights == null))
-                    throw new InvalidDataException("蒙皮网格缺少关节索引或权重。");
-                for (int i = 0; i < positions.Count; i++)
+                var coords = prim.GetVertexAccessor("TEXCOORD_" + uvSets[slot]);
+                var jointData = skin == null ? null : prim.GetVertexAccessor("JOINTS_0");
+                var weightData = skin == null ? null : prim.GetVertexAccessor("WEIGHTS_0");
+                // External glTFs may use the same attributes with different index buffers.
+                var key = (position, coords, jointData, weightData);
+                if (!order.IsEmpty || !shared.TryGetValue(key, out int start))
                 {
-                    doc.Vertices.Add(Vector3.Transform(positions[i], transform));
-                    doc.UV.Add(uv?[i] ?? default);
-                    doc.Weights.Add(skin == null ? ModelWeight.Rigid(0) : Weight(joints![i], weights![i]));
+                    start = doc.Vertices.Count;
+                    shared[key] = start;
+                    if (position.Count > limit - start) throw new InvalidDataException("导入模型超过 25 万顶点。");
+                    var positions = position.AsVector3Array();
+                    var uv = coords?.AsVector2Array();
+                    var joints = jointData?.AsVector4Array();
+                    var weights = weightData?.AsVector4Array();
+                    if (skin != null && (joints == null || weights == null))
+                        throw new InvalidDataException("蒙皮网格缺少关节索引或权重。");
+                    for (int i = 0; i < positions.Count; i++)
+                    {
+                        doc.Vertices.Add(Vector3.Transform(positions[i], transform));
+                        doc.UV.Add(uv?[i] ?? default);
+                        doc.Weights.Add(skin == null ? ModelWeight.Rigid(0) : Weight(joints![i], weights![i]));
+                    }
                 }
                 int before = doc.FaceCount;
                 foreach (var (a, b, c) in prim.GetTriangleIndices())
@@ -84,13 +101,72 @@ internal static partial class ModelFiles
                     doc.Indices.Add(start + a);
                     doc.Indices.Add(start + (reverse ? c : b));
                     doc.Indices.Add(start + (reverse ? b : c));
+                    doc.FaceMaterials.Add(slot);
                 }
                 if (before == doc.FaceCount) throw new InvalidDataException("仅支持三角面网格，请先转换点和线。");
             }
+            if (!order.IsEmpty) RestoreOrder(doc, firstVertex, firstFace, order);
         }
         if (skin != null && glb.LogicalAnimations.Count == 1)
             ReadKeys(glb.LogicalAnimations[0], skin.Joints, doc, fps != null);
         return doc;
+    }
+
+    static ReadOnlySpan<int> ReadOrder(Mesh mesh)
+    {
+        var views = mesh.LogicalParent.LogicalBufferViews;
+        if (mesh.Extras is not JsonObject extras || extras[OrderKey] is not JsonValue index ||
+            !index.TryGetValue<int>(out int id) || (uint)id >= views.Count || views[id].Name != OrderKey)
+            return [];
+        var bytes = views[id].Content;
+        if (bytes.Count < 8 || bytes.Count % 4 != 0) throw new InvalidDataException("工作台网格顺序数据无效。");
+        return MemoryMarshal.Cast<byte,int>(bytes.AsSpan());
+    }
+
+    static void RestoreOrder(ModelDocument doc, int firstVertex, int firstFace, ReadOnlySpan<int> order)
+    {
+        // Validate the map against the actual geometry. Never merge distinct
+        // attributes or weld adjacent parts merely because positions coincide.
+        int count = order[0], faces = order[1], expanded = doc.Vertices.Count - firstVertex;
+        if (count <= 0 || count > ModelDocument.MaxVertices - firstVertex || faces != doc.FaceCount - firstFace ||
+            order.Length != 2 + expanded + faces)
+            throw new InvalidDataException("工作台网格顺序与顶点或三角面数量不匹配。");
+        var vertices = order.Slice(2, expanded);
+        var source = new int[count];
+        Array.Fill(source, -1);
+        for (int i = 0; i < expanded; i++)
+        {
+            int id = vertices[i], current = firstVertex + i;
+            if ((uint)id >= count) throw new InvalidDataException("工作台顶点索引越界。");
+            int previous = source[id];
+            if (previous >= 0 && (doc.Vertices[current] != doc.Vertices[previous] ||
+                doc.UV[current] != doc.UV[previous] || doc.Weights[current] != doc.Weights[previous]))
+                throw new InvalidDataException("工作台共享顶点的坐标或权重不一致。");
+            source[id] = current;
+        }
+        if (source.Contains(-1)) throw new InvalidDataException("工作台顶点顺序不完整。");
+        void Reorder<T>(List<T> values)
+        {
+            var compact = source.Select(i => values[i]).ToArray();
+            values.RemoveRange(firstVertex, expanded);
+            values.AddRange(compact);
+        }
+        Reorder(doc.Vertices);
+        Reorder(doc.UV);
+        Reorder(doc.Weights);
+        var indices = new int[faces * 3];
+        var slots = new int[faces];
+        Array.Fill(slots, -1);
+        for (int i = 0; i < faces; i++)
+        {
+            int face = order[2 + expanded + i];
+            if ((uint)face >= faces || slots[face] != -1) throw new InvalidDataException("工作台三角面顺序无效。");
+            slots[face] = doc.FaceMaterials[firstFace+i];
+            for (int k = 0; k < 3; k++)
+                indices[3*face+k] = firstVertex + vertices[doc.Indices[3*(firstFace+i)+k] - firstVertex];
+        }
+        for (int i = 0; i < faces; i++) doc.FaceMaterials[firstFace+i] = slots[i];
+        for (int i = 0; i < indices.Length; i++) doc.Indices[3*firstFace+i] = indices[i];
     }
 
     static ModelWeight Weight(Vector4 ids, Vector4 weights)

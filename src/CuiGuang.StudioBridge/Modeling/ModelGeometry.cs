@@ -87,6 +87,7 @@ internal sealed partial class ModelDocument
         UV.AddRange(uv);
         Weights.AddRange(Enumerable.Repeat(ModelWeight.Rigid(0), points.Count));
         Indices.AddRange(triangles);
+        FaceMaterials.AddRange(Enumerable.Repeat(0, triangles.Count / 3));
         return first;
     }
 
@@ -120,7 +121,7 @@ internal sealed partial class ModelDocument
     {
         readonly int[] parents = Enumerable.Range(0, count).ToArray();
 
-        int Root(int i)
+        public int Root(int i)
         {
             while (i != parents[i]) i = parents[i] = parents[parents[i]];
             return i;
@@ -138,6 +139,13 @@ internal sealed partial class ModelDocument
     public int[] PartFaces(int face)
     {
         if ((uint)face >= FaceCount) throw new InvalidOperationException("请先选择部件上的一个面。");
+        return ConnectedFaces().Members(face);
+    }
+
+    public IGrouping<int,int>[] Parts() => Enumerable.Range(0, FaceCount).GroupBy(ConnectedFaces().Root).ToArray();
+
+    FaceSets ConnectedFaces()
+    {
         // Vertex identity defines a part. Two solids can touch or overlap
         // without being welded, while a single welded corner connects a part.
         var sets = new FaceSets(FaceCount);
@@ -149,7 +157,7 @@ internal sealed partial class ModelDocument
             if (first[vertex] < 0) first[vertex] = triangle;
             else sets.Join(triangle, first[vertex]);
         }
-        return sets.Members(face);
+        return sets;
     }
 
     public int[] FaceGroup(int face)
@@ -202,24 +210,25 @@ internal sealed partial class ModelDocument
         if (normal == Vector3.Zero || !float.IsFinite(distance) || MathF.Abs(distance) < 1e-7f)
             throw new InvalidOperationException("请选择有效的面并输入非零挤出距离。");
         var group = FaceGroup(face);
-        var edges = new Dictionary<(int, int), (int A, int B, bool Interior)>();
-        void Visit(int a, int b)
+        var edges = new Dictionary<(int, int), (int A, int B, int Material, bool Interior)>();
+        void Visit(int a, int b, int material)
         {
             var edge = Edge(a, b);
-            if (edges.TryAdd(edge, (a, b, false))) return;
+            if (edges.TryAdd(edge, (a, b, material, false))) return;
             var other = edges[edge];
             if (other.Interior || other.A == a) throw new InvalidOperationException("选区含重叠或非流形边，无法挤出。");
-            edges[edge] = (a, b, true);
+            edges[edge] = (a, b, material, true);
         }
         foreach (int f in group)
         {
             int a = Indices[3 * f], b = Indices[3 * f + 1], c = Indices[3 * f + 2];
-            Visit(a, b); Visit(b, c); Visit(c, a);
+            int material = FaceMaterials[f];
+            Visit(a, b, material); Visit(b, c, material); Visit(c, a, material);
         }
         var rim = edges.Values.Where(e => !e.Interior).ToArray();
         if (rim.Length == 0) throw new InvalidOperationException("选区没有可挤出的边界。");
         var boundary = new HashSet<int>();
-        foreach (var (a, b, _) in rim)
+        foreach (var (a, b, _, _) in rim)
         {
             boundary.Add(a);
             boundary.Add(b);
@@ -243,8 +252,12 @@ internal sealed partial class ModelDocument
         foreach (int f in group)
             for (int k = 3 * f; k < 3 * f + 3; ++k)
                 if (copies.TryGetValue(Indices[k], out int copy)) Indices[k] = copy;
-        foreach (var (a, b, _) in rim)
+        foreach (var (a, b, material, _) in rim)
+        {
             Indices.AddRange([a, b, copies[b], a, copies[b], copies[a]]);
+            FaceMaterials.Add(material);
+            FaceMaterials.Add(material);
+        }
         return face;
     }
 
@@ -261,10 +274,12 @@ internal sealed partial class ModelDocument
     {
         var removed = faces.ToHashSet();
         var remaining = new List<int>(Indices.Count - removed.Count * 3);
+        var materials = new List<int>(FaceCount - removed.Count);
         var used = new bool[Vertices.Count];
         for (int k = 0; k < Indices.Count; ++k)
             if (!removed.Contains(k / 3))
             {
+                if (k % 3 == 0) materials.Add(FaceMaterials[k / 3]);
                 used[Indices[k]] = true;
                 remaining.Add(Indices[k]);
             }
@@ -283,6 +298,7 @@ internal sealed partial class ModelDocument
         Weights.RemoveRange(count, Weights.Count - count);
         for (int i = 0; i < remaining.Count; ++i) remaining[i] = map[remaining[i]];
         Indices = remaining;
+        FaceMaterials = materials;
     }
 
     public void Subdivide()
@@ -293,6 +309,7 @@ internal sealed partial class ModelDocument
         var coords = new List<Vector2>(UV);
         var weights = new List<ModelWeight>(Weights);
         var result = new List<int>(Indices.Count * 4);
+        var materials = new List<int>(FaceCount * 4);
         var edges = new Dictionary<(int, int), int>();
         int Mid(int a, int b)
         {
@@ -311,7 +328,9 @@ internal sealed partial class ModelDocument
             int a = Indices[k], b = Indices[k + 1], c = Indices[k + 2];
             int ab = Mid(a, b), bc = Mid(b, c), ca = Mid(c, a);
             result.AddRange([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]);
+            for (int child = 0; child < 4; child++) materials.Add(FaceMaterials[k / 3]);
         }
+        FaceMaterials = materials;
         (Vertices, UV, Weights, Indices) = (points, coords, weights, result);
     }
 }

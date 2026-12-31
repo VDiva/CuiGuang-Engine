@@ -9,26 +9,32 @@ using Vector = System.Windows.Vector;
 
 namespace CuiGuang.StudioBridge.Modeling;
 
-// Orthographic projection and picking share one camera. Grid and handles are
-// cheap WPF overlays, the actual mesh uses depth-tested 3D triangles.
-internal sealed class ModelView : Grid
+// Both display paths share the orthographic camera, guides and editing tools.
+internal sealed partial class ModelView : Grid
 {
     sealed class Layer(Action<DrawingContext> render) : FrameworkElement
     {
         protected override void OnRender(DrawingContext dc) => render(dc);
     }
     readonly Viewport3D viewport = new();
-    readonly GeometryModel3D solid = new();
+    readonly Model3DGroup solids = new();
+    public ModelSky Sky { get; } = new();
+    public ModelReference Reference { get; }
     readonly Layer ground, hints;
     ModelDocument? doc;
     Vector3[] vertices = [];
     Matrix4x4[] matrices = [];
     int[] selected = [];
     public bool Wire;
+    public const int MaxWireFaces = 100_000;
     public bool PartMode;
     public int Bone = -1, Vertex = -1;
     public int Face { get; private set; } = -1;
     public bool ShowRig;
+    public bool ShowGround
+    {
+        set => ground.Visibility=value ? Visibility.Visible : Visibility.Collapsed;
+    }
     public Point? CursorPoint;
     public double Radius;
     public (Vector3 Head,Vector3 Tail)? Draft;
@@ -45,31 +51,44 @@ internal sealed class ModelView : Grid
         Focusable = true;
         ground = new(DrawGrid) { IsHitTestVisible = false };
         hints = new(DrawHints) { IsHitTestVisible = false };
+        Children.Add(Sky);
+        Reference = new(this) { IsHitTestVisible = false, Opacity = .65 };
+        Children.Add(Reference);
         Children.Add(ground);
+        Children.Add(engineImage);
         Children.Add(viewport);
         Children.Add(hints);
         var stage = new Model3DGroup();
         stage.Children.Add(new AmbientLight(Color.FromRgb(100,104,115)));
         stage.Children.Add(new DirectionalLight(Color.FromRgb(193,200,212),new(.35,-.85,-.54)));
         stage.Children.Add(new DirectionalLight(Color.FromRgb(94,131,161),new(-.9,-.2,.38)));
-        stage.Children.Add(solid);
+        stage.Children.Add(new DirectionalLight(Color.FromRgb(120,97,76),new(.42,-.18,.82)));
+        stage.Children.Add(solids);
         viewport.Children.Add(new ModelVisual3D { Content = stage });
+        InitializeEngineView();
         SizeChanged += (_,_) => Camera();
         Camera();
     }
 
     static Point3D Point3(Vector3 p) => new(p.X,p.Y,p.Z);
     static Vector3D Direction(Vector3 p) => new(p.X,p.Y,p.Z);
-    public void Camera()
+    void Basis()
     {
         Pitch = Math.Clamp(Pitch,-1.569f,1.569f);
         eye = new(MathF.Sin(Yaw)*MathF.Cos(Pitch), MathF.Sin(Pitch),MathF.Cos(Yaw)*MathF.Cos(Pitch));
         right = Vector3.Normalize(Vector3.Cross(Vector3.UnitY,eye));
         up = Vector3.Cross(eye,right);
+    }
+    public void Camera()
+    {
+        Basis();
+        Sky.Look(eye,up);
+        if (Reference.Source != null) Reference.InvalidateVisual();
         var distance = Math.Max(100,Span*50);
         viewport.Camera = new OrthographicCamera(Point3(Center+eye*distance),Direction(-eye), Direction(up), Span)
             { NearPlaneDistance = 0.001, FarPlaneDistance = distance * 4 };
         ground.InvalidateVisual();
+        RequestFrame();
         Overlay();
     }
     public void Fit()
@@ -77,12 +96,22 @@ internal sealed class ModelView : Grid
         if (vertices.Length == 0) { Center = default; Span = 5; }
         else
         {
-            var min = vertices[0];
-            var max = min;
-            foreach (var v in vertices) { min=Vector3.Min(min,v); max=Vector3.Max(max,v); }
-            Center=(min+max)/2;
-            float aspect = (float)(ActualWidth / Math.Max(1,ActualHeight));
-            Span=Math.Clamp((max-min).Length()*Math.Max(1,aspect)*1.12f,.05f,100000f);
+            // Fit the visible silhouette instead of the 3D diagonal. This also
+            // leaves room for tall characters and wide parts in narrow windows.
+            Basis();
+            var min = new Vector3(float.PositiveInfinity);
+            var max = new Vector3(float.NegativeInfinity);
+            foreach (var v in vertices)
+            {
+                var p = new Vector3(Vector3.Dot(v,right),Vector3.Dot(v,up),Vector3.Dot(v,eye));
+                min=Vector3.Min(min,p); max=Vector3.Max(max,p);
+            }
+            var middle=(min+max)*.5f;
+            Center=middle.X*right+middle.Y*up+middle.Z*eye;
+            float aspect = (float)(Math.Max(1,ActualWidth) / Math.Max(1,ActualHeight));
+            var size=max-min;
+            float margin=Math.Abs(Pitch)<.001f || Math.Abs(Pitch)>1.568f ? 1.15f : 1.26f;
+            Span=Math.Clamp(Math.Max(size.X,size.Y*aspect)*margin,.05f,100000f);
         }
         Camera();
     }
@@ -107,41 +136,67 @@ internal sealed class ModelView : Grid
         doc=model;
         matrices=pose!=null ? model.SkinMatrices(pose) : [];
         vertices=pose!=null ? model.Deform(pose) : [..model.Vertices];
-        var data=new MeshGeometry3D();
-        var normals = smooth && pose==null ? model.Normals() : null;
-        foreach (int ix in model.Indices)
+        showingWeights=weights;
+        smoothMesh=smooth;
+        pendingMaterials=null;
+        if (EngineActive)
         {
-            data.Positions.Add(Point3(vertices[ix]));
-            if (normals!=null) data.Normals.Add(Direction(normals[ix]));
-            if (weights)
+            viewport.Visibility=Visibility.Collapsed;
+            solids.Children.Clear();
+            batches.Clear();
+            previews.Clear();
+            textures.Clear();
+            meshDirty=true;
+            RequestFrame();
+        }
+        else UpdateSimpleMesh();
+        SelectFace(Face);
+    }
+
+    void UpdateSimpleMesh()
+    {
+        if (doc is not {} model) return;
+        var weights=showingWeights;
+        viewport.Visibility=Visibility.Visible;
+        engineImage.Visibility=Visibility.Collapsed;
+        // The WPF hit test reports local vertex indices. Keep each batch in
+        // triangle order with its original face IDs, including in weight mode.
+        var groups=new List<int>?[weights ? 1 : model.Materials.Count];
+        for (int face=0;face<model.FaceCount;face++)
+            (groups[weights ? 0 : model.FaceMaterials[face]] ??= []).Add(face);
+        batches.Clear();
+        var normals = smoothMesh ? model.Normals(vertices) : null;
+        for (int slot=0;slot<groups.Length;slot++)
+        {
+            if (groups[slot] is not {} faces) continue;
+            var data=new MeshGeometry3D();
+            foreach (int face in faces)
+            for (int k=face*3;k<face*3+3;k++)
             {
-                float amount=0;
-                if (ix<model.Weights.Count && Bone>=0)
+                int ix=model.Indices[k];
+                data.Positions.Add(Point3(vertices[ix]));
+                if (normals!=null) data.Normals.Add(Direction(normals[ix]));
+                if (weights)
                 {
                     var w=model.Weights[ix];
-                    amount=(w.Joint0==Bone ? w.Weight0 : 0)+(w.Joint1==Bone ? 1-w.Weight0 : 0);
+                    float amount=(w.Joint0==Bone ? w.Weight0 : 0)+(w.Joint1==Bone ? 1-w.Weight0 : 0);
+                    data.TextureCoordinates.Add(new(Math.Clamp(amount,.001,.999),.5));
                 }
-                data.TextureCoordinates.Add(new(Math.Clamp(amount,.001,.999),.5));
+                else
+                {
+                    var uv=model.UV[ix];
+                    data.TextureCoordinates.Add(new(uv.X,uv.Y));
+                }
             }
+            data.Freeze();
+            batches.Add(new GeometryModel3D { Geometry=data },(slot,faces));
         }
-        data.Freeze();
-        solid.Geometry=data;
-        Brush paint = B("#B2C2D1");
-        if (weights)
-        {
-            paint=new LinearGradientBrush
-            {
-                MappingMode=BrushMappingMode.Absolute, StartPoint=new(0,0),EndPoint=new(1,0),
-                GradientStops = { new(Colors.DarkSlateBlue,0),new(Colors.DeepSkyBlue,.22),new(Colors.MediumSpringGreen,.5),
-                    new(Colors.Gold,.75),new(Colors.OrangeRed,1) }
-            };
-        }
-        solid.Material=solid.BackMaterial=new DiffuseMaterial(paint);
-        SelectFace(Face);
+        RefreshMaterials();
     }
 
     public (int Face,int Vertex,Vector3 Position)? Pick(Point p)
     {
+        if (EngineActive) return PickEngine(p);
         RayMeshGeometry3DHitTestResult? nearest=null;
         VisualTreeHelper.HitTest(viewport,null, hit =>
         {
@@ -151,7 +206,7 @@ internal sealed class ModelView : Grid
         },new PointHitTestParameters(p));
         if (doc==null || nearest==null) return null;
         var q=nearest.PointHit;
-        int face=nearest.VertexIndex1/3;
+        int face=batches[(GeometryModel3D)nearest.ModelHit].Faces[nearest.VertexIndex1/3];
         int vertex=Enumerable.Range(3*face,3).Select(i=>doc.Indices[i]).MinBy(i=>(Project(vertices[i])-p).LengthSquared);
         return (face,vertex,new((float)q.X,(float)q.Y,(float)q.Z));
     }
@@ -209,25 +264,24 @@ internal sealed class ModelView : Grid
     {
         if (doc==null) return;
         Point At(int i)=>Project(vertices[doc.Indices[i]]);
-        if (Wire && doc.Indices.Count<=90000)
+        if (Wire && doc.FaceCount<=MaxWireFaces)
         {
-            var edge=new Pen(B("#80202B38"),.8);
+            // Batch wire outlines in one drawing so a detailed model doesn't
+            // allocate a separate WPF drawing instruction for every edge.
+            var lines=new StreamGeometry();
+            using(var path=lines.Open())
             for(int i=0;i<doc.Indices.Count;i+=3)
             {
                 var a=At(i); var b=At(i+1); var c=At(i+2);
                 if(Vector.CrossProduct(b-a,c-a)>0) continue;
-                dc.DrawLine(edge,a,b);dc.DrawLine(edge,b,c);dc.DrawLine(edge,c,a);
+                path.BeginFigure(a,false,true);
+                path.LineTo(b,true,false);
+                path.LineTo(c,true,false);
             }
+            lines.Freeze();
+            dc.DrawGeometry(null,new Pen(B("#80202B38"),.8),lines);
         }
-        var selectedFill=B("#77ECA74A");
-        var outline=new Pen(B("#FFD881"),1);
-        foreach (int face in selected)
-        {
-            int i=3*face;
-            var a=At(i);var b=At(i+1);var c=At(i+2);
-            if(PartMode && Vector.CrossProduct(b-a,c-a)>0) continue;
-            Polygon(dc,selectedFill,outline,a,b,c);
-        }
+        if (selected.Length != 0) DrawSelection(dc);
         if(Vertex>=0 && Vertex<vertices.Length) dc.DrawEllipse(B(SelectedGold),new(B("#302714"),1.5),Project(vertices[Vertex]),5,5);
         if(ShowRig)
         {
@@ -260,5 +314,52 @@ internal sealed class ModelView : Grid
             dc.DrawText(new FormattedText(axis,System.Globalization.CultureInfo.InvariantCulture,FlowDirection.LeftToRight,
                 new Typeface("Segoe UI Semibold"),11,B("#142332"),VisualTreeHelper.GetDpi(this).PixelsPerDip),end-new Vector(3.5,7.5));
         }
+    }
+
+    void DrawSelection(DrawingContext dc)
+    {
+        // Shared edges of two facing triangles cancel. Only the silhouette
+        // and open boundaries remain, even on a densely subdivided part.
+        var rim = new HashSet<(int, int)>();
+        void Edge(int a, int b)
+        {
+            var edge = a < b ? (a,b) : (b,a);
+            if (!rim.Add(edge)) rim.Remove(edge);
+        }
+        var fill = new StreamGeometry { FillRule = FillRule.Nonzero };
+        using (var g = fill.Open())
+        {
+            var indices = doc!.Indices;
+            foreach (int f in selected)
+            {
+                int a=indices[3*f], b=indices[3*f+1], c=indices[3*f+2];
+                if (PartMode)
+                {
+                    var normal=Vector3.Cross(vertices[b]-vertices[a],vertices[c]-vertices[a]);
+                    if (Vector3.Dot(normal,eye)<=0) continue;
+                }
+                else
+                {
+                    g.BeginFigure(Project(vertices[a]),true,true);
+                    g.LineTo(Project(vertices[b]),false,false);
+                    g.LineTo(Project(vertices[c]),false,false);
+                }
+                Edge(a,b); Edge(b,c); Edge(c,a);
+            }
+        }
+        if (!PartMode) dc.DrawGeometry(B("#2AECA74A"),null,fill);
+        else if (rim.Count == 0)
+        {
+            // Open sheets are selectable from their reverse side too.
+            var indices = doc!.Indices;
+            foreach (int f in selected)
+            {
+                int a=indices[3*f], b=indices[3*f+1], c=indices[3*f+2];
+                Edge(a,b); Edge(b,c); Edge(c,a);
+            }
+        }
+        var outline=new Pen(B("#FFD27B"),1.8);
+        foreach (var (a,b) in rim)
+            dc.DrawLine(outline,Project(vertices[a]),Project(vertices[b]));
     }
 }

@@ -96,16 +96,17 @@ internal static partial class McpCatalog
         var offset=new {type="integer",minimum=0};
         var limit=new {type="integer",minimum=1,maximum=200};
         yield return new("model_list","List open model workbenches for this Windows user, including manually opened models. IDs are separate from scenes.",new {},[],ReadOnly:true);
-        yield return new("model_create","Open a new workbench in the selected Studio project. Provide a new Assets/...fbx path to create a cube FBX, or omit path for an unsaved cube (empty=true for a blank mesh).",
-            new {path,empty=flag},[]);
+        yield return new("model_create","Open a workbench. Default is an unsaved cube. Use empty=true for a blank mesh, path for a new Assets/...fbx cube, or template for an unsaved editable repair robot or animated arm. Choose at most one.",
+            new {path,empty=flag,template=new {type="string",@enum=new[]{"robot","arm"}}},[]);
         yield return new("model_open","Open an existing project FBX, OBJ, GLB or glTF in a new workbench. Use staticOnly for unsupported rigs. Imported originals are protected.",
             new {path,staticOnly=flag},["path"]);
         yield return new("model_get","Inspect the live document, selection, counts, bounds, frame, paths and undo status.",new {},[],ReadOnly:true);
-        yield return new("model_geometry","Read a page of vertices (rest position, UV, weights), triangle faces, bones or rotation keys. Indices are zero based. For keys specify bone (defaults to 0).",
-            new {kind=new {type="string",@enum=new[]{"vertices","faces","bones","keys"}},offset,limit,bone=offset},["kind"],ReadOnly:true);
-        yield return new("model_view","Set workbench mode or orthographic camera. Angles in degrees. Capture the result with model_capture.",
-            new {mode=new {type="string",@enum=new[]{"mesh","sculpt","rig","weight","pose"}},fit=flag,wire=flag,
-                yaw=new {type="number"},pitch=new {type="number"},bone=offset},[]);
+        yield return new("model_geometry","Read vertices, faces with slot indices, connected parts with bounds (use face for selection), materials with texture names, bones or rotation keys. Indices are zero based. For keys specify bone (defaults to 0).",
+            new {kind=new {type="string",@enum=new[]{"vertices","faces","parts","materials","bones","keys"}},offset,limit,bone=offset},["kind"],ReadOnly:true);
+        yield return new("model_view","Set workbench mode, camera angles in degrees, sky, wireframe and shading. Lit uses the project engine pipeline, simple uses WPF. Exposure is compensation in stops. Weight painting temporarily shows weight colors. Capture with model_capture.",
+            new {mode=new {type="string",@enum=new[]{"mesh","shape","material","sculpt","rig","weight","pose"}},fit=flag,wire=flag,sky=flag,smooth=flag,
+                shading=new {type="string",@enum=new[]{"lit","unlit","normal","simple"}},shadows=flag,highQuality=flag,exposure=new {type="number",minimum=-3,maximum=3},
+                yaw=new {type="number",minimum=-360,maximum=360},pitch=new {type="number",minimum=-90,maximum=90},bone=offset},[]);
         yield return new("model_capture","Capture the model viewport with selection and rig overlays as PNG. Does not capture desktop windows.",new {},[],ReadOnly:true);
         yield return new("model_undo","Undo one edit in the workbench, including manual edits.",new {},[],true);
         yield return new("model_redo","Redo one undone workbench edit.",new {},[],true);
