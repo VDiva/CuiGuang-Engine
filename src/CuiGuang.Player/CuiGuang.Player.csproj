@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0-preview</Version>
+    <ApplicationIcon>../CuiGuang.Editor/CuiGuang.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../Shared/DirectView.cs" Link="DirectView.cs" />
+    <PackageReference Include="Vortice.Direct3D9" Version="3.6.2" />
+    <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
+    <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
+  </ItemGroup>
+</Project>

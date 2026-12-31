@@ -1,0 +1,29 @@
+{
+  "$logic": ".cgdialogue",
+  "Lines": [
+    {
+      "Id": "start",
+      "Text": "\u4F60\u597D\uFF0C\u65C5\u884C\u8005\u3002",
+      "Choices": [
+        {
+          "Text": "\u8FD9\u91CC\u662F\u54EA\uFF1F",
+          "Next": "town"
+        },
+        {
+          "Text": "\u518D\u89C1",
+          "Next": ""
+        }
+      ]
+    },
+    {
+      "Id": "town",
+      "Text": "\u8FD9\u91CC\u662F\u6E05\u6CB3\u9547\u3002",
+      "Choices": [
+        {
+          "Text": "\u518D\u89C1",
+          "Next": ""
+        }
+      ]
+    }
+  ]
+}

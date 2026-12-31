@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="384" viewBox="0 0 500 160">
+<defs>
+ <linearGradient id="sky" x1=".2" y1="0" x2=".68" y2="1"><stop stop-color="#493476"/><stop offset=".46" stop-color="#8866c1"/><stop offset="1" stop-color="#f5a285"/></linearGradient>
+ <linearGradient id="veil"><stop stop-color="#292342"/><stop offset=".36" stop-color="#302647" stop-opacity=".94"/><stop offset=".73" stop-color="#473268" stop-opacity="0"/></linearGradient>
+ <linearGradient id="rock" x2=".6" y2="1"><stop stop-color="#a36995"/><stop offset="1" stop-color="#493673"/></linearGradient>
+ <g id="tree"><path fill="#623963" d="M-2 0h4v-20h-4Z"/><path fill="#225d6d" d="M0-10 -14-17 -6-34 0-28Z"/><path fill="#48877a" d="M0-10 14-17 6-34 0-28Z"/><path fill="#62b981" d="M-14-17 0-45 14-17 0-24Z"/><path fill="#277570" d="M0-24v-21L-14-17Z"/></g>
+ <g id="cube"><path fill="#ffe5bd" d="M0 0 14-7 28 0 14 7Z"/><path fill="#e89069" d="M0 0 14 7 14 23 0 16Z"/><path fill="#a9556e" d="M14 7 28 0 28 16 14 23Z"/></g>
+ <g id="cloud"><path fill="#ffe4d1" d="M0 3 13-3 20 0 36-7 53 0 47 3 59 8 40 16Z"/><path fill="#efbccc" d="M0 3 40 16 40 21 0 8Z"/><path fill="#cc97bf" d="M40 16 59 8 59 13 40 21Z"/></g>
+</defs>
+<path fill="url(#sky)" d="M0 0H500V160H0Z"/>
+<circle cx="419" cy="39" r="30" fill="#ffdfae"/>
+<path fill="#e8a9b3" d="M260 92 320 57 368 72 428 43 449 55 477 37 500 46V160H260Z"/>
+<path fill="#c082ad" d="M318 115 435 70 456 78 500 59V160H318Z"/>
+<g opacity=".9"><use xlink:href="#cloud" transform="translate(424 54) scale(.7)"/><use xlink:href="#cloud" transform="translate(236 58) scale(.94)"/></g>
+<g fill="#ffdab1"><circle cx="294" cy="21" r="1.1"/><circle cx="389" cy="18" r=".9"/><path d="M313 37l1-4 1 4 4 1-4 1-1 4-1-4-4-1ZM471 90l1-4 1 4 4 1-4 1-1 4-1-4-4-1Z"/></g>
+<path fill="#7c578f" opacity=".35" d="M277 136 369 95 462 136 369 177Z"/>
+<path fill="url(#rock)" d="M284 80 372 117 372 152 353 144 353 138 334 130 334 136 301 122 301 109 284 102Z"/>
+<path fill="#644377" d="M372 117 457 80 457 104 440 112 440 122 426 129 426 123 403 133 403 140 372 152Z"/>
+<path fill="#875883" d="M388 110 404 103 404 139 388 146ZM440 88 457 80 457 104 440 112Z"/>
+<path fill="#357e74" d="M284 78 372 115 372 125 284 88Z"/>
+<path fill="#206074" d="M372 115 457 78 457 88 372 125Z"/>
+<path fill="#8dcc7f" d="M284 78 369 41 457 78 372 116Z"/>
+<path fill="#b8dc7b" d="M284 78 369 41 413 60 327 97Z"/>
+<path fill="#f6ca8c" d="M335 100 350 106 385 90 404 96 415 91 386 79Z"/>
+<path opacity=".53" fill="#467875" d="M308 77 335 65 365 76 336 89ZM392 73 416 62 442 73 417 84ZM345 78 369 66 403 82 381 93Z"/>
+<use xlink:href="#tree" transform="translate(331 75) scale(1.18)"/><use xlink:href="#tree" transform="translate(316 80) scale(.65)"/>
+<use xlink:href="#tree" transform="translate(402 67) scale(.78)"/><use xlink:href="#tree" transform="translate(418 75) scale(1.07)"/>
+<use xlink:href="#cube" transform="translate(351 44) scale(1.55)"/>
+<path fill="#fff2bd" d="M351 44 373 54 394 44 373 57Z"/>
+<use xlink:href="#cube" transform="translate(388 84) scale(.5)"/><use xlink:href="#cube" transform="translate(333 88) scale(.42)"/>
+<use xlink:href="#cloud" transform="translate(420 122) scale(1.08)"/><use xlink:href="#cloud" transform="translate(250 114) scale(.75)"/>
+<path fill="url(#veil)" d="M0 0H500V160H0Z"/>
+</svg>

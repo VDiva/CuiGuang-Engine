@@ -6,6 +6,7 @@ namespace CuiGuang.Core;
 // Texture pixels are immutable after import. Scene and undo copies share the same pixel buffers.
 public sealed record TextureMap(string Name, int Width, int Height, byte[] Bgra)
 {
+    public bool Radiance { get; init; }
     [JsonIgnore]
     public bool Valid => Width is > 0 and <= 8192 && Height is > 0 and <= 8192 && Bgra?.Length == Width * Height * 4;
 }
@@ -27,7 +28,13 @@ public sealed class MaterialSlot
 
 public partial class GameObject
 {
-    public Dictionary<int, MaterialSlot> MaterialSlots { get; set; } = new();
+    private Dictionary<int, MaterialSlot> slots = new();
+    public Dictionary<int, MaterialSlot> MaterialSlots
+    {
+        get => slots;
+        set => slots = value != null && value.All(pair => pair.Key >= 0 && pair.Value != null)
+            ? value : throw new InvalidDataException("无效的材质槽。");
+    }
 
     void CopyGraphics(GameObject copy)
     {
@@ -50,6 +57,20 @@ public sealed class SpotLightComponent : LocalLightComponent
     // The cone faces the object's local -Z. Angles describe the full opening.
     public float InnerAngle { get; set; } = 24;
     public float OuterAngle { get; set; } = 50;
+}
+
+public sealed class CameraProjectionComponent : Component
+{
+    float size = 5;
+    public bool Orthographic { get; set; }
+    /// <summary>Half of the visible vertical span, in scene units.</summary>
+    public float OrthographicSize
+    {
+        get => size;
+        set => size = float.IsFinite(value) && value > 0
+            ? Math.Clamp(value,.0075f,150) : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+    public override void Update(GameObject owner,float dt) { }
 }
 
 public sealed class EnvironmentComponent : Component

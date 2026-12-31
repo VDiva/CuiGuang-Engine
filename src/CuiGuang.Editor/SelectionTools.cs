@@ -104,7 +104,8 @@ partial class Studio
         {
             if (e.Key == Key.Escape)
             {
-                CancelHandleDrag();
+                if (mouseAction == "canvas") EndCanvasDrag(false);
+                else CancelHandleDrag();
                 screen.ReleaseMouseCapture();
             }
             return true;

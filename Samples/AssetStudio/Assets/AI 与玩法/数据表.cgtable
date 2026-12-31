@@ -1,0 +1,22 @@
+{
+  "$logic": ".cgtable",
+  "Columns": [
+    {
+      "Name": "Name",
+      "Kind": 0
+    },
+    {
+      "Name": "Price",
+      "Kind": 1
+    }
+  ],
+  "Rows": [
+    {
+      "Id": "potion",
+      "Cells": [
+        "\u56DE\u590D\u836F",
+        "15"
+      ]
+    }
+  ]
+}

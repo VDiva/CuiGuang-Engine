@@ -16,16 +16,37 @@ partial class Studio
     string RecentFile => Path.Combine(Path.GetDirectoryName(LayoutFile)!, "projects.json");
     readonly List<string> recentProjects = [];
     readonly DispatcherTimer projectUpdates = new() { Interval = TimeSpan.FromMilliseconds(420) };
-    readonly DispatcherTimer projectBackups = new() { Interval = TimeSpan.FromSeconds(90) };
+    readonly DispatcherTimer projectBackups = new();
+    EditorPreferences preferences = new();
     FileSystemWatcher? projectWatcher;
     ProjectAsset[] scriptIndex = [];
     string? activeSceneId;
     Scene? lastBackupEdit;
     bool writingBackup;
 
-    void ProjectStartup()
+    sealed record StartupAsset(ProjectDatabase Project, ProjectAsset Item);
+
+    static StartupAsset? RequestedAsset(string[] args)
     {
-        if (args.Contains("--check")) return;
+        if (!args.Contains("--edit-asset")) return null;
+        if (args.Where(a => a is not ("--check" or "--warp")).ToArray() is not [var manifest, "--edit-asset", var path]
+            || !manifest.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase) || !Path.IsPathFullyQualified(path))
+            throw new ArgumentException("请使用 项目.cgproject --edit-asset 资源绝对路径。");
+        // Resolve against the project's index, which excludes symlinks, sidecars and
+        // temporary files. Never open an arbitrary file supplied by a second process.
+        var db = ProjectDatabase.Open(manifest);
+        if (db.At(path) is not { IsFolder: false } item)
+            throw new InvalidDataException("请选择当前项目 Assets 下已识别的资源文件。");
+        return new(db, item);
+    }
+
+    void ProjectStartup(StartupAsset? requested)
+    {
+        if (args.Contains("--check"))
+        {
+            if (requested != null) LoadProject(requested.Project);
+            return;
+        }
         try
         {
             if (File.Exists(RecentFile))
@@ -44,9 +65,29 @@ partial class Studio
             if (!playing && dirty && project != null && (lastBackupEdit == null ||
                 !past.TryPeek(out var last) || last.scene != lastBackupEdit)) BackupScene();
         };
-        projectBackups.Start();
-        if (args.FirstOrDefault(a => a.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase)) is { } projectPath)
+        ApplyPreferences(EditorPreferences.Load(), startup: true);
+        if (requested != null) LoadProject(requested.Project);
+        else if (args.FirstOrDefault(a => a.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase)) is { } projectPath)
             ProjectAction(() => SwitchProject(projectPath));
+    }
+
+    void ApplyPreferences(EditorPreferences next, bool startup = false)
+    {
+        if (!startup && next == preferences) return;
+        if (startup || next.AutoBackup != preferences.AutoBackup || next.BackupSeconds != preferences.BackupSeconds)
+        {
+            projectBackups.Interval = TimeSpan.FromSeconds(next.BackupSeconds);
+            projectBackups.IsEnabled = next.AutoBackup;
+        }
+        // Keep temporary toolbar overrides when changing unrelated defaults.
+        if (startup || next.Grid != preferences.Grid) showGrid = next.Grid;
+        if (startup || next.Snap != preferences.Snap) snapEnabled = next.Snap;
+        if (startup || next.MoveStep != preferences.MoveStep) gridStep = next.MoveStep;
+        if (startup || next.RotateStep != preferences.RotateStep) angleStep = next.RotateStep;
+        if (startup || next.ScaleStep != preferences.ScaleStep) scaleStep = next.ScaleStep;
+        preferences = next;
+        RefreshTransformControls();
+        UpdateToolbar();
     }
 
     void ProjectShutdown()
@@ -143,6 +184,14 @@ partial class Studio
             }
         }
         if (activeFolder != null && project.Find(activeFolder) == null) activeFolder = null;
+        if (resourceCache.Keys.Any(key => key.Extension == ".cgmat" && project.Find(key.Id) != key))
+        {
+            foreach (var instance in resourceCache.Keys.Where(key => key.Extension == ".cgmi").ToArray())
+            {
+                resourceCache.Remove(instance);
+                thumbnails.Remove(instance);
+            }
+        }
         foreach (var key in resourceCache.Keys.Where(key => project.Find(key.Id) != key).ToArray())
         {
             resourceCache.Remove(key);
@@ -159,8 +208,13 @@ partial class Studio
 
     void SwitchProject(string? path, bool create = false, bool garden = false)
     {
-        if (!CanDiscard()) return;
+        if (!CanDiscard(true)) return;
         var next = path == null ? null : create ? ProjectDatabase.Create(path) : ProjectDatabase.Open(path);
+        LoadProject(next, create, garden);
+    }
+
+    void LoadProject(ProjectDatabase? next, bool create = false, bool garden = false)
+    {
         Scene initial;
         string? startPath = null;
         if (next == null) initial = World.Create();
@@ -182,6 +236,7 @@ partial class Studio
                 startPath = null; initial = World.Create(false);
             }
         }
+        ClosePages(documents, false);
         project = next; activeFolder = activeSceneId = null; lastBackupEdit = null;
         resourceCache.Clear(); scriptIndex = ProjectScripts();
         try { WatchProject(); }
@@ -195,7 +250,8 @@ partial class Studio
         ReplaceScene(initial, startPath);
         ProjectChanged();
         ShowPane(Pane.Project);
-        if (next != null) BrowseFolder(next.AssetRoot);
+        if (next?.Name == "AssetStudio") Browse(0);
+        else if (next != null) BrowseFolder(next.AssetRoot);
         Log(next == null ? "已关闭项目" : "当前项目  ·  " + next.Name);
     }
 
@@ -235,7 +291,12 @@ partial class Studio
     {
         if (project == null) return;
         var backups = project.Backups().ToArray();
-        if (backups.Length == 0) { Log("还没有备份。编辑场景后每 90 秒自动备份。"); return; }
+        if (backups.Length == 0)
+        {
+            Log(preferences.AutoBackup ? $"还没有备份。编辑场景后每 {preferences.BackupSeconds} 秒检查一次修改。"
+                : "还没有备份。可立即备份，或在「编辑 → 首选项」开启自动备份。");
+            return;
+        }
         void Restore(string path) => ProjectAction(() =>
         {
             var recovered = SceneFile.Load(path);
@@ -268,11 +329,14 @@ partial class Studio
         List<(string, string, Action)> actions = [
             ("项目管理器…", "", () => ProjectHub()), ("创建项目…", "", () => ProjectHub(true)),
             ("打开项目…", "", ChooseProject)];
+        var sample = new[] { AppContext.BaseDirectory, Environment.CurrentDirectory }
+            .Select(dir => Path.Combine(dir, "Samples", "AssetStudio", "AssetStudio.cgproject")).FirstOrDefault(File.Exists);
+        if (sample != null) actions.Add(("打开资源编辑示例", "AssetStudio", () => ProjectAction(() => SwitchProject(sample))));
         foreach (var path in recentProjects.Where(path => !string.Equals(path, project?.ProjectFile, StringComparison.OrdinalIgnoreCase)).Take(4))
             actions.Add((Path.GetFileNameWithoutExtension(path), "最近", () => ProjectAction(() => SwitchProject(path))));
         if (project != null) actions.AddRange([
             ("浏览 Assets", "", () => { ShowPane(Pane.Project); BrowseFolder(project.AssetRoot); }),
-            ("导入资源…", "", ImportAssets), ("新建 C# 脚本…", "", NewScript), ("将所选对象保存为预制体…", "", SavePrefab),
+            ("新建资源…", "", AddAssetMenu), ("导入资源…", "", ImportAssets), ("将所选对象保存为预制体…", "", SavePrefab),
             ("刷新资源", "", () => ProjectAction(() => SyncProject())),
             ("立即备份场景", "", BackupScene), ("从备份恢复…", "", () => ProjectAction(RestoreBackupMenu)),
             ("项目回收站…", "", () => ProjectAction(RestoreTrashMenu)),

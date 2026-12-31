@@ -9,10 +9,35 @@ public readonly record struct Vertex(Vector3 Position, Vector3 Normal, Vector4 C
 
 public sealed record Material(string Name, float Roughness = 0.65f, float Metallic = 0, float Emission = 0, int Kind = 0);
 
-// Mesh data is immutable once uploaded. Copies of an object can share the same GPU resources.
+// Public vertex arrays remain stable even if a later frame reuses the animation stream.
 public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
 {
-    public Vertex[] Vertices { get; } = vertices;
+    Vertex[]? current = vertices;
+    Func<Vertex[]>? restore;
+    public int VertexCount {get;} = vertices.Length;
+    public Vertex[] Vertices
+    {
+        get
+        {
+            if(restore==null) return current!;
+            lock(this)
+            {
+                if(restore!=null)
+                {
+                    current=current==null ? restore() : (Vertex[])current.Clone();
+                    restore=null;
+                }
+                return current!;
+            }
+        }
+    }
+    // Only the synchronous draw submission can borrow this buffer.
+    internal Vertex[] FrameVertices => current ?? Vertices;
+    internal Func<Vertex[]> Restore { init=>restore=value; }
+    internal void RetirePose()
+    {
+        if(restore!=null) lock(this) if(restore!=null) current=null;
+    }
     public int[] Indices { get; } = indices;
     public Material Material { get; } = material;
     public byte[]? BaseColorBgra { get; init; }
@@ -40,6 +65,14 @@ public partial class GameObject(string name)
     public string AssetId { get; set; } = "";
     public string PrefabId { get; set; } = "";
     public string MaterialId { get; set; } = "";
+    [JsonIgnore] public Dictionary<string, string> AssetLinks { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    // Keep the serialized form of unlinked scenes stable for existing input recordings.
+    [JsonInclude, JsonPropertyName("AssetLinks"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal Dictionary<string, string>? SerializedAssetLinks
+    {
+        get => AssetLinks.Count == 0 ? null : AssetLinks;
+        set => AssetLinks = new(value ?? [], StringComparer.OrdinalIgnoreCase);
+    }
     public const float Rad = MathF.PI / 180f;
     internal static Matrix4x4 Transform(Vector3 position, Vector3 rotation, Vector3 scale) =>
         Matrix4x4.CreateScale(scale) *
@@ -104,11 +137,19 @@ public partial class GameObject(string name)
             Source = Source
         };
         copy.AssetId = AssetId;
+        copy.ScriptId = ScriptId;
+        copy.UnitySource = UnitySource;
         copy.PrefabId = PrefabId;
         copy.MaterialId = MaterialId;
+        copy.AssetLinks = new(AssetLinks, StringComparer.OrdinalIgnoreCase);
         copy.Meshes.AddRange(Meshes);
         CopyGraphics(copy);
-        foreach (var component in Components) copy.Components.Add(component.Clone());
+        foreach (var component in Components)
+        {
+            var cloned = component.Clone();
+            cloned.ScriptId = component.ScriptId;
+            copy.Components.Add(cloned);
+        }
         return copy;
     }
 
@@ -137,6 +178,7 @@ public partial class GameObject(string name)
 
 public partial class Scene
 {
+    [JsonIgnore] public string? SourcePath { get; internal set; }
     public string Name { get; set; } = "新场景";
     public List<GameObject> Objects { get; } = new();
     public float SunIntensity { get; set; } = 1;
@@ -175,7 +217,7 @@ public partial class Scene
 
     public Scene Clone()
     {
-        var copy = new Scene { Name = Name, SunIntensity = SunIntensity, Shadows = Shadows };
+        var copy = new Scene { Name = Name, SunIntensity = SunIntensity, Shadows = Shadows, SourcePath = SourcePath };
         CloneInto(copy, Objects, null);
         return copy;
     }

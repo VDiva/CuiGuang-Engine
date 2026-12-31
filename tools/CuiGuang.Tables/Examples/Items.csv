@@ -1,0 +1,4 @@
+﻿Id:string,Name:string,Price:int,Tradable:bool,Weight:float
+fur,狼皮,3,true,0.6
+stone,岩晶,11,true,1.8
+ring,铜戒,32,false,0.2

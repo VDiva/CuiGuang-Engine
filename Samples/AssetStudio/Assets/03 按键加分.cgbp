@@ -1,0 +1,40 @@
+{
+  "$logic": ".cgbp",
+  "Nodes": [
+    {
+      "Source": true,
+      "X": 0,
+      "Y": 0,
+      "Data": {
+        "Event": 1,
+        "Key": "F",
+        "Interval": 1,
+        "Action": 4,
+        "Target": "",
+        "GraphLayout": "",
+        "Enabled": true
+      }
+    },
+    {
+      "Source": false,
+      "X": 452,
+      "Y": 0,
+      "Data": {
+        "Event": 1,
+        "Key": "F",
+        "Interval": 1,
+        "Action": 3,
+        "Target": "",
+        "GraphLayout": "",
+        "Enabled": true
+      }
+    }
+  ],
+  "Edges": [
+    {
+      "Source": 0,
+      "Sink": 1,
+      "Enabled": true
+    }
+  ]
+}

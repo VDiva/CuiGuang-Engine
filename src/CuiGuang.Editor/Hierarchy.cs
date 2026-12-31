@@ -23,13 +23,7 @@ partial class Studio
 
     UIElement BuildHierarchyBody()
     {
-        var search = Search(filter, "搜索对象").Margin(8, 8);
-        filter.Padding = new(25, 0, 25, 0);
-        var clear = Tool("close", "清除搜索", () => { filter.Clear(); filter.Focus(); }, 22);
-        clear.Padding = new(4); clear.Height = 21;
-        clear.HorizontalAlignment = HorizontalAlignment.Right;
-        clear.Visibility = Visibility.Collapsed;
-        search.Children.Add(clear.Margin(2));
+        var search = Search(filter, "搜索对象", clearable: true).Margin(8, 8);
         var tree = Scroll(hierarchy);
         tree.Background = B("Transparent");
         tree.AllowDrop = true;
@@ -42,7 +36,6 @@ partial class Studio
         body.Children.Add(blankCue);
         filter.TextChanged += (_, _) =>
         {
-            clear.Visibility = filter.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             RebuildHierarchy();
             tree.ScrollToTop();
         };
@@ -289,17 +282,8 @@ partial class Studio
         row.PreviewMouseRightButtonUp += (_, e) =>
         {
             e.Handled = true;
-            if (obj == null) RootMenu();
-            else
-            {
-                hierarchy.Focus();
-                if (obj != selected)
-                {
-                    if (SelectedObjects.Contains(obj)) SelectSet(SelectedObjects, obj);
-                    else Select(obj);
-                }
-                ObjectMenu();
-            }
+            hierarchy.Focus();
+            SceneContextMenu(obj);
         };
         hierarchy.Children.Add(row);
     }
@@ -310,7 +294,7 @@ partial class Studio
         bool ancestorHidden = obj.Parent is { ActiveInHierarchy: false };
         bool direct = obj.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase);
         var (key, color) = ObjectIcon(obj);
-        if (obj.Meshes.Count == 0 && obj.Source is not (World.Camera or World.Light))
+        if (obj.Meshes.Count == 0 && key == "cube")
             (key, color) = expandable ? ("folder", "#DAB58D") : ("cube", Soft);
         var label = Text(obj.Name, chosen ? "#FFD4A9" : !direct ? Muted : query.Length == 0 ? Fg : Accent);
         var name = Btn(Docked(Icon(key, chosen ? Accent : color, 15).Margin(2, 0, 7), null, label),
@@ -402,43 +386,57 @@ partial class Studio
         return true;
     }
 
-    void RootMenu() => Menu(null, [.. CreateCommands(),
-        ("粘贴对象", "Ctrl+V", PasteObjects),
-        ("全部展开", "", () => SetBranches(null, true)), ("收起所有分组", "", () => SetBranches(null, false))]);
+    void SceneContextMenu(GameObject? obj)
+    {
+        if (obj == null) { RootMenu(); return; }
+        if (obj != selected)
+        {
+            if (SelectedObjects.Contains(obj)) SelectSet(SelectedObjects, obj);
+            else Select(obj);
+        }
+        ObjectMenu();
+    }
+
+    void RootMenu()
+    {
+        var menu = CreationMenu();
+        MenuDivider(menu);
+        MenuCommand(menu, "粘贴对象", PasteObjects, "Ctrl+V");
+        MenuCommand(menu, "全部展开", () => SetBranches(null, true));
+        MenuCommand(menu, "收起所有分组", () => SetBranches(null, false));
+        menu.IsOpen = true;
+    }
 
     void ObjectMenu()
     {
         var obj = selected;
-        var items = new List<(string, string, Action)>
-        {
-            ("聚焦对象", "F", FocusObject), ("重命名", "F2", RenameSelected),
-            ("创建空子对象", "", () => Insert(new GameObject("空对象"), obj)),
-            ("创建子立方体", "", () => Insert(World.Primitive("立方体"), obj)),
-            ("创建子球体", "", () => Insert(World.Primitive("球体"), obj)),
-            ("创建子平面", "", () => Insert(World.Primitive("平面"), obj))
-        };
+        var menu = CreationMenu(obj);
+        MenuCommand(menu, "聚焦对象", FocusObject, "F");
+        MenuCommand(menu, "重命名", RenameSelected, "F2");
         if (obj.Parent != null || SelectedObjects.Any(o => o.Parent != null))
-            items.Add(("移至场景根级", "", () =>
+            MenuCommand(menu, "移至场景根级", () =>
             {
                 if (SelectedObjects.Count > 1) MoveBranches(SelectionRoots(), null, null, false);
                 else MoveInHierarchy(obj, null);
-            }));
+            });
         if (scene.ChildrenOf(obj).Any())
         {
-            items.Add(("展开所有子级", "", () => SetBranches(obj, true)));
-            items.Add(("收起所有子级", "", () => SetBranches(obj, false)));
+            MenuCommand(menu, "展开所有子级", () => SetBranches(obj, true));
+            MenuCommand(menu, "收起所有子级", () => SetBranches(obj, false));
         }
-        if (obj.Source != World.Camera) items.Add((obj.Enabled ? "隐藏对象" : "显示对象", "", () => ShowObject(obj)));
-        items.Add(("将视角对齐到主摄像机", "Home", Home));
-        items.Add(("主摄像机匹配当前视角", "Ctrl+Shift+F", AlignCamera));
-        if (obj.Source is not (World.Camera or World.Light)) items.Add(("保存为预制体…", "", SavePrefab));
-        items.Add(("粘贴对象", "Ctrl+V", PasteObjects));
+        if (obj.Source != World.Camera) MenuCommand(menu, obj.Enabled ? "隐藏对象" : "显示对象", () => ShowObject(obj));
+        var view = Submenu(menu, "视角对齐");
+        MenuCommand(view, "将视角对齐到主摄像机", Home, "Home");
+        MenuCommand(view, "主摄像机匹配当前视角", AlignCamera, "Ctrl+Shift+F");
+        if (obj.Source is not (World.Camera or World.Light)) MenuCommand(menu, "保存为预制体…", SavePrefab);
+        MenuDivider(menu);
+        MenuCommand(menu, "粘贴对象", PasteObjects, "Ctrl+V");
         if (SelectedObjects.Any(o => o.Source is not (World.Camera or World.Light)))
         {
-            items.Add(("复制", "Ctrl+C", CopyObjects));
-            items.Add(("创建副本", "Ctrl+D", Duplicate));
-            items.Add(("删除对象", "Del", DeleteSelected));
+            MenuCommand(menu, "复制", CopyObjects, "Ctrl+C");
+            MenuCommand(menu, "创建副本", Duplicate, "Ctrl+D");
+            MenuCommand(menu, "删除对象", DeleteSelected, "Del");
         }
-        Menu(null, items.ToArray());
+        menu.IsOpen = true;
     }
 }

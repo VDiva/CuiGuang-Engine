@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>CuiGuang</AssemblyName>
+    <Product>淬光 Studio</Product>
+    <Version>1.0.0-preview</Version>
+    <ApplicationIcon>../CuiGuang.Editor/CuiGuang.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishTrimmed>true</PublishTrimmed>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <!-- Keep the published directory layout used by Studio's relative lookups. -->
+  <ItemGroup Condition="'$(StudioDirectory)' != ''">
+    <Content Include="$(StudioDirectory)\**\*" Exclude="$(StudioDirectory)\**\*.pdb"
+             Link="Studio\%(RecursiveDir)%(Filename)%(Extension)" CopyToPublishDirectory="Always" />
+  </ItemGroup>
+  <Target Name="CheckStudioPackage" BeforeTargets="PrepareForPublish">
+    <Error Condition="!Exists('$(StudioDirectory)\cuiguang-studio.exe') Or
+                      !Exists('$(StudioDirectory)\bridge\CuiGuang.StudioBridge.exe') Or
+                      !Exists('$(StudioDirectory)\classic\CuiGuang.Editor.exe') Or
+                      !Exists('$(StudioDirectory)\classic\Player\CuiGuang.Player.exe')"
+           Text="Missing Studio distribution. Run publish.ps1 -SingleFile from the repository root." />
+  </Target>
+</Project>

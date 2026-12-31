@@ -25,7 +25,8 @@ partial class Studio
     void SetupDesktop()
     {
         var sceneActions = BuildScreen();
-        var plus = Tool("plus", "添加游戏对象", () => Menu(null, CreateCommands()));
+        var plus = Tool("plus", "添加游戏对象", () => { });
+        plus.Click += (_, _) => ShowCreateMenu(plus);
         panels[Pane.Scene] = new("场景", "cube", screen, sceneActions);
         panels[Pane.Game] = new("游戏", "game", gameScreen, Row(Text("主摄像机", Soft, 11.5).Margin(8),
             Tool("expand", "最大化游戏视口", () => ToggleZoom(Pane.Game))));
@@ -33,7 +34,7 @@ partial class Studio
         panels[Pane.Inspector] = new("属性检查器", "sliders", Scroll(inspector), Tool("more", "对象操作", ObjectMenu));
         panels[Pane.Project] = new("项目", "folder", BuildProjectBody(), ProjectActions());
         panels[Pane.Console] = new("控制台", "console", Scroll(console),
-            Tool("trash", "清空控制台", () => { console.Children.Clear(); logs.Clear(); }));
+            Tool("trash", "清空控制台", ClearConsole));
         layout = LoadLayout() ?? DockLayout.Default(Width, Height);
         gameView = layout.Find(Pane.Game)?.Active == Pane.Game && layout.Find(Pane.Scene)?.Active != Pane.Scene;
         desktop.Background = B(Edge);
@@ -89,6 +90,11 @@ partial class Studio
 
     void ShowPane(Pane pane, bool rebuild = false)
     {
+        if (activePage != null && pane == Pane.Project && !floatingWindows.ContainsKey(pane))
+        {
+            drawerOpen = true; UpdateDrawer(); return;
+        }
+        if (activePage != null && !floatingWindows.ContainsKey(pane)) ActivatePage(null);
         if (pane is Pane.Game or Pane.Scene) gameView = pane == Pane.Game;
         if (floatingWindows.TryGetValue(pane, out var floating))
         {
@@ -115,6 +121,7 @@ partial class Studio
         rebuilding = true;
         try
         {
+            ReleaseDrawer();
             foreach (var host in panelHosts) host.Child = null;
             panelHosts.Clear(); groups.Clear(); desktop.Children.Clear();
             foreach (var (id, win) in floatingWindows.ToArray())
@@ -129,7 +136,7 @@ partial class Studio
             if (IsLoaded) RestoreFloating();
             overlayWidth = -1;
         }
-        finally { rebuilding = false; }
+        finally { rebuilding = false; UpdateDrawer(); }
     }
 
     UIElement BuildBranch(DockNode node)
@@ -217,7 +224,7 @@ partial class Studio
         void Fit()
         {
             var wideTools = id is Pane.Scene or Pane.Project;
-            double needed = (wideTools ? 255 : id == Pane.Game ? 110 : 32) + Math.Min(200, 76 * node.Tabs.Count) + 26;
+            double needed = (id == Pane.Scene ? 390 : wideTools ? 255 : id == Pane.Game ? 110 : 32) + Math.Min(200, 76 * node.Tabs.Count) + 26;
             bool stacked = id == Pane.Project
                 ? surface.ActualWidth < 240 : wideTools && surface.ActualWidth < needed;
             if (stacked && actions.Child != null)

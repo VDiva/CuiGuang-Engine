@@ -9,8 +9,8 @@ namespace CuiGuang.Editor;
 // All vector symbols use the same 24-unit grid, including inspector and viewport actions.
 static class Kit
 {
-    public const string Bg = "#23262B", Dark = "#1A1C20", Header = "#292C32", Edge = "#121418",
-        Accent = "#FFAA63", Fg = "#DCE0E6", Soft = "#A4ABB7", Muted = "#878F9D", Active = "#523D2F";
+    public const string Bg = "#292B2F", Dark = "#1E2023", Header = "#323438", Edge = "#141518",
+        Accent = "#76B7FF", Fg = "#E2E4E8", Soft = "#B0B6BD", Muted = "#949CA6", Active = "#264F75";
     static readonly Dictionary<string, Brush> Brushes = new();
     public static Brush B(string color)
     {
@@ -141,6 +141,7 @@ static class Kit
         var menu = new ContextMenu { PlacementTarget = anchor, Placement = anchor == null ? PlacementMode.MousePoint : PlacementMode.Bottom };
         foreach (var (title, key, action) in commands)
         {
+            if (string.IsNullOrEmpty(title)) { menu.Items.Add(new Separator()); continue; }
             var item = new MenuItem { Header = title, InputGestureText = key };
             item.Click += (_, _) => action();
             menu.Items.Add(item);
@@ -148,16 +149,31 @@ static class Kit
         menu.IsOpen = true;
     }
 
-    public static Grid Search(TextBox field, string hint)
+    public static Grid Search(TextBox field, string hint, bool clearable = false)
     {
         var g = new Grid();
-        field.Padding = new(25, 0, 6, 0);
+        field.Padding = new(25, 0, clearable ? 25 : 6, 0);
         var icon = Icon("search", Muted, 15).Margin(6, 0, 0);
         icon.IsHitTestVisible = false; icon.HorizontalAlignment = HorizontalAlignment.Left;
-        var prompt = Text(hint, Muted, 11.5).Margin(26, 0, 0);
+        var prompt = Text(hint, Muted, 11.5).Margin(29, 0, 0);
         prompt.IsHitTestVisible = false;
-        field.TextChanged += (_, _) => prompt.Visibility = field.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         g.Children.Add(field); g.Children.Add(icon); g.Children.Add(prompt);
+        Button? clear = null;
+        if (clearable)
+        {
+            clear = Tool("close", "清除搜索", () => { field.Clear(); field.Focus(); }, 22);
+            clear.Padding = new(4); clear.Height = 21;
+            clear.HorizontalAlignment = HorizontalAlignment.Right;
+            g.Children.Add(clear.Margin(2));
+        }
+        void Refresh()
+        {
+            bool empty = field.Text.Length == 0;
+            prompt.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            if (clear != null) clear.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+        }
+        field.TextChanged += (_, _) => Refresh();
+        Refresh();
         return g;
     }
 }

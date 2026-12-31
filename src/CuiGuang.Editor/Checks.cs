@@ -14,7 +14,48 @@ partial class Studio
     {
         try
         {
+            if (args.Contains("--edit-asset"))
+            {
+                var item = project?.At(args[Array.IndexOf(args,"--edit-asset") + 1]);
+                bool opened = item?.Extension == ".cgs" ? activePage == null && filePath == item.Path
+                    : item != null && activePage?.Asset?.Id == item.Id && activePage.Frame.IsVisible;
+                if (!opened)
+                    throw new InvalidOperationException("指定的项目资源标签未激活。");
+                Application.Current.Shutdown(0);
+                return;
+            }
             var dir = Path.GetFullPath("work/check"); Directory.CreateDirectory(dir);
+            int conversion = Array.IndexOf(args, "--check-conversion");
+            if (conversion >= 0)
+            {
+                await CheckConversion(args[conversion+1], dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--sample-assets"))
+            {
+                CreateResourceSample(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--check-sample"))
+            {
+                await CheckAssetSample(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--documents"))
+            {
+                await CheckDocuments(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--extensions"))
+            {
+                await CheckExtensions(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args.Contains("--motion"))
             {
                 await CheckMotion(dir);
@@ -47,7 +88,11 @@ partial class Studio
             Duplicate(); DeleteSelected(); History(false); Verify(scene.Objects.Count == n + 2, "Undo delete");
             History(false); History(false);
             Verify(scene.Objects.Count == n, "Undo create");
-            Attach(new RotateComponent()); Attach(new BobComponent());
+            var choices = ComponentEntries(selected).ToArray();
+            var rotate = choices.Single(entry => entry.Matches("旋转"));
+            Verify(rotate.Matches("oTaTe") && rotate.Matches(nameof(RotateComponent)) &&
+                !rotate.Matches("co"), "Component name search");
+            rotate.Run(); Attach(new BobComponent());
             float angle = selected.Rotation.Y, height = selected.Position.Y;
             TogglePlay(); Verify(gameView && playing, "Enter preview");
             Advance(.125f);
@@ -76,13 +121,17 @@ partial class Studio
             await Task.Delay(2400);
             OnFrame -= FrameDone;
             info += $"\n{frames / (timer.Elapsed.TotalSeconds - begin):F1} FPS average at {frameBitmap!.PixelWidth} × {frameBitmap.PixelHeight}";
+            info += $"\n{NativeEngine.Backend} / readback";
             WritePng(frameBitmap!, Path.Combine(dir, "garden.png"));
             Expand();
             await CheckWorkspace(Capture);
+            CheckEditing();
+            CheckLogicGraph();
             info += "\nHierarchy, undo, preview, context menus, dock, split, zoom, float and layout round trip passed.";
             ShowPane(Pane.Console); ShowPane(Pane.Project); Browse(3);
             Width = 1190; Height = 740;
             await Task.Delay(320); Capture("compact");
+            info += await CheckGame(dir, Capture);
             File.WriteAllText(Path.Combine(dir, "report.txt"), info + "\nAll checks passed.");
             Application.Current.Shutdown(0);
         }

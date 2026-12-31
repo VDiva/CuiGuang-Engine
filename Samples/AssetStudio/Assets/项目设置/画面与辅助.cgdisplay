@@ -1,0 +1,10 @@
+{
+  "Full": false,
+  "Fps": 60,
+  "Width": 1280,
+  "Quality": 2,
+  "Shake": 0.4,
+  "FontSize": 16,
+  "SubtitleColor": 0,
+  "Contrast": false
+}

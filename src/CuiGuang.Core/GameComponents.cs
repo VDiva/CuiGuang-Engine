@@ -5,7 +5,12 @@ namespace CuiGuang.Core;
 
 public partial class GameObject
 {
-    public T? Get<T>() where T : Component => Components.OfType<T>().FirstOrDefault(c => c.Enabled);
+    public T? Get<T>() where T : Component
+    {
+        foreach (var component in Components)
+            if (component is T match && match.Enabled) return match;
+        return null;
+    }
     public T Add<T>(T component) where T : Component { Components.Add(component); return component; }
 }
 
@@ -60,9 +65,25 @@ public sealed class PickupComponent : GameComponent
     public string Collector { get; set; } = "玩家";
 }
 public enum HudKind { Label, Button, Progress }
-public enum GameAction { None, Restart, Pause, AddScore, ToggleObject, Jump, PlaySound }
-public sealed class HudComponent : GameComponent
+public enum GameAction
 {
+    None, Restart, Pause, AddScore, ToggleObject, Jump, PlaySound,
+    PlayVideo, PauseVideo, ResumeVideo, StopVideo
+}
+public static class GameActions
+{
+    public static bool IsVideo(this GameAction action) =>
+        action is GameAction.PlayVideo or GameAction.PauseVideo or GameAction.ResumeVideo or GameAction.StopVideo;
+    public static bool UsesTarget(this GameAction action) =>
+        action is GameAction.ToggleObject or GameAction.Jump or GameAction.PlaySound || action.IsVideo();
+}
+public sealed partial class HudComponent : GameComponent
+{
+    // Keep older, enabled HUD records byte-stable for replay fingerprints.
+    [JsonInclude, JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool InputDisabled { get; set; }
+    [JsonIgnore]
+    public bool Interactable { get => !InputDisabled; set => InputDisabled=!value; }
     public HudKind Kind { get; set; }
     public string Text { get; set; } = "得分  {score} / {goal}";
     public float X { get; set; } = 3;
@@ -87,11 +108,11 @@ public sealed class ParticlesComponent : GameComponent
     public float Speed { get; set; } = 1;
     public float Size { get; set; } = 4;
     public string Color { get; set; } = "#FFD484";
-    [JsonIgnore] internal float Fraction;
 }
 public enum EventKind { Start, KeyPress, Collision, Trigger, Timer }
 public sealed class VisualLogicComponent : GameComponent
 {
+    [JsonInclude] public string GraphLayout = "";
     public EventKind Event { get; set; } = EventKind.KeyPress;
     public string Key { get; set; } = "F";
     public float Interval { get; set; } = 1;

@@ -1,0 +1,31 @@
+{
+  "Scheme": 0,
+  "Schemes": [
+    {
+      "W": "W",
+      "S": "S",
+      "A": "A",
+      "D": "D",
+      "Space": "Space",
+      "E": "E",
+      "M": "M",
+      "R": "R",
+      "F": "F",
+      "P": "P"
+    },
+    {
+      "W": "Up",
+      "S": "Down",
+      "A": "Left",
+      "D": "Right",
+      "Space": "Space",
+      "E": "Enter",
+      "M": "M",
+      "R": "R",
+      "F": "F",
+      "P": "P"
+    }
+  ],
+  "Sensitivity": 1,
+  "Rumble": true
+}

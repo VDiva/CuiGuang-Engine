@@ -1,0 +1,118 @@
+#Requires -Version 7.2
+# Interactive Windows smoke test. Only send messages to the test instance and
+# keep its history and created projects in a new, isolated working directory.
+param(
+    [string]$Studio = "$PSScriptRoot\..\..\src\CuiGuang.StudioRust\target\release\cuiguang-studio.exe",
+    [string]$Output = "$PSScriptRoot\..\..\work\hub-test-$([Guid]::NewGuid().ToString('N'))"
+)
+$ErrorActionPreference = 'Stop'
+$Studio = (Resolve-Path -LiteralPath $Studio).Path
+$homeDir = (New-Item -ItemType Directory -Path $Output).FullName
+$history = Join-Path $homeDir 'projects.json'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class StudioHubTest {
+    delegate bool Callback(IntPtr hwnd,IntPtr state);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr state);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
+    [DllImport("user32.dll")] static extern int GetWindowTextW(IntPtr hwnd, [MarshalAs(UnmanagedType.LPWStr)] StringBuilder title, int length);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, nint w, nint l);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    public static IntPtr Find(int id, string title) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((h, state) => {
+            GetWindowThreadProcessId(h, out uint pid);
+            if (id != pid) return true;
+            var caption = new StringBuilder(512);
+            GetWindowTextW(h, caption, caption.Capacity);
+            if (!caption.ToString().Contains(title)) return true;
+            result = h;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+function Wait-StudioWindow([string]$Title) {
+    $until = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        if ($instance.HasExited) { throw "Unexpected Studio exit $($instance.ExitCode)" }
+        $found = [StudioHubTest]::Find($instance.Id, $Title)
+        if ($found -ne [IntPtr]::Zero) {
+            [void][StudioHubTest]::ShowWindow($found, 8)
+            Start-Sleep -Milliseconds 450
+            return $found
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $until)
+    throw "Missing window $Title"
+}
+function Send-HubClick([int]$X, [int]$Y) {
+    $scale = [StudioHubTest]::GetDpiForWindow($hub) / 96
+    $point = ([int]($Y * $scale) -shl 16) -bor [int]($X * $scale)
+    foreach ($message in 512,513,514) {
+        [void][StudioHubTest]::PostMessageW($hub, $message, [int]($message -eq 513), $point)
+        Start-Sleep -Milliseconds 60
+    }
+    Start-Sleep -Milliseconds 160
+}
+function Send-HubKey([int]$Key) {
+    [void][StudioHubTest]::PostMessageW($hub, 256, $Key, 1)
+    [void][StudioHubTest]::PostMessageW($hub, 257, $Key, 1)
+    Start-Sleep -Milliseconds 180
+}
+function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Studio)
+    $start.UseShellExecute = $false
+    $start.WindowStyle = 'Hidden'
+    $start.WorkingDirectory = $homeDir
+    $start.Environment['CUIGUANG_HUB_HOME'] = $homeDir
+    if ($Mode -eq 'form') { $start.ArgumentList.Add('--new-project') }
+    if ($Mode -eq 'direct') { $start.ArgumentList.Add((Join-Path $homeDir "Projects\$Name")) }
+    $instance = [Diagnostics.Process]::Start($start)
+    try {
+        if ($Mode -ne 'direct') {
+            $hub = Wait-StudioWindow '项目中心'
+            if ($Mode -eq 'recent') {
+                Send-HubClick 200 452
+            } else {
+                if ($Mode -eq 'home') {
+                    Send-HubClick 200 210
+                    Send-HubKey 27
+                    Send-HubClick 200 210
+                }
+                foreach ($c in $Name.ToCharArray()) {
+                    [void][StudioHubTest]::PostMessageW($hub, 258, [int]$c, 1)
+                }
+                Send-HubKey 13
+            }
+        }
+        $editor = Wait-StudioWindow $Name
+        if ([StudioHubTest]::Find($instance.Id,'项目中心') -ne [IntPtr]::Zero) { throw 'Hub did not close' }
+        $records = @(Get-Content -LiteralPath $history -Raw | ConvertFrom-Json)
+        $record = $records[0]
+        $manifest = Get-Content -LiteralPath $record.path -Raw | ConvertFrom-Json
+        if ($record.name -ne $Name -or $record.kind -ne $Template -or $manifest.Template -ne $Template -or
+            $manifest.Name -ne $Name -or !(Test-Path -LiteralPath "$homeDir\Projects\$Name\Assets\Scenes\Main.cgs")) {
+            throw "Incorrect template or history for $Name"
+        }
+    } finally {
+        foreach ($title in '项目中心','场景编辑器') {
+            $window = [StudioHubTest]::Find($instance.Id, $title)
+            if ($window -ne [IntPtr]::Zero) { [void][StudioHubTest]::PostMessageW($window, 16, 0, 0) }
+        }
+        if (!$instance.WaitForExit(5000) -or $instance.ExitCode -ne 0) { throw "Studio close failed, process $($instance.Id)" }
+        $instance.Dispose()
+    }
+    Write-Host "PASS $Mode $Template $Name"
+}
+Invoke-StudioCase '星光 森林' '2d' 'home'
+Invoke-StudioCase '浮岛' '3d' 'form'
+Invoke-StudioCase '浮岛' '3d' 'recent'
+Invoke-StudioCase '星光 森林' '2d' 'direct'
+if (@(Get-Content -LiteralPath $history -Raw | ConvertFrom-Json).Count -ne 2) { throw 'History deduplication failed' }
+if (@(Get-ChildItem -LiteralPath "$homeDir\Projects" -Directory).Count -ne 2) { throw 'Cancelled creation left files' }
+Write-Host "Verified isolated projects at $homeDir"

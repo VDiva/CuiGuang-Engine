@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using CuiGuang.Core;
 using Microsoft.Win32;
 using static CuiGuang.Editor.Kit;
 

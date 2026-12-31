@@ -25,12 +25,28 @@ partial class Studio : Window
     {
         try
         {
+            if (args is ["--convert-unity", var source, var destination])
+                return UnityProject.RunConversion(source, destination);
+            if (args is ["--create-asset-file", ..])
+            {
+                if (args.Length != 2) throw new ArgumentException("请指定一个资源文件的绝对路径。");
+                CreateAssetFile(args[1]);
+                return 0;
+            }
+            var requested = RequestedAsset(args);
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/CuiGuang.Editor;component/Styles.xaml", UriKind.Relative) });
-            return app.Run(new Studio(args));
+            return app.Run(new Studio(args, requested));
         }
         catch (Exception ex)
         {
+            if (args is ["--create-asset-file", ..] || args.Contains("--edit-asset"))
+            {
+                // The WinExe may have redirected pipes but no console code page.
+                using var errors = new StreamWriter(Console.OpenStandardError());
+                errors.WriteLine(ex.GetBaseException().Message);
+                return 1;
+            }
             if (args.Contains("--check")) { File.WriteAllText("check-error.log", ex.ToString()); return 1; }
             MessageBox.Show(ex.ToString(), "淬光引擎 · 初始化失败", MessageBoxButton.OK, MessageBoxImage.Error);
             return 1;
@@ -64,10 +80,10 @@ partial class Studio : Window
     const string ModelFilter = "3D 模型|*.glb;*.gltf;*.obj|glTF 2.0|*.glb;*.gltf|Wavefront OBJ|*.obj";
     string SceneLabel => scene.Name + (dirty ? " *" : "");
 
-    Studio(string[] args)
+    Studio(string[] args, StartupAsset? requested)
     {
         this.args = args;
-        Title = "淬光引擎  ·  CuiGuang Engine 0.1";
+        Title = "淬光引擎  ·  CuiGuang Engine 1.0 预览";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1580, SystemParameters.WorkArea.Width * .96);
         Height = Math.Min(960, SystemParameters.WorkArea.Height * .95);
@@ -100,25 +116,36 @@ partial class Studio : Window
         DockPanel.SetDock(title, Dock.Top); DockPanel.SetDock(toolbar, Dock.Top); DockPanel.SetDock(bottom, Dock.Bottom);
         all.Children.Add(title); all.Children.Add(toolbar); all.Children.Add(bottom);
         SetupDesktop();
-        all.Children.Add(desktop); Content = all;
+        InstallDocuments(all, toolbar); Content = all;
         PreviewKeyDown += Shortcuts;
         Closing += (_, e) =>
         {
-            if (!args.Contains("--check") && !CanDiscard()) { e.Cancel = true; return; }
+            if (!args.Contains("--check") && !CanDiscard(true)) { e.Cancel = true; return; }
             closingWorkspace = true;
+            documentTimer.Stop();
+            foreach (var d in documents) d.Page.Dispose();
             SaveLayout();
         };
-        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; secondRenderer?.Dispose(); renderer.Dispose(); };
+        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); renderer.Dispose(); };
         Loaded += (_, _) =>
         {
             try
             {
-                Log("渲染器已就绪  ·  " + renderer.DeviceName + "  /  " + renderer.Samples + "× MSAA  /  异步双缓冲");
+                Debug.Sink = text => { if (Dispatcher.CheckAccess()) Log(text); else Dispatcher.BeginInvoke(() => Log(text)); };
+                ProjectStartup(requested);
+                Log("渲染器已就绪  ·  " + renderer.DeviceName + "  /  " + renderer.Samples + "× MSAA  /  " + NativeEngine.Backend);
                 Log("已打开示例场景  ·  " + scene.Name);
                 RefreshAll();
-                if (args.FirstOrDefault(x => x.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase)) is { } path) OpenScene(path);
+                if (requested == null && args.FirstOrDefault(x => x.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase)) is { } path) OpenScene(path);
                 RestoreFloating();
                 if (screen.IsVisible) screen.Focus();
+                if (args.Contains("--framework")) OpenFramework();
+                // Scene loading and workspace restoration both activate the scene tab.
+                if (requested != null)
+                {
+                    UseResource(requested.Item);
+                    requested = null;
+                }
                 timer.Start();
                 CompositionTarget.Rendering += Draw;
                 if (args.Contains("--check")) Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, SelfCheck);
@@ -129,7 +156,7 @@ partial class Studio : Window
         DragOver += (_, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effects = DragDropEffects.Copy; e.Handled = true; } };
         Drop += (_, e) =>
         {
-            if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
+            if (activePage == null && e.Data.GetData(DataFormats.FileDrop) is string[] files)
                 ImportFiles(files);
         };
     }
@@ -143,31 +170,62 @@ partial class Studio : Window
             ("M12,0 L22,6 L16,9 L6,3Z","#FFB456"), ("M2,6 L6,3 L12,7 L7,10 L7,16 L2,19Z","#EF7633"),
             ("M2,19 L7,16 L12,19 L22,13 L22,18 L12,24Z","#FF9843"), ("M14,8 L20,12 L14,16 L9,12Z","#FFD197") })
             mark.Children.Add(new System.Windows.Shapes.Path { Data = Geometry.Parse(path), Fill = B(color) });
-        var left = Row(mark.Margin(10, 0, 7), Text("淬光引擎", "#F0F1F3", 14, true), Text("v0.1", Muted, 11.5).Margin(6), Line());
+        var left = Row(mark.Margin(10, 0, 7), Text("淬光引擎", "#F0F1F3", 14, true), Text("v1.0 预览", Muted, 11.5).Margin(6), Line());
         Button TopMenu(string label, params (string, string, Action)[] commands)
         {
             var b = Btn(label, "", () => { });
             b.Click += (_, _) => Menu(b, commands); return b;
         }
+        (string, string, Action) separator = ("", "", () => { });
+        (string, string, Action) build = ("构建设置与导出…", "Ctrl+Shift+B", ExportGame);
+        (string, string, Action) run = ("构建并运行…", "Ctrl+B", () => OpenSettings(SettingsPage.Run));
+        (string, string, Action) settings = ("项目设置…", "", () => OpenSettings(SettingsPage.Project));
         left.Children.Add(TopMenu("文件", ("新建场景", "Ctrl+N", () => Reset(false)), ("打开场景…", "Ctrl+O", () => OpenScene()),
-            ("打开云霞渡示例", "", () => Reset(true)), ("保存场景", "Ctrl+S", () => Save()), ("场景另存为…", "Ctrl+Shift+S", () => Save(true)),
-            ("导入模型…", "Ctrl+I", () => Import()), ("导出视口图片…", "F12", ExportImage), ("退出", "Alt+F4", Close)));
-        left.Children.Add(TopMenu("编辑", ("撤销", "Ctrl+Z", () => History(false)), ("重做", "Ctrl+Y", () => History(true)),
-            ("复制对象", "Ctrl+D", Duplicate), ("删除对象", "Delete", DeleteSelected)));
-        left.Children.Add(TopMenu("游戏对象", CreateCommands()));
+            ("打开云霞渡示例", "", () => Reset(true)), separator,
+            ("新建项目…", "", () => ProjectHub(true)), ("打开项目…", "", ChooseProject), separator,
+            ("保存当前标签", "Ctrl+S", () => { if (FocusedPage is { } d) SaveDocument(d); else Save(); }),
+            ("另存为…", "Ctrl+Shift+S", () => { if (FocusedPage is { } d) SaveAsAsset(d); else Save(true); }),
+            ("全部保存", "", () => SaveDocuments(true)), separator,
+            ("导入模型…", "Ctrl+I", () => Import()), ("导出视口图片…", "F12", ExportImage), separator,
+            build, run, separator, ("退出", "Alt+F4", Close)));
+        void AddMenu(string label, Action<FrameworkElement?> open)
+        {
+            var button = Btn(label, "", () => { });
+            button.Click += (_, _) => open(button);
+            left.Children.Add(button);
+        }
+        left.Children.Add(TopMenu("编辑", ("撤销", "Ctrl+Z", () => History(false)), ("重做", "Ctrl+Y", () => History(true)), separator,
+            ("复制", "Ctrl+C", CopyObjects), ("粘贴", "Ctrl+V", PasteObjects), ("创建副本", "Ctrl+D", Duplicate),
+            ("重命名", "F2", RenameSelected), ("删除对象", "Delete", DeleteSelected), separator,
+            ("运行 / 停止", "Ctrl+P", PlayWithScripts), ("暂停 / 继续", "Ctrl+Shift+P", PausePreview),
+            ("单帧步进", "Ctrl+Alt+P", StepPreview), separator,
+            settings, ("首选项…", "", () => OpenSettings(SettingsPage.Preferences))));
+        AddMenu("项目", ProjectMenu);
+        AddMenu("游戏对象", ShowCreateMenu);
+        AddMenu("组件", ShowComponentMenu);
         left.Children.Add(TopMenu("视图", ("聚焦所选对象", "F", FocusObject), ("重置视角", "Home", Home),
             ("切换网格", "G", ToggleGrid), ("线框模式", "", ToggleWire), ("最大化视口", "Shift+空格", Expand), ("全屏窗口", "F11", Maximize)));
         left.Children.Add(TopMenu("布局", ("恢复默认布局", "", ResetLayout), ("场景", "", () => ShowPane(Pane.Scene)),
             ("游戏", "", () => ShowPane(Pane.Game)), ("层级", "", () => ShowPane(Pane.Hierarchy)),
             ("属性检查器", "", () => ShowPane(Pane.Inspector)), ("项目", "", () => ShowPane(Pane.Project)),
             ("控制台", "", () => ShowPane(Pane.Console))));
+        AddMenu("图形", GraphicsMenu);
+        left.Children.Add(TopMenu("开发", ("打开拾光试炼示例", "", LoadDemo), ("新建 C# 脚本…", "", NewScript),
+            ("编译脚本", "F6", () => _ = CompileScripts()), ("打开 C# 工程", "", OpenCodeProject), ("事件逻辑图…", "", () => OpenLogicGraph(selected)),
+            ("性能分析器", "F8", OpenProfiler), ("运行 / 停止", "Ctrl+P", PlayWithScripts)));
+        AddMenu("扩展", ExtensionsMenu);
+        left.Children.Add(TopMenu("框架", ("框架控制台", "", OpenFramework),
+            ("导入 Unity 工程副本…", "", ImportUnityProject), ("打开 Unity 场景或预制体…", "", OpenUnity),
+            ("刷新资源索引", "", () => ProjectAction(() => SyncProject())), ("项目体检", "", OpenAudit)));
+        left.Children.Add(TopMenu("构建", build, run, separator, settings));
         left.Children.Add(TopMenu("帮助", ("操作指南", "F1", Help), ("关于淬光引擎", "", () => MessageBox.Show(this,
-            "淬光引擎  CuiGuang Engine  0.1.0\n\nWindows · C# · Direct3D 11\n" + renderer.DeviceName + "\n\n示例场景  云霞渡", "关于淬光引擎"))));
+            $"淬光引擎  CuiGuang Engine  1.0.0 Preview\n\nWindows · 计算后端 {NativeEngine.Backend} · Direct3D 11\n" + renderer.DeviceName + "\n\n示例场景  云霞渡", "关于淬光引擎"))));
         left.HorizontalAlignment = HorizontalAlignment.Left;
         var right = Row(Tool("minimize", "最小化", () => WindowState = WindowState.Minimized, 40),
             Tool("maximize", "最大化 / 还原", Maximize, 40), Tool("close", "关闭", Close, 40)); right.HorizontalAlignment = HorizontalAlignment.Right;
         sceneTitle.HorizontalAlignment = HorizontalAlignment.Center; sceneTitle.IsHitTestVisible = false;
         title.Children.Add(sceneTitle); title.Children.Add(left); title.Children.Add(right);
+        title.SizeChanged += (_, _) => sceneTitle.Visibility = title.ActualWidth > 2 * left.ActualWidth + sceneTitle.DesiredSize.Width + 40 ? Visible : Collapsed;
         return title;
     }
 
@@ -186,14 +244,14 @@ partial class Studio : Window
         left.Children.Add(Line());
         left.Children.Add(undo = Tool("undo", "撤销  Ctrl+Z", () => History(false)));
         left.Children.Add(redo = Tool("redo", "重做  Ctrl+Y", () => History(true)));
-        var center = Row(play = Tool("play", "运行 / 停止  Ctrl+P", TogglePlay, 42),
-            pause = Tool("pause", "暂停 / 继续", () => { paused = !paused; UpdateToolbar(); }, 38),
-            step = Tool("step", "单帧步进", () => { paused = true; Advance(1f / 60); UpdateToolbar(); }, 38));
+        var center = Row(play = Tool("play", "运行 / 停止  Ctrl+P", PlayWithScripts, 42),
+            pause = Tool("pause", "暂停 / 继续  Ctrl+Shift+P", PausePreview, 38),
+            step = Tool("step", "单帧步进  Ctrl+Alt+P", StepPreview, 38));
         center.HorizontalAlignment = HorizontalAlignment.Center;
         foreach (Button b in center.Children) { b.Background = B("#353940"); b.Margin = new(1, 0, 1, 0); }
         var save = Btn(Caption("save", "保存"), "保存场景  Ctrl+S", () => Save());
         var import = Btn(Caption("import", "导入模型", Accent), "选择 OBJ、GLB 或 glTF 文件", () => Import());
-        import.Background = B("#42342A"); import.BorderBrush = B("#795337"); import.BorderThickness = new(1); import.Padding = new(11, 3, 11, 3);
+        import.Background = B(Active); import.BorderBrush = B("#446889"); import.BorderThickness = new(1); import.Padding = new(11, 3, 11, 3);
         var right = Row(save, Line(), import).Margin(12); right.HorizontalAlignment = HorizontalAlignment.Right;
         bar.Children.Add(left); bar.Children.Add(center); bar.Children.Add(right);
         return bar;
@@ -201,13 +259,18 @@ partial class Studio : Window
 
     UIElement StatusBar()
     {
-        var hint = Text("右键 + WASD 漫游     ·     滚轮缩放     ·     F 聚焦", Soft, 11);
+        var hint = Text("右键创建    ·    右键 + WASD 漫游    ·    滚轮缩放    ·    F 聚焦", Soft, 11);
         return Box(Docked(Row(Icon("check", "#73D5AA", 15), status.Margin(6)).Margin(8, 0, 0), Row(hint, Line(), gpu).Margin(8), new Grid()), "#191B20", 25);
     }
 
     void Maximize() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
     void Help() => MessageBox.Show(this,
-        "布局    拖标签到边缘拆分、中间合并、窗口外浮动，双击最大化\n层级    拖到对象中部设父级，拖到行间排序，空白处移至根，F2 重命名\n选择    单击物体或层级，双击层级聚焦\n漫游    按住右键转向，WASD 移动，Q/E 升降，Shift 加速\n查看    中键拖拽平移，Alt + 左键环绕，滚轮推拉\n工具    V 选择   Q 平移   W 移动   E 旋转   R 缩放\n变换    选择工具后拖动画面中的彩色轴，或输入属性数值\n视角    F 聚焦   Home 复位   G 网格   Shift + 空格放大场景\n资源    双击模型创建实例，双击材质应用到所选物体\n运行    Ctrl+P 预览，Esc 退出预览，F12 保存视口图片\n文件    Ctrl+S 保存场景，Ctrl+O 打开，Ctrl+I 导入模型\n编辑    Ctrl+Z 撤销，Ctrl+Y 重做，Ctrl+D 复制，Delete 删除",
+        "创建    在场景或层级中右键，选 3D、2D 或 UI。创建 UI 控件时自动补齐画布和事件系统。\n" +
+        "界面    选中画布或控件时可在场景中拖动控件，按 Esc 取消。\n" +
+        "组件    Ctrl+Shift+A 搜索组件，方向键进入或返回分类，Enter 确认。\n" +
+        "构建    Ctrl+Shift+B 打开构建设置，Ctrl+B 构建并运行 Windows 游戏。\n" +
+        "设置    在「编辑」菜单打开项目设置或首选项。\n" +
+        "布局    拖标签到边缘拆分、中间合并、窗口外浮动，双击最大化\n层级    拖到对象中部设父级，拖到行间排序，空白处移至根，F2 重命名\n选择    单击物体或层级，双击层级聚焦\n漫游    按住右键转向，WASD 移动，Q/E 升降，Shift 加速\n查看    中键拖拽平移，Alt + 左键环绕，滚轮推拉\n工具    V 选择   Q 平移   W 移动   E 旋转   R 缩放\n变换    选择工具后拖动画面中的彩色轴，或输入属性数值\n视角    F 聚焦   Home 复位   G 网格   Shift + 空格放大场景\n资源    右键新建资源，双击编辑，拖入场景应用，Ctrl+空格切换项目面板\n运行    Ctrl+P 预览，Esc 退出预览，F12 保存视口图片\n文件    Ctrl+S 保存当前标签，Ctrl+O 打开，Ctrl+I 导入模型\n编辑    Ctrl+Z 撤销，Ctrl+Y 重做，Ctrl+D 复制，Delete 删除",
         "淬光引擎  ·  操作指南");
 }

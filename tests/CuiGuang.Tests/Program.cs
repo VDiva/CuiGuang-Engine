@@ -199,6 +199,9 @@ static void CheckDevice(bool forceWarp)
     Console.WriteLine($"PASS  {renderer.DeviceName} ({renderer.Samples}x) / depth / texture / shadows / grid / wireframe / resize / async readback");
 }
 
+if (args.Contains("--require-rust") && !NativeEngine.Enabled)
+    throw new InvalidOperationException("Rust library missing, incompatible or disabled.");
+Console.WriteLine($"Engine backend: {NativeEngine.Backend}");
 CheckGeometry();
 var temporary = Directory.CreateTempSubdirectory("CuiGuangTests-");
 try
@@ -206,6 +209,10 @@ try
     CheckFiles(temporary.FullName);
     ComponentTests.Run(temporary.FullName);
     HierarchyTests.Run();
+    ProjectTests.Run();
+    AnimationTests.Run();
+    PhysicsTests.Run();
+    Console.WriteLine("PASS  Project database / animations / fixed-step physics / navigation");
 }
 finally { temporary.Delete(recursive: true); }
 if (OperatingSystem.IsWindows())
@@ -213,5 +220,6 @@ if (OperatingSystem.IsWindows())
     CheckDevice(forceWarp: false);
     CheckDevice(forceWarp: true);
     FrustumTests.Run();
+    GraphicsTests.Run();
 }
 else Console.WriteLine("SKIP  D3D11 requires Windows");

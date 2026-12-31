@@ -102,16 +102,23 @@ partial class Studio
         marquee.Visibility = Visibility.Visible;
     }
 
+    GameObject? PickSceneObject(Point point)
+    {
+        if (PickCanvas(point) is { } item) return item;
+        var ray = RayAt(point);
+        float depth = Vector3.Dot(camera.Forward, ray);
+        return World.TryPick(scene, RayOriginAt(point), ray, out var hit, .045f / depth, 350 / depth)
+            ? hit.Object : null;
+    }
+
     void CompleteMarquee(Point point)
     {
         marquee.Visibility = Visibility.Collapsed;
         if (!moved)
         {
-            var ray = RayAt(point);
-            float depth = Vector3.Dot(camera.Forward, ray);
-            if (World.TryPick(scene, RayOriginAt(point), ray, out var hit, .045f / depth, 350 / depth))
+            if (PickSceneObject(point) is { } obj)
             {
-                ChooseObject(hit.Object, pressKeys);
+                ChooseObject(obj, pressKeys);
                 if (pressCount == 2) FocusObject();
             }
             else if (pressKeys == ModifierKeys.None && SelectedObjects.Count > 1) Select(selected);
@@ -144,7 +151,7 @@ partial class Studio
             if (!obj.ActiveInHierarchy || obj.Meshes.Count == 0) continue;
             Vector3 lo = new(float.MaxValue), hi = new(float.MinValue);
             IncludeBounds(obj, ref lo, ref hi);
-            if (Project((lo + hi) * .5f, vp, w, h, out var at) && rect.Contains(at))
+            if (!crossing && Project((lo + hi) * .5f, vp, w, h, out var at) && rect.Contains(at))
             {
                 result.Add(obj);
                 continue;

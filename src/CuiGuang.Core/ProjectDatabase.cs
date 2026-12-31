@@ -13,13 +13,14 @@ public sealed record ProjectAsset(string Id, string Path, bool IsFolder, long Mo
 /// <summary>Metadata travels with source files. Library holds only local state and recovery copies.</summary>
 public sealed class ProjectDatabase
 {
-    sealed record Manifest(int Version, string Name);
+    sealed record Manifest(int Version, string Name, string? Template = null);
     sealed record Sidecar(string Guid);
     sealed record TrashRecord(string RelativePath);
     public sealed record RemovedAsset(string Folder, string RelativePath);
     static readonly JsonSerializerOptions Json = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
     public string Name { get; }
+    public string Template { get; }
     public string Root { get; }
     public string ProjectFile { get; }
     public string AssetRoot { get; }
@@ -32,6 +33,7 @@ public sealed class ProjectDatabase
     ProjectDatabase(string path, Manifest manifest)
     {
         ProjectFile = path; Root = Path.GetDirectoryName(path)!; Name = manifest.Name;
+        Template = Names.Equals(manifest.Template, "2d") ? "2d" : "3d";
         AssetRoot = Path.Combine(Root, "Assets");
         Library = Path.Combine(Root, "Library");
         foreach (var dir in new[] { AssetRoot, Library, Local("Trash"), Local("Thumbnails"), Local("Backups") })
@@ -54,7 +56,7 @@ public sealed class ProjectDatabase
     }
 
     // Fail closed on symlinks and junctions. Never follow one while indexing or moving user data.
-    static string Inside(string root, string path, bool allowRoot = false)
+    internal static string Inside(string root, string path, bool allowRoot = false)
     {
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         string relative = Path.GetRelativePath(root, path);
@@ -73,19 +75,22 @@ public sealed class ProjectDatabase
         return path;
     }
 
-    public static ProjectDatabase Create(string directory)
+    public static ProjectDatabase Create(string directory) => Create(directory,"3d");
+    public static ProjectDatabase Create(string directory,string template)
     {
+        if (template is not ("2d" or "3d")) throw new ArgumentException("项目模板只能是 2d 或 3d。");
         var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         string name = ValidName(Path.GetFileName(dir));
         if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any())
             throw new IOException("请选择空目录，或输入一个新的项目名。");
         Directory.CreateDirectory(dir);
         string path = Inside(dir, Path.Combine(dir, name + ".cgproject"));
-        var manifest = new Manifest(1, name);
+        var manifest = new Manifest(1, name,template);
         Write(path, manifest, false);
         foreach (string folder in new[] { "Scenes", "Models", "Materials", "Prefabs", "Scripts" })
             Directory.CreateDirectory(Path.Combine(dir, "Assets", folder));
-        File.WriteAllText(Path.Combine(dir, ".gitignore"), "/Library/\n/Build/\n*.tmp\n");
+        using (var file = new FileStream(Path.Combine(dir, ".gitignore"),FileMode.CreateNew,FileAccess.Write))
+            file.Write("/Library/\n/Build/\n*.tmp\n"u8);
         return new(path, manifest);
     }
 

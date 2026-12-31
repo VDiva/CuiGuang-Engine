@@ -36,8 +36,12 @@ partial class Studio
                 Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
             e.Handled = true;
             tile.ReleaseMouseCapture();
-            projectDrag = resource;
-            try { DragDrop.DoDragDrop(tile, new DataObject(DragFormat, "asset"), DragDropEffects.Copy); }
+            try
+            {
+                projectDrag = resource is ProjectAsset entry ? Resource(entry) : resource;
+                DragDrop.DoDragDrop(tile, new DataObject(DragFormat, "asset"), DragDropEffects.Copy);
+            }
+            catch (Exception ex) { Report(ex); }
             finally { EndAssetPreview(); projectDrag = null; }
         };
     }
@@ -123,6 +127,7 @@ partial class Studio
             var task = loading;
             var point = e.GetPosition(screen);
             var original = scene;
+            var files = e.Data.GetData(DataFormats.FileDrop) as string[];
             e.Effects = DragDropEffects.Copy; e.Handled = true;
             loading = null;
             EndAssetPreview();
@@ -130,6 +135,7 @@ partial class Studio
             {
                 var model = await task;
                 if (scene != original || !screen.IsVisible || loading != null || projectDrag != null) return;
+                if (files is { Length: 1 }) StoreImportedModel(files[0], model);
                 BeginAssetPreview(model);
                 if (CommitAssetPreview(point)) { Browse(2); Log("已导入  ·  " + model.Name); }
             }
@@ -141,13 +147,20 @@ partial class Studio
     {
         EndAssetPreview();
         if (projectDrag is GameObject model) SpawnModel(model, parent);
+        else if (projectDrag is PrefabAsset prefab) SpawnPrefab(prefab, parent);
         else if (projectDrag is Swatch paint) ApplySwatch(paint, parent);
+        else if (projectDrag is ScriptAsset script && parent != null) AttachScript(script.Path, parent);
+        else if (projectDrag is ProjectAsset asset && parent != null) ProjectAction(() => ApplyToScene(asset, parent));
     }
 
     sealed class AssetPreview
     {
         public readonly Scene Original, View;
         public readonly GameObject? Model;
+        public readonly PrefabAsset? Prefab;
+        public readonly ScriptAsset? Script;
+        public readonly ProjectAsset? Linked;
+        readonly List<GameObject> geometry = [];
         public readonly Swatch? Paint;
         public int Target = -1;
         public Point? Requested;
@@ -160,52 +173,60 @@ partial class Studio
         public AssetPreview(Scene original, object resource)
         {
             Original = original;
-            if (resource is GameObject model)
+            if (resource is GameObject or PrefabAsset)
             {
-                Model = model.Clone();
+                Prefab = (resource as PrefabAsset)?.Clone();
+                Model = Prefab?.Root ?? ((GameObject)resource).Clone();
                 Model.Enabled = true;
                 Model.Position = Vector3.Zero;
-                (center, radius) = Model.Bounds();
+                if (Prefab != null) geometry.AddRange(Prefab.Tree.Objects);
+                else geometry.Add(Model);
+                (center, radius) = Prefab?.Tree.BoundsOf(Model) ?? Model.Bounds();
                 View = new() { Name = original.Name, SunIntensity = original.SunIntensity, Shadows = original.Shadows };
                 View.Objects.AddRange(original.Objects);
-                View.Objects.Add(Model);
+                View.Objects.AddRange(geometry);
             }
             else
             {
-                Paint = (Swatch)resource;
+                Paint = resource as Swatch;
+                Script = resource as ScriptAsset;
+                Linked = resource as ProjectAsset;
                 // Clone the parent links once. Meshes and their GPU buffers stay shared.
                 View = original.Clone();
             }
         }
 
-        public void Resolve(FlyCamera camera, Vector3 ray)
+        public int AddedCount => geometry.Count;
+
+        public void Resolve(FlyCamera camera, Vector3 ray, Vector3? rayOrigin = null)
         {
+            var origin = rayOrigin ?? camera.Position;
             // Distances along off-axis rays differ from camera-space depth.
             float depth = Vector3.Dot(camera.Forward, ray);
-            bool found = World.TryPick(Original, camera.Position, ray, out var hit, .045f / depth, 350 / depth);
+            bool found = World.TryPick(Original, origin, ray, out var hit, .045f / depth, 350 / depth);
             if (Model == null)
             {
                 int index = found ? Original.Objects.IndexOf(hit.Object) : -1;
                 if (index == Target) return;
-                if (Target >= 0)
+                if (Target >= 0 && Paint != null)
                 {
                     var old = Original.Objects[Target];
                     var copy = View.Objects[Target];
-                    copy.Tint = old.Tint; copy.Metallic = old.Metallic; copy.Roughness = old.Roughness;
+                    MaterialAsset.Capture(old).Apply(copy, old.MaterialId);
                 }
                 Target = index;
-                if (index >= 0) Paint!.Apply(View.Objects[index]);
+                if (index >= 0) Paint?.Apply(View.Objects[index]);
                 return;
             }
 
             if (found) Snap(hit.Position, hit.Normal);
             else
             {
-                float distance = ray.Y == 0 ? -1 : -camera.Position.Y / ray.Y;
+                float distance = ray.Y == 0 ? -1 : -origin.Y / ray.Y;
                 if (distance is > .05f and < 150)
-                    Snap(camera.Position + ray * distance, ray.Y < 0 ? Vector3.UnitY : -Vector3.UnitY);
+                    Snap(origin + ray * distance, ray.Y < 0 ? Vector3.UnitY : -Vector3.UnitY);
                 else
-                    Model.Position = camera.Position + ray * MathF.Max(4, 2.5f * radius) - center;
+                    Model.Position = origin + ray * MathF.Max(4, 2.5f * radius) - center;
             }
         }
 
@@ -215,12 +236,18 @@ partial class Studio
             // rotated models and meshes with off-centre pivots on slanted faces.
             if (normal != lastNormal)
             {
-                var axis = Vector3.TransformNormal(normal, Matrix4x4.Transpose(Model!.World));
                 float low = float.MaxValue;
-                foreach (var mesh in Model.Meshes)
-                    foreach (ref readonly var v in mesh.Vertices.AsSpan())
-                        low = MathF.Min(low, Vector3.Dot(axis, v.Position));
-                support = Vector3.Dot(center, normal) - low;
+                foreach (var node in geometry)
+                {
+                    if (!node.ActiveInHierarchy) continue;
+                    var transform = node.World;
+                    var axis = Vector3.TransformNormal(normal, Matrix4x4.Transpose(transform));
+                    float offset = Vector3.Dot(normal, transform.Translation - Model!.Position);
+                    foreach (var mesh in node.Meshes)
+                        foreach (ref readonly var v in mesh.Vertices.AsSpan())
+                            low = MathF.Min(low, offset + Vector3.Dot(axis, v.Position));
+                }
+                support = low == float.MaxValue ? 0 : Vector3.Dot(center, normal) - low;
                 lastNormal = normal;
             }
             Model!.Position = point - center + normal * MathF.Max(.001f, support);
@@ -246,7 +273,8 @@ partial class Studio
         else
         {
             var name = drag.Target < 0 ? "移到物体上预览" : drag.Original.Objects[drag.Target].Name;
-            title = $"{drag.Paint!.Name}    →    {name}";
+            string resource = drag.Script != null ? Path.GetFileName(drag.Script.Path) : drag.Linked?.Name ?? drag.Paint!.Name;
+            title = $"{resource}    →    {name}";
         }
         if (placementText.Text != title) placementText.Text = title;
         placementText.MaxWidth = Math.Max(64, Math.Min(290, screen.ActualWidth - 26));
@@ -268,7 +296,7 @@ partial class Studio
     {
         var drag = preview;
         if (drag == null) return scene;
-        if (drag.Original != scene || scene.Objects.Count != drag.View.Objects.Count - (drag.Model == null ? 0 : 1))
+        if (drag.Original != scene || scene.Objects.Count != drag.View.Objects.Count - drag.AddedCount)
         {
             EndAssetPreview();
             return scene;
@@ -276,7 +304,7 @@ partial class Studio
         if (drag.Requested is not Point point || screen.ActualWidth < 1 || screen.ActualHeight < 1) return scene;
         if (point != drag.Rendered)
         {
-            drag.Resolve(camera, RayAt(point));
+            drag.Resolve(camera, RayAt(point), RayOriginAt(point));
             drag.Rendered = point;
             PlacementLabel(drag, point);
             overlayWidth = -1;
@@ -292,8 +320,21 @@ partial class Studio
         var view = PreviewScene();
         var drag = preview;
         EndAssetPreview();
+        if (drag?.Linked is { Extension: ".cganim" } actor && drag.Target < 0)
+        {
+            var empty = new GameObject(Path.GetFileNameWithoutExtension(actor.Path));
+            var ray = RayAt(point);
+            var origin = RayOriginAt(point);
+            var depth = Math.Abs(ray.Y) > .001f ? -origin.Y / ray.Y : -1;
+            empty.Position = origin + ray * (depth is > .05f and < 150 ? depth : 5);
+            ProjectAction(() => { ApplyLinked(actor, empty); Insert(empty); });
+            return scene.Objects.Contains(empty);
+        }
         if (drag == null || view == scene) return false;
-        if (drag.Model != null) Insert(drag.Model);
+        if (drag.Prefab != null) InsertPrefab(drag.Prefab, null);
+        else if (drag.Model != null) Insert(drag.Model);
+        else if (drag.Script != null) AttachScript(drag.Script.Path, scene.Objects[drag.Target]);
+        else if (drag.Linked != null) ProjectAction(() => ApplyToScene(drag.Linked, scene.Objects[drag.Target]));
         else ApplySwatch(drag.Paint!, scene.Objects[drag.Target]);
         return true;
     }

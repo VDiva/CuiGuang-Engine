@@ -14,10 +14,16 @@ partial class Studio
 {
     readonly List<Action> numberRefresh = [];
     readonly HashSet<string> closedSections = [];
+    Button componentButton = null!;
     static (string key, string color) ObjectIcon(GameObject o) => o.Source switch
     {
         World.Camera => ("camera", "#90BFE5"),
         World.Light => ("sun", "#FFBC66"),
+        _ when o.Get<CanvasComponent>() != null => ("panels", "#8FC5F9"),
+        _ when o.Get<HudComponent>() != null => ("frame", "#8FC5F9"),
+        _ when o.Get<UiControllerComponent>() != null => ("tree", "#98CF9C"),
+        _ when o.Get<PointLightComponent>() != null || o.Get<SpotLightComponent>() != null => ("lamp", "#E4A270"),
+        _ when o.Get<ParticlesComponent>() != null => ("sun", "#E4A270"),
         _ when o.Name.Contains("灯") => ("lamp", "#E4A270"),
         _ when o.Name.Contains("枫") || o.Name.Contains("松") => ("leaf", "#82C59E"),
         _ when o.Meshes.FirstOrDefault()?.Material.Kind == 1 => ("water", "#66BBD3"),
@@ -26,6 +32,7 @@ partial class Studio
 
     void Select(GameObject obj)
     {
+        EditorSelectionChanged(obj);
         selected = obj; overlayWidth = -1; RevealSelected(); RebuildHierarchy(); RebuildInspector();
     }
     static string Format(float f) => f.ToString("0.####", CultureInfo.InvariantCulture);
@@ -42,8 +49,10 @@ partial class Studio
     void SyncNumbers() { foreach (var update in numberRefresh) update(); }
     void RebuildInspector()
     {
+        sceneUIDirty = gameUIDirty = true;
         inspector.Children.Clear(); numberRefresh.Clear();
-        var obj = selected;
+        if (lockedObject != null && !scene.Objects.Contains(lockedObject)) lockedObject = null;
+        var obj = lockedObject ?? selected;
         var (key, color) = ObjectIcon(obj);
         var name = new TextBox { Text = obj.Name, FontWeight = FontWeights.SemiBold, Height = 27, FontSize = 13 };
         Commit(name, s =>
@@ -54,8 +63,8 @@ partial class Studio
         var tick = Tick(obj.Enabled, () => ShowObject(obj));
         var row = Docked(Icon(key, color, 28).Margin(0, 0, 10), null, Docked(tick.Margin(0, 0, 7), null, name));
         inspector.Children.Add(row.Margin(12, 15, 12, 9));
-        inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Text("默认层", Muted, 11.5),
-            Text(obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
+        inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Btn(lockedObject == null ? "锁定" : "已锁定", "切换检查器锁定", () => { lockedObject = lockedObject == null ? obj : null; RebuildInspector(); }),
+            Text(lockedObject == null && SelectedObjects.Count > 1 ? $"已选 {SelectedObjects.Count} 个对象" : obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
         if (obj.Parent != null)
         {
             var parent = Btn(Caption("tree", obj.Parent.Name, Soft), "选择父对象", () => Select(obj.Parent));
@@ -85,7 +94,17 @@ partial class Studio
                     if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) && float.IsFinite(v) && Math.Abs(v) <= 1000000)
                     {
                         if (label == "缩放" && MathF.Abs(v) < .000001f) v = .000001f;
-                        var vec = get(); if (vec[i] != v) { Remember(); vec[i] = v; set(vec); }
+                        var vec = get(); if (vec[i] != v) { Remember(); vec[i] = v; set(vec);
+                            if (lockedObject == null)
+                                foreach (var peer in SelectedObjects.Where(x => x != obj))
+                                {
+                                    var values = label == "位置" ? peer.Position : label == "旋转" ? peer.Rotation : peer.Scale;
+                                    values[i] = v;
+                                    if (label == "位置") peer.Position = values;
+                                    else if (label == "旋转") peer.Rotation = values;
+                                    else peer.Scale = values;
+                                }
+                         }
                     }
                     field.Text = Format(displayed = get()[i]);
                 });
@@ -150,36 +169,17 @@ partial class Studio
             Range(lighting, "阳光强度", scene.SunIntensity, 0, 3, v => scene.SunIntensity = v);
             Property(lighting, "实时阴影", Tick(scene.Shadows, () => { Remember(); scene.Shadows = !scene.Shadows; UpdateToolbar(); RebuildInspector(); }));
         }
+        GraphicsInspector(obj);
+        ShowAssetLinks(obj);
         foreach (var c in obj.Components)
-        {
-            var settings = Section("console", c is RotateComponent ? "自动旋转" : "上下浮动", c is RotateComponent ? "Rotate" : "Bob");
-            var remove = Tool("trash", "移除组件", () => { Remember(); obj.Components.Remove(c); RebuildInspector(); });
-            Property(settings, "启用", Docked(null, remove, Tick(c.Enabled, () => { Remember(); c.Enabled = !c.Enabled; RebuildInspector(); })));
-            if (c is RotateComponent spin)
-                Range(settings, "角速度 °/s", spin.DegreesPerSecond, -360, 360, x => spin.DegreesPerSecond = x);
-            if (c is BobComponent bob)
-            {
-                Range(settings, "振幅 m", bob.Height, 0, 5, x => bob.Height = x);
-                Range(settings, "速度 rad/s", bob.Speed, 0, 10, x => bob.Speed = x);
-            }
-        }
-        Button add = Btn(Caption("plus", "添加组件"), "添加运行时行为", () => { });
-        add.Click += (_, _) => Menu(add, ("自动旋转", "Rotate", () => Attach(new RotateComponent())),
-            ("上下浮动", "Bob", () => Attach(new BobComponent())));
+            if (c is not (LocalLightComponent or EnvironmentComponent or LodGroupComponent)) InspectFields(obj, c);
+        Button add = componentButton = Btn(Caption("plus", "添加组件"), "添加物理、动画、界面或行为  Ctrl+Shift+A", () => { });
+        add.Click += (_, _) => ComponentMenu(add, obj);
         add.Background = B("#333740"); add.BorderBrush = B("#454950"); add.BorderThickness = new(1);
         inspector.Children.Add(add.Margin(14, 10));
     }
 
-    void Attach(Component component)
-    {
-        if (selected.Components.Any(c => c.GetType() == component.GetType()))
-        {
-            Log("此对象已挂载同类型组件"); return;
-        }
-        Remember(); selected.Components.Add(component);
-        RebuildInspector(); Log("组件已添加，点击播放可预览效果");
-        inspector.Dispatcher.BeginInvoke(() => ((FrameworkElement)inspector.Children[inspector.Children.Count - 1]).BringIntoView());
-    }
+    void Attach(Component component) => RegisterComponent(selected, component);
 
     void PickColor(FrameworkElement anchor, GameObject obj)
     {

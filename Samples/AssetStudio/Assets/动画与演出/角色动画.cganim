@@ -1,0 +1,17 @@
+{
+  "Format": "CuiGuang.Animation/1",
+  "Speed": 1.52,
+  "Weight": 0.94,
+  "StepHeight": 0.137,
+  "Orbit": 54,
+  "FootIK": true,
+  "ExtractMotion": true,
+  "Tall": false,
+  "Bones": false,
+  "Armed": true,
+  "Armored": true,
+  "Clip": 0,
+  "Retarget": false,
+  "SourceName": null,
+  "Glb": null
+}

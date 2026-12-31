@@ -1,0 +1,573 @@
+using System.Globalization;
+using System.IO;
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using CuiGuang.Core;
+using CuiGuang.Rendering;
+using Microsoft.Win32;
+using static CuiGuang.Editor.Kit;
+
+namespace CuiGuang.Editor;
+
+partial class Studio
+{
+    GameObject? lockedObject;
+    Component? copiedComponent;
+    readonly ComponentCatalog scriptCatalog = new();
+    static readonly (string Group, string Label, Type Kind)[] components =
+    [
+        ("物理", "刚体", typeof(RigidBodyComponent)), ("物理", "角色控制器", typeof(CharacterComponent)),
+        ("渲染/灯光", "点光源", typeof(PointLightComponent)), ("渲染/灯光", "聚光灯", typeof(SpotLightComponent)),
+        ("渲染", "跟随摄像机", typeof(CameraFollowComponent)), ("渲染", "环境与后期", typeof(EnvironmentComponent)),
+        ("渲染", "多级细节", typeof(LodGroupComponent)), ("渲染", "材质节点图", typeof(MaterialGraphComponent)),
+        ("动画", "动画控制器", typeof(AnimatorComponent)), ("动画", "时间轴与运镜", typeof(TimelineComponent)),
+        ("动画", "自动旋转", typeof(RotateComponent)), ("动画", "上下浮动", typeof(BobComponent)),
+        ("特效", "粒子系统", typeof(ParticlesComponent)),
+        ("音频与视频", "音频源", typeof(AudioSourceComponent)), ("音频与视频", "视频播放器", typeof(VideoPlayerComponent)),
+        ("UI", "画布", typeof(CanvasComponent)), ("UI", "界面元素", typeof(HudComponent)),
+        ("UI/布局", "矩形变换", typeof(RectTransformComponent)),
+        ("玩法", "导航代理", typeof(NavAgentComponent)), ("玩法", "收集物", typeof(PickupComponent)),
+        ("玩法", "事件逻辑", typeof(VisualLogicComponent))
+    ];
+
+    static readonly (string Group, string Label, string TypeName)[] uiComponents =
+    [
+        ("UI", "画布组", "CanvasGroup"),
+        ("UI/控件", "文本", "Text"), ("UI/控件", "图像", "Image"), ("UI/控件", "原始图像", "RawImage"),
+        ("UI/控件", "按钮", "Button"), ("UI/控件", "滑动条", "Slider"), ("UI/控件", "开关", "Toggle"),
+        ("UI/控件", "输入框", "InputField"),
+        ("UI/布局", "水平布局组", "HorizontalLayoutGroup"), ("UI/布局", "垂直布局组", "VerticalLayoutGroup"),
+        ("UI/布局", "网格布局组", "GridLayoutGroup"), ("UI/事件", "图形射线检测器", "GraphicRaycaster"),
+        ("UI/事件", "事件系统", "EventSystem"), ("UI/事件", "独立输入模块", "StandaloneInputModule")
+    ];
+
+    sealed record ComponentEntry(string Label, string TypeName, Action Run, string Group = "")
+    {
+        public string Detail { get; } = TypeName == Label ? "C#" : TypeName switch
+        {
+            nameof(CharacterComponent) => "CharacterController",
+            nameof(CameraFollowComponent) => "FollowCamera",
+            nameof(NavAgentComponent) => "NavMeshAgent",
+            nameof(HudComponent) => "HUD",
+            _ => TypeName.Replace("Component", "")
+        };
+        public string MenuPath => Group.Length == 0 ? Label : Group + "/" + Label;
+        public bool Matches(string query) => query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .All(term => MenuPath.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || Detail.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || TypeName.StartsWith(term, StringComparison.OrdinalIgnoreCase));
+    }
+
+    IEnumerable<ComponentEntry> ComponentEntries(GameObject owner)
+    {
+        if (copiedComponent is { } copy) yield return new("粘贴组件", "", () => RegisterComponent(owner, copy.Clone()));
+        foreach (var (group, label, type) in components)
+            yield return new(label, type.Name, () => RegisterComponent(owner, (Component)Activator.CreateInstance(type)!), group);
+        yield return new("盒碰撞体", "BoxCollider", () => RegisterComponent(owner, new ColliderComponent()), "物理/碰撞体");
+        yield return new("球碰撞体", "SphereCollider", () => RegisterComponent(owner, new ColliderComponent { Shape = CollisionShape.Sphere }), "物理/碰撞体");
+        foreach (var (group, label, type) in uiComponents)
+            yield return new(label, type, () => RegisterComponent(owner, SceneObjectFactory.CreateUIComponent(type), true), group);
+        yield return new("事件逻辑图…", "", () => OpenLogicGraph(owner), "玩法");
+        if (project != null)
+        {
+            ComponentCatalog.MenuItem[] menu = [];
+            try { scriptCatalog.Refresh(project.Items); menu = scriptCatalog.Menu; }
+            catch (Exception ex) { Log("读取脚本组件失败  ·  " + ex.Message); }
+            foreach (var entry in menu)
+            {
+                var parts = entry.title.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Length == 0) continue;
+                yield return new(parts[^1], entry.className, () =>
+                    RegisterComponent(owner, scriptCatalog.FromFile(entry.path, entry.className)), string.Join("/", parts[..^1]));
+            }
+        }
+        else if (scripts != null)
+            foreach (var name in scripts.Classes)
+                yield return new(name, "C#", () => RegisterComponent(owner, new ScriptComponent { ClassName = name,
+                    AssetPath = ProjectScripts().FirstOrDefault(x => Path.GetFileNameWithoutExtension(x.Path) == name.Split('.').Last())?.Id ?? "" }), "脚本");
+        yield return new("新建并挂载 C# 脚本…", "", () =>
+        {
+            if (project == null) NewScript();
+            else RequestResource(AssetKindOf(".cs")!, ChosenFolder("Scripts"), scriptOwner: owner);
+        });
+    }
+
+    sealed class ComponentNode(string label, ComponentEntry? entry = null)
+    {
+        public string Label { get; } = label;
+        public ComponentEntry? Entry { get; } = entry;
+        public List<ComponentNode> Children { get; } = [];
+
+        public static ComponentNode Tree(IEnumerable<ComponentEntry> entries)
+        {
+            var root = new ComponentNode("添加组件");
+            var groups = new Dictionary<(ComponentNode, string), ComponentNode>();
+            foreach (var item in entries)
+            {
+                var parent = root;
+                foreach (var part in item.Group.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (!groups.TryGetValue((parent, part), out var group))
+                    {
+                        groups[(parent, part)] = group = new(part);
+                        parent.Children.Add(group);
+                    }
+                    parent = group;
+                }
+                parent.Children.Add(new(item.Label, item));
+            }
+            return root;
+        }
+    }
+
+    void ShowComponentMenu(FrameworkElement? anchor)
+    {
+        var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
+        MenuCommand(menu, "添加组件…", OpenComponentPicker, "Ctrl+Shift+A");
+        MenuDivider(menu);
+        var levels = new Queue<(ItemsControl Parent, ComponentNode Node)>();
+        levels.Enqueue((menu, ComponentNode.Tree(ComponentEntries(lockedObject ?? selected))));
+        while (levels.TryDequeue(out var level))
+        {
+            foreach (var child in level.Node.Children)
+            {
+                if (child.Entry is { } entry) MenuCommand(level.Parent, entry.Label, entry.Run);
+                else levels.Enqueue((Submenu(level.Parent, child.Label), child));
+            }
+        }
+        menu.IsOpen = true;
+    }
+
+    void OpenComponentPicker()
+    {
+        ShowPane(Pane.Inspector);
+        componentButton.BringIntoView();
+        componentButton.UpdateLayout();
+        ComponentMenu(componentButton, lockedObject ?? selected);
+    }
+
+    void ComponentMenu(FrameworkElement anchor, GameObject owner) => BuildComponentPicker(anchor, owner).IsOpen = true;
+
+    Popup BuildComponentPicker(FrameworkElement anchor, GameObject owner)
+    {
+        var popup = new Popup { PlacementTarget = anchor, Placement = PlacementMode.Bottom, StaysOpen = false, AllowsTransparency = true };
+        var field = new TextBox();
+        var search = Search(field, "搜索组件或脚本", clearable: true);
+        var rows = new StackPanel();
+        var scroll = Scroll(rows);
+        scroll.Focusable = false;
+        var entries = ComponentEntries(owner).ToArray();
+        var node = ComponentNode.Tree(entries);
+        var parents = new Stack<(ComponentNode Node, int Index)>();
+        List<ComponentNode> matches = [];
+        int current = 0;
+        var back = Btn("‹", "返回上一级", () => { }, 26);
+        back.Focusable = false;
+        back.FontSize = 20;
+        var title = Text("", Fg, 12, true);
+        var heading = Docked(back, Tool("close", "关闭", () => popup.IsOpen = false, 26), title.Margin(5));
+        var panel = Below(search.Margin(7, 7), Below(Box(heading, Header, 27), scroll.Margin(4, 3, 4, 5)));
+        panel.Width = Math.Clamp(anchor.ActualWidth, 292, 420);
+        var frame = Box(panel, "#272A31", 344, 4);
+        frame.BorderBrush = B("#484C55"); frame.BorderThickness = new(1);
+        popup.Child = frame;
+        back.Click += (_, _) => Back();
+
+        void Choose(int index)
+        {
+            var choice = matches[index];
+            if (choice.Entry is { } entry)
+            {
+                popup.IsOpen = false;
+                entry.Run();
+                return;
+            }
+            parents.Push((node, index));
+            node = choice;
+            Filter();
+            field.Focus();
+        }
+        void Back()
+        {
+            if (field.Text.Length != 0) field.Clear();
+            else if (parents.TryPop(out var parent))
+            {
+                node = parent.Node;
+                Filter(parent.Index);
+            }
+            field.Focus();
+        }
+        void Filter(int restore = 0)
+        {
+            var query = field.Text.Trim();
+            matches = query.Length == 0 ? node.Children : entries.Where(e => e.Matches(query))
+                .Select(e => new ComponentNode(e.MenuPath, e)).ToList();
+            title.Text = query.Length == 0 ? node.Label : $"搜索结果  ·  {matches.Count}";
+            back.Visibility = parents.Count > 0 || field.Text.Length != 0 ? Visibility.Visible : Visibility.Collapsed;
+            rows.Children.Clear();
+            current = restore;
+            foreach (var choice in matches)
+            {
+                var detail = choice.Entry is { } item ? Text(item.Detail, Soft, 11.5).Margin(8, 0, 0) : Icon("right", Soft, 13);
+                detail.MaxWidth = panel.Width * .42;
+                int index = rows.Children.Count;
+                var symbol = choice.Label switch
+                {
+                    "物理" => "cube", "渲染" or "灯光" => "sun", "动画" => "play", "特效" => "sphere",
+                    "音频与视频" => "bars", "UI" => "grid", "玩法" => "game", "脚本" => "console", _ => "folder"
+                };
+                var icon = choice.Entry == null ? Icon(symbol, Accent, 15).Margin(0, 0, 7) : null;
+                var row = Btn(Docked(icon, detail, Text(choice.Label)), choice.Entry?.MenuPath ?? choice.Label, () => Choose(index));
+                row.Focusable = false;
+                row.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+                Highlight(row, index == current);
+                rows.Children.Add(row);
+            }
+            if (matches.Count == 0) rows.Children.Add(Text("未找到匹配的组件或脚本", Muted).Margin(10, 12));
+            if (current == 0) scroll.ScrollToTop();
+            else ((Button)rows.Children[current]).BringIntoView();
+        }
+        panel.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) { popup.IsOpen = false; anchor.Focus(); }
+            else if (!field.IsKeyboardFocused) return;
+            else if (field.Text.Length == 0 && e.Key is Key.Left or Key.Back) Back();
+            else if (matches.Count == 0) return;
+            else if (e.Key == Key.Enter || e.Key == Key.Right && matches[current].Entry == null) Choose(current);
+            else if (e.Key is Key.Up or Key.Down)
+            {
+                Highlight((Button)rows.Children[current], false);
+                current = (current + (e.Key == Key.Up ? -1 : 1) + matches.Count) % matches.Count;
+                var row = (Button)rows.Children[current];
+                Highlight(row, true);
+                row.BringIntoView();
+            }
+            else return;
+            e.Handled = true;
+        };
+        field.TextChanged += (_, _) => Filter();
+        Filter();
+        popup.Opened += (_, _) => field.Focus();
+        return popup;
+    }
+    void RegisterComponent(GameObject owner, Component component, bool ui = false)
+    {
+        if (component is EnvironmentComponent) { owner = Light; lockedObject = null; Select(owner); }
+        if (component is LodGroupComponent && owner.Meshes.Count == 0) { Log("请选择带网格的对象"); return; }
+        if (component is not (ScriptComponent or HudComponent or UiControllerComponent or VisualLogicComponent or ColliderComponent) &&
+            owner.Components.Any(c => c.GetType() == component.GetType()))
+        { Log("此对象已挂载同类型组件"); return; }
+        Component[] additions=[component];
+        if (ui || component is CanvasComponent or UiControllerComponent or HudComponent { Widget: not null })
+        {
+            try { additions = SceneObjectFactory.PlanUIComponents(owner, component); }
+            catch (Exception ex) { Log(ex.GetBaseException().Message); return; }
+        }
+        else if (component is ScriptComponent spec && project!=null)
+        {
+            try
+            {
+                scriptCatalog.Refresh(project.Items);
+                additions=scriptCatalog.Plan(owner,spec);
+            }
+            catch(Exception e) { Log(e.GetBaseException().Message); return; }
+        }
+        Remember();
+        if (component is CharacterComponent)
+        {
+            if (owner.Get<ColliderComponent>() == null) owner.Add(new ColliderComponent());
+            if (owner.Get<RigidBodyComponent>() == null) owner.Add(new RigidBodyComponent());
+        }
+        if (component is PickupComponent)
+        {
+            var collider = owner.Get<ColliderComponent>() ?? owner.Add(new ColliderComponent());
+            collider.Trigger = true;
+        }
+        if (component is ColliderComponent { Shape: CollisionShape.Box } col && owner.Source == "平面")
+        { col.Size = new(10,.2f,10); col.Center = new(0,-.1f,0); col.Static = true; }
+        owner.Components.AddRange(additions); RebuildHierarchy(); RebuildInspector();
+        if (session != null && component is ScriptComponent) session.Scripts.Bind(scene,scripts);
+        Log("已添加组件  ·  " + owner.Name);
+        inspector.Dispatcher.BeginInvoke(() => { if (inspector.Children.Count > 0) ((FrameworkElement)inspector.Children[^1]).BringIntoView(); });
+    }
+
+    static string LabelFor(string name) => name switch
+    {
+        "Velocity"=>"速度向量","Drag"=>"阻力","Mass"=>"质量","Gravity"=>"使用重力","JumpSpeed"=>"跳跃速度","FaceMovement"=>"朝向移动",
+        "Speed"=>"速度","Shape"=>"形状","Size"=>"尺寸","Center"=>"中心","Trigger"=>"触发器","Static"=>"静态","Bounce"=>"弹性",
+        "Target"=>"目标名称","Offset"=>"偏移","Smoothing"=>"平滑度","Points"=>"分值","Collector"=>"收集者","Kind"=>"类型",
+        "Color"=>"颜色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号","File"=>"音频文件",
+        "Volume"=>"音量","Loop"=>"循环","PlayOnStart"=>"启动播放","Rate"=>"每秒发射","Lifetime"=>"生命周期","Interval"=>"间隔",
+        "VideoFile"=>"视频文件","PlaybackRate"=>"播放倍速","Mute"=>"静音","WidthPercent"=>"宽度 %","HeightPercent"=>"高度 %",
+        "Action"=>"动作","Event"=>"事件","Key"=>"按键","CellSize"=>"网格大小","Radius"=>"半径","StopDistance"=>"停止距离",
+        "DegreesPerSecond"=>"角速度","Height"=>"振幅","Clip"=>"默认动画","MovingClip"=>"移动动画","JumpClip"=>"跳跃动画",
+        "FadeSeconds"=>"过渡秒数","X"=>"横向 %","Y"=>"纵向 %","Intensity"=>"强度","Range"=>"范围","InnerAngle"=>"内锥角",
+        "OuterAngle"=>"外锥角","CullDistance"=>"剔除距离","MediumDistance"=>"中距离","FarDistance"=>"远距离",
+        "SkyBrightness"=>"天空亮度","SkyRotation"=>"天空旋转","Ambient"=>"环境光","FogDensity"=>"雾浓度","FogTint"=>"雾色",
+        "Exposure"=>"曝光","Bloom"=>"泛光","AmbientOcclusion"=>"环境遮蔽","Vignette"=>"暗角","Saturation"=>"饱和度",
+        "Contrast"=>"对比度","Temperature"=>"色温","Aperture"=>"光圈","FocusDistance"=>"对焦距离","Reflections"=>"反射",
+        "Cascades"=>"级联阴影","Instancing"=>"实例化",
+        "AnchorMin"=>"锚点最小值","AnchorMax"=>"锚点最大值","AnchoredPosition"=>"锚定位置","SizeDelta"=>"尺寸增量","Pivot"=>"轴心",
+        "RenderMode"=>"渲染模式","PlaneDistance"=>"平面距离","PixelPerfect"=>"像素对齐","OverrideSorting"=>"覆盖排序",
+        "SortingOrder"=>"排序顺序","SortingLayerId"=>"排序层","TargetDisplay"=>"目标显示器","ScaleFactor"=>"缩放系数",
+        "ReferencePixelsPerUnit"=>"每单位像素","ScaleMode"=>"缩放模式","ScreenMatchMode"=>"匹配模式",
+        "ReferenceResolution"=>"参考分辨率","MatchWidthOrHeight"=>"宽高匹配","Spacing"=>"间距","Padding"=>"内边距",
+        "Columns"=>"列数","ChildForceExpandWidth"=>"扩展子项宽","ChildForceExpandHeight"=>"扩展子项高",
+        "Alpha"=>"不透明度","Interactable"=>"可交互","BlocksRaycasts"=>"阻止穿透","Navigation"=>"导航事件",
+        "IgnoreReversedGraphics"=>"忽略反面","DragThreshold"=>"拖动阈值","RepeatDelay"=>"重复延迟","ActionsPerSecond"=>"每秒动作",
+        "Min"=>"最小值","Max"=>"最大值","Value"=>"当前值","Direction"=>"方向","WholeNumbers"=>"整数",
+        "Checked"=>"选中","CharacterLimit"=>"字符上限","ReadOnly"=>"只读","Fill"=>"填充比例","PreserveAspect"=>"保持比例",_=>name
+    };
+    void Field(StackPanel body, string name, object value, Action<object> save)
+    {
+        string label = LabelFor(name);
+        void Apply(object result) { Remember(); save(result); RebuildInspector(); }
+        if (value is bool enabled) { Property(body,label,Tick(enabled,()=>Apply(!enabled))); return; }
+        if (value is Enum option)
+        {
+            var button = Btn(option.ToString() + "   ▾",label,()=>{});
+            button.Click += (_,_) => Menu(button, Enum.GetValues(option.GetType()).Cast<object>()
+                .Select(v => (v.ToString()!, "", (Action)(() => Apply(v)))).ToArray());
+            Property(body,label,button); return;
+        }
+        if (value is Vector2 or Vector3 or Vector4)
+        {
+            int length = value is Vector2 ? 2 : value is Vector3 ? 3 : 4;
+            var xyz = new UniformGrid { Rows=1, Columns=length };
+            for (int k=0; k<length; k++)
+            {
+                int i=k;
+                float initial = value switch { Vector2 a => a[i], Vector3 b => b[i], _ => ((Vector4)value)[i] };
+                var field = new TextBox { Height=24, FontSize=11.5, Padding=new(3,0,1,0), Text=Format(initial),
+                    ToolTip = "XYZW"[i].ToString(), Foreground=B(i < 3 ? axisColors[i] : Soft) };
+                Commit(field,s =>
+                {
+                    if (!float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var f) || !float.IsFinite(f))
+                    { field.Text = Format(initial); return; }
+                    switch (value)
+                    {
+                        case Vector2 v: v[i] = f; Apply(v); break;
+                        case Vector3 v: v[i] = f; Apply(v); break;
+                        case Vector4 v: v[i] = f; Apply(v); break;
+                    }
+                });
+                xyz.Children.Add(field.Margin(1));
+            }
+            Property(body,label,xyz); return;
+        }
+        if (value is not (float or int or string)) return;
+        var input = new TextBox { Text=value is float f ? Format(f) : value.ToString(), Height=24 };
+        Commit(input,s =>
+        {
+            if (value is string) Apply(s);
+            else if (value is int && int.TryParse(s,out var i)) Apply(i);
+            else if (value is float && float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var x) && float.IsFinite(x)) Apply(x);
+            else input.Text=value.ToString();
+        });
+        Property(body,label,input);
+    }
+
+    void InspectFields(GameObject owner, Component component)
+    {
+        bool anchored = owner.Get<RectTransformComponent>() != null;
+        var widgetType = component switch
+        {
+            UiControllerComponent ui => ui.Kind.ToString(),
+            HudComponent {Widget: { } widget} => widget.Kind.ToString(),
+            HudComponent {Kind: HudKind.Label} when anchored => "Text",
+            _ => null
+        };
+        string name = uiComponents.FirstOrDefault(item => item.TypeName == widgetType).Label ?? component switch
+        {
+            ScriptComponent script => script.ClassName,
+            ColliderComponent => "碰撞体",
+            LogicAssetsComponent => "玩法资源",
+            CuiGuang.Gameplay.AdventureComponent => "守灯人 · 玩法",
+            WorldKitComponent => "世界草图",
+            RouteComponent => "沿线移动",
+            ClimateComponent => "昼夜天气",
+            _ => components.FirstOrDefault(x=>x.Kind == component.GetType()).Label ?? component.GetType().Name
+        };
+        var settings = Section(widgetType != null ? "frame" : "console", name, widgetType ??
+            (component is ScriptComponent ? "C#" : component.GetType().Name.Replace("Component","")), () =>
+        {
+            Remember();
+            Component fresh = widgetType != null ? SceneObjectFactory.CreateUIComponent(widgetType)
+                : (Component)Activator.CreateInstance(component.GetType())!;
+            if (component is ScriptComponent sc) fresh = new ScriptComponent { AssetPath=sc.AssetPath,ClassName=sc.ClassName };
+            if (component is AnimatorComponent anim) fresh = new AnimatorComponent { Data=anim.Data };
+            owner.Components[owner.Components.IndexOf(component)] = fresh;
+            RebuildInspector();
+        });
+        var actions = Row(Btn("复制", "复制组件", () => { copiedComponent = component.Clone(); Log("已复制  ·  " + name); }),
+            Tool("trash","移除组件",()=>
+            {
+                try
+                {
+                    scriptCatalog.Refresh(project?.Items ?? []);
+                    scriptCatalog.CheckRemoval(owner,component);
+                }
+                catch(Exception e) { Log(e.GetBaseException().Message); return; }
+                Remember(); owner.Components.Remove(component);
+                foreach (var key in owner.AssetLinks.Keys.ToArray())
+                {
+                    bool linked = component switch
+                    {
+                        AnimatorComponent => key is ".cgclip" or ".cgstate" or ".cganim",
+                        LogicAssetsComponent => key is ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable",
+                        VisualLogicComponent => key == ".cgbp",
+                        TimelineComponent => key == ".cgtimeline",
+                        HudComponent => key == ".cgui",
+                        WorldKitComponent => key == ".cgworld",
+                        ParticlesComponent => key == ".cgfx",
+                        _ => false
+                    };
+                    if (linked) owner.AssetLinks.Remove(key);
+                }
+                RebuildHierarchy(); RebuildInspector();
+            }));
+        Property(settings,"启用",Docked(null, actions, Tick(component.Enabled,()=>{ Remember(); component.Enabled = !component.Enabled; RebuildInspector(); })));
+        if (component is ScriptComponent spec)
+        {
+            if (scripts?.Has(spec.ClassName) == true)
+            {
+                try
+                {
+                    foreach (var field in scripts.Inspect(spec))
+                        Field(settings,field.Name,field.Value,v=>spec.Fields[field.Name]=ScriptLibrary.Serialize(v));
+                }
+                catch (Exception ex) { settings.Children.Add(Text(ex.GetBaseException().Message,Accent)); }
+            }
+            else settings.Children.Add(Btn("编译项目脚本","F6",()=>_ = CompileScripts()));
+            if (project?.Find(spec.AssetPath) is { } item) settings.Children.Add(Btn("编辑 " + item.Name,"",()=>EditScript(item.Path)));
+            return;
+        }
+        AddLogicButtons(owner, component, settings);
+        if (component is LogicAssetsComponent) return;
+        if (component is RectTransformComponent rect) Property(settings, "锚点预设", AnchorButton(owner, rect));
+        if (component is TimelineComponent) settings.Children.Add(Btn("编辑时间轴…","",OpenTimeline));
+        if (component is WorldKitComponent) settings.Children.Add(Btn("编辑世界草图…","",OpenWorldTools));
+        if (component is MaterialGraphComponent) settings.Children.Add(Btn("编辑材质节点…","",OpenMaterialGraph));
+        if (component is HudComponent hud)
+        {
+            settings.Children.Add(Btn("编辑游戏界面…","",OpenHudDesigner));
+            if (hud.Widget is { } control) InspectWidget(settings, control);
+        }
+        if (component is VisualLogicComponent rule)
+        {
+            settings.Children.Add(LogicNodes(rule,settings));
+            settings.Children.Add(Btn("打开事件逻辑图…","编辑节点与连线",()=>OpenLogicGraph(owner)));
+        }
+        if (component is AnimatorComponent animator)
+        {
+            foreach (var clip in animator.Clips) settings.Children.Add(Text(clip, Soft, 11));
+            if (animator.Data.Length == 0) settings.Children.Add(Text("导入含动画的 GLB 或 glTF 时自动挂载", Accent, 11));
+        }
+        if (component is AudioSourceComponent audio)
+            settings.Children.Add(Btn("选择并导入音频…","WAV / MP3 / M4A / WMA",()=>ProjectAction(() =>
+            {
+                if (project == null) { Log("请先打开项目"); return; }
+                var dialog = new OpenFileDialog { Filter="音频文件|*.wav;*.mp3;*.m4a;*.wma" };
+                if (dialog.ShowDialog(this) != true) return;
+                var entry=project.Import(dialog.FileName,project.Folder("Audio"));
+                Remember(); audio.File=Path.GetRelativePath(project.Root,entry.Path);
+                RebuildInspector(); RebuildAssets();
+            })));
+        if (component is VideoPlayerComponent video)
+        {
+            settings.Children.Add(Btn("选择并导入视频…","MP4 / M4V / WMV / AVI",()=>ProjectAction(() =>
+            {
+                if (project == null) { Log("请先打开项目"); return; }
+                var dialog = new OpenFileDialog { Filter="本地视频|*.mp4;*.m4v;*.wmv;*.avi" };
+                if (dialog.ShowDialog(this) != true) return;
+                if (dialog.FileName.StartsWith(@"\\",StringComparison.Ordinal)) throw new IOException("请选择本地视频文件。");
+                var entry = project.Import(dialog.FileName,project.Folder("Video"));
+                Remember(); video.File=Path.GetRelativePath(project.Root,entry.Path);
+                if (playing) video.Play();
+                RebuildInspector(); RebuildAssets();
+            })));
+            if (playing)
+                settings.Children.Add(Row(Btn("播放","从头播放",video.Play),Btn("暂停","保持当前帧",video.Pause),
+                    Btn("继续","恢复播放",video.Resume), Btn("停止","关闭视频",video.Stop)));
+        }
+        foreach (var prop in component.GetType().GetProperties())
+            if (prop.Name != "Enabled" && prop.SetMethod?.IsPublic == true &&
+                SceneObjectFactory.ShowUIProperty(component, prop.Name, anchored) && prop.GetValue(component) is { } value)
+                Field(settings,component is VideoPlayerComponent && prop.Name == "File" ? "VideoFile" : prop.Name,
+                    value,v=>prop.SetValue(component,v));
+    }
+
+    void InspectWidget(StackPanel body, UiWidget widget)
+    {
+        if (widget.Kind is UiKind.Image or UiKind.RawImage)
+        {
+            var choose = Btn(Text(widget.PictureName ?? (widget.Picture == null ? "选择图像…" : "替换内嵌图像…")),
+                widget.PictureName ?? "PNG、JPEG 或 BMP，图像将保存在场景中", () => ProjectAction(() =>
+            {
+                var root = ProjectRoot;
+                var dialog = new OpenFileDialog { Filter = "图像|*.png;*.jpg;*.jpeg;*.bmp" };
+                if (root != null)
+                {
+                    dialog.Title = "选择项目 Assets 下的图像";
+                    dialog.InitialDirectory = Path.Combine(root, "Assets");
+                }
+                if (dialog.ShowDialog(this) != true) return;
+                var staged = widget with { };
+                if (root == null) UiPictureAsset.AssignFile(staged, dialog.FileName);
+                else UiPictureAsset.Assign(staged, root, Path.GetRelativePath(dialog.InitialDirectory, dialog.FileName));
+                Remember();
+                widget.Picture = staged.Picture;
+                widget.PictureName = staged.PictureName;
+                RebuildInspector();
+            }));
+            var clear = Tool("close", "清除图像", () => { Remember(); UiPictureAsset.Assign(widget, "", null); RebuildInspector(); });
+            clear.IsEnabled = widget.Picture != null;
+            Property(body, "图像", Docked(null, clear, choose));
+        }
+        foreach (var property in SceneObjectFactory.WidgetProperties(widget.Kind))
+        {
+            if (property == "Direction")
+            {
+                Field(body, property, (UnityEngine.UI.Slider.Direction)widget.Direction,
+                    value => widget.Direction = (int)(UnityEngine.UI.Slider.Direction)value);
+                continue;
+            }
+            var info = typeof(UiWidget).GetProperty(property)!;
+            Field(body, property, info.GetValue(widget)!, value =>
+            {
+                info.SetValue(widget, value);
+                if (property == "Fill") widget.Fill = Math.Clamp(widget.Fill, 0, 1);
+                if (property == "CharacterLimit") widget.CharacterLimit = Math.Max(0, widget.CharacterLimit);
+                if (widget.Kind == UiKind.Slider)
+                {
+                    widget.Max = Math.Max(widget.Min, widget.Max);
+                    widget.Value = Math.Clamp(widget.WholeNumbers ? MathF.Round(widget.Value) : widget.Value, widget.Min, widget.Max);
+                }
+            });
+        }
+    }
+
+    FrameworkElement LogicNodes(VisualLogicComponent rule, StackPanel parent)
+    {
+        var grid = new UniformGrid { Rows=1, Columns=2 };
+        var a = new StackPanel(); var b = new StackPanel();
+        a.Children.Add(Text("●  触发事件   →", "#87CEFF",11,true).Margin(5));
+        b.Children.Add(Text("●  执行动作", "#FFD194",11,true).Margin(5));
+        void Choice(StackPanel panel, Enum value, Action<object> set)
+        {
+            var btn = Btn(value.ToString(),"点击选择节点",()=>{});
+            btn.Click += (_,_) => Menu(btn,Enum.GetValues(value.GetType()).Cast<object>().Select(v=>
+                (v.ToString()!,"",(Action)(()=>{Remember(); set(v); RebuildInspector();}))).ToArray());
+            panel.Children.Add(btn);
+        }
+        Choice(a,rule.Event,v=>rule.Event=(EventKind)v);
+        Choice(b,rule.Action,v=>rule.Action=(GameAction)v);
+        grid.Children.Add(Box(a.Margin(4),"#243749",double.NaN,4).Margin(1));
+        grid.Children.Add(Box(b.Margin(4),"#463627",double.NaN,4).Margin(1));
+        return grid.Margin(0,4);
+    }
+}

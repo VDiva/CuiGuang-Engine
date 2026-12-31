@@ -6,12 +6,24 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.0</Version>
+    <Version>1.0.0-preview</Version>
     <ApplicationIcon>CuiGuang.ico</ApplicationIcon>
     <AssemblyName>CuiGuang.Editor</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../Shared/GameBuilder.cs" Link="GameBuilder.cs" />
+    <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
+    <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />
+    <Compile Include="../Shared/ScriptIde.cs" Link="ScriptIde.cs" />
+    <Compile Include="../Shared/DirectView.cs" Link="DirectView.cs" />
+    <PackageReference Include="Vortice.Direct3D9" Version="3.6.2" />
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" Private="true" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
     <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
     <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
+    <ProjectReference Include="../../tools/CuiGuang.Studio2D/CuiGuang.Studio2D.csproj" />
+    <ProjectReference Include="../../tools/CuiGuang.Tables/CuiGuang.Tables.csproj" />
   </ItemGroup>
+  <Import Project="../../extensions/CuiGuang.PlayKit/AssetEditors.props" />
 </Project>

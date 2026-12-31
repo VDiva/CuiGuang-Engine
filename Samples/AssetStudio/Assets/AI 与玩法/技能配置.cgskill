@@ -1,0 +1,8 @@
+{
+  "$logic": ".cgskill",
+  "Id": "strike",
+  "Cooldown": 2,
+  "Power": 10,
+  "Self": null,
+  "Target": null
+}

@@ -1,5 +1,27 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Style x:Key="AuditItem" TargetType="ListViewItem">
+        <Setter Property="Foreground" Value="#E2E7F0"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListViewItem">
+                    <Border x:Name="Row" Background="Transparent" BorderBrush="#282C32" BorderThickness="0,0,0,1" MinHeight="31">
+                        <GridViewRowPresenter VerticalAlignment="Center" Content="{TemplateBinding Content}"
+                            Columns="{Binding View.Columns, RelativeSource={RelativeSource AncestorType=ListView}}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Row" Property="Background" Value="#303641"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="Row" Property="Background" Value="#52402F"/>
+                            <Setter Property="Foreground" Value="#DBEFFF"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
     <Style TargetType="Button">
         <Setter Property="Foreground" Value="#D5D9E1"/>
         <Setter Property="Background" Value="Transparent"/>
@@ -44,11 +66,11 @@
                 <ControlTemplate TargetType="TextBox">
                     <Border x:Name="InputBox" Background="{TemplateBinding Background}" CornerRadius="3"
                             BorderThickness="{TemplateBinding BorderThickness}" BorderBrush="{TemplateBinding BorderBrush}">
-                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center"/>
+                        <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="InputBox" Property="BorderBrush" Value="#FFAA60"/>
+                            <Setter TargetName="InputBox" Property="BorderBrush" Value="#76B7FF"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -81,7 +103,9 @@
         <Setter Property="Template">
             <Setter.Value><ControlTemplate TargetType="ContextMenu">
                 <Border Background="{TemplateBinding Background}" CornerRadius="4" BorderThickness="1" BorderBrush="{TemplateBinding BorderBrush}" Padding="4">
-                    <StackPanel IsItemsHost="True"/>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                    </ScrollViewer>
                 </Border>
             </ControlTemplate></Setter.Value>
         </Setter>
@@ -90,7 +114,16 @@
         <Setter Property="Foreground" Value="#EBECEF"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
             <Border x:Name="MenuBox" Padding="10,6" CornerRadius="3" MinWidth="165">
-                <DockPanel><TextBlock Text="{TemplateBinding InputGestureText}" Foreground="#A5A9B4" Margin="26,0,0,0" DockPanel.Dock="Right"/>
+                <DockPanel>
+                    <Popup x:Name="PART_Popup" Placement="Right" AllowsTransparency="True" Focusable="False"
+                           IsOpen="{Binding IsSubmenuOpen,RelativeSource={RelativeSource TemplatedParent}}">
+                        <Border Background="#292C32" BorderBrush="#464A53" BorderThickness="1" Padding="4" CornerRadius="4">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                                <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                            </ScrollViewer>
+                        </Border>
+                    </Popup>
+                    <TextBlock Text="{TemplateBinding InputGestureText}" Foreground="#A5A9B4" Margin="26,0,0,0" DockPanel.Dock="Right"/>
                     <ContentPresenter ContentSource="Header"/></DockPanel>
             </Border>
             <ControlTemplate.Triggers>

@@ -1,0 +1,29 @@
+{
+  "$logic": ".cgbt",
+  "Interval": 1,
+  "Root": {
+    "Op": 1,
+    "Key": "Alert",
+    "Value": 1,
+    "Action": 5,
+    "Target": "",
+    "Children": [
+      {
+        "Op": 2,
+        "Key": "Alert",
+        "Value": 1,
+        "Action": 5,
+        "Target": "",
+        "Children": []
+      },
+      {
+        "Op": 4,
+        "Key": "Count",
+        "Value": 1,
+        "Action": 5,
+        "Target": "",
+        "Children": []
+      }
+    ]
+  }
+}

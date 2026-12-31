@@ -1,0 +1,4 @@
+﻿Id:string,Name:string,Hp:int,Attack:int,Armor:int,Gold:int,Drop:ref(Items)
+wolf,山狼,75,14,2,8,fur
+golem,石卫,220,23,9,24,stone
+warden,守塔人,380,35,14,40,ring

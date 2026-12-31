@@ -17,17 +17,32 @@ namespace CuiGuang.Core;
 [JsonDerivedType(typeof(NavAgentComponent), "navigation")]
 [JsonDerivedType(typeof(PickupComponent), "pickup")]
 [JsonDerivedType(typeof(HudComponent), "hud")]
+[JsonDerivedType(typeof(RectTransformComponent), "uiRect")]
+[JsonDerivedType(typeof(CanvasComponent), "uiCanvas")]
+[JsonDerivedType(typeof(UiControllerComponent), "uiController")]
 [JsonDerivedType(typeof(AudioSourceComponent), "audio")]
+[JsonDerivedType(typeof(VideoPlayerComponent), "video")]
 [JsonDerivedType(typeof(ParticlesComponent), "particles")]
 [JsonDerivedType(typeof(CameraFollowComponent), "follow")]
+[JsonDerivedType(typeof(CameraProjectionComponent), "projection")]
 [JsonDerivedType(typeof(AnimatorComponent), "animator")]
 [JsonDerivedType(typeof(PointLightComponent), "point")]
 [JsonDerivedType(typeof(SpotLightComponent), "spot")]
 [JsonDerivedType(typeof(EnvironmentComponent), "environment")]
 [JsonDerivedType(typeof(LodGroupComponent), "lod")]
 [JsonDerivedType(typeof(VisualLogicComponent), "logic")]
+[JsonDerivedType(typeof(LogicAssetsComponent), "logicAssets")]
+[JsonDerivedType(typeof(CuiGuang.Gameplay.AdventureComponent), "adventure")]
+[JsonDerivedType(typeof(TimelineComponent), "timeline")]
+[JsonDerivedType(typeof(MaterialGraphComponent), "materialGraph")]
+[JsonDerivedType(typeof(WorldKitComponent), "worldKit")]
+[JsonDerivedType(typeof(RouteComponent), "splineRoute")]
+[JsonDerivedType(typeof(ClimateComponent), "climate")]
 public abstract class Component
 {
+    // Assigned only when a script references this specific component.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ScriptId { get; internal set; }
     public bool Enabled { get; set; } = true;
     internal bool Started { get; set; }
 

@@ -1,0 +1,448 @@
+using System.Globalization;
+using System.Numerics;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using CuiGuang.Core;
+using CuiGuang.Rendering;
+using Microsoft.CodeAnalysis;
+using Component = CuiGuang.Core.Component;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace CuiGuang.StudioBridge;
+
+internal sealed record InspectorRange(double min, double max)
+{
+    public object ReadValue(string text, Type fieldType)
+    {
+        if (fieldType == typeof(int))
+        {
+            if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+                throw new InvalidDataException("请输入有效整数。");
+            return (int)Math.Clamp(n, (long)min, (long)max);
+        }
+        if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !float.IsFinite(value))
+            throw new InvalidDataException("请输入有限数值。");
+        return Math.Clamp(value, (float)min, (float)max);
+    }
+}
+
+internal sealed record InspectorProperty(string name, string value, string type, string[]? options = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? header { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? tooltip { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public InspectorRange? range { get; init; }
+}
+
+// Reads syntax only. Never compile a project, resolve a user assembly, instantiate
+// a script, or invoke a field initializer to populate the inspector.
+internal sealed partial class ScriptProperties
+{
+    static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+    static readonly JsonSerializerOptions VectorJson = new() { IncludeFields = true, PropertyNameCaseInsensitive = true };
+    readonly Dictionary<string,string> paths = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<(string file, string className),(DateTime date,long length,Field[] fields)> cache = [];
+    bool indexed;
+
+    public void Reset()
+    {
+        paths.Clear();
+        cache.Clear();
+        indexed = false;
+    }
+
+    public void Remember(ProjectAsset file)
+    {
+        if (file.Id != "") paths[file.Id] = file.Path;
+    }
+
+    sealed record Field(string Name, Type Type, object? Initial, string[] Aliases, Dictionary<string,int>? Enum,
+        string? Target, string? Header, string? Tooltip, InspectorRange? Range, Shape? Shape=null);
+    Field[] Fields(ScriptComponent script, string root, Func<string,ProjectAsset> asset)
+    {
+        if (root.Length == 0 || script.ClassName.Length == 0) return [];
+        try
+        {
+            if (!indexed)
+            {
+                foreach (string file in Directory.EnumerateFiles(Path.Combine(root,"Assets"),"*.cs",StudioDocument.ScanOptions))
+                {
+                    var source = asset(file);
+                    Remember(source);
+                    paths.TryAdd("class:" + Path.GetFileNameWithoutExtension(file),file);
+                }
+                indexed = true;
+            }
+            var name = script.ClassName.Split('.').Last();
+            if (!paths.TryGetValue(script.AssetPath,out var path) &&
+                !paths.TryGetValue("class:" + name,out path)) return [];
+            var fileInfo = new FileInfo(path);
+            if (!fileInfo.Exists || fileInfo.Length > 4*1024*1024 ||
+                fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)) return [];
+            var key = (path,name);
+            if (cache.TryGetValue(key,out var previous) && previous.date == fileInfo.LastWriteTimeUtc &&
+                previous.length == fileInfo.Length) return previous.fields;
+            var fields = Read(File.ReadAllText(path), name).ToArray();
+            cache[key] = (fileInfo.LastWriteTimeUtc,fileInfo.Length,fields);
+            return fields;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Missing source must not prevent a scene from opening.
+            return [];
+        }
+    }
+
+    static string AttributeName(AttributeSyntax attribute)
+    {
+        string name = attribute.Name.ToString().Split('.').Last();
+        return name.EndsWith("Attribute",StringComparison.Ordinal) ? name[..^9] : name;
+    }
+
+    static string? AttributeText(AttributeSyntax[] attributes,string name)
+    {
+        var attr = attributes.FirstOrDefault(a => AttributeName(a) == name);
+        if (attr?.ArgumentList?.Arguments.FirstOrDefault()?.Expression is LiteralExpressionSyntax value &&
+            value.IsKind(SyntaxKind.StringLiteralExpression) && !string.IsNullOrWhiteSpace(value.Token.ValueText))
+            return value.Token.ValueText.Trim();
+        return null;
+    }
+
+    // Keep only literal numeric bounds. Do not evaluate user expressions in the inspector.
+    static double? Bound(ExpressionSyntax expression)
+    {
+        double sign = 1;
+        while (true)
+        {
+            switch (expression)
+            {
+                case ParenthesizedExpressionSyntax p: expression = p.Expression; continue;
+                case PrefixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.UnaryMinusExpression):
+                    sign = -sign; expression = p.Operand; continue;
+                case PrefixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.UnaryPlusExpression):
+                    expression = p.Operand; continue;
+                case LiteralExpressionSyntax n when n.IsKind(SyntaxKind.NumericLiteralExpression) && !n.ContainsDiagnostics:
+                    if (double.TryParse(Convert.ToString(n.Token.Value,Invariant),NumberStyles.Float,Invariant,out var value)
+                        && double.IsFinite(value) && float.IsFinite((float)value)) return sign * value;
+                    return null;
+                default: return null;
+            }
+        }
+    }
+
+    static InspectorRange? RangeOf(AttributeSyntax[] attributes,Type type)
+    {
+        if (type != typeof(int) && type != typeof(float)) return null;
+        var attr = attributes.FirstOrDefault(a => AttributeName(a) == "Range");
+        if (attr?.ArgumentList is not { Arguments.Count: 2 } list) return null;
+        var first = list.Arguments[0];
+        var second = list.Arguments[1];
+        if (first.NameColon?.Name.Identifier.ValueText == "max") (first,second) = (second,first);
+        if (Bound(first.Expression) is not double min || Bound(second.Expression) is not double max) return null;
+        if (type == typeof(int))
+        {
+            min = Math.Max(int.MinValue,Math.Ceiling(min));
+            max = Math.Min(int.MaxValue,Math.Floor(max));
+        }
+        return min <= max ? new(min,max) : null;
+    }
+
+    static object? Literal(ExpressionSyntax? expression) => expression switch
+    {
+        LiteralExpressionSyntax literal => literal.Token.Value,
+        PrefixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.UnaryMinusExpression)
+            && p.Operand is LiteralExpressionSyntax n => "-" + Convert.ToString(n.Token.Value,Invariant),
+        PrefixUnaryExpressionSyntax p when p.IsKind(SyntaxKind.UnaryPlusExpression)
+            && p.Operand is LiteralExpressionSyntax n => n.Token.Value,
+        _ => null
+    };
+
+    static Dictionary<string,int>? ReadEnum(CompilationUnitSyntax tree, string name)
+    {
+        var declaration = tree.DescendantNodes().OfType<EnumDeclarationSyntax>().FirstOrDefault(e=>e.Identifier.ValueText==name);
+        if (declaration == null) return null;
+        var values = new Dictionary<string,int>();
+        int next = 0;
+        foreach (var member in declaration.Members)
+        {
+            if (member.EqualsValue is { Value:var expr } &&
+                !int.TryParse(Convert.ToString(Literal(expr),Invariant), NumberStyles.Integer,Invariant,out next)) return null;
+            values[member.Identifier.ValueText]=next++;
+        }
+        return values.Count == 0 ? null : values;
+    }
+
+    static Vector3? VectorDefault(ExpressionSyntax? expression)
+    {
+        if (expression is MemberAccessExpressionSyntax member)
+            return member.Name.ToString() switch
+            {
+                "one" or "One" => Vector3.One, "zero" or "Zero" => Vector3.Zero,
+                "right" or "UnitX" => Vector3.UnitX, "up" or "UnitY" => Vector3.UnitY,
+                "forward" or "UnitZ" => Vector3.UnitZ, _ => null
+            };
+        if (expression is not BaseObjectCreationExpressionSyntax { ArgumentList: {} list, Initializer:null }) return null;
+        var args = list.Arguments;
+        if (args.Count == 0) return Vector3.Zero;
+        if (args.Count is not (1 or 3)) return null;
+        Span<float> n = stackalloc float[3];
+        for (int i=0; i<args.Count; i++)
+            if (!float.TryParse(Convert.ToString(Literal(args[i].Expression),Invariant),NumberStyles.Float,Invariant,out n[i])
+                || !float.IsFinite(n[i])) return null;
+        return args.Count == 1 ? new Vector3(n[0]) : new Vector3(n[0],n[1],n[2]);
+    }
+
+    static object? Initial(Type type,ExpressionSyntax? expression,Dictionary<string,int>? choices)
+    {
+        if (expression == null || expression.IsKind(SyntaxKind.DefaultLiteralExpression) || expression is DefaultExpressionSyntax)
+            return type == typeof(string) ? "" : type == typeof(float) ? 0f : type == typeof(bool) ? false :
+                type == typeof(Vector3) ? Vector3.Zero : 0;
+        if (type == typeof(Vector3)) return VectorDefault(expression);
+        if (choices != null && choices.TryGetValue(expression.ToString().Split('.').Last(),out int v)) return v;
+        if (Literal(expression) is not {} raw) return null;
+        try { return Convert.ChangeType(raw,type,Invariant); }
+        catch (Exception e) when (e is FormatException or InvalidCastException or OverflowException) { return null; }
+    }
+
+    IEnumerable<Field> Read(string source,string className)
+    {
+        var tree = CSharpSyntaxTree.ParseText(source).GetCompilationUnitRoot();
+        foreach (var cls in tree.DescendantNodes().OfType<ClassDeclarationSyntax>().Where(c=>c.Identifier.ValueText==className))
+        foreach (var field in cls.Members.OfType<FieldDeclarationSyntax>())
+        {
+            var mods=field.Modifiers;
+            var attrs=field.AttributeLists.SelectMany(a=>a.Attributes).ToArray();
+            if (mods.Any(SyntaxKind.StaticKeyword) || mods.Any(SyntaxKind.ReadOnlyKeyword) || mods.Any(SyntaxKind.ConstKeyword)
+                || attrs.Any(a=>AttributeName(a) is "HideInInspector" or "NonSerialized")
+                || !(mods.Any(SyntaxKind.PublicKeyword) || attrs.Any(a=>AttributeName(a)=="SerializeField"))) continue;
+            var aliases=attrs.Where(a=>AttributeName(a)=="FormerlySerializedAs")
+                .Select(a=>Literal(a.ArgumentList?.Arguments.FirstOrDefault()?.Expression)).OfType<string>().ToArray();
+            string typeName=field.Declaration.Type.ToString().TrimEnd('?').Split('.').Last();
+            Type? type = typeName switch
+            {
+                "int" or "Int32" => typeof(int), "bool" or "Boolean" => typeof(bool),
+                "float" or "Single" => typeof(float), "string" or "String" => typeof(string),
+                "Vector3" => typeof(Vector3), _=>null
+            };
+            var choices = type==null ? ReadEnum(tree,typeName) : null;
+            string? target = null;
+            if (type==null && choices==null)
+            {
+                if (ShapeOf(tree,field.Declaration.Type,0) is { } shape && !shape.Leaf)
+                {
+                    foreach (var variable in field.Declaration.Variables)
+                        yield return new(variable.Identifier.ValueText,typeof(string),DefaultNode(shape,variable.Initializer?.Value),
+                            aliases,null,null,AttributeText(attrs,"Header"),AttributeText(attrs,"Tooltip"),null,shape);
+                    continue;
+                }
+                if (!ReferenceChoices.Native(typeName) && !paths.ContainsKey("class:"+typeName) &&
+                    !tree.DescendantNodes().OfType<ClassDeclarationSyntax>().Any(x=>x.Identifier.ValueText==typeName)) continue;
+                target=typeName;
+                type=typeof(string);
+            }
+            type ??= typeof(int);
+            var header = AttributeText(attrs,"Header");
+            var tooltip = AttributeText(attrs,"Tooltip");
+            var range = choices == null ? RangeOf(attrs,type) : null;
+            foreach (var v in field.Declaration.Variables)
+            {
+                yield return new(v.Identifier.ValueText,type,Initial(type,v.Initializer?.Value,choices),aliases,choices,target,
+                    header,tooltip,range);
+                header = null; // A declaration can introduce several fields.
+            }
+        }
+    }
+
+    static object? Value(ScriptComponent script, Field field)
+    {
+        if (!script.Fields.TryGetValue(field.Name,out var raw))
+            foreach (var alias in field.Aliases)
+                if (script.Fields.TryGetValue(alias,out raw)) break;
+        if (raw == null) return field.Initial;
+        try
+        {
+            if (field.Type==typeof(bool) && raw is "0" or "1") return raw=="1";
+            if (field.Type==typeof(string)) return raw.StartsWith('"') ? JsonSerializer.Deserialize<string>(raw) : raw;
+            if (field.Enum!=null && field.Enum.TryGetValue(raw.Trim('"'),out int value)) return value;
+            return JsonSerializer.Deserialize(raw,field.Type,VectorJson);
+        }
+        catch (JsonException) { return field.Initial; }
+    }
+
+    static readonly Dictionary<Type,PropertyInfo[]> nativeFields=[];
+    static PropertyInfo[] Native(Component c)
+    {
+        var type=c.GetType();
+        if (nativeFields.TryGetValue(type,out var fields)) return fields;
+        return nativeFields[type]=type.GetProperties().Where(p=>p.GetMethod is { IsPublic:true } && p.SetMethod is { IsPublic:true }
+            && p.GetIndexParameters().Length==0 && p.Name is not ("AssetPath" or "ClassName" or "GraphLayout" or "CameraId" or "ScriptId")
+            && (p.PropertyType==typeof(int) || p.PropertyType==typeof(float) || p.PropertyType==typeof(bool)
+                || p.PropertyType==typeof(string) || p.PropertyType==typeof(Vector3) || p.PropertyType==typeof(Vector2)
+                || p.PropertyType.IsEnum)).ToArray();
+    }
+
+    static IEnumerable<InspectorProperty> Rows(string name,Type type,object? value,Dictionary<string,int>? choices=null)
+    {
+        if (type==typeof(Vector2) && value is Vector2 pair)
+        {
+            yield return new(name+".X",pair.X.ToString(Invariant),"float");
+            yield return new(name+".Y",pair.Y.ToString(Invariant),"float");
+            yield break;
+        }
+        if (type==typeof(Vector3))
+        {
+            if (value is not Vector3 v) yield break;
+            yield return new(name+".X",v.X.ToString(Invariant),"float");
+            yield return new(name+".Y",v.Y.ToString(Invariant),"float");
+            yield return new(name+".Z",v.Z.ToString(Invariant),"float");
+            yield break;
+        }
+        string text=Convert.ToString(value,Invariant) ?? "";
+        if (choices!=null && value is int n) text=choices.FirstOrDefault(pair=>pair.Value==n).Key ?? text;
+        var options=choices?.Keys.ToArray() ?? (type.IsEnum ? Enum.GetNames(type) : null);
+        yield return new(name,text,options!=null ? "enum" : type==typeof(bool) ? "bool" :
+            type==typeof(float) ? "float" : type==typeof(int) ? "int" : "string",options);
+    }
+
+    public IEnumerable<InspectorProperty> Describe(Component c,string root,Func<string,ProjectAsset> asset,
+        ReferenceChoices references, bool anchored=false)
+    {
+        foreach (var property in Native(c))
+        {
+            if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored)) continue;
+            foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c))) yield return row;
+        }
+        if (c is HudComponent { Widget.Kind: UiKind.Image or UiKind.RawImage } image)
+            yield return references.Picture(image.Widget,root);
+        if (c is HudComponent { Widget: {} widget })
+            foreach (string name in SceneObjectFactory.WidgetProperties(widget.Kind))
+            {
+                if (name == "Direction")
+                {
+                    var direction = (UnityEngine.UI.Slider.Direction)widget.Direction;
+                    yield return new(name,direction.ToString(),"enum",Enum.GetNames<UnityEngine.UI.Slider.Direction>());
+                    continue;
+                }
+                var prop = typeof(UiWidget).GetProperty(name)!;
+                var range = name switch
+                {
+                    "Value" when widget.Min < widget.Max => new InspectorRange(widget.Min,widget.Max),
+                    "Fill" => new InspectorRange(0,1),
+                    _ => null
+                };
+                foreach (var row in Rows(name,prop.PropertyType,prop.GetValue(widget))) yield return row with {range=range};
+            }
+        if (c is ScriptComponent script)
+            foreach (var f in Fields(script,root,asset))
+            {
+                var name=f.Name=="Enabled" ? "script.Enabled" : f.Name;
+                if (f.Shape is {} shape)
+                {
+                    var initial=Structure(script,f);
+                    bool first=true;
+                    foreach(var row in StructureRows(name,shape,initial,references,root))
+                    {
+                        yield return row with {header=first ? f.Header : null,tooltip=f.Tooltip};
+                        first=false;
+                    }
+                    continue;
+                }
+                var value = Value(script,f);
+                if (f.Target != null)
+                {
+                    yield return references.Describe(name,f.Target,value as string) with { header=f.Header, tooltip=f.Tooltip };
+                    continue;
+                }
+                var title=f.Header;
+                foreach (var row in Rows(name,f.Type,value,f.Enum))
+                {
+                    yield return row with { header=title, tooltip=f.Tooltip, range=f.Range };
+                    title=null;
+                }
+            }
+    }
+
+    static object Parse(Type type,object? current,string axis,string text)
+    {
+        if (type.IsEnum && Enum.GetNames(type).Contains(text)) return Enum.Parse(type,text);
+        if (type==typeof(Vector2))
+        {
+            if (current is not Vector2 pair || axis is not ("X" or "Y") ||
+                !float.TryParse(text,NumberStyles.Float,Invariant,out float value2) || !float.IsFinite(value2))
+                throw new InvalidDataException("请输入有效的二维坐标。");
+            pair[axis[0]-'X']=value2;
+            return pair;
+        }
+        if (type==typeof(Vector3) && current is Vector3 v && axis is "X" or "Y" or "Z")
+        {
+            float n=float.Parse(text,NumberStyles.Float,Invariant);
+            if (!float.IsFinite(n)) throw new InvalidDataException("请输入有限数值。");
+            v[axis[0]-'X']=n;
+            return v;
+        }
+        if (axis!="" || type.IsEnum || type==typeof(Vector3)) throw new InvalidDataException("属性选项无效。");
+        object value=Convert.ChangeType(text,type,Invariant);
+        if (value is float number && !float.IsFinite(number)) throw new InvalidDataException("请输入有限数值。");
+        return value;
+    }
+
+    public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene)
+    {
+        var parts=name.Split('.',2);
+        string axis=parts.Length==2 ? parts[1] : "";
+        if (name == "Picture" && c is HudComponent { Widget: {} image })
+        {
+            UiPictureAsset.Assign(image,root,text == "无" ? null : text);
+            return;
+        }
+        if (c is HudComponent {Widget:{} widget} && SceneObjectFactory.WidgetProperties(widget.Kind).Contains(name))
+        {
+            var prop = typeof(UiWidget).GetProperty(name)!;
+            object next = name == "Direction"
+                ? (int)(UnityEngine.UI.Slider.Direction)Parse(typeof(UnityEngine.UI.Slider.Direction),null,"",text)
+                : Parse(prop.PropertyType,null,"",text);
+            if (name == "Min" && (float)next > widget.Max || name == "Max" && (float)next < widget.Min)
+                throw new InvalidDataException("滑动条最小值不能大于最大值。");
+            prop.SetValue(widget,next);
+            if (widget.Kind == UiKind.Slider)
+                widget.Value = Math.Clamp(widget.WholeNumbers ? MathF.Round(widget.Value) : widget.Value,
+                    widget.Min,Math.Max(widget.Min,widget.Max));
+            if (name == "Fill") widget.Fill = Math.Clamp(widget.Fill,0,1);
+            if (name == "CharacterLimit") widget.CharacterLimit = Math.Max(0,widget.CharacterLimit);
+            return;
+        }
+        if (Native(c).FirstOrDefault(p=>p.Name==parts[0]) is {} property)
+        {
+            if (!SceneObjectFactory.ShowUIProperty(c,property.Name,false))
+                throw new InvalidDataException("该 UI 组件不支持此属性。");
+            property.SetValue(c,Parse(property.PropertyType,property.GetValue(c),axis,text));
+            return;
+        }
+        if (c is not ScriptComponent script) throw new InvalidDataException("无效属性。");
+        if (name=="script.Enabled") { parts[0]="Enabled"; axis=""; }
+        var field=Fields(script,root,asset).FirstOrDefault(f=>f.Name==parts[0] || f.Shape!=null && name.StartsWith(f.Name+"[",StringComparison.Ordinal))
+            ?? throw new InvalidDataException("脚本字段已改变。");
+        if(field.Shape is {} shape)
+        {
+            var data=Structure(script,field);
+            var result=SetNode(shape,data,name.AsSpan(field.Name.Length),text,new ReferenceChoices(scene),root);
+            script.Fields[field.Name]=shape.Kind=="asset" ? result?.GetValue<string>() ?? "null" : result?.ToJsonString() ?? "null";
+            return;
+        }
+        if (field.Target!=null)
+        {
+            script.Fields[field.Name]=new ReferenceChoices(scene).Bind(field.Target,text);
+            return;
+        }
+        if (field.Range is {} range)
+        {
+            if (axis != "") throw new InvalidDataException("属性选项无效。");
+            script.Fields[field.Name]=ScriptLibrary.Serialize(range.ReadValue(text,field.Type));
+            return;
+        }
+        object value=field.Enum is {} choices ? choices.TryGetValue(text,out int n) ? n :
+            throw new InvalidDataException("无效枚举选项。") : Parse(field.Type,Value(script,field),axis,text);
+        script.Fields[field.Name]=ScriptLibrary.Serialize(value);
+    }
+}

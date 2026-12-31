@@ -2,7 +2,6 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
-using Vortice.D3DCompiler;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -16,8 +15,10 @@ namespace CuiGuang.Rendering;
 /// </summary>
 public sealed partial class Renderer : IDisposable
 {
-    private const uint ShadowSize = 2048;
-    private const uint FarShadowSize = 1024;
+    private readonly uint ShadowSize = 2048;
+    private readonly RenderProfile profile;
+    public TextureMap? PlanarReflection { get; set; }
+    private readonly uint FarShadowSize = 1024;
     private const Format ColorFormat = Format.B8G8R8A8_UNorm;
     private const Format DepthFormat = Format.D32_Float;
     private const int LightCount = 6;
@@ -50,6 +51,7 @@ public sealed partial class Renderer : IDisposable
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _context;
     private readonly ID3D11VertexShader _mainVS, _shadowVS, _farShadowVS, _skyVS, _batchVS;
+    private readonly ID3D11VertexShader _shadowBatchVS, _farShadowBatchVS;
     private readonly ID3D11PixelShader _mainPS, _skyPS, _postPS;
     private readonly ID3D11InputLayout _layout;
     private readonly ID3D11Buffer _frameBuffer, _objectBuffer;
@@ -72,7 +74,8 @@ public sealed partial class Renderer : IDisposable
     private bool _disposed;
 
     private readonly record struct DrawCommand(GpuMesh Mesh, IndexSet Geometry, ObjectData Data,
-        ID3D11ShaderResourceView? Albedo, ID3D11ShaderResourceView? Normal, ID3D11ShaderResourceView? Orm);
+        ID3D11ShaderResourceView? Albedo, ID3D11ShaderResourceView? Normal, ID3D11ShaderResourceView? Orm,
+        int Revision = 0);
     private readonly List<DrawCommand> _draws = new(), _water = new();
     private readonly Dictionary<Mesh, GpuMesh> _uploaded = new();
     private readonly List<Mesh> _unused = new();
@@ -87,8 +90,12 @@ public sealed partial class Renderer : IDisposable
     public Renderer() : this(false) { }
 
     /// <param name="forceSoftware">Use the Windows WARP rasterizer, for testing or driver troubleshooting.</param>
-    public Renderer(bool forceSoftware)
+    public Renderer(bool forceSoftware) : this(forceSoftware, RenderProfile.Standard) { }
+
+    public Renderer(bool forceSoftware, RenderProfile profile)
     {
+        this.profile = profile;
+        if (profile is RenderProfile.GoldenHour or RenderProfile.Moonlight) { ShadowSize = 4096; FarShadowSize = 2048; }
         try
         {
             FeatureLevel[] levels = [FeatureLevel.Level_11_0];
@@ -108,21 +115,19 @@ public sealed partial class Renderer : IDisposable
             Samples = !IsSoftware && _device.CheckMultisampleQualityLevels(ColorFormat, 4) > 0
                 && _device.CheckMultisampleQualityLevels(DepthFormat, 4) > 0 ? 4u : 1u;
 
-            var assembly = typeof(Renderer).Assembly;
-            string name = assembly.GetManifestResourceNames().Single(s => s.EndsWith(".Scene.hlsl", StringComparison.Ordinal));
-            using var reader = new StreamReader(assembly.GetManifestResourceStream(name)!);
-            string source = $"#define SAMPLES {Samples}\n" + reader.ReadToEnd();
-            ReadOnlyMemory<byte> Compile(string entry, string profile) =>
-                Compiler.Compile(source, entry, name, profile, ShaderFlags.OptimizationLevel3);
-            var vertexCode = Compile("VSMain", "vs_5_0");
+            ReadOnlyMemory<byte> Code(string entry) => ShaderLibrary.Get("Scene",entry,profile,Samples);
+            var vertexCode = Code("VSMain");
             _mainVS = Own(_device.CreateVertexShader(vertexCode.Span));
-            _batchVS = Own(_device.CreateVertexShader(Compile("VSBatch", "vs_5_0").Span));
-            _mainPS = Own(_device.CreatePixelShader(Compile("PSMain", "ps_5_0").Span));
-            _shadowVS = Own(_device.CreateVertexShader(Compile("VSShadow", "vs_5_0").Span));
-            _farShadowVS = Own(_device.CreateVertexShader(Compile("VSFarShadow", "vs_5_0").Span));
-            _skyVS = Own(_device.CreateVertexShader(Compile("VSSky", "vs_5_0").Span));
-            _skyPS = Own(_device.CreatePixelShader(Compile("PSSky", "ps_5_0").Span));
-            _postPS = Own(_device.CreatePixelShader(Compile("PSPost", "ps_5_0").Span));
+            _batchVS = Own(_device.CreateVertexShader(Code("VSBatch").Span));
+            _mainPS = Own(_device.CreatePixelShader(Code("PSMain").Span));
+            _shadowVS = Own(_device.CreateVertexShader(Code("VSShadow").Span));
+            _farShadowVS = Own(_device.CreateVertexShader(Code("VSFarShadow").Span));
+            _shadowBatchVS = Own(_device.CreateVertexShader(Code("VSShadowBatch").Span));
+            _farShadowBatchVS = Own(_device.CreateVertexShader(Code("VSFarShadowBatch").Span));
+            _skyVS = Own(_device.CreateVertexShader(Code("VSSky").Span));
+            _skyPS = Own(_device.CreatePixelShader(Code("PSSky").Span));
+            _postPS = Own(_device.CreatePixelShader(Code("PSPost").Span));
+            if (Samples > 1) _depthPS = Own(_device.CreatePixelShader(Code("PSDepth").Span));
 
             _layout = Own(_device.CreateInputLayout([
                 new("POSITION", 0, Format.R32G32B32_Float, 0, 0),
@@ -204,6 +209,7 @@ public sealed partial class Renderer : IDisposable
         _postColor = Own(_device.CreateTexture2D(new Texture2DDescription(ColorFormat,
             w, h, mipLevels: 1, bindFlags: BindFlags.RenderTarget)), true);
         _postTarget = Own(_device.CreateRenderTargetView(_postColor), true);
+        ResizePostDepth(w, h);
         Array.Clear(_staging);
         _pixels = [];
         _width = width;
@@ -227,25 +233,34 @@ public sealed partial class Renderer : IDisposable
     {
         public readonly ID3D11Buffer Vertices, Indices;
         public readonly ID3D11ShaderResourceView? BaseColor;
-        public readonly Vector3 Center, Extents;
-        public readonly float LampRadius;
+        public Vector3 Center, Extents;
+        public float LampRadius;
         public readonly uint IndexCount;
         public int LastUsed;
 
-        public GpuMesh(ID3D11Device device, ID3D11DeviceContext context, Mesh mesh)
+        public GpuMesh(ID3D11Device device, ID3D11DeviceContext context, Mesh mesh, bool animated = false)
         {
-            Vertices = device.CreateBuffer(mesh.Vertices, BindFlags.VertexBuffer, ResourceUsage.Immutable);
+            Vertices = animated
+                ? device.CreateBuffer(checked((uint)mesh.VertexCount * (uint)Unsafe.SizeOf<Vertex>()),
+                    BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write)
+                : device.CreateBuffer(mesh.Vertices, BindFlags.VertexBuffer, ResourceUsage.Immutable);
             try
             {
                 Indices = device.CreateBuffer(mesh.Indices, BindFlags.IndexBuffer, ResourceUsage.Immutable);
                 if (mesh.BaseColorBgra is { } color)
                     BaseColor = UploadTexture(device, context, color, mesh.TextureWidth, mesh.TextureHeight);
+                if (animated) StreamPose(context, mesh);
+                else UpdateBounds(mesh);
             }
-            catch { Vertices.Dispose(); Indices?.Dispose(); throw; }
+            catch { Vertices.Dispose(); Indices?.Dispose(); BaseColor?.Dispose(); throw; }
             IndexCount = (uint)mesh.Indices.Length;
+        }
+
+        private void UpdateBounds(Mesh mesh)
+        {
             var min = new Vector3(float.MaxValue);
             var max = new Vector3(float.MinValue);
-            foreach (var vertex in mesh.Vertices)
+            foreach (var vertex in mesh.FrameVertices)
             {
                 min = Vector3.Min(min, vertex.Position);
                 max = Vector3.Max(max, vertex.Position);
@@ -268,69 +283,53 @@ public sealed partial class Renderer : IDisposable
         _frameNumber++;
         _draws.Clear();
         _water.Clear();
-        _near.Draws.Clear();
-        _far.Draws.Clear();
+        _near.Begin();
+        _far.Begin();
         BeginLighting(scene, input, ref frame);
-        var camera = new Frustum(frame.ViewProjection);
-        var sun = new Frustum(frame.LightViewProjection);
-        var farSun = new Frustum(frame.FarLightViewProjection);
+        int previousCount = _itemCount;
+        _itemCount = 0;
         VisibleTriangleCount = 0;
-        int lamps = 0;
+        uint passes = frame.Flags.Y == 0 ? 1u : frame.SceneFlags.W > 0 ? 7u : 3u;
         TriangleCount = 0;
         foreach (var obj in scene.Objects)
         {
             if (!obj.ActiveInHierarchy) continue;
             LodGroupComponent? lod = null;
+            bool animated = false;
             foreach (var component in obj.Components)
             {
                 if (!component.Enabled) continue;
                 if (component is LocalLightComponent light) AddLight(obj.World, light, ref frame);
                 if (component is LodGroupComponent group) lod = group;
+                if (component is AnimatorComponent { Data.Length: > 0 }) animated = true;
             }
             if (obj.Meshes.Count == 0) continue;
             var world = obj.World;
-            if (!Matrix4x4.Invert(world, out var inverse)) continue;
+            Matrix4x4 normal;
+            // Reuse only for an exactly matching transform, regardless of scene/mesh ordering.
+            if (_itemCount < previousCount && _bounds[_itemCount].World == world)
+                normal = _items[_itemCount].Normal;
+            else if (Matrix4x4.Invert(world, out var inverse)) normal = Matrix4x4.Transpose(inverse);
+            else continue;
             var selected = IsSelected(obj);
-            var data = new ObjectData
-            {
-                World = world,
-                NormalMatrix = Matrix4x4.Transpose(inverse),
-                ObjectFlags = new Vector4(selected ? 1 : 0, 0, 0, 0)
-            };
             for (int index = 0; index < obj.Meshes.Count; ++index)
             {
                 var mesh = obj.Meshes[index];
-                if (mesh.Vertices.Length == 0 || mesh.Indices.Length < 3) continue;
-                if (!_uploaded.TryGetValue(mesh, out var gpu))
+                if (mesh.VertexCount == 0 || mesh.Indices.Length < 3) continue;
+                GpuMesh? gpu;
+                if (animated) gpu = StreamMesh(obj, index, mesh);
+                else if (!_uploaded.TryGetValue(mesh, out gpu))
                 {
                     gpu = new GpuMesh(_device, _context, mesh);
                     _uploaded.Add(mesh, gpu);
                 }
                 gpu.LastUsed = _frameNumber;
                 TriangleCount += mesh.Indices.Length / 3;
-                var level = lod == null ? 0 : DetailLevel(lod, Vector3.Distance(input.CameraPosition,
-                    Vector3.Transform(gpu.Center, world)));
-                if (level < 0) continue;
-                if (gpu.LampRadius > 0 && lamps < LightCount)
-                    frame.Lights[lamps++] = new Vector4(Vector3.Transform(gpu.Center, world), gpu.LampRadius);
-                // A mesh outside the view can still cast a shadow or illuminate visible surfaces.
-                bool visible = camera.Intersects(gpu.Center, gpu.Extents, world);
-                bool cast = frame.Flags.Y > 0 && mesh.Material.Kind is not (1 or 7);
-                bool near = cast && sun.Intersects(gpu.Center, gpu.Extents, world);
-                bool far = cast && frame.SceneFlags.W > 0 && farSun.Intersects(gpu.Center, gpu.Extents, world);
-                if (!visible && !near && !far) continue;
-                var geometry = gpu.Geometry(_device, mesh, level);
-                var draw = MakeDraw(obj, index, gpu, geometry, data);
-                if (near) _near.Draws.Add(draw);
-                if (far) _far.Draws.Add(draw);
-                if (!visible) continue;
-                if (selected) frame.SceneFlags.Z = 1;
-                VisibleTriangleCount += (int)(geometry.Count / 3);
-                // Let depth reject costly water shading behind the opaque courtyard.
-                (mesh.Material.Kind == 1 ? _water : _draws).Add(draw);
+                QueueMesh(obj, index, gpu, selected, world, normal, lod, mesh.Material.Kind is 1 or 7 ? 1u : passes);
             }
         }
-        _draws.AddRange(_water);
+        if (_itemCount < previousCount) Array.Clear(_items, _itemCount, previousCount - _itemCount);
+        CollectDraws(input, ref frame);
         foreach (var (mesh, gpu) in _uploaded)
         {
             if (gpu.LastUsed == _frameNumber) continue;
@@ -339,19 +338,22 @@ public sealed partial class Renderer : IDisposable
         }
         foreach (var mesh in _unused) _uploaded.Remove(mesh);
         _unused.Clear();
+        EvictStreams();
         EvictMaps();
     }
 
-    private static Matrix4x4 SunViewProjection(Vector3 dir, RenderFrame frame, bool far = false)
+    private Matrix4x4 SunViewProjection(Vector3 dir, RenderFrame frame, bool far = false)
     {
         // Track a region just ahead of the camera, in coarse cells to reuse the shadow
         // map while orbiting. Snap the light projection to whole texels between cells.
         float width = far ? 162 : 38, height = far ? 146 : 32;
+        if (!far && profile == RenderProfile.Studio) { width = 19; height = 19; }
         float cell = far ? 24 : 8, pixels = far ? FarShadowSize : ShadowSize;
         var backward = new Vector3(frame.View.M13, frame.View.M23, frame.View.M33);
         var aim = frame.CameraPosition - backward * (far ? 42 : 7);
         float Cell(float value) => MathF.Round(value / cell) * cell;
         var center = new Vector3(Cell(aim.X), Cell(aim.Y) + 4.5f, Cell(aim.Z));
+        if (!far && profile == RenderProfile.Studio) center = new Vector3(Cell(aim.X), Cell(aim.Y)+1, Cell(aim.Z));
         var up = Math.Abs(dir.Y) > 0.99f ? Vector3.UnitZ : Vector3.UnitY;
         var light = Matrix4x4.CreateLookAt(center + dir * (far ? 125 : 30), center, up);
         light.M41 = MathF.Round(light.M41 * pixels / width) * width / pixels;
@@ -359,11 +361,14 @@ public sealed partial class Renderer : IDisposable
         return light * Matrix4x4.CreateOrthographic(width, height, 0.1f, far ? 250 : 64);
     }
 
+    private ID3D11Buffer? _boundVertices, _boundIndices;
     private void Draw(in DrawCommand draw, int instances = 1)
     {
         _context.UpdateSubresource(draw.Data, _objectBuffer);
-        _context.IASetVertexBuffer(0, draw.Mesh.Vertices, (uint)Unsafe.SizeOf<Vertex>());
-        _context.IASetIndexBuffer(draw.Geometry.Buffer, Format.R32_UInt, 0);
+        if (_boundVertices != draw.Mesh.Vertices)
+            _context.IASetVertexBuffer(0, _boundVertices = draw.Mesh.Vertices, (uint)Unsafe.SizeOf<Vertex>());
+        if (_boundIndices != draw.Geometry.Buffer)
+            _context.IASetIndexBuffer(_boundIndices = draw.Geometry.Buffer, Format.R32_UInt, 0);
         if (instances > 1) _context.DrawIndexedInstanced(draw.Geometry.Count, (uint)instances, 0, 0, 0);
         else _context.DrawIndexed(draw.Geometry.Count, 0, 0);
     }
@@ -378,7 +383,7 @@ public sealed partial class Renderer : IDisposable
         _context.RSSetState(_shadowRasterizer);
         _context.VSSetShader(shader);
         _context.PSSetShader(null);
-        foreach (var draw in cascade.Draws) Draw(draw);
+        DrawShadowBatches(cascade.Draws, shader, cascade == _near ? _shadowBatchVS : _farShadowBatchVS);
     }
 
     private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame)
@@ -398,6 +403,8 @@ public sealed partial class Renderer : IDisposable
             Flags = new Vector4(1f / ShadowSize, frame.Shadows ? 1 : 0, frame.Grid ? 1 : 0, (float)_width / _height)
         };
         PrepareDraws(scene, frame, ref constants);
+        ShadowDrawCalls = 0;
+        _boundVertices = _boundIndices = null;
         _context.UpdateSubresource(constants, _frameBuffer);
         _context.IASetInputLayout(_layout);
         _context.OMSetDepthStencilState(_normalDepth);
@@ -416,7 +423,9 @@ public sealed partial class Renderer : IDisposable
         _context.PSSetShaderResource(0, _near.Resource);
         _context.PSSetShaderResource(6, _panorama ?? _white);
         _context.PSSetShaderResource(7, _far.Resource);
+        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(8, MapTexture(PlanarReflection)!);
         DrawBatches();
+        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(8, null!);
 
         // Draw the background last with depth=1, so opaque geometry occludes the expensive sky shader.
         _context.RSSetState(_solid);
@@ -430,12 +439,15 @@ public sealed partial class Renderer : IDisposable
         if (_resolved != null) _context.ResolveSubresource(_resolved, 0, _color, 0, ColorFormat);
         if (frame.Wireframe && constants.SceneFlags.Z == 0) return _resolved ?? _color;
 
-        // Reuse the fullscreen vertex shader. Depth is now read-only, sampled by the post effect.
+        // Thumbnails and wireframe return from PSPost before its first depth read.
+        if (frame.Time >= -5 && !frame.Wireframe) PreparePostDepth();
         _context.OMSetRenderTargets(_postTarget);
         _context.PSSetShaderResource(2, _colorView);
-        _context.PSSetShaderResource(3, _depthView);
+        _context.PSSetShaderResource(3, _postDepthView);
+        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(0, _near.Resource);
         _context.PSSetShader(_postPS);
         _context.Draw(3, 0);
+        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(0, null!);
         _context.PSSetShaderResource(2, null!);
         _context.PSSetShaderResource(3, null!);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
@@ -450,6 +462,8 @@ public sealed partial class Renderer : IDisposable
         _context?.ClearState();
         foreach (var mesh in _uploaded.Values) mesh.Dispose();
         _uploaded.Clear();
+        foreach (var mesh in _streams.Values) mesh.Dispose();
+        _streams.Clear();
         foreach (var map in _maps.Values) map.View.Dispose();
         _maps.Clear();
         while (_sizeResources.TryPop(out var item)) item.Dispose();

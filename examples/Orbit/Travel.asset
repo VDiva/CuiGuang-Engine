@@ -1,0 +1,7 @@
+{
+  "type": "TravelPlan",
+  "fields": {
+    "first": "OrbitTrial",
+    "second": "Twilight"
+  }
+}

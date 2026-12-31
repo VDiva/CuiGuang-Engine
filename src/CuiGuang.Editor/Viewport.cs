@@ -15,9 +15,32 @@ partial class Studio
 {
     WriteableBitmap? frameBitmap, nextBitmap, gameBitmap, nextGameBitmap;
     Renderer? secondRenderer;
+    DirectView? directView;
+    void ToggleDirect()
+    {
+        if (directView != null)
+        {
+            directView.Dispose(); directView = null;
+            gameImage.Source = gameBitmap;
+            Log("游戏视口已切回兼容显示");
+            return;
+        }
+        if (renderer.IsSoftware) { Log("软件渲染使用兼容显示"); return; }
+        try
+        {
+            directView = new DirectView(this);
+            ShowPane(Pane.Game);
+            Log("游戏视口已启用 GPU 直显与独立渲染线程");
+        }
+        catch (Exception ex) { Log("无法启用直显  ·  " + ex.GetBaseException().Message); }
+    }
     readonly Grid gameScreen = new() { Background = B(Dark), Focusable = true, ClipToBounds = true };
     readonly Image gameImage = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
+    readonly Grid miniView = new() { Width = 256, Height = 144, HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Bottom, Margin = new(16), IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    readonly Image miniImage = new() { Stretch = Stretch.Fill };
     double previousGame;
+    float lastSurfaceTime;
     event Action? OnFrame;
     double previous, fpsStart;
     TimeSpan? previousTick;
@@ -30,7 +53,6 @@ partial class Studio
     int axis;
     Vector along;
     bool moved;
-    readonly List<(Point origin, Point end, int axis)> handles = [];
     static readonly string[] axisColors = ["#F07869", "#7FCE86", "#6CA4FF"];
     static readonly Vector3[] axes = [Vector3.UnitX, Vector3.UnitY, Vector3.UnitZ];
     double overlayWidth, overlayHeight;
@@ -43,31 +65,61 @@ partial class Studio
         shadow = Tool("sun", "实时阴影", () => { Remember(); scene.Shadows = !scene.Shadows; UpdateToolbar(); RebuildInspector(); });
         mode = Btn("着色", "切换实体 / 线框", ToggleWire);
         perf = Tool("bars", "性能监控", () => { statsBox.Visibility = statsBox.IsVisible ? Visibility.Collapsed : Visibility.Visible; UpdateToolbar(); });
-        var actions = Row(mode, Line(), grid, shadow, perf, Line(), Tool("target", "重置场景视角  Home", Home),
+        var actions = Row(BuildTransformControls(), Line(), mode, Line(), grid, shadow, perf, Line(), Tool("target", "重置场景视角  Home", Home),
             Tool("expand", "最大化视口  Shift+空格", () => ToggleZoom(Pane.Scene))).Margin(4);
         gameScreen.Children.Add(gameImage);
+        gameScreen.Children.Add(gameUI);
+        gameScreen.Children.Add(gameSurface);
+        miniView.Children.Add(miniImage);
+        var miniCaption = Box(Text("  主摄像机", Fg, 11), "#B0161920", 22);
+        miniCaption.VerticalAlignment = VerticalAlignment.Top;
+        miniView.Children.Add(miniCaption);
         gameScreen.MouseDown += (_, _) => SetView(true);
         RenderOptions.SetBitmapScalingMode(gameImage, BitmapScalingMode.Linear);
-        screen.Children.Add(viewport); screen.Children.Add(overlay);
+        screen.Children.Add(viewport); screen.Children.Add(sceneUI); screen.Children.Add(overlay);
+        overlay.Children.Add(rectOutline);
+        screen.Children.Add(miniView);
+        overlay.Children.Add(marquee); overlay.Children.Add(vertexMarker);
+        Panel.SetZIndex(vertexMarker, 5);
         statsBox = Box(Row(Icon("bars", "#89D9A2", 14), stats.Margin(7, 0, 0)).Margin(9), "#C3171A21", 25, 4).Margin(12);
         statsBox.HorizontalAlignment = HorizontalAlignment.Left; statsBox.VerticalAlignment = VerticalAlignment.Bottom; statsBox.IsHitTestVisible = false;
         screen.Children.Add(statsBox);
         RenderOptions.SetBitmapScalingMode(viewport, BitmapScalingMode.Linear);
         screen.MouseDown += PointerDown; screen.MouseMove += PointerMoved;
+        screen.MouseLeave += (_, _) => { hotCompass = hotHandle = -1; overlayWidth = -1; };
         screen.MouseUp += (_, e) =>
         {
-            if (e.ChangedButton == capturedButton && screen.IsMouseCaptured) screen.ReleaseMouseCapture();
+            if (e.ChangedButton != capturedButton || !screen.IsMouseCaptured) return;
+            var point = e.GetPosition(screen);
+            bool context = mouseAction == "fly" && !playing && !moved && !ExceedsDragThreshold(point);
+            if (mouseAction == "select") CompleteMarquee(point);
+            screen.ReleaseMouseCapture();
+            e.Handled = true;
+            if (context) SceneContextMenu(PickSceneObject(point));
         };
         screen.LostMouseCapture += (_, _) =>
         {
+            if (mouseAction == "edit") EndHandleDrag();
+            if (mouseAction == "canvas") EndCanvasDrag(true);
+            marquee.Visibility = vertexMarker.Visibility = Visibility.Collapsed;
+            sourceVertices = null; indexedSelection = null; overlayWidth = -1;
             mouseAction = ""; screen.Cursor = null;
             if (numbersDirty) { SyncNumbers(); numbersDirty = false; }
         };
         screen.MouseWheel += (_, e) =>
         {
             if (gameView) SetView(false);
-            camera.Position += camera.Forward * (e.Delta / 120f) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 1.2f : .48f);
+            if (screen.IsMouseCaptured) return;
+            if (camera.Orthographic)
+            {
+                var point = e.GetPosition(screen);
+                var before = RayOriginAt(point);
+                camera.OrthoHeight = Math.Clamp(camera.OrthoHeight * MathF.Pow(.85f, e.Delta / 120f), .015f, 300);
+                camera.Position += before - RayOriginAt(point);
+            }
+            else camera.Position += camera.Forward * (e.Delta / 120f) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 1.2f : .48f);
             screen.Focus();
+            e.Handled = true;
         };
         return actions;
     }
@@ -97,10 +149,36 @@ partial class Studio
     void ToggleWire() { wireframe = !wireframe; SetView(false); }
     void FocusObject()
     {
-        if (selected.Source == World.Camera) { Home(); return; }
-        var (center, r) = scene.BoundsOf(selected);
+        if (selected.Source == World.Camera && SelectedObjects.Count == 1) { Home(); return; }
+        var (center, r) = SelectionBounds();
         camera.Position = center - camera.Forward * Math.Clamp(r * 2.3f, 1, 75);
+        if (camera.Orthographic) camera.OrthoHeight = Math.Clamp(r * 2.4f, .015f, 300);
         SetView(false);
+    }
+
+    void ToggleProjection()
+    {
+        var center = SelectionBounds().Center;
+        float distance = Vector3.Dot(center - camera.Position, camera.Forward);
+        if (distance <= .05f) distance = 8;
+        float span = 2 * MathF.Tan(FlyCamera.Fov / 2);
+        if (camera.Orthographic) camera.Position += camera.Forward * (distance - camera.OrthoHeight / span);
+        else camera.OrthoHeight = Math.Clamp(distance * span, .015f, 300);
+        camera.Orthographic = !camera.Orthographic;
+        overlayWidth = -1;
+        SetView(false);
+    }
+
+    void CompassClick(int handle)
+    {
+        if (handle == 6) { ToggleProjection(); return; }
+        var center = SelectionBounds().Center;
+        float distance = Math.Clamp(Vector3.Distance(center, camera.Position), 1, 200);
+        var direction = axes[handle % 3] * (handle < 3 ? -1 : 1);
+        camera.Look(direction.Y != 0 ? 0 : MathF.Atan2(direction.X, -direction.Z),
+            MathF.Asin(direction.Y));
+        camera.Position = center - direction * distance;
+        hotCompass = -1; overlayWidth = -1;
     }
 
     void PointerDown(object sender, MouseButtonEventArgs e)
@@ -109,42 +187,55 @@ partial class Studio
         if (screen.IsMouseCaptured) return;
         if (gameView) SetView(false);
         capturedButton = e.ChangedButton;
-        last = e.GetPosition(screen);
+        last = pressPoint = e.GetPosition(screen);
+        pressKeys = Keyboard.Modifiers; pressCount = e.ClickCount;
         moved = false;
+        int face = compass.CompassHit(last);
+        if (capturedButton == MouseButton.Left && face >= 0)
+        {
+            CompassClick(face); e.Handled = true; return;
+        }
         if (e.ChangedButton == MouseButton.Right) mouseAction = "fly";
         else if (e.ChangedButton == MouseButton.Middle || tool == 1) mouseAction = "pan";
         else if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
         {
-            pivot = scene.BoundsOf(selected).Center;
+            pivot = SelectionBounds().Center;
             mouseAction = "orbit";
         }
-        else
+        else if (!BeginCanvasDrag(last))
         {
-            foreach (var h in handles)
-            {
-                Vector ab = h.end - h.origin;
-                if (ab.LengthSquared < 4) continue;
-                var closest = h.origin + Math.Clamp((last - h.origin) * ab / ab.LengthSquared, 0, 1) * ab;
-                if ((last - closest).Length > 9) continue;
-                axis = h.axis; along = ab; along.Normalize(); mouseAction = "edit"; break;
-            }
-            if (mouseAction != "edit")
-            {
-                var ray = RayAt(last);
-                var obj = World.Pick(scene, camera.Position, ray);
-                if (obj != null) { Select(obj); if (e.ClickCount == 2) FocusObject(); }
-                return;
-            }
+            var handle = manipulator.HandleHit(last, tool);
+            if (tool == 2 && Keyboard.IsKeyDown(Key.V) && FindSourceVertex(last) is { } vertex)
+                BeginHandleDrag(3, last, vertex.World);
+            else if (handle >= 0) BeginHandleDrag(handle, last);
+            else mouseAction = "select";
         }
-        screen.Cursor = mouseAction == "pan" ? Cursors.Hand : Cursors.SizeAll;
-        if (!screen.CaptureMouse()) { mouseAction = ""; screen.Cursor = null; }
+        screen.Cursor = mouseAction switch { "pan" => Cursors.Hand, "select" => Cursors.Arrow, _ => Cursors.SizeAll };
+        if (!screen.CaptureMouse()) { canvasDrag = null; handleDrag = null; mouseAction = ""; screen.Cursor = null; }
         e.Handled = true;
     }
 
+    bool ExceedsDragThreshold(Point point) =>
+        Math.Abs(point.X - pressPoint.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+        Math.Abs(point.Y - pressPoint.Y) >= SystemParameters.MinimumVerticalDragDistance;
+
     void PointerMoved(object sender, MouseEventArgs e)
     {
-        if (!screen.IsMouseCaptured || mouseAction == "") return;
         var point = e.GetPosition(screen);
+        if (!screen.IsMouseCaptured || mouseAction == "")
+        {
+            int compassHit = compass.CompassHit(point), handle = manipulator.HandleHit(point, tool);
+            if (hotCompass == compassHit && hotHandle == handle) return;
+            hotHandle = handle; hotCompass = compassHit; overlayWidth = -1;
+            screen.Cursor = compassHit >= 0 ? Cursors.Hand : handle >= 0 ? Cursors.SizeAll : null;
+            return;
+        }
+        // Don't nudge the camera while the right button may still be a click.
+        if (mouseAction == "fly" && !moved)
+        {
+            if (!ExceedsDragThreshold(point)) return;
+            moved = true;
+        }
         Vector delta = point - last; last = point;
         ApplyPointerDelta(delta);
     }
@@ -152,34 +243,28 @@ partial class Studio
     void ApplyPointerDelta(Vector delta)
     {
         float dx = (float)delta.X, dy = (float)delta.Y;
-        var up = Vector3.Cross(camera.Right, camera.Forward);
+        var up = camera.Up;
         switch (mouseAction)
         {
-            case "fly": camera.Look(camera.Yaw + dx * .004f, camera.Pitch - dy * .004f); break;
-            case "pan": camera.Position += (-camera.Right * dx + up * dy) * .011f; break;
+            case "fly":
+                var speed = .004f * preferences.LookSensitivity;
+                camera.Look(camera.Yaw + dx * speed, camera.Pitch + (preferences.InvertY ? dy : -dy) * speed);
+                break;
+            case "pan": camera.Position += (-camera.Right * dx + up * dy) *
+                (camera.Orthographic ? camera.OrthoHeight / (float)screen.ActualHeight : .011f); break;
             case "orbit":
                 var distance = Vector3.Distance(camera.Position, pivot);
                 camera.Look(camera.Yaw - dx * .005f, camera.Pitch + dy * .005f);
                 camera.Position = pivot - camera.Forward * distance; break;
-            case "edit":
-                if (delta.Length < .001) break;
-                if (!moved) { Remember(); moved = true; }
-                float amount = (float)(along * delta);
-                if (tool == 2)
-                {
-                    var world = selected.WorldPosition;
-                    selected.TrySetWorldPosition(world + axes[axis] * (amount * .0018f * Math.Max(1, Vector3.Distance(world, camera.Position))));
-                }
-                if (tool == 3) selected.Rotation += axes[axis] * amount * .75f;
-                if (tool == 4) selected.Scale = Vector3.Max(new Vector3(.001f), selected.Scale + axes[axis] * amount * .012f);
-                // Several pointer samples can arrive before one composition tick.
-                numbersDirty = true;
-                break;
+            case "select": MarqueePreview(last); break;
+            case "edit": DragHandle(delta); break;
+            case "canvas": DragCanvas(last); break;
         }
     }
 
     void Input(float delta)
     {
+        VertexHover();
         if (mouseAction != "fly") return;
         Vector3 dir = default;
         if (Keyboard.IsKeyDown(Key.W)) dir += camera.Forward;
@@ -188,28 +273,48 @@ partial class Studio
         if (Keyboard.IsKeyDown(Key.A)) dir -= camera.Right;
         if (Keyboard.IsKeyDown(Key.E)) dir += Vector3.UnitY;
         if (Keyboard.IsKeyDown(Key.Q)) dir -= Vector3.UnitY;
-        if (dir != default) camera.Position += Vector3.Normalize(dir) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 12 : 4) * delta;
+        if (dir != default)
+        {
+            moved = true;
+            camera.Position += Vector3.Normalize(dir) * (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 12 : 4) * delta;
+        }
     }
 
     void Advance(float dt)
     {
+        if (!playing) { sceneTime += dt; return; }
+        if (playback != null && playbackIndex >= playback.Frames.Count)
+        {
+            TogglePlay(); Log("回放完成，已还原编辑场景"); return;
+        }
+        SampleGame(ref dt);
         sceneTime += dt;
-        if (!playing) return;
-        scene.Update(dt);
+        session!.Step(dt);
+        if (session.RestartRequested) { BeginGame(); RefreshAll(); }
         if (selected.Components.Count != 0 && Keyboard.FocusedElement is not TextBox) SyncNumbers();
     }
 
     // The span is valid only while WPF's back buffer is locked. The renderer
     // copies directly into it and never retains a pointer past this call.
-    static unsafe bool TryPresent(Renderer renderer, Image viewport, WriteableBitmap target, out Renderer.PresentedFrame ready)
+    static unsafe bool TryPresent(Renderer renderer, Image viewport, WriteableBitmap target,
+        MotionStats? counters, out Renderer.PresentedFrame ready)
     {
         ready = default;
-        if (!renderer.HasPendingFrame || !target.TryLock(new Duration(TimeSpan.Zero))) return false;
+        if (!renderer.HasPendingFrame) return false;
+        if (!target.TryLock(new Duration(TimeSpan.Zero)))
+        {
+            if (counters != null) counters.BitmapBusy++;
+            return false;
+        }
         try
         {
             int stride = target.BackBufferStride;
             var pixels = new Span<byte>(target.BackBuffer.ToPointer(), checked(stride * target.PixelHeight));
-            if (!renderer.TryReadLatest(pixels, stride, out ready)) return false;
+            if (!renderer.TryReadLatest(pixels, stride, out ready))
+            {
+                if (counters != null) counters.GpuBusy++;
+                return false;
+            }
             target.AddDirtyRect(new Int32Rect(0, 0, target.PixelWidth, target.PixelHeight));
         }
         finally { target.Unlock(); }
@@ -230,21 +335,46 @@ partial class Studio
         previousTick = tick;
         previous = now;
         Input(dt);
-        if (!paused) Advance(dt);
-        if (numbersDirty) { SyncNumbers(); numbersDirty = false; }
+        try { if (!paused) Advance(dt); }
+        catch (Exception ex) { if (playing) TogglePlay(); Report(ex); return; }
+        RecordPerformance(now);
+        if (numbersDirty && inspector.IsVisible) { SyncNumbers(); numbersDirty = false; }
         try
         {
             bool editing = screen.IsVisible && screen.ActualWidth > 1 && screen.ActualHeight > 1;
             bool showGame = gameScreen.IsVisible && gameScreen.ActualWidth > 1 && gameScreen.ActualHeight > 1;
+            DrawCanvasPreview(editing, showGame);
+            bool mini = editing && !showGame && selected == MainCamera && screen.ActualWidth > 420 && screen.ActualHeight > 260;
+            miniView.Visibility = mini ? Visibility.Visible : Visibility.Collapsed;
             if (editing)
                 RenderView(renderer, screen, viewport, ref frameBitmap, ref nextBitmap, false, now);
             // When both views are visible, give the working camera priority.
-            if (showGame && (!editing || now - previousGame >= .030))
+            if ((showGame && (!editing || now - previousGame >= .030)) || (mini && miniView.ActualWidth > 1 && now - previousGame >= .07))
             {
                 previousGame = now;
-                secondRenderer ??= new Renderer(renderer.IsSoftware);
                 gameCamera.Match(MainCamera);
-                RenderView(secondRenderer, gameScreen, gameImage, ref gameBitmap, ref nextGameBitmap, true, now);
+                if (showGame && directView != null)
+                {
+                    try
+                    {
+                        var factor = Math.Min(VisualTreeHelper.GetDpi(gameScreen).DpiScaleX,
+                            Math.Min(1920/gameScreen.ActualWidth,1080/gameScreen.ActualHeight));
+                        int w = Math.Max(2,(int)Math.Round(gameScreen.ActualWidth*factor));
+                        int h = Math.Max(2,(int)Math.Round(gameScreen.ActualHeight*factor));
+                        var sun = Light;
+                        directView.Draw(gameImage,scene,new(w,h,gameCamera.View,gameCamera.Projection((float)w/h),
+                            gameCamera.Position,World.Sun(sun),sun.ActiveInHierarchy ? scene.SunIntensity : 0,
+                            sceneTime,scene.Shadows && sun.ActiveInHierarchy,false,false,null));
+                    }
+                    catch (Exception ex) { ToggleDirect(); Log("直显已停用  ·  " + ex.GetBaseException().Message); }
+                }
+                else
+                {
+                    secondRenderer ??= new Renderer(renderer.IsSoftware);
+                    RenderView(secondRenderer, mini ? miniView : gameScreen, mini ? miniImage : gameImage, ref gameBitmap, ref nextGameBitmap, true, now);
+                }
+                if (showGame && playing) gameSurface.Draw(gameCamera, paused ? 0 : Math.Clamp(sceneTime - lastSurfaceTime, 0, .1f));
+                lastSurfaceTime = sceneTime;
             }
         }
         catch (Exception ex) { CompositionTarget.Rendering -= Draw; Report(ex); }
@@ -259,11 +389,13 @@ partial class Studio
         int w = Math.Max(2, (int)Math.Round(surface.ActualWidth * factor));
         int h = Math.Max(2, (int)Math.Round(surface.ActualHeight * factor));
         Renderer.PresentedFrame ready = default;
+        var counters = game ? null : motionStats;
+        if (counters != null) counters.Ticks++;
         bool presented = false;
         // Retain the displayed image while a resized frame is still rendering.
         if (back == null || w != back.PixelWidth || h != back.PixelHeight)
             back = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgra32, null);
-        else if (TryPresent(device, image, back, out ready))
+        else if (TryPresent(device, image, back, counters, out ready))
         {
             var spare = front;
             front = back;
@@ -278,7 +410,8 @@ partial class Studio
         var data = new RenderFrame(w, h, cam.View, cam.Projection((float)w / h), cam.Position, World.Sun(light),
             light.ActiveInHierarchy ? scene.SunIntensity : 0, sceneTime, scene.Shadows && light.ActiveInHierarchy,
             !game && wireframe, !game && showGrid, game ? null : preview?.Model ?? selected);
-        device.TrySubmit(viewScene, data);
+        if (!game && preview == null) data = data with { Selection = SelectedObjects };
+        if (!device.TrySubmit(viewScene, data) && counters != null) counters.QueueFull++;
         if (!presented || game) return;
         var shown = ready.Frame;
         UpdateHandles(shown.View * shown.Projection, shown.Selected == selected ? ready.Pivot : null);

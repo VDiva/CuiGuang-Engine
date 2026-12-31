@@ -10,10 +10,14 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
-    record Swatch(string Name, uint Rgb, float Metallic, float Roughness)
+    record Swatch(string Name, uint Rgb, float Metallic, float Roughness, string Id = "", MaterialAsset? Data = null)
     {
         public void Apply(GameObject o)
         {
+            if (Data != null) { Data.Apply(o, Id); return; }
+            o.MaterialId = "";
+            o.Components.RemoveAll(c => c is MaterialGraphComponent);
+            foreach (var slot in o.MaterialSlots.Values) { slot.Tint = null; slot.Metallic = slot.Roughness = -1; }
             o.Tint = new Vector4((Rgb >> 16) / 255f, ((Rgb >> 8) & 255) / 255f, (Rgb & 255) / 255f, 1);
             o.Metallic = Metallic; o.Roughness = Roughness;
         }
@@ -27,15 +31,15 @@ partial class Studio
     readonly WrapPanel tiles = new() { Orientation = Orientation.Vertical };
     readonly ScrollViewer strip = new() { HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
     readonly TextBlock breadcrumb = Text("", Soft, 11.5);
-    readonly string[] pages = ["全部资源", "场景", "模型", "材质"];
+    readonly string[] pages = ["全部资源", "场景", "模型", "材质", "预制体", "脚本"];
     readonly GameObject[] primitives = [World.Primitive("立方体"), World.Primitive("球体"), World.Primitive("平面")];
     readonly Border projectSearch = new();
     int assetPage;
     Button? currentTile;
 
     UIElement ProjectActions() =>
-        Row(Tool("plus", "新建对象", () => Menu(null, CreateCommands())),
-            Tool("import", "导入模型", () => Import()), projectSearch).Margin(4);
+        Row(Tool("plus", "新建资源或对象", AddAssetMenu),
+            Tool("import", "导入资源", ImportAssets), projectSearch).Margin(4);
 
     UIElement BuildProjectBody()
     {
@@ -44,7 +48,7 @@ partial class Studio
         var search = Search(assetFilter, "搜索资源").Margin(6, 0);
         search.Width = 155;
         projectSearch.Child = search;
-        var tree = Box(Scroll(folders.Margin(6, 8)), "#212429");
+        var tree = projectTree = Box(Scroll(folders.Margin(6, 8)), "#212429");
         tree.Width = 174;
         tree.ContextMenu = FolderMenu(0);
         strip.Content = tiles.Margin(8, 3);
@@ -73,15 +77,12 @@ partial class Studio
 
         var compactSearch = new Border();
         var address = Btn(Row(breadcrumb, Icon("down", Soft, 13).Margin(6)), "切换资源目录", () => { });
-        address.Click += (_, _) => Menu(address, pages.Select((name, page) => (name, "", (Action)(() => Browse(page)))).ToArray());
+        address.Click += (_, _) => ProjectLocationMenu(address);
         address.HorizontalAlignment = HorizontalAlignment.Left;
         var assetHead = Docked(null, Row(compactSearch, arrows), address.Margin(5));
         var grid = Below(Box(assetHead, "#24272D", 29), strip);
-        var root = Box(Docked(tree, null, grid));
-        root.ContextMenu = AssetMenu(("创建空对象", "Ctrl+Shift+N", () => CreateShape("空对象")),
-            ("添加立方体", "", () => CreateShape("立方体")), ("新建场景", "Ctrl+N", () => Reset(false)),
-            ("打开场景…", "Ctrl+O", () => OpenScene()), ("导入模型…", "Ctrl+I", () => Import()),
-            ("显示全部资源", "", () => Browse(0)), ("刷新缩略图", "", RefreshThumbnails));
+        var root = projectBody = Box(Docked(tree, null, grid));
+        EnableProjectDrops();
 
         // A docked column gets a vertical gallery. Move the same search field
         // below the tab bar and expose the folder list on the breadcrumb.
@@ -108,11 +109,22 @@ partial class Studio
         return root;
     }
 
-    void UpdateBreadcrumb() => breadcrumb.Text = (projectSearch.Child != null ? "Assets    /    " : "") + pages[assetPage];
+    void UpdateBreadcrumb()
+    {
+        bool narrow = projectSearch.Child == null;
+        if (project != null && assetPage == FolderPage)
+        {
+            string relative = System.IO.Path.GetRelativePath(project.AssetRoot, CurrentFolder);
+            breadcrumb.Text = narrow ? System.IO.Path.GetFileName(CurrentFolder) :
+                project.Name + "    /    Assets" + (relative == "." ? "" : "    /    " + relative.Replace("\\", "    /    "));
+        }
+        else breadcrumb.Text = (narrow ? "" : (project?.Name ?? "Assets") + "    /    ") + pages[assetPage];
+    }
 
     void Browse(int page)
     {
         assetPage = page;
+        if (page != FolderPage) activeFolder = null;
         if (assetFilter.Text.Length == 0) RebuildAssets();
         else assetFilter.Clear();
     }
@@ -120,6 +132,21 @@ partial class Studio
     void RefreshThumbnails()
     {
         thumbnails.Clear();
+        if (project != null)
+        {
+            ProjectAction(() =>
+            {
+                resourceCache.Clear();
+                foreach (var file in project.Items.Where(a => !a.IsFolder))
+                {
+                    var thumb = project.ThumbnailPath(file);
+                    if (System.IO.File.Exists(thumb)) System.IO.File.Delete(thumb);
+                }
+                SyncProject();
+                Log("资源和缩略图已刷新");
+            });
+            return;
+        }
         RebuildAssets();
         Log("缩略图已刷新");
     }
@@ -147,7 +174,16 @@ partial class Studio
     {
         folders.Children.Clear(); tiles.Children.Clear(); currentTile = null;
         strip.ScrollToHome();
-        for (int i = 0; i < pages.Length; i++)
+        if (assetPage != FolderPage) activeFolder = null;
+        projectTree.ContextMenu = project == null ? FolderMenu(0) : ResourceMenu(null);
+        projectBody.ContextMenu = project != null ? ResourceMenu(project.Find(activeFolder))
+            : AssetMenu(("创建空对象", "Ctrl+Shift+N", () => CreateShape("空对象")),
+                ("添加立方体", "", () => CreateShape("立方体")), ("新建场景", "Ctrl+N", () => Reset(false)),
+                ("打开场景…", "Ctrl+O", () => OpenScene()), ("导入模型…", "Ctrl+I", () => Import()),
+                ("显示全部资源", "", () => Browse(0)), ("刷新缩略图", "", RefreshThumbnails));
+        if (project == null) projectBody.ContextMenu.Items.Insert(0, NewResourceMenu(null));
+        if (project != null && assetPage == FolderPage) BuildProjectFiles();
+        for (int i = 0; i < (project == null ? 4 : pages.Length); i++)
         {
             int page = i;
             var icon = i == 0 ? "panels" : "folder";
@@ -158,21 +194,22 @@ partial class Studio
             folders.Children.Add(b.Margin(0, 1));
         }
         UpdateBreadcrumb();
-        if (assetPage <= 1)
+        if (project != null && assetPage != FolderPage) BuildProjectFiles();
+        if (assetPage <= 1 && activeSceneId == null)
             AddTile(scene.Name, "scene", SceneThumbnail(), "返回主摄像机视角", Home,
                 AssetMenu(("返回主摄像机视角", "Home", Home), ("保存场景", "Ctrl+S", () => Save()),
                     ("场景另存为…", "Ctrl+Shift+S", () => Save(true)), ("打开场景…", "Ctrl+O", () => OpenScene())));
         if (assetPage is 0 or 2)
         {
             var picks = new[] { "朱漆山门", "飞檐 · 琉璃瓦", "绛纱灯 · 左", "石灯 · 左前", "霜枫", "听风松", "烟岚古塔", "青石甬道" };
-            var items = scene.Objects.Where(o => o.Source == "model")
+            var items = scene.Objects.Where(o => o.Source == "model" && project?.Find(o.AssetId) == null)
                 .Concat(picks.Select(p => scene.Objects.FirstOrDefault(o => o.Name == p)).OfType<GameObject>())
                 .Concat(primitives).Where(o => o.Meshes.Count > 0).DistinctBy(o => o.Meshes[0]);
             foreach (var obj in items)
             {
                 void Spawn() => SpawnModel(obj, null);
                 AddTile(obj.Name.Split(" · ")[0], "cube", Thumbnail(obj.Meshes[0], obj),
-                    "双击创建副本，拖入场景预览放置，或拖到层级中的对象上", Spawn,
+                    "双击预览模型，拖入场景或层级可添加实例", () => ProjectAction(() => OpenBuiltinModel(obj)),
                     AssetMenu(("添加到场景", "", Spawn), ("添加为所选对象的子级", "", () => SpawnModel(obj, selected)),
                         ("定位场景中的实例", "", () => FindInstance(obj)), ("仅显示模型", "", () => Browse(2))), obj);
             }
@@ -183,12 +220,13 @@ partial class Studio
             {
                 var sample = primitives[1].Clone(); mat.Apply(sample);
                 void Paint() => ApplySwatch(mat, selected);
-                AddTile(mat.Name, "material", Thumbnail(mat, sample), "双击应用到所选对象，或拖到场景内预览", Paint,
+                AddTile(mat.Name, "material", Thumbnail(mat, sample), "双击编辑材质副本，拖到场景内应用", () => OpenBuiltinMaterial(mat),
                     AssetMenu(("应用到所选对象", "", Paint), ("恢复所选对象的原始材质", "", () => ApplySwatch(null, selected)),
                         ("仅显示材质", "", () => Browse(3))), mat);
             }
         }
-        if (tiles.Children.Count == 0) tiles.Children.Add(Text("没有匹配的资源", Muted).Margin(10));
+        if (tiles.Children.Count == 0)
+            tiles.Children.Add(Text(assetPage == FolderPage && assetFilter.Text.Length == 0 ? "拖入文件或右键新建资源" : "没有匹配的资源", Muted).Margin(10));
     }
 
     void FindInstance(GameObject model)
@@ -201,7 +239,7 @@ partial class Studio
 
     void SpawnModel(GameObject model, GameObject? parent)
     {
-        if (parent == null && primitives.Contains(model)) { CreateShape(model.Name); return; }
+        if (primitives.Contains(model)) { CreateShape(model.Name, parent); return; }
         var copy = model.Clone();
         copy.Enabled = true;
         copy.Position = Vector3.Zero;
@@ -217,7 +255,12 @@ partial class Studio
     {
         if (target == null || target.Meshes.Count == 0) { Log("请先选择包含网格的对象"); return; }
         Remember();
-        if (paint == null) { target.Tint = Vector4.One; target.Metallic = target.Roughness = -1; }
+        if (paint == null)
+        {
+            target.MaterialId = ""; target.MaterialSlots.Clear();
+            target.Components.RemoveAll(c => c is MaterialGraphComponent);
+            target.Tint = Vector4.One; target.Metallic = target.Roughness = -1;
+        }
         else paint.Apply(target);
         if (selected == target) RebuildInspector();
         else Select(target);
@@ -227,18 +270,49 @@ partial class Studio
     Vector3 RayAt(Point at) => camera.Ray((float)(at.X / screen.ActualWidth), (float)(at.Y / screen.ActualHeight),
         (float)(screen.ActualWidth / screen.ActualHeight));
 
-    void AddTile(string name, string icon, BitmapSource picture, string tip, Action action, ContextMenu menu, object? resource = null)
+    void AddTile(string name, string icon, BitmapSource? picture, string tip, Action action, ContextMenu menu,
+        object? resource = null, ProjectAsset? entry = null)
     {
         if (!name.Contains(assetFilter.Text.Trim(), StringComparison.CurrentCultureIgnoreCase)) return;
         var image = new Image { Source = picture, Width = 85, Height = 72, Stretch = Stretch.UniformToFill };
         var dock = new StackPanel();
-        var caption = Text(name, Fg, 11); caption.MaxWidth = 67; caption.ToolTip = name;
+        var kind = AssetKindOf(entry?.Extension ?? "");
+        var caption = Text(kind != null ? System.IO.Path.GetFileNameWithoutExtension(name) : name, Fg, 11);
+        caption.MaxWidth = 67; caption.ToolTip = name;
         var label = Row(Icon(icon, icon == "scene" ? Accent : Muted, 13).Margin(0, 0, 4), caption).Margin(0, 5, 0, 0);
         label.HorizontalAlignment = HorizontalAlignment.Center;
-        dock.Children.Add(image); dock.Children.Add(label);
+        if (entry == null) dock.Children.Add(image);
+        else
+        {
+            var surface = new Grid { Width = 85, Height = 72, Background = B("#2D3037") };
+            string color = entry.IsFolder ? "#E0AD6B" : kind?.Group switch
+            {
+                "基础" => "#84BCEB", "动画与演出" => "#BCA3F0", "界面与特效" => "#F2B46E",
+                "世界与关卡" => "#81C9B1", "AI 与玩法" => "#8EC9DB", _ => Soft
+            };
+            var glyph = Icon(icon, color, 34);
+            surface.Children.Add(glyph); surface.Children.Add(image);
+            if (kind != null)
+            {
+                var stripe = new Border { Background = B(color), Height = 2, VerticalAlignment = VerticalAlignment.Bottom };
+                surface.Children.Add(stripe);
+                if (!entry.IsModel && entry.Extension is not (".cgmat" or ".cgmi" or ".prefab" or ".cgs"))
+                {
+                    glyph.Margin = new Thickness(0,0,0,14);
+                    var typeTitle = Text(kind.Label, color, 10).Margin(0, 5);
+                    typeTitle.HorizontalAlignment = HorizontalAlignment.Center;
+                    typeTitle.VerticalAlignment = VerticalAlignment.Bottom;
+                    surface.Children.Add(typeTitle);
+                }
+            }
+            dock.Children.Add(surface);
+            QueueThumbnail(entry, image);
+        }
+        dock.Children.Add(label);
         var tile = Btn(dock, tip, () => { }, 94).Margin(2, 2);
         tile.Padding = new(2); tile.Height = 103;
         tile.ContextMenu = menu;
+        tile.Tag = entry;
         void Choose()
         {
             if (currentTile != null) Highlight(currentTile, false);

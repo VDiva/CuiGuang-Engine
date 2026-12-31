@@ -13,6 +13,8 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
+    void ClearConsole() { console.Children.Clear(); logs.Clear(); }
+
     void Log(string message)
     {
         var line = DateTime.Now.ToString("HH:mm:ss") + "    " + message;
@@ -31,20 +33,27 @@ partial class Studio
 
     void Remember()
     {
-        if (playing) return;
+        if (!playing) RecordUndo(scene.Clone(), scene.Objects.IndexOf(selected));
+    }
+
+    void RecordUndo(Scene before, int selectionIndex)
+    {
         if (past.Count >= 48)
         {
             var recent = past.Take(47).Reverse().ToArray();
             past.Clear();
             foreach (var snapshot in recent) past.Push(snapshot);
         }
-        past.Push((scene.Clone(), scene.Objects.IndexOf(selected)));
+        past.Push((before, selectionIndex));
         future.Clear(); dirty = true; UpdateToolbar();
     }
 
     void History(bool redoMode)
     {
+        if (FocusedPage is { } d) { (redoMode ? d.Page.Redo : d.Page.Undo)?.Invoke(); return; }
         if (playing) return;
+        if (!ConfirmPages(documents.Where(x => x.Owner != null))) return;
+        ClosePages(documents.Where(x => x.Owner != null), false);
         var from = redoMode ? future : past;
         if (from.Count == 0) return;
         (redoMode ? past : future).Push((scene.Clone(), scene.Objects.IndexOf(selected)));
@@ -53,9 +62,10 @@ partial class Studio
         dirty = true; RevealSelected(); RefreshAll(); Log(redoMode ? "已重做" : "已撤销");
     }
 
-    bool CanDiscard()
+    bool CanDiscard(bool allDocuments = false)
     {
         if (playing) TogglePlay();
+        if (!ConfirmPages(documents.Where(d => allDocuments || d.Owner != null))) return false;
         if (!dirty) return true;
         var response = MessageBox.Show(this, "是否保存对「" + scene.Name + "」的修改？", "淬光引擎", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
         return response == MessageBoxResult.No || (response == MessageBoxResult.Yes && Save());
@@ -67,7 +77,7 @@ partial class Studio
         string? target = filePath;
         if (target == null || saveAs)
         {
-            var dlg = new SaveFileDialog { Filter = SceneFilter, FileName = scene.Name + ".cgs", DefaultExt = ".cgs" };
+            var dlg = new SaveFileDialog { InitialDirectory = ProjectSceneDirectory, Filter = SceneFilter, FileName = scene.Name + ".cgs", DefaultExt = ".cgs" };
             if (dlg.ShowDialog(this) != true) return false;
             target = dlg.FileName;
         }
@@ -77,7 +87,7 @@ partial class Studio
             data.Name = Path.GetFileNameWithoutExtension(target);
             SceneFile.Save(data, target);
             scene.Name = data.Name; filePath = target; dirty = false;
-            Log("已保存  ·  " + target); RefreshAll(); return true;
+            TrackSceneFile(); Log("已保存  ·  " + target); RefreshAll(); return true;
         }
         catch (Exception ex) { Report(ex); return false; }
     }
@@ -86,7 +96,7 @@ partial class Studio
     {
         if (path == null)
         {
-            var dlg = new OpenFileDialog { Filter = SceneFilter };
+            var dlg = new OpenFileDialog { InitialDirectory = ProjectSceneDirectory, Filter = SceneFilter };
             if (dlg.ShowDialog(this) != true) return;
             path = dlg.FileName;
         }
@@ -102,12 +112,14 @@ partial class Studio
 
     void ReplaceScene(Scene next, string? path)
     {
+        ClosePages(documents.Where(d => d.Owner != null), false);
+        ActivatePage(null);
         scene = next; filePath = path; past.Clear(); future.Clear(); dirty = false;
         filter.Text = ""; assetFilter.Text = ""; assetPage = 0;
         selected = scene.Objects.FirstOrDefault(o => o.Name == "朱漆山门") ?? Light;
-        folded = false; RevealSelected(); sceneTime = 0; showGrid = scene.Objects.Count <= 3;
+        folded = false; RevealSelected(); sceneTime = 0;
         thumbnails.Clear(); gameView = false; wireframe = false;
-        Home(); RefreshAll(); Log("已打开  ·  " + scene.Name);
+        Home(); RefreshAll(); TrackSceneFile(); Log("已打开  ·  " + scene.Name);
     }
 
     static (byte[]?, int, int) DecodeTexture(ReadOnlyMemory<byte> content)
@@ -157,9 +169,12 @@ partial class Studio
         try
         {
             var obj = LoadModel(path);
+            var stored = StoreImportedModel(path, obj);
             float factor = obj.Scale.X;
             obj.Position = camera.Position + camera.Forward * 4 + camera.Right * offset - obj.Bounds().Center;
-            assetPage = 2; assetFilter.Text = ""; ShowPane(Pane.Project);
+            if (stored) BrowseFolder(Path.GetDirectoryName(project!.Find(obj.AssetId)!.Path)!);
+            else assetPage = 2;
+            assetFilter.Text = ""; ShowPane(Pane.Project);
             Insert(obj);
             Log("已导入  ·  " + Path.GetFileName(path) + "  ·  初始缩放 " + factor.ToString("0.####"));
         }
@@ -196,17 +211,6 @@ partial class Studio
         SetTool(2); RefreshAll(); Log("已添加  ·  " + o.Name);
     }
 
-    void CreateShape(string name)
-    {
-        var o = name == "空对象" ? new GameObject(name) : World.Primitive(name);
-        o.Position = camera.Position + camera.Forward * 4;
-        if (name == "平面") o.Position = new(o.Position.X, 0, o.Position.Z);
-        Insert(o);
-    }
-    (string, string, Action)[] CreateCommands() => [
-        ("创建空对象","Ctrl+Shift+N",()=>CreateShape("空对象")),("立方体","",()=>CreateShape("立方体")),
-        ("球体","",()=>CreateShape("球体")),("平面","",()=>CreateShape("平面")),("导入模型…","Ctrl+I",()=>Import())];
-
     void AlignCamera()
     {
         Remember(); MainCamera.Position = camera.Position; MainCamera.Rotation = new(camera.Pitch / GameObject.Rad, camera.Yaw / GameObject.Rad, 0);
@@ -214,6 +218,7 @@ partial class Studio
     }
     void Duplicate()
     {
+        if (DuplicateSelection()) return;
         if (selected.Source is World.Light or World.Camera) { Log("当前版本支持一个主摄像机和一个平行光"); return; }
         Remember();
         selected = scene.DuplicateTree(selected);
@@ -223,6 +228,7 @@ partial class Studio
     }
     void DeleteSelected()
     {
+        if (DeleteSelection()) return;
         if (selected.Source is World.Light or World.Camera) { Log("主摄像机和平行光不可删除"); return; }
         Remember(); Log("已删除  ·  " + selected.Name);
         var parent = selected.Parent;
@@ -235,17 +241,45 @@ partial class Studio
     }
     Scene? beforePlay;
     int beforeSelection;
+    PlaySession? session;
+    readonly GameSurface gameSurface = new();
+    void EndGame()
+    {
+        session?.Dispose(); session = null; gameSurface.Dispose();
+    }
+    void BeginGame()
+    {
+        EndGame();
+        scene = beforePlay!.Clone(); selected = scene.Objects[beforeSelection]; sceneTime = 0;
+        if (playbackSaves != null || args.Contains("--check"))
+            foreach (var keeper in scene.Objects.SelectMany(o=>o.Components).OfType<CuiGuang.Gameplay.AdventureComponent>())
+                keeper.UseSaveDirectory(playbackSaves ?? Path.GetFullPath("work/check/saves"));
+        session = new(scene);
+        gameSurface.Bind(session, ProjectRoot);
+        session.SceneChanged += () =>
+        {
+            if (!scene.Objects.Contains(selected)) selected = MainCamera;
+            gameSurface.Bind(session, ProjectRoot);
+            RevealSelected();
+            RefreshAll();
+        };
+        session.Start(scripts, ProjectRoot);
+    }
     void TogglePlay()
     {
+        ActivatePage(null);
         if (!playing)
         {
+            if (preferences.ClearOnPlay) ClearConsole();
             beforePlay = scene; beforeSelection = scene.Objects.IndexOf(selected);
-            scene = scene.Clone(); selected = scene.Objects[beforeSelection]; sceneTime = 0;
-            scene.Start();
+            try { BeginGame(); }
+            catch (Exception ex) { EndGame(); scene = beforePlay; selected = scene.Objects[beforeSelection]; beforePlay = null; Report(ex); return; }
             Log("预览运行中  ·  退出时还原场景");
         }
         else
         {
+            EndGame();
+            EndTape();
             scene = beforePlay!; selected = scene.Objects[beforeSelection]; beforePlay = null;
             Log("预览已停止，场景已还原");
         }
@@ -255,8 +289,23 @@ partial class Studio
     {
         UpdateToolbar(); RebuildHierarchy(); RebuildInspector(); RebuildAssets();
     }
+    void PausePreview()
+    {
+        if (!playing) return;
+        paused = !paused;
+        UpdateToolbar();
+    }
+    void StepPreview()
+    {
+        if (!playing) return;
+        paused = true;
+        Advance(1f / 60);
+        UpdateToolbar();
+    }
     void Shortcuts(object sender, KeyEventArgs e)
     {
+        DocumentKeys(FocusedPage, e);
+        if (e.Handled || activePage != null) return;
         if (e.Key == Key.Escape && dockDrag != null) { EndDockDrag(); e.Handled = true; return; }
         var ctrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
         var shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
@@ -267,16 +316,28 @@ partial class Studio
             if (!(ctrl && e.Key == Key.S)) return;
             screen.Focus();
         }
-        if (e.IsRepeat || mouseAction == "fly") return;
-        Action? action = ctrl ? e.Key switch
+        if (mouseAction == "fly")
         {
-            Key.N when shift => () => CreateShape("空对象"),
+            if (e.Key is Key.W or Key.A or Key.S or Key.D or Key.Q or Key.E) moved = true;
+            return;
+        }
+        if (e.IsRepeat) return;
+        if (gameView && playing && !ctrl && e.Key is not (Key.Escape or Key.F11 or Key.F12 or Key.F8 or Key.F6) && !(e.Key == Key.Space && shift)) return;
+        if (EditorShortcut(e)) { e.Handled = true; return; }
+        var pressed = e.Key == Key.System ? e.SystemKey : e.Key;
+        Action? action = ctrl ? pressed switch
+        {
+            Key.N when Keyboard.Modifiers.HasFlag(ModifierKeys.Alt) => () => CreateSceneObject("empty", selected),
+            Key.N when shift => () => CreateSceneObject("empty"),
+            Key.A when shift => OpenComponentPicker,
             Key.N => () => Reset(false),
             Key.O => () => OpenScene(),
             Key.S => () => Save(shift),
             Key.D => Duplicate,
             Key.I => () => Import(),
-            Key.P => TogglePlay,
+            Key.P when Keyboard.Modifiers.HasFlag(ModifierKeys.Alt) => StepPreview,
+            Key.P when shift => PausePreview,
+            Key.P => PlayWithScripts,
             Key.F when shift => AlignCamera,
             Key.Z => () => History(shift),
             Key.Y => () => History(true),
@@ -297,6 +358,8 @@ partial class Studio
             Key.Escape when expanded => Expand,
             Key.Escape when gameView => () => SetView(false),
             Key.F1 => Help,
+            Key.F6 => () => _ = CompileScripts(),
+            Key.F8 => OpenProfiler,
             Key.F2 => RenameSelected,
             Key.F11 => Maximize,
             Key.F12 => ExportImage,

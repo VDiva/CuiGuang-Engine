@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using CuiGuang.Core;
+using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 
@@ -41,11 +42,34 @@ public sealed partial class Renderer
         if (texture is not { Valid: true }) return null;
         if (!_maps.TryGetValue(texture, out var gpu))
         {
-            gpu = new(UploadTexture(_device, _context, texture.Bgra, texture.Width, texture.Height));
+            gpu = new(texture.Radiance ? UploadRadiance(texture) :
+                UploadTexture(_device, _context, texture.Bgra, texture.Width, texture.Height));
             _maps.Add(texture, gpu);
         }
         gpu.LastUsed = _frameNumber;
         return gpu.View;
+    }
+
+    // Decode RGBE before linear filtering and GPU mip generation. The scene file retains 4 bytes per pixel.
+    private ID3D11ShaderResourceView UploadRadiance(TextureMap image)
+    {
+        var bytes = image.Bgra;
+        var linear = new Half[bytes.Length];
+        for (int i = 0; i < bytes.Length; i += 4)
+        {
+            float scale = bytes[i + 3] == 0 ? 0 : MathF.ScaleB(1, bytes[i + 3] - 136);
+            linear[i] = (Half)Math.Min(65504, bytes[i + 2] * scale);
+            linear[i + 1] = (Half)Math.Min(65504, bytes[i + 1] * scale);
+            linear[i + 2] = (Half)Math.Min(65504, bytes[i] * scale);
+            linear[i + 3] = (Half)1;
+        }
+        using var texture = _device.CreateTexture2D(new Texture2DDescription(Format.R16G16B16A16_Float,
+            (uint)image.Width, (uint)image.Height, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget,
+            miscFlags: ResourceOptionFlags.GenerateMips));
+        _context.UpdateSubresource(linear, texture, rowPitch: (uint)image.Width * 8);
+        var view = _device.CreateShaderResourceView(texture);
+        _context.GenerateMips(view);
+        return view;
     }
 
     private void EvictMaps()
@@ -97,7 +121,7 @@ public sealed partial class Renderer
         frame.Fog = new(env.FogTint, env.FogDensity);
         frame.Effects = new(MathF.Pow(2, Math.Clamp(env.Exposure, -10, 10)), env.Bloom, env.AmbientOcclusion, env.Vignette);
         frame.Grade = new(env.Saturation, env.Contrast, env.Temperature, env.Reflections);
-        frame.Lens = new(env.FocusDistance, env.Aperture, input.Wireframe ? 1 : 0, 0);
+        frame.Lens = new(env.FocusDistance, env.Aperture, input.Wireframe ? 1 : 0, env.Panorama?.Radiance == true ? 1 : 0);
     }
 
     private void AddLight(in Matrix4x4 world, LocalLightComponent source, ref FrameData frame)
@@ -149,7 +173,8 @@ public sealed partial class Renderer
         public readonly ID3D11DepthStencilView Depth;
         public readonly ID3D11ShaderResourceView Resource;
         public readonly List<DrawCommand> Draws = new();
-        private readonly List<(GpuMesh Mesh, IndexSet Geometry, Matrix4x4 Transform)> _casters = new();
+        private int _count;
+        private bool _dirty;
         private Matrix4x4 _previous;
 
         public ShadowCascade(Renderer owner, uint size)
@@ -163,19 +188,33 @@ public sealed partial class Renderer
                 new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, mipLevels: 1)));
         }
 
+        public void Begin() => _count = 0;
+
+        // Retain depth-only commands. Avoid copying every caster twice when a single
+        // object moves. A mesh's material kind is immutable, but its pose may change.
+        public void Add(GpuMesh mesh, IndexSet geometry, in Matrix4x4 world, int kind)
+        {
+            int i = _count++;
+            if (i < Draws.Count)
+            {
+                ref readonly var old = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Draws)[i];
+                if (old.Mesh == mesh && old.Geometry == geometry && old.Data.World == world &&
+                    old.Revision == mesh.Revision) return;
+            }
+            var data = new ObjectData { World = world };
+            data.Material.W = kind;
+            var command = new DrawCommand(mesh, geometry, data, null, null, null, mesh.Revision);
+            if (i < Draws.Count) Draws[i] = command;
+            else Draws.Add(command);
+            _dirty = true;
+        }
+
         public bool Changed(Matrix4x4 projection)
         {
-            bool changed = projection != _previous || _casters.Count != Draws.Count;
-            for (int i = 0; i < Draws.Count && !changed; ++i)
-            {
-                var draw = Draws[i];
-                var old = _casters[i];
-                changed = old.Mesh != draw.Mesh || old.Geometry != draw.Geometry || old.Transform != draw.Data.World;
-            }
-            if (!changed) return false;
+            if (!_dirty && _previous == projection && _count == Draws.Count) return false;
+            if (_count < Draws.Count) Draws.RemoveRange(_count, Draws.Count - _count);
+            _dirty = false;
             _previous = projection;
-            _casters.Clear();
-            foreach (var draw in Draws) _casters.Add((draw.Mesh, draw.Geometry, draw.Data.World));
             return true;
         }
     }

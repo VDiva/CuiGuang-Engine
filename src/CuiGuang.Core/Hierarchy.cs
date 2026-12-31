@@ -85,6 +85,8 @@ public partial class Scene
     static Dictionary<GameObject, GameObject> CloneInto(Scene target, List<GameObject> items, GameObject? subtreeRoot)
     {
         var copies = items.ToDictionary(item => item, item => item.Clone());
+        // A play-mode scene clone keeps IDs. A second tree in the same scene must own its IDs.
+        if (subtreeRoot != null) ScriptReferences.Remap(copies.Values);
         foreach (var item in items)
         {
             var copy = copies[item];

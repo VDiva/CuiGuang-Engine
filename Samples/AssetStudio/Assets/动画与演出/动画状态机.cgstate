@@ -1,0 +1,9 @@
+{
+  "$logic": ".cgstate",
+  "MovingClip": -1,
+  "JumpClip": -1,
+  "Clip": 0,
+  "Speed": 1,
+  "Loop": true,
+  "FadeSeconds": 0.16
+}

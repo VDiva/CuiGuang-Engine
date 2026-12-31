@@ -1,0 +1,112 @@
+<UserControl x:Class="CuiGuang.Art.ArtPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="Microsoft YaHei UI" FontSize="13" Foreground="#1A304F"
+             AllowDrop="True" PreviewDragOver="DragFile" PreviewDrop="DropFile">
+    <UserControl.Resources>
+        <Style x:Key="Category" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Foreground" Value="#667C98"/>
+            <Setter Property="Margin" Value="11,13,8,5"/>
+        </Style>
+        <Style TargetType="RadioButton">
+            <Setter Property="GroupName" Value="ArtTask"/>
+            <Setter Property="Margin" Value="0,1"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="bg" Background="Transparent" Padding="12,8" CornerRadius="5">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#F1F5FB"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="bg" Property="Background" Value="#E4EEFF"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                                <Setter Property="Foreground" Value="#1856C0"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bg" Property="BorderThickness" Value="1"/>
+                                <Setter TargetName="bg" Property="BorderBrush" Value="#5288D6"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="8,6"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,3,7,3"/>
+            <Setter Property="BorderBrush" Value="#CAD6E5"/>
+            <Setter Property="Foreground" Value="#213952"/>
+        </Style>
+    </UserControl.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Background="White">
+        <Grid Margin="0,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="170"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Border CornerRadius="7" BorderBrush="#DCE6F3" BorderThickness="1" Background="#FAFCFF" VerticalAlignment="Top" Padding="7,2,7,10">
+                <StackPanel x:Name="TaskMenu" RadioButton.Checked="TaskChanged">
+                    <TextBlock Text="模型转换" Style="{StaticResource Category}"/>
+                    <RadioButton x:Name="FirstTask" Tag="Prefab" Content="分层预制体"/>
+                    <RadioButton Tag="Glb" Content="导出 GLB"/>
+                    <RadioButton Tag="Blend" Content="导出 Blender 工程"/>
+                    <RadioButton Tag="Fbx" Content="导出 FBX"/>
+                    <TextBlock Text="网格处理" Style="{StaticResource Category}"/>
+                    <RadioButton Tag="Merge" Content="合并网格"/>
+                    <RadioButton Tag="Split" Content="拆分网格"/>
+                    <RadioButton Tag="Unwrap" Content="智能 UV 展开"/>
+                    <RadioButton Tag="InspectUv" Content="检查 UV"/>
+                    <TextBlock Text="贴图处理" Style="{StaticResource Category}"/>
+                    <RadioButton Tag="Materials" Content="批量生成材质"/>
+                </StackPanel>
+            </Border>
+            <StackPanel Grid.Column="1" Margin="22,6,5,0">
+                <StackPanel x:Name="Options">
+                    <TextBlock x:Name="Heading" FontSize="19" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="Tips" Margin="0,6,0,17" Foreground="#506381" TextWrapping="Wrap" LineHeight="20"/>
+                    <TextBlock x:Name="InputTitle" FontWeight="SemiBold"/>
+                    <DockPanel Margin="0,3,0,10">
+                        <Button DockPanel.Dock="Right" Style="{DynamicResource Soft}" Content="选择来源" Click="SelectSource"/>
+                        <TextBox x:Name="SourcePath" TextChanged="SourceChanged"/>
+                    </DockPanel>
+                    <TextBlock Text="输出文件夹" FontWeight="SemiBold"/>
+                    <DockPanel Margin="0,3,0,10">
+                        <Button DockPanel.Dock="Right" Style="{DynamicResource Soft}" Content="选择目录" Click="SelectFolder"/>
+                        <TextBox x:Name="Destination"/>
+                    </DockPanel>
+                    <StackPanel x:Name="BlenderOptions" Visibility="Collapsed">
+                        <TextBlock Text="Blender 程序" FontWeight="SemiBold"/>
+                        <DockPanel Margin="0,3,0,10">
+                            <Button DockPanel.Dock="Right" Style="{DynamicResource Soft}" Content="选择程序" Click="SelectBlender"/>
+                            <TextBox x:Name="Executable" IsReadOnly="True"/>
+                        </DockPanel>
+                    </StackPanel>
+                    <CheckBox x:Name="FlipY" Visibility="Collapsed" Margin="0,4,0,10" Content="翻转法线贴图绿通道"/>
+                    <WrapPanel VerticalAlignment="Center">
+                        <Button x:Name="Go" Style="{DynamicResource Primary}" Click="Execute" MinWidth="120"/>
+                        <TextBlock Text="同名文件自动编号，保留原件。" Foreground="#667C98" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                    </WrapPanel>
+                </StackPanel>
+                <ProgressBar x:Name="Busy" Height="3" Visibility="Hidden" Margin="0,7"/>
+                <Border Background="#F5F8FD" BorderBrush="#DCE6F3" BorderThickness="1" CornerRadius="7" Padding="13,10">
+                    <StackPanel>
+                        <DockPanel>
+                            <Button x:Name="ShowOutput" Style="{DynamicResource Soft}" DockPanel.Dock="Right" Content="打开输出目录" Click="OpenOutput" Visibility="Collapsed"/>
+                            <TextBlock x:Name="Status" FontWeight="SemiBold" VerticalAlignment="Center" Text="等待选择来源"/>
+                        </DockPanel>
+                        <TextBox x:Name="Report" Background="Transparent" BorderThickness="0" Padding="0,4" MaxHeight="145"
+                                 IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                        <Image x:Name="Preview" Height="230" HorizontalAlignment="Left" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</UserControl>

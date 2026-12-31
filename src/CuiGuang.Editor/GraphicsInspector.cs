@@ -1,0 +1,319 @@
+using System.Globalization;
+using System.IO;
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using CuiGuang.Core;
+using CuiGuang.Rendering;
+using Microsoft.Win32;
+using static CuiGuang.Editor.Kit;
+
+namespace CuiGuang.Editor;
+
+partial class Studio
+{
+    int graphicsSlot;
+
+    void GraphicsMenu(FrameworkElement? anchor)
+    {
+        Menu(anchor,
+            ("创建点光源", "", () => CreateLocalLight(false)),
+            ("创建聚光灯", "", () => CreateLocalLight(true)),
+            ("环境与后处理…", "", () => EditEnvironment()),
+            ("导入全景天空…", "", () => ImportMap(map => EditEnvironment(e => e.Panorama = map), true)),
+            ("所选网格的材质槽", "", () =>
+            {
+                if (selected.Meshes.Count == 0) { Log("请先选中包含网格的对象"); return; }
+                lockedObject = null;
+                closedSections.Remove("独立材质槽");
+                RebuildInspector(); ScrollToGraphics("独立材质槽");
+            }),
+            ("为所选网格添加 LOD", "", () =>
+            {
+                if (selected.Meshes.Count == 0) { Log("请先选中包含网格的对象"); return; }
+                lockedObject = null;
+                RegisterComponent(selected, new LodGroupComponent());
+            }),
+            ("性能优先", "", () => EditEnvironment(e =>
+            {
+                e.Bloom = e.AmbientOcclusion = e.Aperture = e.Reflections = 0;
+                e.Cascades = false; e.Instancing = true;
+            })),
+            ("均衡画质", "", () => EditEnvironment(e =>
+            {
+                e.Bloom = e.AmbientOcclusion = 1;
+                e.Aperture = e.Reflections = 0;
+                e.Instancing = e.Cascades = true;
+            })),
+            ("高画质 · 屏幕空间反射", "", () => EditEnvironment(e =>
+            {
+                e.Bloom = 1; e.AmbientOcclusion = 1.15f; e.Reflections = .85f;
+                e.Instancing = e.Cascades = true;
+            })));
+    }
+
+    void CreateLocalLight(bool spot)
+    {
+        var o = new GameObject(spot ? "聚光灯" : "点光源")
+        {
+            Position = camera.Position + camera.Forward * 2,
+            Rotation = new(camera.Pitch / GameObject.Rad, -camera.Yaw / GameObject.Rad, 0)
+        };
+        o.Components.Add(spot ? new SpotLightComponent() : new PointLightComponent());
+        lockedObject = null;
+        Insert(o);
+    }
+
+    void EditEnvironment(Action<EnvironmentComponent>? change = null)
+    {
+        var sun = Light;
+        var env = sun.Components.OfType<EnvironmentComponent>().FirstOrDefault();
+        if (env == null || change != null)
+        {
+            Remember();
+            if (env == null) sun.Components.Add(env = new EnvironmentComponent());
+            if (change != null) { env.Enabled = true; change(env); }
+        }
+        closedSections.Remove("环境与天空");
+        lockedObject = null;
+        Select(sun);
+        ScrollToGraphics("环境与天空");
+    }
+
+    void ScrollToGraphics(string label)
+    {
+        // The section body is immediately after its header in the inspector stack.
+        foreach (var panel in inspector.Children.OfType<StackPanel>())
+        {
+            if (!Equals(panel.Tag, label)) continue;
+            var header = inspector.Children[inspector.Children.IndexOf(panel) - 1] as FrameworkElement;
+            if (header != null) Dispatcher.BeginInvoke(() => { if (header.IsLoaded) header.BringIntoView(); });
+            return;
+        }
+    }
+
+    void GraphicsInspector(GameObject obj)
+    {
+        if (obj.Meshes.Count > 0) SlotInspector(obj);
+        if (obj == Light && !obj.Components.Any(c => c is EnvironmentComponent))
+            inspector.Children.Add(Btn(Caption("sliders", "环境与后处理"), "设置天空、阴影和镜头效果",
+                () => EditEnvironment()).Margin(12, 4));
+        foreach (var component in obj.Components)
+        {
+            switch (component)
+            {
+                case LocalLightComponent light:
+                    LightInspector(obj, light);
+                    break;
+                case EnvironmentComponent env when obj == Light:
+                    EnvironmentInspector(obj, env);
+                    break;
+                case LodGroupComponent lod:
+                    var group = GraphicsSection(obj, lod, "cube", "自动细节层次", "LOD");
+                    Range(group, "中景距离", lod.MediumDistance, 0, 150, v => lod.MediumDistance = v);
+                    Range(group, "远景距离", lod.FarDistance, 0, 350, v => lod.FarDistance = v);
+                    Range(group, "剔除距离", lod.CullDistance, 0, 350, v => lod.CullDistance = v);
+                    group.Children.Add(Text("距离单位为米，剔除距离 0 表示关闭", Muted, 10.5).Margin(0, 3));
+                    break;
+            }
+        }
+    }
+
+    StackPanel GraphicsSection(GameObject obj, Component component, string icon, string title, string english)
+    {
+        var body = Section(icon, title, english);
+        body.Tag = title;
+        var remove = Tool("trash", "移除组件", () => { Remember(); obj.Components.Remove(component); RebuildInspector(); });
+        var enable = Tick(component.Enabled, () => { Remember(); component.Enabled = !component.Enabled; RebuildInspector(); });
+        Property(body, "启用", Docked(null, remove, enable));
+        return body;
+    }
+
+    void LightInspector(GameObject obj, LocalLightComponent light)
+    {
+        bool spot = light is SpotLightComponent;
+        var body = GraphicsSection(obj, light, "lamp", spot ? "聚光灯" : "点光源", spot ? "Spot Light" : "Point Light");
+        ColorField(body, "颜色", light.Color, c => light.Color = c);
+        Range(body, "亮度", light.Intensity, 0, 200, v => light.Intensity = v);
+        Range(body, "范围 (m)", light.Range, .01f, 100, v => light.Range = v);
+        if (light is SpotLightComponent cone)
+        {
+            Range(body, "内锥角", cone.InnerAngle, 0, 175, v => cone.InnerAngle = v);
+            Range(body, "外锥角", cone.OuterAngle, 1, 179, v => cone.OuterAngle = v);
+            body.Children.Add(Text("沿局部 −Z 照射，旋转物体可改变方向", Muted, 10.5).Margin(0, 3));
+        }
+        if (scene.Objects.Sum(o => o.Components.OfType<LocalLightComponent>().Count(l => l.Enabled && o.ActiveInHierarchy))
+            > Renderer.MaxLocalLights)
+            body.Children.Add(Text($"仅前 {Renderer.MaxLocalLights} 个活动光源参与渲染", Accent, 11));
+    }
+
+    void EnvironmentInspector(GameObject obj, EnvironmentComponent env)
+    {
+        var body = GraphicsSection(obj, env, "sun", "环境与天空", "Sky / IBL");
+        MapField(body, "全景贴图", env.Panorama, t => env.Panorama = t, true);
+        if (env.Panorama != null)
+            Range(body, "水平旋转", env.SkyRotation, -180, 180, v => env.SkyRotation = v);
+        Range(body, "天空亮度", env.SkyBrightness, 0, 4, v => env.SkyBrightness = v);
+        Range(body, "环境光", env.Ambient, 0, 4, v => env.Ambient = v);
+        ColorField(body, "雾色叠加", env.FogTint, c => env.FogTint = c);
+        Range(body, "雾密度", env.FogDensity, 0, 15, v => env.FogDensity = v);
+        Property(body, "级联阴影", Tick(env.Cascades, () => { Remember(); env.Cascades = !env.Cascades; RebuildInspector(); }));
+        Property(body, "GPU 实例", Tick(env.Instancing, () => { Remember(); env.Instancing = !env.Instancing; RebuildInspector(); }));
+        var effects = Section("sliders", "后处理", "Post Effects");
+        Range(effects, "曝光 EV", env.Exposure, -4, 4, v => env.Exposure = v);
+        Range(effects, "泛光", env.Bloom, 0, 3, v => env.Bloom = v);
+        Range(effects, "环境遮蔽", env.AmbientOcclusion, 0, 2, v => env.AmbientOcclusion = v);
+        Range(effects, "反射 SSR", env.Reflections, 0, 1, v => env.Reflections = v);
+        Range(effects, "饱和度", env.Saturation, 0, 2, v => env.Saturation = v);
+        Range(effects, "对比度", env.Contrast, .1f, 2, v => env.Contrast = v);
+        Range(effects, "色温偏移", env.Temperature, -1, 1, v => env.Temperature = v);
+        Range(effects, "暗角", env.Vignette, 0, 3, v => env.Vignette = v);
+        var lens = Section("camera", "景深", "Depth of Field");
+        Range(lens, "焦距 (m)", env.FocusDistance, .05f, 100, v => env.FocusDistance = v);
+        Range(lens, "模糊半径", env.Aperture, 0, 16, v => env.Aperture = v);
+        lens.Children.Add(Text("模糊半径为 0 时关闭景深", Muted, 10.5).Margin(0, 3));
+    }
+
+    void SlotInspector(GameObject obj)
+    {
+        int index = graphicsSlot = Math.Clamp(graphicsSlot, 0, obj.Meshes.Count - 1);
+        var mesh = obj.Meshes[index];
+        var material = mesh.Material;
+        var body = Section("material", "独立材质槽", "Slots", () =>
+        {
+            if (!obj.MaterialSlots.ContainsKey(index)) return;
+            Remember(); obj.MaterialSlots.Remove(index); RebuildInspector();
+        });
+        body.Tag = "独立材质槽";
+        string SlotName(int i) => $"{i + 1:D2}   {obj.Meshes[i].Material.Name}" + (obj.MaterialSlots.ContainsKey(i) ? "  •" : "");
+        var chooser = Btn(Docked(null, Icon("down", Soft, 13), Text(SlotName(index))), "切换材质槽", () => { });
+        chooser.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        chooser.Background = B(Dark);
+        chooser.Click += (_, _) =>
+        {
+            var menu = new ContextMenu { PlacementTarget = chooser, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+            for (int i = 0; i < obj.Meshes.Count; i++)
+            {
+                int captured = i;
+                var item = new MenuItem { Header = SlotName(i), IsChecked = i == index };
+                item.Click += (_, _) => { graphicsSlot = captured; RebuildInspector(); };
+                menu.Items.Add(item);
+            }
+            menu.IsOpen = true;
+        };
+        body.Children.Add(chooser.Margin(0, 3));
+        var slot = obj.MaterialSlots.GetValueOrDefault(index);
+        if (slot == null)
+        {
+            body.Children.Add(Btn(Caption("plus", "独立编辑此槽"), "单独控制这个网格的材质和贴图", () =>
+            {
+                Remember(); obj.MaterialSlots[index] = new MaterialSlot(); RebuildInspector();
+            }).Margin(0, 3));
+            return;
+        }
+        var tint = slot.Tint ?? obj.Tint;
+        ColorField(body, "颜色", new(tint.X, tint.Y, tint.Z), c => slot.Tint = new Vector4(c, 1));
+        Range(body, "金属度", slot.Metallic >= 0 ? slot.Metallic : obj.Metallic >= 0 ? obj.Metallic : material.Metallic,
+            0, 1, v => slot.Metallic = v);
+        Range(body, "粗糙度", slot.Roughness >= 0 ? slot.Roughness : obj.Roughness >= 0 ? obj.Roughness : material.Roughness,
+            0, 1, v => slot.Roughness = v);
+        Range(body, "自发光", slot.Emission >= 0 ? slot.Emission : material.Emission, 0, 8, v => slot.Emission = v);
+        MapField(body, "基础色", slot.Albedo, v => slot.Albedo = v, fallback: mesh.BaseColorBgra != null ? "模型贴图" : "未指定");
+        MapField(body, "法线贴图", slot.Normal, v => slot.Normal = v);
+        if (slot.Normal != null) Range(body, "法线强度", slot.NormalStrength, 0, 3, v => slot.NormalStrength = v);
+        MapField(body, "ORM 贴图", slot.Orm, v =>
+        {
+            slot.Orm = v;
+            if (v != null && slot.Metallic < 0) slot.Metallic = 1;
+            if (v != null && slot.Roughness < 0) slot.Roughness = 1;
+        });
+        if (slot.Orm != null)
+            body.Children.Add(Text("R 遮蔽    G 粗糙度    B 金属度", Muted, 10.5));
+        Range(body, "平铺 U", slot.Tiling.X, .01f, 16, v => slot.Tiling = new(v, slot.Tiling.Y));
+        Range(body, "平铺 V", slot.Tiling.Y, .01f, 16, v => slot.Tiling = new(slot.Tiling.X, v));
+        Range(body, "偏移 U", slot.Offset.X, -1, 1, v => slot.Offset = new(v, slot.Offset.Y));
+        Range(body, "偏移 V", slot.Offset.Y, -1, 1, v => slot.Offset = new(slot.Offset.X, v));
+    }
+
+    void ColorField(StackPanel panel, string label, Vector3 value, Action<Vector3> change)
+    {
+        static byte Byte(float v) => (byte)Math.Clamp((int)MathF.Round(v * 255), 0, 255);
+        var color = Color.FromRgb(Byte(value.X), Byte(value.Y), Byte(value.Z));
+        var field = new TextBox { Text = $"#{color.R:X2}{color.G:X2}{color.B:X2}", Width = 76, Height = 24 };
+        void SetColor(string text)
+        {
+            if (text.TrimStart('#') is { Length: 6 } hex && uint.TryParse(hex, NumberStyles.HexNumber,
+                CultureInfo.InvariantCulture, out uint rgb))
+            {
+                Remember();
+                change(new Vector3(rgb >> 16, (rgb >> 8) & 255, rgb & 255) / 255f);
+            }
+            RebuildInspector();
+        }
+        Commit(field, SetColor);
+        var swatch = Btn("", "选择颜色", () => { });
+        swatch.Background = new SolidColorBrush(color);
+        swatch.Height = 22;
+        swatch.Click += (_, _) =>
+        {
+            var menu = new ContextMenu { PlacementTarget = swatch };
+            foreach (string hex in new[] { "#FFFFFF", "#FFBE7F", "#FF643E", "#F2DE9C", "#86DFAB", "#5CB8FF", "#B08BFF", "#EB6CAD", "#808080" })
+            {
+                var chip = new Border { Background = B(hex), Width = 24, Height = 15 };
+                var item = new MenuItem { Header = Row(chip, Text(hex).Margin(9)) };
+                item.Click += (_, _) => SetColor(hex);
+                menu.Items.Add(item);
+            }
+            menu.IsOpen = true;
+        };
+        Property(panel, label, Docked(null, field.Margin(6, 0, 0), swatch));
+    }
+
+    void MapField(StackPanel body, string label, TextureMap? map, Action<TextureMap?> change, bool sky = false,
+        string fallback = "未指定")
+    {
+        var choose = Btn(Text(map?.Name ?? (sky ? "程序天空" : fallback), map != null ? Fg : Soft, 11.5),
+            map == null ? "导入贴图，像素数据随场景保存" : $"{map.Name}  ·  {map.Width} × {map.Height}",
+            () => ImportMap(t => { Remember(); change(t); RebuildInspector(); }, sky));
+        choose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        choose.Background = B(Dark);
+        var clear = Tool("close", "清除此贴图", () => { Remember(); change(null); RebuildInspector(); }, 23);
+        clear.IsEnabled = map != null;
+        Property(body, label, Docked(null, clear, choose));
+    }
+
+    void ImportMap(Action<TextureMap> accept, bool sky = false)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = sky ? "选择经纬全景图 · 建议宽高 2∶1" : "选择贴图",
+            Filter = sky ? "全景图|*.hdr;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff" : "图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        try
+        {
+            using var stream = File.OpenRead(dialog.FileName);
+            if (sky && Path.GetExtension(dialog.FileName).Equals(".hdr", StringComparison.OrdinalIgnoreCase))
+            {
+                accept(RadiancePanorama.Read(stream, Path.GetFileName(dialog.FileName)));
+                return;
+            }
+            var source = new BitmapImage();
+            source.BeginInit();
+            source.StreamSource = stream;
+            source.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            source.CacheOption = BitmapCacheOption.OnLoad;
+            source.EndInit();
+            BitmapSource image = source;
+            double scale = (sky ? 4096d : 2048d) / Math.Max(source.PixelWidth, source.PixelHeight);
+            if (scale < 1) image = new TransformedBitmap(image, new ScaleTransform(scale, scale));
+            image = new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
+            var bgra = new byte[checked(image.PixelWidth * image.PixelHeight * 4)];
+            image.CopyPixels(bgra, image.PixelWidth * 4, 0);
+            accept(new TextureMap(Path.GetFileName(dialog.FileName), image.PixelWidth, image.PixelHeight, bgra));
+        }
+        catch (Exception ex) { Report(ex); }
+    }
+}

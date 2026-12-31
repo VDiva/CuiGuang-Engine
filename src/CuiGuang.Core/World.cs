@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace CuiGuang.Core;
 
@@ -25,7 +26,54 @@ public static class World
         List<Vertex> v = new();
         List<int> t = new();
         void Add(int a, int b, int c, int d) => t.AddRange([a, b, c, c, d, a]);
-        if (shape == "球体")
+        if (shape is "圆柱体" or "胶囊体")
+        {
+            // A cylinder has two separate rim normals. The capsule hemispheres
+            // join the straight section tangentially. Unit diameter, height 2.
+            const int segments = 40;
+            int previous = -1;
+            void Ring(float height, float radius, float ny, float nr, bool join)
+            {
+                int start = v.Count;
+                for (int i = 0; i <= segments; i++)
+                {
+                    var angle = i * MathF.Tau / segments;
+                    Vector3 axis = new(MathF.Cos(angle), 0, MathF.Sin(angle));
+                    v.Add(new(axis * radius + Vector3.UnitY * height, axis * nr + Vector3.UnitY * ny,
+                        Vector4.One, new(i / (float)segments, .5f - height * .5f)));
+                    if (!join || i == 0) continue;
+                    int a = previous + i - 1, b = start + i - 1;
+                    if (v[a].Position != v[a + 1].Position) t.AddRange([a, b, a + 1]);
+                    if (v[b].Position != v[b + 1].Position) t.AddRange([a + 1, b, b + 1]);
+                }
+                previous = start;
+            }
+            if (shape == "圆柱体")
+            {
+                Ring(-1, 0, -1, 0, false);
+                Ring(-1, .5f, -1, 0, true);
+                Ring(-1, .5f, 0, 1, false);
+                Ring(1, .5f, 0, 1, true);
+                Ring(1, .5f, 1, 0, false);
+                Ring(1, 0, 1, 0, true);
+            }
+            else
+                foreach (int hemisphere in new[] { -1, 1 })
+                    for (int k = 0; k <= 12; k++)
+                    {
+                        int step = hemisphere < 0 ? k - 12 : k;
+                        float a = step * MathF.PI / 24;
+                        float nr = Math.Abs(step) == 12 ? 0 : MathF.Cos(a);
+                        Ring(.5f * (hemisphere + MathF.Sin(a)), nr * .5f, MathF.Sin(a), nr, previous >= 0);
+                    }
+        }
+        else if (shape == "四边形")
+        {
+            foreach (var (x, y) in new[] { (-1,-1),(1,-1),(1,1),(-1,1) })
+                v.Add(new(new(x * .5f, y * .5f, 0), Vector3.UnitZ, Vector4.One, new((x+1)*.5f,(1-y)*.5f)));
+            Add(0,1,2,3);
+        }
+        else if (shape == "球体")
         {
             for (int i = 0; i <= 32; i++)
             {
@@ -65,6 +113,7 @@ public static class World
 
     // Cache local bounds for groups of consecutive triangles. Copies share the immutable
     // mesh and its index, even when a parent moves. Unused meshes can still be collected.
+    [StructLayout(LayoutKind.Sequential)]
     readonly record struct PickBox(Vector3 Min, Vector3 Max, int Start, int End)
     {
         public bool Intersects(Vector3 p, Vector3 d, float near, float far)
@@ -86,6 +135,34 @@ public static class World
     }
 
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, PickBox[]> pickBoxes = new();
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PickQuery
+    {
+        public Vector3 Origin, Direction;
+        public float Near, Closest;
+        public Matrix4x4 Inverse;
+        public Vector3 Normal;
+    }
+
+    [DllImport(NativeEngine.Library, EntryPoint = "cg_pick_mesh", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
+    static extern unsafe int PickMesh(Vertex* vertices, int vertexCount, int* indices, int indexCount,
+        PickBox* boxes, int boxCount, PickQuery* query);
+
+    // Return true for a completed scan, including misses. A failed scan leaves
+    // the search distance untouched so the managed path can inspect the mesh.
+    static unsafe bool TryNativePick(Mesh mesh, PickBox[] boxes, Vector3 p, Vector3 d, float near, float closest,
+        in Matrix4x4 inverse, out PickQuery query)
+    {
+        query = new PickQuery { Origin = p, Direction = d, Near = near, Closest = closest, Inverse = inverse };
+        if (sizeof(PickQuery) != 108 || sizeof(PickBox) != 32 || sizeof(Vertex) != 48) return false;
+        fixed (Vertex* v = mesh.Vertices)
+        fixed (int* i = mesh.Indices)
+        fixed (PickBox* b = boxes)
+        fixed (PickQuery* q = &query)
+            return PickMesh(v, mesh.Vertices.Length, i, mesh.Indices.Length, b, boxes.Length, q) == 1;
+    }
 
     static PickBox[] IndexMesh(Mesh mesh)
     {
@@ -133,11 +210,25 @@ public static class World
             {
                 var boxes = pickBoxes.GetValue(mesh, IndexMesh);
                 if (!boxes[0].Intersects(p, d, near, closest)) continue;
+                // A single 48-triangle block already passed the root test. Small
+                // primitives stay local to avoid pinning three arrays per hit.
+                if (boxes.Length > 2 && NativeEngine.Enabled &&
+                    TryNativePick(mesh, boxes, p, d, near, closest, inverse, out var ray))
+                {
+                    if (ray.Closest < closest)
+                    {
+                        var n = Vector3.Normalize(ray.Normal);
+                        if (Vector3.Dot(n, direction) > 0) n = -n;
+                        closest = ray.Closest;
+                        hit = new(obj, origin + direction * closest, n, closest);
+                    }
+                    continue;
+                }
                 var idx = mesh.Indices;
                 var v = mesh.Vertices;
                 foreach (ref readonly var box in boxes.AsSpan(1))
                 {
-                    if (!box.Intersects(p, d, near, closest)) continue;
+                    if (boxes.Length > 2 && !box.Intersects(p, d, near, closest)) continue;
                     for (int i = box.Start; i + 2 < box.End; i += 3)
                     {
                         var a = v[idx[i]].Position;
@@ -192,7 +283,9 @@ public sealed class FlyCamera
 
     public void Match(GameObject camera)
     {
-        Orthographic = false;
+        var lens = camera.Get<CameraProjectionComponent>();
+        Orthographic = lens is { Enabled:true, Orthographic:true };
+        if (Orthographic) OrthoHeight = lens!.OrthographicSize * 2;
         Position = camera.Position;
         Look(camera.Rotation.Y * GameObject.Rad, camera.Rotation.X * GameObject.Rad);
     }

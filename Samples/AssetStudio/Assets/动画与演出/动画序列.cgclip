@@ -1,0 +1,7 @@
+{
+  "$logic": ".cgclip",
+  "Clip": 0,
+  "Speed": 1,
+  "Loop": true,
+  "FadeSeconds": 0.16
+}

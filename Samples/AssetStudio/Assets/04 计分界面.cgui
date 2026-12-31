@@ -1,0 +1,1 @@
+{"Kind":"cgui","Version":1,"Data":{"Elements":[{"Kind":0,"Text":"\u5F97\u5206  {score} / {goal}","X":3,"Y":4,"FontSize":18,"Color":"#FFF5D8","Click":0,"Target":"","OnlyOnWin":false,"Enabled":true}]}}

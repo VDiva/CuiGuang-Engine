@@ -57,6 +57,7 @@ public sealed class PrefabAsset
     {
         if (parent != null && !target.Objects.Contains(parent)) throw new InvalidOperationException("父级不属于当前场景。");
         var copy = Clone();
+        ScriptReferences.Remap(copy.Tree.Objects);
         copy.Root.Parent = parent;
         target.Objects.AddRange(copy.Tree.Objects);
         return copy.Root;
@@ -67,6 +68,7 @@ public sealed class PrefabAsset
         if (!target.Objects.Contains(old) || old.PrefabId != Root.PrefabId || old.Source is World.Camera or World.Light)
             throw new InvalidOperationException("请选择此预制体的实例。");
         var copy = Clone();
+        ScriptReferences.Remap(copy.Tree.Objects, copy.Root, old.ScriptId);
         copy.Root.Parent = old.Parent;
         copy.Root.Name = old.Name;
         copy.Root.Enabled = old.Enabled;
@@ -86,9 +88,26 @@ public sealed class PrefabAsset
 public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness, Dictionary<int, MaterialSlot> Slots)
 {
     static readonly JsonSerializerOptions Json = new() { IncludeFields = true };
+    // Optional in .cgmat files saved before editable graphs were supported.
+    public Dictionary<int, SurfaceGraph> Graphs { get; init; } = [];
+    public Dictionary<int, TextureMap> OriginalAlbedo { get; init; } = [];
 
-    public static MaterialAsset Capture(GameObject obj) =>
-        new(obj.Tint, obj.Metallic, obj.Roughness, obj.MaterialSlots.ToDictionary(x => x.Key, x => x.Value.Clone()));
+    public static MaterialAsset Create()
+    {
+        var graph = SurfaceGraph.Create();
+        return new(Vector4.One, graph.Metallic, graph.Roughness, new() { [0] = graph.BuildSlot(null) })
+            { Graphs = new() { [0] = graph } };
+    }
+
+    public static MaterialAsset Capture(GameObject obj)
+    {
+        var component = obj.Components.OfType<MaterialGraphComponent>().FirstOrDefault();
+        return new(obj.Tint, obj.Metallic, obj.Roughness, obj.MaterialSlots.ToDictionary(x => x.Key, x => x.Value.Clone()))
+        {
+            Graphs = component?.Graphs.ToDictionary(x => x.Key, x => x.Value.Copy()) ?? [],
+            OriginalAlbedo = component == null ? [] : new(component.OriginalAlbedo)
+        };
+    }
 
     public void Apply(GameObject obj, string id)
     {
@@ -97,10 +116,15 @@ public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness
         obj.MaterialSlots.Clear();
         foreach (var pair in Slots)
             if ((uint)pair.Key < obj.Meshes.Count) obj.MaterialSlots.Add(pair.Key, pair.Value.Clone());
+        obj.Components.RemoveAll(c => c is MaterialGraphComponent);
+        var graphs = Graphs.Where(p => (uint)p.Key < obj.Meshes.Count).ToDictionary(p => p.Key, p => p.Value.Copy());
+        if (graphs.Count > 0) obj.Add(new MaterialGraphComponent { Graphs = graphs,
+            OriginalAlbedo = OriginalAlbedo.Where(p => graphs.ContainsKey(p.Key)).ToDictionary() });
     }
 
     public void Save(string path)
     {
+        Validate();
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -117,9 +141,18 @@ public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness
         using var file = File.OpenRead(path);
         using var stream = new GZipStream(file, CompressionMode.Decompress);
         var result = JsonSerializer.Deserialize<MaterialAsset>(stream, Json);
-        if (result?.Slots == null || result.Slots.Any(s => s.Key < 0 || s.Value == null
+        return result?.Validate() ?? throw new InvalidDataException("材质文件无效。");
+    }
+
+    MaterialAsset Validate()
+    {
+        if (Slots == null || Slots.Any(s => s.Key < 0 || s.Value == null
             || s.Value.Albedo?.Valid == false || s.Value.Normal?.Valid == false || s.Value.Orm?.Valid == false))
             throw new InvalidDataException("材质文件无效。");
-        return result;
+        if (Graphs == null || Graphs.Any(s => s.Key < 0 || s.Value == null)) throw new InvalidDataException("材质图无效。");
+        if (OriginalAlbedo == null || OriginalAlbedo.Any(s => s.Key < 0 || s.Value?.Valid != true))
+            throw new InvalidDataException("原始底色贴图无效。");
+        foreach (var graph in Graphs.Values) graph.Validate();
+        return this;
     }
 }

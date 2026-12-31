@@ -1,0 +1,205 @@
+{
+  "Version": 1,
+  "Seed": 337,
+  "Duration": 4,
+  "Layers": [
+    {
+      "Name": "\u70DF\u7FBD",
+      "Emit": {
+        "Shape": "Cone",
+        "Path": "Fixed",
+        "X": 0,
+        "Y": 0.65,
+        "Z": 0,
+        "Radius": 0.25,
+        "Spread": 25,
+        "Speed": 1.55,
+        "Rate": 14,
+        "Burst": 0,
+        "Delay": 0,
+        "Duration": 3,
+        "Lifetime": 2.3,
+        "Triangles": null
+      },
+      "Move": {
+        "From": 0,
+        "Gravity": 0.15,
+        "Drag": 0.4,
+        "Wind": 0.3,
+        "Curl": 0.12
+      },
+      "Life": {
+        "From": 0,
+        "Size": [
+          0.2,
+          0.5,
+          0.8,
+          1,
+          1.3
+        ],
+        "Opacity": [
+          0,
+          0.35,
+          0.3,
+          0.2,
+          0
+        ],
+        "Speed": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ColorMix": [
+          0,
+          0.25,
+          0.5,
+          0.75,
+          1
+        ],
+        "Start": "#876961",
+        "End": "#445E70"
+      },
+      "Draw": {
+        "From": 0,
+        "Enabled": true,
+        "Style": "Smoke",
+        "Scale": 1.15,
+        "Tail": 0.2
+      }
+    },
+    {
+      "Name": "\u7130\u5FC3",
+      "Emit": {
+        "Shape": "Cone",
+        "Path": "Fixed",
+        "X": 0,
+        "Y": 0,
+        "Z": 0,
+        "Radius": 0.42,
+        "Spread": 12,
+        "Speed": 2.9,
+        "Rate": 100,
+        "Burst": 0,
+        "Delay": 0,
+        "Duration": 3,
+        "Lifetime": 0.94,
+        "Triangles": null
+      },
+      "Move": {
+        "From": 1,
+        "Gravity": -0.7,
+        "Drag": 0.4,
+        "Wind": 0,
+        "Curl": 0.12
+      },
+      "Life": {
+        "From": 1,
+        "Size": [
+          1,
+          0.92,
+          0.8,
+          0.45,
+          0
+        ],
+        "Opacity": [
+          1,
+          0.95,
+          0.7,
+          0.3,
+          0
+        ],
+        "Speed": [
+          1.8,
+          0.94,
+          1,
+          0.62,
+          0.35
+        ],
+        "ColorMix": [
+          0.1,
+          0.42,
+          0.86,
+          1,
+          1
+        ],
+        "Start": "#FFF7BA",
+        "End": "#FF3808"
+      },
+      "Draw": {
+        "From": 1,
+        "Enabled": true,
+        "Style": "Glow",
+        "Scale": 0.42,
+        "Tail": 0.2
+      }
+    },
+    {
+      "Name": "\u4F59\u70EC",
+      "Emit": {
+        "Shape": "Cone",
+        "Path": "Fixed",
+        "X": 0,
+        "Y": 0,
+        "Z": 0,
+        "Radius": 0.25,
+        "Spread": 30,
+        "Speed": 3.7,
+        "Rate": 28,
+        "Burst": 0,
+        "Delay": 0,
+        "Duration": 3,
+        "Lifetime": 1.36,
+        "Triangles": null
+      },
+      "Move": {
+        "From": 2,
+        "Gravity": -0.7,
+        "Drag": 0.4,
+        "Wind": 0,
+        "Curl": 0.12
+      },
+      "Life": {
+        "From": 2,
+        "Size": [
+          0.4,
+          1,
+          0.7,
+          0.4,
+          0.1
+        ],
+        "Opacity": [
+          0.2,
+          1,
+          0.8,
+          0.4,
+          0
+        ],
+        "Speed": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ColorMix": [
+          0,
+          0.25,
+          0.5,
+          0.75,
+          1
+        ],
+        "Start": "#FFF498",
+        "End": "#FF6721"
+      },
+      "Draw": {
+        "From": 2,
+        "Enabled": true,
+        "Style": "Streak",
+        "Scale": 0.03,
+        "Tail": 0.055
+      }
+    }
+  ]
+}

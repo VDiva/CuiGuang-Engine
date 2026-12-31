@@ -6,6 +6,12 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
+    sealed class MotionStats
+    {
+        public int Ticks, BitmapBusy, GpuBusy, QueueFull;
+    }
+    MotionStats? motionStats;
+
     // Run the same moving camera and a high-rate gizmo drag against the live WPF render loop.
     // Measure completed viewport updates, not how often the compositor calls us.
     async Task CheckMotion(string dir)
@@ -19,6 +25,7 @@ partial class Studio
         async Task Measure(string name, bool drag)
         {
             var intervals = new List<double>();
+            var stats = new MotionStats();
             var uiTime = new List<double>();
             var begin = timer.Elapsed.TotalSeconds;
             double lastFrame = 0, firstFrame = 0, prevX = 0;
@@ -52,7 +59,7 @@ partial class Studio
                     intervals.Add((now - lastFrame) * 1000);
                     uiTime.Add((now - previous) * 1000);
                 }
-                else { firstFrame = now; alloc = GC.GetAllocatedBytesForCurrentThread(); }
+                else { firstFrame = now; alloc = GC.GetAllocatedBytesForCurrentThread(); motionStats = stats; }
                 lastFrame = now;
             }
             CompositionTarget.Rendering += Simulate;
@@ -60,6 +67,7 @@ partial class Studio
             try { await Task.Delay(4800); }
             finally
             {
+                motionStats = null;
                 OnFrame -= Done;
                 CompositionTarget.Rendering -= Simulate;
                 mouseAction = "";
@@ -70,7 +78,8 @@ partial class Studio
             double P95(List<double> samples) => samples[(int)Math.Ceiling(.95 * samples.Count) - 1];
             log.Add($"{name} {frameBitmap!.PixelWidth}x{frameBitmap.PixelHeight}: {intervals.Count / (lastFrame - firstFrame):F1} fps, " +
                 $"p95 {P95(intervals):F2} ms, max {intervals[^1]:F2} ms, >25ms {intervals.Count(x => x > 25)}/{intervals.Count}, " +
-                $"UI draw p95 {P95(uiTime):F2} ms, {perFrame} bytes/frame (UI thread)");
+                $"UI draw p95 {P95(uiTime):F2} ms, {perFrame} bytes/frame (UI thread), " +
+                $"{CuiGuang.Core.NativeEngine.Backend} readback, ticks={stats.Ticks} bitmapBusy={stats.BitmapBusy} gpuBusy={stats.GpuBusy} queueFull={stats.QueueFull}");
             if (drag && selected.Position == start) throw new InvalidOperationException("Gizmo didn't move");
             selected.Position = start;
             camera.Position = origin; camera.Look(yaw, pitch);

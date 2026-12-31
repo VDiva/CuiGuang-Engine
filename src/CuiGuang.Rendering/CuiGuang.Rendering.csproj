@@ -4,7 +4,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.1.0</Version>
+    <Version>1.0.0-preview</Version>
+    <PrecompileShaders Condition="'$(PrecompileShaders)'=='' and '$(OS)'=='Windows_NT' and Exists('$(SystemRoot)\System32\d3dcompiler_47.dll')">true</PrecompileShaders>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
@@ -12,4 +13,21 @@
     <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
     <EmbeddedResource Include="**/*.hlsl" />
   </ItemGroup>
+  <UsingTask TaskName="CuiGuang.Rendering.CompileCuiGuangShaders" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Code Type="Class" Language="cs" Source="$(MSBuildProjectDirectory)/ShaderLibrary.cs" />
+    </Task>
+  </UsingTask>
+  <Target Name="CompileShaderLibrary" Inputs="@(EmbeddedResource);ShaderLibrary.cs;$(MSBuildProjectFullPath)"
+          Outputs="$(IntermediateOutputPath)shaders.bin" DependsOnTargets="PrepareForBuild">
+    <CompileCuiGuangShaders DirectoryPath="$(MSBuildProjectDirectory)/Shaders" Destination="$(IntermediateOutputPath)shaders.bin" />
+  </Target>
+  <Target Name="IncludeShaderLibrary" BeforeTargets="AssignTargetPaths"
+          Condition="'$(PrecompileShaders)'=='true' and '$(DesignTimeBuild)'!='true'" DependsOnTargets="CompileShaderLibrary">
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)shaders.bin" LogicalName="CuiGuang.ShaderLibrary" />
+      <FileWrites Include="$(IntermediateOutputPath)shaders.bin" />
+    </ItemGroup>
+  </Target>
 </Project>

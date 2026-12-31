@@ -1,0 +1,40 @@
+using CuiGuang;
+using CuiGuang.Config;
+using System;
+using System.IO;
+
+public sealed class TableDemo : Behaviour
+{
+    public string FilePath = "";
+    HotConfig<GameData> config;
+    float next;
+    string lastError;
+
+    void Start()
+    {
+        string file = string.IsNullOrWhiteSpace(FilePath) ?
+            Path.Combine(AppContext.BaseDirectory, "GameData.json") : FilePath;
+        config = new HotConfig<GameData>(file);
+        Reload();
+    }
+
+    void Update()
+    {
+        if (Time.time >= next) Reload();
+    }
+
+    void Reload()
+    {
+        next = Time.time + 1;
+        if (config.Poll())
+        {
+            foreach (var enemy in config.Current.T_Enemies)
+                Debug.Log($"{enemy.F_Name}  生命 {enemy.F_Hp}  攻击 {enemy.F_Attack}");
+        }
+        else if (config.Error != null && config.Error != lastError)
+        {
+            Debug.Log("数据表读取失败，继续使用原有配置。" + config.Error);
+        }
+        lastError = config.Error;
+    }
+}

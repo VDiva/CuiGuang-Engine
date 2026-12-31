@@ -1,0 +1,21 @@
+<Project>
+  <!-- Shipping a separate DLL keeps native loading identical for single-file players and source builds. -->
+  <PropertyGroup>
+    <NativeRoot>$(MSBuildThisFileDirectory)</NativeRoot>
+    <NativeCargo Condition="'$(NativeCargo)' == '' and Exists('$(CARGO_HOME)\bin\cargo.exe')">$(CARGO_HOME)\bin\cargo.exe</NativeCargo>
+    <NativeCargo Condition="'$(NativeCargo)' == '' and Exists('$(USERPROFILE)\.cargo\bin\cargo.exe')">$(USERPROFILE)\.cargo\bin\cargo.exe</NativeCargo>
+    <BuildRust Condition="'$(BuildRust)' == '' and '$(OS)' == 'Windows_NT' and '$(NativeCargo)' != ''">true</BuildRust>
+    <NativeCargo Condition="'$(NativeCargo)' == ''">cargo</NativeCargo>
+    <NativeToolchain Condition="'$(NativeToolchain)' == '' and Exists('$(USERPROFILE)\.rustup\toolchains\stable-x86_64-pc-windows-gnu\bin\rustc.exe')">+stable-x86_64-pc-windows-gnu</NativeToolchain>
+    <NativeDll>$(NativeRoot)target\release\cuiguang_native.dll</NativeDll>
+    <DefineConstants Condition="'$(BuildRust)' == 'false'">$(DefineConstants);CUIGUANG_MANAGED_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(BuildRust)' == 'true'">
+    <!-- Cargo can restore a cached artifact with an earlier timestamp when switching toolchains. -->
+    <None Include="$(NativeDll)" Link="cuiguang_native.dll" CopyToOutputDirectory="Always"
+          CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+  <Target Name="BuildCuiGuangNative" BeforeTargets="PrepareForBuild" Condition="'$(BuildRust)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Exec WorkingDirectory="$(NativeRoot)" Command="&quot;$(NativeCargo)&quot; $(NativeToolchain) build --release --locked --target-dir target" />
+  </Target>
+</Project>

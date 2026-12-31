@@ -1,0 +1,16 @@
+{
+  "$logic": ".cgquest",
+  "Id": "gather",
+  "Goals": [
+    {
+      "Id": "collect",
+      "Count": 3
+    }
+  ],
+  "Rewards": [
+    {
+      "Id": "coin",
+      "Count": 10
+    }
+  ]
+}
