@@ -16,6 +16,7 @@ static void Invalid(Action action)
 var dir = Directory.CreateTempSubdirectory("CGLogic-");
 try
 {
+    ExtendedLogicChecks.Run(dir.FullName);
     var loaded = new Dictionary<string, LogicAsset>();
     foreach (var ext in new[] { ".cgbp", ".cgclip", ".cgstate", ".cgbt", ".cgbb", ".cgdialogue", ".cgquest", ".cgskill", ".cgtable" })
     {
@@ -40,6 +41,56 @@ try
     Invalid(() => graph.Save(bp));
     Invalid(() => loaded[".cgquest"].Save(bp));
     Check(((BlueprintAsset)LogicAsset.Load(bp)).Edges.Count == 2, "invalid save preserves source");
+    {
+        string typedPath = Path.Combine(dir.FullName, "KeyDoor.cgbp");
+        var typed = BlueprintAsset.KeyDoor();
+        typed.Nodes[4] = typed.Nodes[4] with { Collapsed=true };
+        typed.Nodes[8].Data.Target = "fallback";
+        typed.Nodes.Add(new(false,0,510,new()) { Flow=new(FlowOp.Object,"门") });
+        typed.Edges.Add(new(10,8,true) { Output=FlowPin.Value,Input=FlowPin.Target });
+        typed.Save(typedPath);
+        var decoded = (BlueprintAsset)LogicAsset.Load(typedPath);
+        Check(decoded.Edges.SequenceEqual(typed.Edges) && decoded.Nodes[4].Collapsed, "typed ports and folded node survive reload");
+        var flowScene = World.Create(false);
+        var controller = World.Primitive("球体"); controller.Name="controller";
+        var door = World.Primitive("立方体"); door.Name="门";
+        flowScene.Objects.AddRange([controller,door]);
+        foreach(var rule in decoded.Compile()) controller.Add(rule);
+        string scenePath = Path.Combine(dir.FullName,"flow.cgs");
+        SceneFile.Save(flowScene,scenePath);
+        using var liveFlow = new PlaySession(SceneFile.Load(scenePath));
+        liveFlow.Start();
+        CuiGuang.Input.Sample(["F"]); liveFlow.Step(.01f);
+        Check(!liveFlow.Find("门")!.Enabled && liveFlow.BlueprintVariables(liveFlow.Find("controller")!)["Keys"]==0,
+            "object pin overrides fallback target after scene reload");
+        CuiGuang.Input.Sample([]); liveFlow.Step(.01f);
+        CuiGuang.Input.Sample(["F"]); liveFlow.Step(.01f); CuiGuang.Input.Sample([]);
+        Check(!liveFlow.Find("门")!.Enabled && door.Enabled, "second keypress follows false path and source scene stays intact");
+        decoded.Edges.Add(new(2,6,true) { Output=FlowPin.Value,Input=FlowPin.A });
+        Invalid(() => decoded.Save(typedPath));
+    }
+    {
+        var controls = new GameObject("Pause controls");
+        controls.Add(new VisualLogicComponent { Key = "P", Action = GameAction.Pause });
+        controls.Add(new VisualLogicComponent { Key = "P", Action = GameAction.AddScore });
+        controls.Add(new VisualLogicComponent { Key = "P", Action = GameAction.Restart, Enabled = false });
+        using var game = new PlaySession(new Scene { Objects = { controls } });
+        game.Start();
+        game.Paused = true;
+        game.Step(.02f);
+        Check(game.Paused && game.Elapsed == 0, "idle pause freezes the game clock");
+        controls.Enabled = false;
+        CuiGuang.Input.Sample(["P"]); game.Step(.02f);
+        Check(game.Paused, "inactive owner cannot resume play");
+        controls.Enabled = true;
+        CuiGuang.Input.Sample(["P"]); game.Step(.02f);
+        Check(game.Paused, "held key cannot resume play");
+        CuiGuang.Input.Sample([]);
+        CuiGuang.Input.Sample(["P"]); game.Step(.02f);
+        Check(!game.Paused && !game.RestartRequested && game.Score == 0 && game.Elapsed == 0,
+            "only enabled pause controls respond while paused");
+        CuiGuang.Input.Sample([]);
+    }
     var malformed = Path.Combine(dir.FullName, "broken.cgbp");
     File.WriteAllText(malformed, """{"$logic":".cgbp","Nodes":null}""");
     Invalid(() => LogicAsset.Load(malformed));
@@ -58,6 +109,53 @@ try
     state.JumpClip = -2;
     Invalid(() => state.Apply(animator));
     Check(animator.JumpClip == 3, "invalid state does not change target");
+
+    string graphFile = Path.Combine(dir.FullName, "Conditional.cgstate");
+    var conditional = new StateMachineAsset
+    {
+        Nodes = [new(0, 100, 125), new(1, 390, 125), new(3, 100, 250)],
+        Transitions = [new(0, 1, "Speed", AnimationCondition.Greater, .5f, .22f),
+            new(-1, 0, "Stop", AnimationCondition.Trigger)],
+        Markers = [new(1, .1f, "OnStep")]
+    };
+    conditional.Save(graphFile);
+    var reloaded = (StateMachineAsset)LogicAsset.Load(graphFile);
+    Check(reloaded.Nodes.SequenceEqual(conditional.Nodes) && reloaded.Transitions.SequenceEqual(conditional.Transitions)
+        && reloaded.Markers.SequenceEqual(conditional.Markers), "state layout, conditions and events round trip");
+    reloaded.Apply(animator);
+    Check(animator.Transitions is [{ Threshold: .5f, Fade: .22f }, { From: -1 }] &&
+        animator.Markers is [{ Function: "OnStep" }], "controller assignment");
+    reloaded.Transitions[0] = reloaded.Transitions[0] with { Threshold = float.NaN };
+    Invalid(() => reloaded.Apply(animator));
+    Check(animator.Transitions![0].Threshold == .5f, "invalid edits preserve target");
+    reloaded.Transitions.Clear();
+    reloaded.Markers.Add(new(-1, 0, ""));
+    Invalid(() => reloaded.Save(graphFile));
+    Check(((StateMachineAsset)LogicAsset.Load(graphFile)).Transitions.Count == 2, "bad marker preserves previous file");
+    Console.WriteLine("PASS conditional states, disconnected node, trigger, marker and invalid graph rejection");
+
+    conditional.StateBlends[0] = new BlendTree1D { Parameter = "Speed", Nodes = [new(0, 0), new(1, 1), new(2, 3)] };
+    conditional.Transitions[0] = conditional.Transitions[0] with
+        { AdditionalConditions = [new("Grounded", AnimationCondition.If)] };
+    conditional.Save(graphFile);
+    var mixed = (StateMachineAsset)LogicAsset.Load(graphFile);
+    mixed.Apply(animator);
+    var copied = new StateMachineAsset();
+    copied.CopyControllerFrom(animator);
+    Check(copied.StateBlends[0].Nodes.Length == 3 && copied.Transitions[0].Rule(1).Parameter == "Grounded",
+        "state blend and compound condition round trip");
+    mixed.StateBlends[0].Nodes[1] = new(1, 0);
+    Invalid(() => mixed.Apply(animator));
+    mixed.StateBlends[0].Nodes[1] = new(1, 1);
+    mixed.Transitions[0].AdditionalConditions![0] = new("", AnimationCondition.Trigger);
+    Invalid(() => mixed.Save(graphFile));
+    copied.StateBlends[0].Nodes[1] = new(1, 9);
+    Check(animator.StateBlends![0].Nodes[1].Threshold == 1 && animator.Transitions![0].Rule(1).Parameter == "Grounded",
+        "state blend deep copy and invalid condition isolation");
+    File.WriteAllText(graphFile, """{"$logic":".cgstate","Clip":0,"Transitions":[{"From":0,"To":1,"Parameter":"Run","Condition":0}]}""");
+    var legacy = (StateMachineAsset)LogicAsset.Load(graphFile);
+    legacy.Apply(animator);
+    Check(animator.StateBlends == null && animator.Transitions![0].RuleCount == 1, "legacy state overwrites previous blend");
 
     var behavior = (BehaviorAsset)loaded[".cgbt"];
     var bb = (BlackboardAsset)loaded[".cgbb"];

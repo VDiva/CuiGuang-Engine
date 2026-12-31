@@ -1,0 +1,114 @@
+{
+  "$logic": ".cgstate",
+  "MovingClip": -1,
+  "JumpClip": -1,
+  "Nodes": [
+    {
+      "Clip": 1,
+      "X": 32,
+      "Y": 32
+    },
+    {
+      "Clip": 0,
+      "X": 320,
+      "Y": 32
+    }
+  ],
+  "Transitions": [
+    {
+      "From": 1,
+      "To": 0,
+      "Parameter": "Stop",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.16,
+      "AdditionalConditions": [
+        {
+          "Parameter": "Speed",
+          "Condition": 3,
+          "Threshold": 0.1
+        }
+      ]
+    },
+    {
+      "From": 0,
+      "To": 1,
+      "Parameter": "Resume",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.16,
+      "AdditionalConditions": [
+        {
+          "Parameter": "Speed",
+          "Condition": 2,
+          "Threshold": 0.1
+        }
+      ],
+      "MatchAny": true,
+      "ExitTime": 0.8
+    }
+  ],
+  "Markers": [
+    {
+      "Clip": 1,
+      "Time": 0.1,
+      "Function": "OnFootL"
+    },
+    {
+      "Clip": 1,
+      "Time": 0.59,
+      "Function": "OnFootR"
+    }
+  ],
+  "StateBlends": {},
+  "StateBlends2D": {
+    "1": {
+      "ParameterX": "Stride",
+      "ParameterY": "Speed",
+      "SynchronizePhase": true,
+      "Nodes": [
+        {
+          "Clip": 0,
+          "X": 0,
+          "Y": 0
+        },
+        {
+          "Clip": 1,
+          "X": -1,
+          "Y": 1
+        },
+        {
+          "Clip": 2,
+          "X": 1,
+          "Y": 1
+        }
+      ]
+    }
+  },
+  "StateSettings": {
+    "0": {
+      "Speed": 1,
+      "Loop": false
+    }
+  },
+  "Layers": [
+    {
+      "Clip": 2,
+      "Weight": 0.26,
+      "Speed": 1,
+      "Loop": true,
+      "Time": 0,
+      "Enabled": true,
+      "LocalSpace": true,
+      "RootBoneMask": null,
+      "BoneMask": [
+        "Plate 5",
+        "Plate 9"
+      ]
+    }
+  ],
+  "Clip": 1,
+  "Speed": 1,
+  "Loop": true,
+  "FadeSeconds": 0.16
+}

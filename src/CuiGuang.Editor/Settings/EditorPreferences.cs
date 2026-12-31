@@ -9,6 +9,8 @@ internal sealed record EditorPreferences
     public bool AutoBackup { get; init; } = true;
     public int BackupSeconds { get; init; } = 90;
     public bool ClearOnPlay { get; init; }
+    // An empty path follows auto-detection. An IDE update can move a saved executable.
+    public string ScriptEditor { get; init; } = "";
     public bool Grid { get; init; }
     public bool Snap { get; init; }
     public float MoveStep { get; init; } = .5f;
@@ -16,6 +18,11 @@ internal sealed record EditorPreferences
     public float ScaleStep { get; init; } = .1f;
     public float LookSensitivity { get; init; } = 1f;
     public bool InvertY { get; init; }
+    public bool McpEnabled { get; init; } = true;
+
+    internal static bool McpDisabledByEnvironment => Environment.GetEnvironmentVariable("CUIGUANG_MCP") == "0";
+    // An unreadable file must not silently re-enable previously disabled access.
+    internal static bool McpAllowed => !McpDisabledByEnvironment && Load(out var warning).McpEnabled && warning == null;
 
     static readonly JsonSerializerOptions Json = new()
     {

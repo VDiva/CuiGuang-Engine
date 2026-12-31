@@ -5,7 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)VlcPlayback.cs" Link="VlcPlayback.cs" />
-    <Compile Include="$(MSBuildThisFileDirectory)VlcMediaView.cs" Link="VlcMediaView.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)VlcMediaView.cs" Link="VlcMediaView.cs" Condition="'$(UseWPF)' == 'true'" />
     <PackageReference Include="LibVLCSharp" Version="3.10.2" />
     <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.24"
                       GeneratePathProperty="true" ExcludeAssets="build" PrivateAssets="all" />

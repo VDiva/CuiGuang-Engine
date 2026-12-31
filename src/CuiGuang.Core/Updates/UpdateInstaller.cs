@@ -1,4 +1,3 @@
-using System.Text.Json;
 using CuiGuang.Core;
 using static CuiGuang.Updates.UpdateFormat;
 
@@ -57,9 +56,16 @@ internal static class UpdateInstaller
                 if (file.Guid!="") ProjectDatabase.Write(target+".meta",new {Guid=file.Guid},false);
                 progress?.Report(new("正在安装 "+release.Version,++count,release.Files.Length));
             }
-            File.WriteAllBytes(Local(stage,ManifestFile),JsonSerializer.SerializeToUtf8Bytes(signed));
+            File.WriteAllBytes(Local(stage, ManifestFile), SerializeSigned(signed));
             token.ThrowIfCancellationRequested();
-            Directory.Move(stage,destination);
+            if (Directory.Exists(destination))
+            {
+                var existingLock = Local(destination, "version.lock");
+                if (File.Exists(existingLock))
+                    using (File.Open(existingLock, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                Directory.Delete(destination, true);
+            }
+            Directory.Move(stage, destination);
         }
         finally { if (Directory.Exists(stage)) Directory.Delete(stage,true); }
         foreach (var file in downloads)
@@ -69,22 +75,38 @@ internal static class UpdateInstaller
         }
     }
 
+    static readonly TimeSpan DefaultStageOrphanGrace = TimeSpan.FromMinutes(10);
+
     // Never remove an installation still held by another running game.
-    internal static void Prune(string cache,long active,long previous)
+    internal static void Prune(string cache, long active, long previous, TimeSpan? stageOrphanGrace = null)
     {
+        var grace = stageOrphanGrace ?? DefaultStageOrphanGrace;
         foreach (string dir in Directory.EnumerateDirectories(cache))
         {
             string name = Path.GetFileName(dir);
-            if (!(name.StartsWith("version-",StringComparison.Ordinal) && long.TryParse(name[8..],out long id)
-                    && name=="version-"+id && id>0 && id!=active && id!=previous) &&
-                !(name.StartsWith("stage-",StringComparison.Ordinal) && Guid.TryParseExact(name[6..],"N",out _))) continue;
+            bool isVersion = name.StartsWith("version-", StringComparison.Ordinal) &&
+                long.TryParse(name[8..], out long id) && name == "version-" + id &&
+                id > 0 && id != active && id != previous;
+            bool isStage = !isVersion && name.StartsWith("stage-", StringComparison.Ordinal) &&
+                Guid.TryParseExact(name[6..], "N", out _);
+            if (!isVersion && !isStage) continue;
             try
             {
-                var root=Local(cache,name);
-                var marker=Local(root,"version.lock");
-                if (!File.Exists(marker)) continue;
-                using (File.Open(marker,FileMode.Open,FileAccess.ReadWrite,FileShare.None)) { }
-                Directory.Delete(root,true);
+                var root = Local(cache, name);
+                var marker = Local(root, "version.lock");
+                if (File.Exists(marker))
+                {
+                    using (File.Open(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                    Directory.Delete(root, true);
+                }
+                else if (isStage)
+                {
+                    // Clean up orphaned stage-* directories left behind before version.lock was created.
+                    var info = new DirectoryInfo(root);
+                    var now = DateTime.UtcNow;
+                    if (now - info.LastWriteTimeUtc >= grace && now - info.CreationTimeUtc >= grace)
+                        Directory.Delete(root, true);
+                }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }

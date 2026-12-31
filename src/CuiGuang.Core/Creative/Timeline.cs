@@ -119,21 +119,34 @@ public sealed class TimelineComponent : GameComponent
         ResolveRig(owner, scene, time, length);
     }
 
-    // The camera is usually object zero. Re-evaluate only its constraint after physics and LateUpdate,
-    // without advancing the timeline or rewinding a script-driven camera transform.
-    internal static void ResolveCamera(Scene scene)
+    // Re-evaluate only the active camera constraint after physics and LateUpdate.
+    internal static void ResolveCamera(PlaySession game, float dt)
     {
-        var camera = scene.Objects.Count > 0 && scene.Objects[0].Source == World.Camera
-            ? scene.Objects[0] : scene.Objects.FirstOrDefault(o => o.Source == World.Camera);
+        var scene = game.Scene;
+        var camera = World.FindMainCamera(scene);
         if (camera is not { ActiveInHierarchy: true }) return;
+        bool cinematic = false;
         foreach (var component in camera.Components)
-            if (component is TimelineComponent { Enabled: true, Rig: not CameraRig.Keyframes } timeline)
-                timeline.ResolveRig(camera, scene, timeline.elapsed, Math.Clamp(timeline.Duration, .01f, 86400));
+        {
+            if (component is not TimelineComponent { Enabled: true } timeline) continue;
+            if (timeline.Rig == CameraRig.Keyframes)
+            {
+                cinematic |= timeline.Tracks.Count != 0;
+                continue;
+            }
+            cinematic = true;
+            timeline.ResolveRig(camera, scene, timeline.elapsed, Math.Clamp(timeline.Duration, .01f, 86400));
+        }
+        if (camera.Get<ThirdPersonCameraComponent>() is { } rig)
+        {
+            if (cinematic) rig.YieldToTimeline();
+            else rig.Resolve(game, camera, dt);
+        }
     }
 
     void ResolveRig(GameObject owner, Scene? scene, float time, float length)
     {
-        if (owner.Source != World.Camera || Rig == CameraRig.Keyframes || string.IsNullOrEmpty(Target)) return;
+        if (!World.IsCamera(owner) || Rig == CameraRig.Keyframes || string.IsNullOrEmpty(Target)) return;
         if (scene?.Objects.FirstOrDefault(o => o.Name == Target && o != owner) is not { } focus) return;
         var target = focus.WorldPosition;
         if (Rig is CameraRig.Orbit or CameraRig.Follow)
@@ -143,9 +156,6 @@ public sealed class TimelineComponent : GameComponent
                 : Offset;
             owner.TrySetWorldPosition(target + offset);
         }
-        Vector3 delta = target - owner.WorldPosition;
-        if (delta.LengthSquared() > 1e-10f)
-            owner.Rotation = new(MathF.Atan2(delta.Y, new Vector2(delta.X, delta.Z).Length()) / GameObject.Rad,
-                MathF.Atan2(delta.X, -delta.Z) / GameObject.Rad, 0);
+        World.AimCamera(owner, target - owner.WorldPosition);
     }
 }

@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 set "input=%~f1"
 cd /d "%~dp0" || exit /b 1
-set "studio=build\CuiGuang-Rust-Studio-win-x64\cuiguang-studio.exe"
+set "studio=build\CuiGuang-Studio-win-x64\cuiguang-studio.exe"
 if exist "%USERPROFILE%\.dotnet\dotnet.exe" set "PATH=%USERPROFILE%\.dotnet;%PATH%"
 
 if /i "%~1"=="--rust" goto select
@@ -12,7 +12,7 @@ if "%~1"=="" goto hub
 if /i "%~1"=="--hub" goto hub
 if /i "%~1"=="--new-project" goto hub
 if exist "%input%\*.cgproject" goto auto
-for %%E in (.cgs .cgproject .unity .prefab) do if /i "%~x1"=="%%E" goto auto
+for %%E in (.cgs .cgproject .prefab) do if /i "%~x1"=="%%E" goto auto
 
 :fallback
 dotnet run --project src\CuiGuang.Editor -c Release -- %*

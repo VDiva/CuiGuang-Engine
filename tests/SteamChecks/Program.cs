@@ -68,8 +68,14 @@ Check(b.Joins == 1, "Active game stays in place");
 
 byte[] full = new byte[NetworkLimits.MaxPacketSize];
 full[^1] = 87;
-server.Send(Guest, [10]);
+Check(a.LastMode == DeliveryMode.Reliable && b.LastMode == DeliveryMode.Reliable, "Reliable handshake");
+server.Send(Guest, [10], DeliveryMode.Unreliable);
+Check(a.LastMode == DeliveryMode.Unreliable, "Pose delivery mode reaches Steam");
+a.DropUnreliable = true;
+server.Send(Guest, [11], DeliveryMode.Unreliable);
+Check(server.Accepts(Guest), "Dropped pose does not disconnect the Steam peer");
 server.Send(Guest, full);
+Check(a.LastMode == DeliveryMode.Reliable, "Reliable delivery remains the default");
 client.Send(Other, [1]);
 client.Send(0, [20, 21]);
 var received = Read(client);
@@ -161,8 +167,12 @@ sealed class FakeSteam(ulong id) : ISteamApi
         ObjectDisposedException.ThrowIf(Disposed, this);
         while (Inbox.TryDequeue(out var item)) session.Received(item.Peer, item.Packet);
     }
-    public bool Send(ulong remote, byte[] packet)
+    public DeliveryMode? LastMode;
+    public bool DropUnreliable;
+    public bool Send(ulong remote, byte[] packet, DeliveryMode mode)
     {
+        LastMode = mode;
+        if (DropUnreliable && mode == DeliveryMode.Unreliable) return false;
         if (remote != Target.UserId) throw new InvalidOperationException("Unexpected target");
         Target.Inbox.Enqueue((id, packet));
         return true;

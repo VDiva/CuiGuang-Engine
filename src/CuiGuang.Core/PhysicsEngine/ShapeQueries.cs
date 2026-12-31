@@ -1,0 +1,128 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using BepuPhysics.Collidables;
+using BepuUtilities.Memory;
+
+namespace CuiGuang.Core;
+
+public sealed partial class Physics
+{
+    // Store only managed geometry in the cache. A replacement mesh invalidates it
+    // without binding the lifetime of a scene or an animation to a native buffer.
+    sealed class MeshGeometry
+    {
+        static readonly ConditionalWeakTable<GameObject, MeshGeometry> cache = new();
+        Mesh[] sources = [];
+        public Vector3[] Vertices = [];
+        public Vector3 Center, Half;
+        int[] triangles = [];
+        int[]? hull;
+
+        public static MeshGeometry For(GameObject owner)
+        {
+            var item = cache.GetValue(owner, _ => new());
+            if (!System.Runtime.InteropServices.CollectionsMarshal.AsSpan(owner.Meshes).SequenceEqual(item.sources))
+                item.Build(owner);
+            return item;
+        }
+
+        void Build(GameObject owner)
+        {
+            sources = owner.Meshes.ToArray();
+            hull = null;
+            var points = new List<Vector3>();
+            var indices = new List<int>();
+            var min = new Vector3(float.PositiveInfinity);
+            var max = new Vector3(float.NegativeInfinity);
+            foreach (var mesh in sources)
+            {
+                int start = points.Count;
+                foreach (var vertex in mesh.Vertices)
+                {
+                    points.Add(vertex.Position);
+                    min = Vector3.Min(min, vertex.Position);
+                    max = Vector3.Max(max, vertex.Position);
+                }
+                for (int i = 0; i + 2 < mesh.Indices.Length; i += 3)
+                {
+                    int a = mesh.Indices[i], b = mesh.Indices[i + 1], c = mesh.Indices[i + 2];
+                    if ((uint)a >= mesh.VertexCount || (uint)b >= mesh.VertexCount || (uint)c >= mesh.VertexCount) continue;
+                    indices.Add(start + a); indices.Add(start + b); indices.Add(start + c);
+                }
+            }
+            Vertices = points.ToArray();
+            triangles = indices.ToArray();
+            Center = (min + max) * .5f;
+            Half = Vector3.Max((max - min) * .5f, new(.001f));
+        }
+
+        int[] BuildHull()
+        {
+            if (!HasVolume(Vertices)) return [];
+            var pool = new BufferPool();
+            try
+            {
+                ConvexHullHelper.ComputeHull(Vertices.AsSpan(), pool, out var data);
+                var indices = new List<int>();
+                for (int face = 0; face < data.FaceStartIndices.Length; face++)
+                {
+                    data.GetFace(face, out var f);
+                    for (int i = 2; i < f.VertexCount; i++)
+                    {
+                        indices.Add(f[0]); indices.Add(f[i - 1]); indices.Add(f[i]);
+                    }
+                }
+                return indices.ToArray();
+            }
+            finally { pool.Clear(); }
+        }
+
+        public int[] Indices(bool convex) => convex ? hull ??= BuildHull() : triangles;
+    }
+
+    static bool RayHitShape(GameObject obj, ColliderComponent col, Vector3 origin, Vector3 direction,
+        out float distance, out Vector3 normal)
+    {
+        ExtractColliderTransform(obj, col, out var center, out var half, out var rotation, out bool sphere);
+        if (col.Shape is CollisionShape.Capsule or CollisionShape.Cylinder)
+        {
+            var pose = new BepuPhysics.RigidPose(center, obj.WorldRotation);
+            float radius = Math.Max(.001f, Math.Max(half.X, half.Z));
+            if (col.Shape == CollisionShape.Cylinder)
+                return new Cylinder(radius, half.Y * 2).RayTest(pose, origin, direction, out distance, out normal);
+            radius = Math.Min(half.Y, radius);
+            return new Capsule(radius, Math.Max(.002f, 2 * (half.Y - radius)))
+                .RayTest(pose, origin, direction, out distance, out normal);
+        }
+        if (col.Shape is CollisionShape.StaticMesh or CollisionShape.ConvexHull &&
+            Matrix4x4.Invert(obj.World, out var inverse))
+        {
+            var geometry = MeshGeometry.For(obj);
+            var indices = geometry.Indices(col.Shape == CollisionShape.ConvexHull);
+            if (indices.Length != 0)
+            {
+                var o = Vector3.TransformNormal(origin - center, inverse);
+                var d = Vector3.TransformNormal(direction, inverse);
+                distance = float.PositiveInfinity;
+                normal = default;
+                if (!RayHitCollider(o, d, geometry.Center, geometry.Half, Quaternion.Identity, false, 0, out _, out _)) return false;
+                var points = geometry.Vertices;
+                for (int i = 0; i < indices.Length; i += 3)
+                {
+                    var a = points[indices[i]];
+                    var b = points[indices[i + 1]];
+                    var c = points[indices[i + 2]];
+                    if (!Triangle.RayTest(a, b, c, o, d, out var t, out var n) &&
+                        !Triangle.RayTest(c, b, a, o, d, out t, out n)) continue;
+                    if (t >= distance) continue;
+                    distance = t;
+                    normal = n;
+                }
+                if (!float.IsFinite(distance)) return false;
+                normal = Vector3.Normalize(Vector3.TransformNormal(normal, Matrix4x4.Transpose(inverse)));
+                return true;
+            }
+        }
+        return RayHitCollider(origin, direction, center, half, rotation, sphere, 0, out distance, out normal);
+    }
+}

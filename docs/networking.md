@@ -1,6 +1,6 @@
 # 淬光联机训练场
 
-`CuiGuang.Networking` 为淬光的 C# 脚本提供房间、网络对象、服务端指令、客户端 RPC 和状态同步。接口借鉴 Mirror。原版 Unity 插件、Mirror 的网络协议和旧版 [CGM1](multiplayer.md) 不能与本模块互连。一个 `PlaySession` 对应一套 `NetworkManager`。
+`CuiGuang.Networking` 为淬光的 C# 脚本提供房间、网络对象、服务端指令、客户端 RPC 和状态同步。请在两端使用同一版本的淬光网络模块。独立的 [CGM1 示例](multiplayer.md) 使用另一套协议。一个 `PlaySession` 对应一套 `NetworkManager`。
 
 ## 先试两人游戏
 
@@ -28,7 +28,7 @@
 - 要在加载时自动联机，可将 `Mode` 固定为 `TcpHost`、`TcpClient`、`TcpServer`、`KcpHost`、`KcpClient`、`KcpServer`、`WebSocketHost`、`WebSocketClient`、`WebSocketServer`、`SteamHost` 或 `SteamClient`。
 - 把玩家模型或预制体拖进场景，放在根层级，添加「联机 → 网络变换」和自己的网络脚本，取消勾选该对象使整棵树停用。将其唯一名称填入房间的 `PlayerTemplate`。每位玩家进入时复制整棵树，根节点自动绑定 `NetworkIdentity`。子物体可以含普通脚本，所有网络脚本挂在根节点上。
 - `GameKey` 是双方约定的游戏版本标识，例如 `Arena-1`。修改协议、脚本参数或预制体时两端一起更新。该字段不作为密码。默认端口 31242，容量 1 至 32，包含主机玩家。取消 `AllowLateJoin` 可在游戏开始后拒绝新玩家。
-- `NetworkTransform` 同步位置、欧拉角、缩放。插值默认 0.075 秒，设为 0 则直接更新。位置变化超过默认 5 个单位会立即跳转。没有该组件的对象只在生成时同步姿态。给带动画控制器的根节点添加「网络动画」可同步当前片段、速度和循环开关，不同步逐骨骼姿态或播放时间。
+- `NetworkTransform` 同步位置、欧拉角、缩放。客户端根据服务端时间戳在最多 32 份姿态快照之间插值。插值默认 0.075 秒，设为 0 则直接更新。位置变化达到 `TeleportDistance`（默认 5 个单位）时立即跳转。没有该组件的对象只在生成时同步姿态。给带动画控制器的根节点添加「网络动画」可同步当前片段、速度和循环开关，不同步逐骨骼姿态或播放时间。
 - 切换到新的单场景、停止运行或重新编译脚本时会清理当前连接。固定模式会在加载时按配置启动。主机离开后房间关闭，重新加入会分配新玩家 ID。
 
 ## 写网络脚本
@@ -63,10 +63,18 @@ public sealed class Beacon : NetworkBehaviour
 }
 ```
 
-- 引擎的脚本编译器将标记的方法拆成发送入口和接收函数。直接调用 `CmdLight()` 会发送给服务端，只有对象拥有者可以请求。服务端按连接验证所有权，并负责检查数值、距离和冷却。调用 `RpcFlash` 后，所有客户端各执行一次，包含有本地玩家的主机。普通外部 .NET 编译不包含这一步，预编译脚本可在网络行为中显式调用 `SendCommand(nameof(CmdLight))` 或 `SendClientRpc(nameof(RpcFlash), Energy)`。
+- 引擎的脚本编译器将标记的方法拆成发送入口和接收函数。直接调用 `CmdLight()` 会发送给服务端，只有对象拥有者可以请求。服务端按连接验证所有权，并负责检查数值、距离和冷却。调用 `RpcFlash` 后，已收到该对象的客户端各执行一次，包含有本地玩家的主机。普通外部 .NET 编译不包含这一步，预编译脚本可在网络行为中显式调用 `SendCommand(nameof(CmdLight))` 或 `SendClientRpc(nameof(RpcFlash), Energy)`。
 - `isServer`、`isClient`、`isOwned`、`isLocalPlayer` 区分运行角色。可重写 `OnStartServer`、`OnStartClient`、`OnStartLocalPlayer`、`OnStopClient`、`OnStopServer`。客户端收到首份状态后调用 `OnStartClient`。每个对象有本场唯一的 `netId`，同一玩家可以拥有多个对象。
 - 同步字段只由服务端写入。支持布尔值、8 到 64 位有符号及无符号整数、有限的 float 和 double、字符串、枚举、System.Numerics 的 Vector2/3/4 和 Quaternion。字符串最多 1024 个 UTF-8 字节，初始化好的 `SyncList<T>` 最多 256 项。RPC 方法使用普通非虚同步 void 实例方法，不重载，最多 8 个按值参数。
-- 游戏线程在脚本更新前收包，在帧末以约 20 Hz 检查服务端状态。有改动时发送该对象的完整状态，没改动时跳过。新加入者获得全量快照。单包上限 64 KiB，每个对象最多 64 个网络脚本，每个脚本各限 128 个同步字段和 128 个网络方法。TCP/KCP 适合小房间，容量上限不代表已实测 32 人负载。
+- 单包上限 64 KiB，每个对象最多 64 个网络脚本，每个脚本各限 128 个同步字段和 128 个网络方法。一个房间同时最多登记 1,024 个网络对象。请按实际人数和脚本负载测试。
+
+## 同步范围与晚加入
+
+游戏线程在脚本更新前收包，在帧末以约 20 Hz 检查服务端状态。已生成对象只发送有变化的姿态、动画和脚本字段。`SyncList<T>` 优先发送增删改操作，必要时替换整个列表。仅姿态变化时优先使用可丢包的通道，运动停下后再可靠确认一次。
+
+服务端可设置 `net.InterestRadius`（世界单位），按玩家与对象的距离筛选可见对象。距离筛选需要房间为玩家生成角色。已可见对象的移出半径比进入半径大 10%，以减少在边界反复进出。还可设置 `net.InterestFilter = (playerId, identity) => ...` 自定义规则。玩家始终能看到自己的对象。将半径设为 0、回调设为 `null` 可恢复全部对象。
+
+新玩家优先收到自己的角色，其余可见对象分批发送当前完整快照。每个远端连接每个同步周期最多生成 64 个对象，生成消息合计最多 256 KiB，另可移除 64 个对象。排队期间删除的对象会跳过。脚本应在对象的 `OnStartClient` 中初始化表现，避免假定刚进房时已收到所有对象。
 
 ## 自定义房间和预制体
 
@@ -100,7 +108,7 @@ else net.StartClient(TcpTransport.Connect(address, 31242));
 
 ## 验证
 
-在引擎源码根目录执行下面的命令。SteamChecks 使用 SDK 边界替身，不需要登录或发邀请。
+在引擎源码根目录执行下面的命令。NetworkingChecks 用回环 WebSocket 测试 642 个对象的晚加入、分批移除和重新进入可见范围。SteamChecks 使用 SDK 边界替身，不需要登录或发邀请。
 
 ```powershell
 foreach ($name in "MultiplayerChecks","TransportChecks","NetworkCompilerChecks","NetworkingChecks","SteamChecks") {

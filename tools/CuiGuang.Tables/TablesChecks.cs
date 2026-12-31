@@ -95,7 +95,7 @@ public sealed partial class TablesPanel
             test = FrameworkSheet.Read(template).Single();
         Require(test.Rows.Length == 2 && test.Types[7] == "Vector2" &&
             test.Rows[0].Skip(5).SequenceEqual(["9000000000", "0.125", "1,2", "0,0,0", "A, B", "3,4", "0.2,0.8"]) &&
-            test.Rows[1][2] == "0" && test.Descriptions[5] == "Level", "Unity 类型、空值、重复主键、保存与文件共享");
+            test.Rows[1][2] == "0" && test.Descriptions[5] == "Level", "三行表头类型、空值、重复主键、保存与文件共享");
         Require(!new TablesPanel(template).ReadOnlyAsset, "模板增改字段后可再次编辑");
         var invalid = Path.Combine(dir, "Invalid.xlsx");
         var monster = new Sheet("Monster", ["Id:string", "Point:Vector3"], ["Key:主键", "坐标:说明"]);

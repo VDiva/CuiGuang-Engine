@@ -84,7 +84,7 @@ pub unsafe extern "C" fn cg_visibility(
     count: usize,
     valid: usize,
 ) {
-    if count == 0 {
+    if count == 0 || views.is_null() || items.is_null() || cache.is_null() || output.is_null() {
         return;
     }
     let views = &*views;
@@ -95,8 +95,8 @@ pub unsafe extern "C" fn cg_visibility(
 }
 
 fn process(views: &Views, items: &[Bounds], cache: &mut [Bounds], output: &mut [u8], valid: usize) {
-    const BLOCK: usize = 4096;
-    if items.len() >= 32768 {
+    const BLOCK: usize = 256;
+    if items.len() >= 512 {
         if let Some(pool) = crate::workers() {
             return pool.install(|| {
                 items
@@ -288,5 +288,33 @@ mod tests {
         assert_eq!(run(&views, &items, 3), [7, 6, 1]);
         views.frusta[0][0][3] = 3.;
         assert_eq!(run(&views, &items, 0), [7, 7, 1]);
+    }
+
+    #[test]
+    fn null_pointers_do_not_crash() {
+        let (views, items) = workload(4);
+        let mut cache = items.clone();
+        let mut output = [0x5Au8; 4];
+        unsafe {
+            cg_visibility(std::ptr::null(), items.as_ptr(), cache.as_mut_ptr(), output.as_mut_ptr(), 4, 0);
+            cg_visibility(&views, std::ptr::null(), cache.as_mut_ptr(), output.as_mut_ptr(), 4, 0);
+            cg_visibility(&views, items.as_ptr(), std::ptr::null_mut(), output.as_mut_ptr(), 4, 0);
+            cg_visibility(&views, items.as_ptr(), cache.as_mut_ptr(), std::ptr::null_mut(), 4, 0);
+            cg_visibility(std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0);
+        }
+        assert_eq!(output, [0x5Au8; 4]);
+    }
+
+    #[test]
+    fn realistic_workload_parallel_matches_serial() {
+        let (views, src) = workload(1024);
+        let mut a = src.clone();
+        let mut b = src.clone();
+        let mut expected = vec![0u8; src.len()];
+        let mut actual = vec![0u8; src.len()];
+        sequential(&views, &src, &mut a, &mut expected, 0);
+        process(&views, &src, &mut b, &mut actual, 0);
+        assert_eq!(expected, actual);
+        assert!(a == b);
     }
 }

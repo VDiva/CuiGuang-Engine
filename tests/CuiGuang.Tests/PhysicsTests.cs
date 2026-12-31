@@ -44,6 +44,7 @@ public static class PhysicsTests
         Navigation();
         ManyStatics();
         OrderedContacts();
+        CompoundContactAcrossGroups();
         NonFiniteNeighbor();
         Input.Sample([]); Input.Sample([]);
     }
@@ -220,6 +221,34 @@ public static class PhysicsTests
         session.Step(Step);
         Check(session.Score == 2 && Math.Abs(mover.Position.X - .89f) < .00001f,
             "A later contact used stale bounds or changed order");
+    }
+
+    static void CompoundContactAcrossGroups()
+    {
+        // Body 0 pushes body 15 to the right. Its sensor at index 16 is
+        // in a different group and only now overlaps detector 1.
+        var scene = new Scene();
+        var pusher = Box(scene, Vector3.Zero, Vector3.One, false);
+        pusher.Get<RigidBodyComponent>()!.Gravity = false;
+        var detector = Box(scene, new(11.625f, 0, 0), Vector3.One);
+        detector.Get<ColliderComponent>()!.Trigger = true;
+        for (int i = 2; i < 15; i++) Box(scene, new(-4 * i, 0, 0), Vector3.One);
+        var compound = Box(scene, new(.5f, 0, 0), Vector3.One, false);
+        compound.Get<RigidBodyComponent>()!.Gravity = false;
+        compound.Add(new ColliderComponent { Center = new(10, 0, 0), Size = Vector3.One, Trigger = true });
+        for (int i = 17; i < 129; i++)
+        {
+            var filler = Box(scene, new(-4 * i, 0, 0), Vector3.One);
+            if (i < 21) filler.Get<ColliderComponent>()!.Trigger = true;
+        }
+        using var game = Begin(scene);
+        int entered = 0;
+        game.ContactEntered += (owner, other, trigger) =>
+        {
+            if (owner == detector && other == compound && trigger) entered++;
+        };
+        game.Step(Step);
+        Check(entered == 1, "Correcting a compound body did not update its sensor in the next group");
     }
 
     static void NonFiniteNeighbor()

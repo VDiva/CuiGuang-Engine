@@ -13,6 +13,9 @@ public sealed record ProjectAsset(string Id, string Path, bool IsFolder, long Mo
 /// <summary>Metadata travels with source files. Library holds only local state and recovery copies.</summary>
 public sealed class ProjectDatabase
 {
+    public const string AutoXlsxFolder = "Auto/autoXlsx";
+    public const string AutoScriptFolder = "Auto/AutoScript";
+
     sealed record Manifest(int Version, string Name, string? Template = null);
     sealed record Sidecar(string Guid);
     sealed record TrashRecord(string RelativePath);
@@ -36,7 +39,9 @@ public sealed class ProjectDatabase
         Template = Names.Equals(manifest.Template, "2d") ? "2d" : "3d";
         AssetRoot = Path.Combine(Root, "Assets");
         Library = Path.Combine(Root, "Library");
-        foreach (var dir in new[] { AssetRoot, Path.Combine(AssetRoot, "Xlsx"), Library, Local("Trash"), Local("Thumbnails"), Local("Backups") })
+        foreach (var dir in new[] { AssetRoot, Path.Combine(AssetRoot, "Xlsx"),
+            Path.Combine(AssetRoot, AutoXlsxFolder), Path.Combine(AssetRoot, AutoScriptFolder),
+            Library, Local("Trash"), Local("Thumbnails"), Local("Backups") })
         {
             Inside(Root, dir);
             Directory.CreateDirectory(dir);
@@ -130,16 +135,49 @@ public sealed class ProjectDatabase
         || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.StartsWith('.')
         || (name.StartsWith("~$", StringComparison.Ordinal) && name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase));
 
+    static IEnumerable<FileSystemInfo> AssetFiles(string root, string assetRoot)
+    {
+        Inside(root, assetRoot);
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System, IgnoreInaccessible = true };
+        return new DirectoryInfo(assetRoot).EnumerateFileSystemInfos("*", options)
+            .Where(f => !Ignore(f.Name) && !Path.GetRelativePath(assetRoot, f.FullName).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')));
+    }
+
+    // Reference browsing must not create Library, repair duplicate identifiers
+    // or write metadata to another editor's in-progress project.
+    public static ProjectAsset[] ReadAssetIndex(string root, CancellationToken token = default)
+    {
+        var files = new List<ProjectAsset>();
+        var ids = new HashSet<string>(Names);
+        var ambiguous = new HashSet<string>(Names);
+        foreach (var file in AssetFiles(root, Path.Combine(root, "Assets")).OfType<FileInfo>())
+        {
+            token.ThrowIfCancellationRequested();
+            string meta = file.FullName + ".meta";
+            // A path-only entry remains useful for scene and glTF fallback.
+            string id = "path:" + file.FullName;
+            try
+            {
+                if (File.Exists(meta) && !File.GetAttributes(meta).HasFlag(FileAttributes.ReparsePoint)
+                    && Guid.TryParse(Read<Sidecar>(meta).Guid, out var parsed) && parsed != Guid.Empty)
+                {
+                    id = parsed.ToString("N");
+                    if (!ids.Add(id)) ambiguous.Add(id);
+                }
+                files.Add(new(id, file.FullName, false, file.LastWriteTimeUtc.Ticks, file.Length));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException) { }
+        }
+        return files.Select(x => ambiguous.Contains(x.Id) ? x with { Id = "path:" + x.Path } : x).ToArray();
+    }
+
     // Reuse parsed sidecars when unchanged. Keep the original owner of a GUID if
     // somebody duplicated a file and its .meta together in the file manager.
     public bool Refresh()
     {
         var paths = new Dictionary<string, ProjectAsset>(Names);
         var ids = new Dictionary<string, ProjectAsset>(Names);
-        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System, IgnoreInaccessible = true };
-        Inside(Root, AssetRoot);
-        var files = new DirectoryInfo(AssetRoot).EnumerateFileSystemInfos("*", options)
-            .Where(f => !Ignore(f.Name) && !Path.GetRelativePath(AssetRoot, f.FullName).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')))
+        var files = AssetFiles(Root, AssetRoot)
             .OrderBy(f => byPath.ContainsKey(f.FullName) ? 0 : 1).ThenBy(f => f.FullName, Names);
         foreach (var file in files)
         {
@@ -327,7 +365,7 @@ public sealed class ProjectDatabase
     {
         string folder = Inside(Library, Local("Backups"));
         string path = Path.Combine(folder, $"auto-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.cgs");
-        SceneFile.Save(snapshot, path);
+        SceneFile.SaveBinary(snapshot, path);
         foreach (var old in Backups().Skip(10)) File.Delete(old);
         return path;
     }

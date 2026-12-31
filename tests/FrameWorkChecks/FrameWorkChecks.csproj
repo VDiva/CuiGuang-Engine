@@ -1,14 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
-    <Compile Include="../../examples/FrameWork/Assets/Scripts/BackpackDemo.cs" Link="BackpackDemo.cs" />
-    <Content Include="../../examples/FrameWork/Assets/FrameWork/Asset/**/*"
-             Link="Demo/Assets/FrameWork/Asset/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

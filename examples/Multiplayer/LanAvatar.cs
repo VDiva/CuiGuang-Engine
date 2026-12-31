@@ -6,7 +6,7 @@ using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
 
-// Copy this file into Assets/Scripts, then attach LanAvatar to one root actor per running game.
+// Copy this file and the Standalone directory into Assets/Scripts, then attach LanAvatar to one root actor per running game.
 public sealed class LanAvatar : Behaviour
 {
     public bool Host = false;

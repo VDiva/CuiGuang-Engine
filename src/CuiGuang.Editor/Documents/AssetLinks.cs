@@ -87,14 +87,13 @@ partial class Studio
     {
         switch (AssetKindOf(file.Extension)?.Family)
         {
+            case AssetFamily.Native when file.Extension == ".cg2d": Stage2DComponent.Attach(obj,file); break;
             case AssetFamily.Creative: obj = ApplyCreativeAsset(file, obj); break;
-            case AssetFamily.Logic: obj = ApplyLogicAsset(file, obj); break;
+            case AssetFamily.Logic: obj = SceneAssetApplication.ApplyLogicAsset(file, obj); break;
             case AssetFamily.Play: ApplyPlayAsset(file, obj); break;
             default: throw new InvalidOperationException("此资源不支持应用到对象。");
         }
-        if (file.Extension is ".cgclip" or ".cgstate" or ".cganim")
-            foreach (var key in new[] { ".cgclip", ".cgstate", ".cganim" }) obj.AssetLinks.Remove(key);
-        if (file.Extension is not (".cgmat" or ".cgmi")) obj.AssetLinks[file.Extension] = file.Id;
+        SceneAssetApplication.Link(obj, file);
         return obj;
     }
 

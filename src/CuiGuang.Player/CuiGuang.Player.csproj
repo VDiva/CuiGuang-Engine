@@ -1,8 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <UseWPF>true</UseWPF>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -10,10 +9,10 @@
     <ApplicationIcon>../CuiGuang.Editor/CuiGuang.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
-    <Compile Include="../Shared/DirectView.cs" Link="DirectView.cs" />
-    <PackageReference Include="Vortice.Direct3D9" Version="3.6.2" />
+    <Compile Include="../CuiGuang.StudioBridge/GameAudio.cs" Link="GameAudio.cs" />
+    <Compile Include="../CuiGuang.StudioBridge/GameVideo.cs" Link="GameVideo.cs" />
     <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
+    <ProjectReference Include="../../extensions/CuiGuang.Adventure/CuiGuang.Adventure.csproj" />
     <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
   </ItemGroup>
   <Import Project="../Shared/VlcMedia.props" />

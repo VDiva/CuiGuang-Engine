@@ -1,6 +1,6 @@
 # 淬光游戏数据表
 
-在游戏项目中使用 Unity 配置表时，把 [Test.xlsx 示例](Examples/Test.xlsx) 或已有工作簿放入自动创建的 `Assets/Xlsx`，也可以在该目录右键选择「表格 → Excel 工作簿」创建模板。保存后自动生成强类型查询和 .cgtable，详见[表头与用法](../../docs/framework.md#excel-自动转换)。下文介绍独立工具箱的 JSON 发布流程。
+在游戏项目中使用 Excel 配置表时，把 [Test.xlsx 示例](Examples/Test.xlsx) 或已有工作簿放入自动创建的 `Assets/Xlsx`，也可以在该目录右键选择「表格 → Excel 工作簿」创建模板。保存后，编辑器会在 `Assets/Auto/autoXlsx` 生成强类型查询和 `.cgtable` 数据，详见[表头与用法](../../docs/framework.md#从-excel-生成查询代码)。下文介绍独立工具箱的 JSON 发布流程。
 
 在独立工具箱中选择数据表。启动时会打开两张互相引用的示例表。改动只留在内存，关闭工具箱前请保存。
 
@@ -59,4 +59,4 @@ if (config.Poll())
 
 ## 验证
 
-由工具箱在 STA 线程调用 `CuiGuang.Tables.TablesPanel.SelfTest(tempDir)`。测试覆盖 CSV 引号与换行、Excel 多表和稀疏单元格、工作簿再导入、类型与引用校验、变更比较、战斗收益、JSON 热更新和界面表结构编辑。模块仅依赖 .NET 8 Windows Desktop。
+由工具箱在 STA 线程调用 `CuiGuang.Tables.TablesPanel.SelfTest(tempDir)`。测试覆盖 CSV 引号与换行、Excel 多表和稀疏单元格、工作簿再导入、类型与引用校验、变更比较、战斗收益、JSON 热更新和界面表结构编辑。模块仅依赖 .NET 10 Windows Desktop。

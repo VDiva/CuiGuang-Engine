@@ -9,19 +9,16 @@ public static class SceneObjectFactory
     {
         if (parent != null && !scene.Objects.Contains(parent))
             throw new InvalidOperationException("所选父级已不在场景中。");
-        if (shape is "camera" or "sun")
-            return scene.Objects.Single(o => o.Source == (shape == "camera" ? World.Camera : World.Light));
 
         // Stage the whole command before mutating the scene, including implicit UI roots.
-        var additions = new List<GameObject>();
+        var additions = new List<(GameObject Node, GameObject? Parent)>();
         GameObject Place(GameObject obj, GameObject? under)
         {
             string name = obj.Name;
-            var names = scene.ChildrenOf(under).Concat(additions.Where(o => o.Parent == under))
+            var names = scene.ChildrenOf(under).Concat(additions.Where(o => o.Parent == under).Select(o => o.Node))
                 .Select(o => o.Name).ToHashSet();
             for (int i = 1; names.Contains(obj.Name); i++) obj.Name = $"{name} ({i})";
-            obj.Parent = under;
-            additions.Add(obj);
+            additions.Add((obj, under));
             return obj;
         }
 
@@ -44,29 +41,46 @@ public static class SceneObjectFactory
                 bool world = shape == "worldCanvas";
                 canvas.Name = world ? "World Canvas" : "Camera Canvas";
                 UiLayout.SetRenderMode(canvas,canvas.Get<CanvasComponent>()!,world
-                    ? UnityEngine.RenderMode.WorldSpace : UnityEngine.RenderMode.ScreenSpaceCamera);
+                    ? RenderMode.WorldSpace : RenderMode.ScreenSpaceCamera);
             }
             result = Place(canvas, parent);
             EventSystem();
         }
-        else if (shape is "panel" or "text" or "tmpText" or "image" or "rawImage" or "button" or "slider" or "toggle" or "inputField")
+        else if (shape is "panel" or "text" or "tmpText" or "image" or "rawImage" or "button" or "slider" or "toggle" or "inputField" or "scrollView"
+            or "horizontalLayoutGroup" or "verticalLayoutGroup" or "gridLayoutGroup")
         {
             // A context click inside a canvas keeps that exact parent. Otherwise prefer a
             // live canvas, even when a hidden canvas occurs first in the hierarchy.
             var ancestor = parent;
             while (ancestor != null && !ancestor.Components.Any(c => c is CanvasComponent)) ancestor = ancestor.Parent;
-            var under = ancestor != null ? parent : scene.Objects.FirstOrDefault(o =>
+            var under = ancestor != null ? parent! : scene.Objects.FirstOrDefault(o =>
                 o.Get<CanvasComponent>() != null && o.ActiveInHierarchy)
                 ?? scene.Objects.FirstOrDefault(o => o.Components.Any(c => c is CanvasComponent))
                 ?? Place(Canvas(), null);
             EventSystem();
             result = Place(Control(shape), under);
+            // A centered anchor on a tall content area can put a new control off screen.
+            if (UiLayout.ScrollView(under) is {} scroll && result.Get<RectTransformComponent>() is {} rect &&
+                rect.AnchorMin == rect.AnchorMax)
+            {
+                rect.AnchorMin = rect.AnchorMax = new(0,1);
+                rect.AnchoredPosition = new(rect.SizeDelta.X * rect.Pivot.X, -rect.SizeDelta.Y * (1 - rect.Pivot.Y));
+                var size = ancestor?.Get<CanvasComponent>()?.Viewport ?? default;
+                if (size == default) size = new(800,600);
+                if (UiLayout.TryResolve(under,size.X,size.Y,out var box) && box.Visible)
+                    rect.AnchoredPosition += UiLayout.ClampedOffset(scroll,box) * new Vector2(1,-1);
+            }
         }
         else result = Place(ObjectPreset(shape), parent);
 
         if (scene.Objects.Count + additions.Count > 10000)
             throw new InvalidOperationException("场景最多支持 10000 个对象。");
-        scene.Objects.AddRange(additions);
+        foreach (var (node, under) in additions)
+        {
+            node.Parent = under;
+            scene.Objects.Add(node);
+        }
+        if (additions.Count > 0) scene.NotifyStructureChanged();
         return result;
     }
 
@@ -85,22 +99,21 @@ public static class SceneObjectFactory
 
     static GameObject Control(string shape)
     {
-        if (shape == "tmpText")
-            return new GameObject("TMP Text")
-            {
-                Components = [
-                    new RectTransformComponent { SizeDelta = new(320,80) },
-                    new HudComponent { Kind=HudKind.Label, Text="New Text", FontSize=36, Color="#FFFFFF",
-                        Typography=UiTextStyle.Default with { Alignment=UiTextAlignment.Center } }
-                ]
-            };
+        // Keep the legacy command as an alias for projects with custom creation tools.
+        if (shape is "tmpText" or "text")
+        {
+            var text = new GameObject("TMP Text");
+            AddUIComponent(text, CreateUIComponent("Text"));
+            return text;
+        }
         string type = char.ToUpperInvariant(shape[0]) + shape[1..];
         var obj = new GameObject(type);
-        if (shape == "panel")
+        if (shape is "panel" or "scrollView")
         {
-            obj.Add(Stretch());
+            obj.Add(shape == "panel" ? Stretch() : new RectTransformComponent { SizeDelta = new(320,200) });
             var image = obj.Add((HudComponent)CreateUIComponent("Image"));
             image.Color = "#80333B44";
+            if (shape == "scrollView") obj.Add(CreateUIComponent("ScrollView"));
         }
         else AddUIComponent(obj, CreateUIComponent(type));
         return obj;
@@ -109,7 +122,11 @@ public static class SceneObjectFactory
     public static Component CreateUIComponent(string type)
     {
         if (type == "Canvas") return new CanvasComponent();
-        if (type == "Text") return new HudComponent { Text = "New Text", Color = "#FFFFFF" };
+        if (type == "Text") return new HudComponent
+        {
+            Kind=HudKind.Label, Text="New Text", FontSize=36, Color="#FFFFFF",
+            Typography=UiTextStyle.Default with { Alignment=UiTextAlignment.Center }
+        };
         var component = UiWidgets.Create(type) ?? throw new InvalidDataException("未知 UI 组件。");
         if (component is HudComponent { Widget: { } widget } hud)
         {
@@ -123,6 +140,9 @@ public static class SceneObjectFactory
     public static Component[] PlanUIComponents(GameObject owner, Component component)
     {
         bool hasCanvas = owner.Components.Any(c => c is CanvasComponent);
+        if (component is UiControllerComponent group && UiLayout.IsGroup(group.Kind) &&
+            owner.Components.Any(c => c is UiControllerComponent other && UiLayout.IsGroup(other.Kind)))
+            throw new InvalidOperationException("一个容器只能使用一个布局组。请先移除已有的布局组。");
         bool duplicate = component switch
         {
             CanvasComponent => hasCanvas,
@@ -142,6 +162,11 @@ public static class SceneObjectFactory
                 {
                     HudComponent { Widget.Kind: UiKind.Image or UiKind.RawImage } => new(100),
                     HudComponent { Widget.Kind: UiKind.Slider } => new(160, 20),
+                    HudComponent { Kind: HudKind.Label, Widget: null, Typography: not null } => new(320,80),
+                    UiControllerComponent { Kind: UiControllerKind.ScrollView } => new(320,200),
+                    UiControllerComponent { Kind: UiControllerKind.HorizontalLayoutGroup } => new(480,100),
+                    UiControllerComponent { Kind: UiControllerKind.VerticalLayoutGroup } => new(240,360),
+                    UiControllerComponent { Kind: UiControllerKind.GridLayoutGroup } => new(320,320),
                     HudComponent => new(160, 30),
                     _ => new(100)
                 }
@@ -169,11 +194,11 @@ public static class SceneObjectFactory
         {
             if (owner.Parent?.Get<RectTransformComponent>() != null)
                 return property == "OverrideSorting" || (property == "SortingOrder" && canvas.OverrideSorting);
-            bool screen = canvas.RenderMode != UnityEngine.RenderMode.WorldSpace;
+            bool screen = canvas.RenderMode != RenderMode.WorldSpace;
             return property switch
             {
                 "RenderMode" or "SortingOrder" => true,
-                "PlaneDistance" => canvas.RenderMode == UnityEngine.RenderMode.ScreenSpaceCamera,
+                "PlaneDistance" => canvas.RenderMode == RenderMode.ScreenSpaceCamera,
                 "ScaleMode" => screen,
                 "ScaleFactor" => screen && canvas.ScaleMode != 1,
                 "ReferenceResolution" or "ScreenMatchMode" => screen && canvas.ScaleMode == 1,
@@ -187,8 +212,14 @@ public static class SceneObjectFactory
             UiControllerKind.EventSystem => property is "Navigation" or "DragThreshold",
             UiControllerKind.StandaloneInputModule => property is "RepeatDelay" or "ActionsPerSecond",
             UiControllerKind.CanvasGroup => property is "Alpha" or "Interactable" or "BlocksRaycasts",
-            UiControllerKind.GridLayoutGroup => property is "Padding" or "Spacing" or "CellSize" or "Columns",
-            _ => property is "Padding" or "Spacing" or "ChildForceExpandWidth" or "ChildForceExpandHeight"
+            UiControllerKind.ScrollView => property is "Horizontal" or "Vertical" or "ContentSize" or "ScrollOffset" or "ScrollSensitivity",
+            UiControllerKind.ContentSizeFitter => property is "HorizontalFit" or "VerticalFit",
+            UiControllerKind.LayoutElement => property is "IgnoreLayout" or "MinWidth" or "MinHeight"
+                or "PreferredWidth" or "PreferredHeight" or "FlexibleWidth" or "FlexibleHeight",
+            UiControllerKind.GridLayoutGroup => property is "Padding" or "Spacing" or "ChildAlignment" or "ReverseArrangement"
+                or "CellSize" or "Columns" or "Rows" or "StartAxis" or "StartCorner",
+            _ => property is "Padding" or "Spacing" or "ChildAlignment" or "ReverseArrangement"
+                or "ChildControlWidth" or "ChildControlHeight" or "ChildForceExpandWidth" or "ChildForceExpandHeight"
         };
         if (component is not HudComponent hud || (!anchored && hud.Widget == null)) return true;
         return property switch
@@ -216,6 +247,18 @@ public static class SceneObjectFactory
         switch (shape)
         {
             case "empty": return new("GameObject");
+            case "water":
+                var water = World.Primitive("水流");
+                water.Position = new(0, .55f, 0);
+                water.Scale = new(4, 1, 10);
+                water.Tint = new(.21f, .56f, .61f, .86f);
+                water.Add(new WaterFlowComponent());
+                return water;
+            case "camera": return new("Camera") { Components = [new CameraComponent()] };
+            case "sun": return new("Directional Light")
+            {
+                Position = new(0, 4, 0), Rotation = new(35, -30, 0), Components = [new LightComponent()]
+            };
             case "light": return new("Point Light") { Position = new(0,3,0), Components = [new PointLightComponent()] };
             case "spotLight": return new("Spot Light") { Position = new(0,3,0), Rotation = new(-90,0,0), Components = [new SpotLightComponent()] };
             case "particles": return new("Particle System") { Components = [new ParticlesComponent()] };
@@ -230,14 +273,25 @@ public static class SceneObjectFactory
             "cube" => "立方体", "sphere" => "球体", "plane" => "平面", "quad" or "square" => "四边形",
             "cylinder" => "圆柱体", "capsule" => "胶囊体", _ => throw new InvalidDataException("未知场景对象。")
         });
-        if (shape == "square") obj.Name = "Square";
+        if (shape == "square")
+        {
+            obj.Name = "Square";
+            obj.Add(new Collider2DComponent());
+            return obj;
+        }
         obj.Add(new ColliderComponent
         {
-            Shape = shape == "sphere" ? CollisionShape.Sphere : CollisionShape.Box,
+            Shape = shape switch
+            {
+                "sphere" => CollisionShape.Sphere,
+                "capsule" => CollisionShape.Capsule,
+                "cylinder" => CollisionShape.Cylinder,
+                _ => CollisionShape.Box
+            },
             Size = shape switch
             {
                 "plane" => new(10,.02f,10), "cylinder" or "capsule" => new(1,2,1),
-                "quad" or "square" => new(1,1,.02f), _ => Vector3.One
+                "quad" => new(1,1,.02f), _ => Vector3.One
             }
         });
         return obj;
@@ -258,8 +312,7 @@ public static class SceneObjectFactory
             indices[i*3+2] = (i+1)%sides+1;
         }
         obj.Meshes.Add(new Mesh(vertices, indices, new Material(name)));
-        obj.Add(sides == 64 ? new ColliderComponent { Shape = CollisionShape.Sphere } :
-            new ColliderComponent { Size = new(1,1,.02f) });
+        obj.Add(new Collider2DComponent { Shape = sides == 64 ? CollisionShape2D.Circle : CollisionShape2D.Box });
         return obj;
     }
 }

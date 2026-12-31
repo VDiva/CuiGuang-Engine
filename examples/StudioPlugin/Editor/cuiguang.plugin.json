@@ -1,0 +1,6 @@
+{
+  "Id": "cuiguang.hover",
+  "Name": "浮动展示台",
+  "Version": "1.0.0",
+  "Templates": { "浮动展示台": "Templates/Showcase" }
+}

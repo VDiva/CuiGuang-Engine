@@ -12,31 +12,52 @@ public sealed record Material(string Name, float Roughness = 0.65f, float Metall
 // Public vertex arrays remain stable even if a later frame reuses the animation stream.
 public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
 {
-    Vertex[]? current = vertices;
-    Func<Vertex[]>? restore;
+    volatile Vertex[]? current = vertices;
+    volatile bool borrowed;
+    internal SkinPose? Pose { get; }
+    // Missing normals require deformed topology, so only expose GPU-ready poses to the renderer.
+    internal SkinPose? Skin => Pose?.Attributes.Normals == null ? null : Pose;
+    internal Mesh(SkinPose pose, Vertex[]? stream = null)
+        : this(pose.Source.Vertices, pose.Source.Indices, pose.Source.Material)
+    {
+        Pose = pose;
+        current = stream;
+        borrowed = stream != null;
+        BaseColorBgra = pose.Source.BaseColorBgra;
+        TextureWidth = pose.Source.TextureWidth;
+        TextureHeight = pose.Source.TextureHeight;
+    }
     public int VertexCount {get;} = vertices.Length;
     public Vertex[] Vertices
     {
         get
         {
-            if(restore==null) return current!;
-            lock(this)
+            if (!borrowed && current is { } ready) return ready;
+            lock (this)
             {
-                if(restore!=null)
-                {
-                    current=current==null ? restore() : (Vertex[])current.Clone();
-                    restore=null;
-                }
-                return current!;
+                if (current == null) current = AnimatorComponent.Deform(Pose!);
+                else if (borrowed) current = (Vertex[])current.Clone();
+                borrowed = false;
+                return current;
             }
         }
     }
     // Only the synchronous draw submission can borrow this buffer.
     internal Vertex[] FrameVertices => current ?? Vertices;
-    internal Func<Vertex[]> Restore { init=>restore=value; }
+    internal void FreezeForRender()
+    {
+        // GPU poses are already immutable. Detach only borrowed CPU stream buffers
+        // before transferring ownership to another thread.
+        if (borrowed) _ = Vertices;
+    }
     internal void RetirePose()
     {
-        if(restore!=null) lock(this) if(restore!=null) current=null;
+        if (!borrowed) return;
+        lock (this)
+        {
+            if (borrowed) current = null;
+            borrowed = false;
+        }
     }
     public int[] Indices { get; } = indices;
     public Material Material { get; } = material;
@@ -47,15 +68,151 @@ public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
 
 public partial class GameObject(string name)
 {
+    static long hierarchyStateVersion;
+    internal static long HierarchyStateVersion => Volatile.Read(ref hierarchyStateVersion);
+    internal static void BumpHierarchyStateVersion() => Interlocked.Increment(ref hierarchyStateVersion);
+
     public string Name { get; set; } = name;
-    [JsonIgnore] public GameObject? Parent { get; internal set; }
+    [JsonInclude,JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    public Guid CollaborationId { get; internal set; }
+    int layer;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Layer
+    {
+        get => layer;
+        set => layer = (uint)value < 32 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+    // Persistence affects editor grouping without changing script activation.
+    static long persistentVersion;
+    internal static long PersistentVersion => Volatile.Read(ref persistentVersion);
+    bool persistent;
+    /// <summary>On a root, keep this object and its descendants for the current play session.</summary>
+    [JsonIgnore]
+    public bool Persistent
+    {
+        get => persistent;
+        set
+        {
+            if (persistent == value) return;
+            persistent = value;
+            Interlocked.Increment(ref persistentVersion);
+        }
+    }
+    GameObject? parent;
+    readonly List<GameObject> children = [];
+    [JsonIgnore] public IReadOnlyList<GameObject> Children => children;
+    [JsonIgnore]
+    public GameObject? Parent
+    {
+        get => parent;
+        internal set
+        {
+            if (ReferenceEquals(parent, value)) return;
+            parent?.children.Remove(this);
+            parent = value;
+            parent?.children.Add(this);
+            BumpHierarchyStateVersion();
+            MarkWorldDirty();
+            MarkActiveDirty();
+        }
+    }
+
     Vector3 position, rotation, scale = Vector3.One;
-    Matrix4x4? local;
-    public Vector3 Position { get => position; set { position = value; local = null; } }
-    public Vector3 Rotation { get => rotation; set { rotation = value; local = null; } }
-    public Vector3 Scale { get => scale; set { scale = value; local = null; } }
+    Quaternion localRotation = Quaternion.Identity;
+    bool eulerDirty;
+    Matrix4x4 cachedLocal = Matrix4x4.Identity, cachedWorld = Matrix4x4.Identity;
+    Quaternion cachedWorldRotation = Quaternion.Identity;
+    bool localDirty = true, worldDirty = true;
+    // Each consumer remembers its own last read. Resolving World on the script or
+    // physics thread must not consume a change still pending for a renderer.
+    internal ulong WorldRevision { get; private set; }
+    bool enabled = true, activeInHierarchy = true, activeDirty = true;
+
+    public Vector3 Position
+    {
+        get => position;
+        set
+        {
+            if (position == value) return;
+            position = value;
+            localDirty = true;
+            MarkWorldDirty();
+        }
+    }
+
+    public Vector3 Rotation
+    {
+        get
+        {
+            if (eulerDirty)
+            {
+                rotation = ToEulerDegrees(localRotation);
+                eulerDirty = false;
+            }
+            return rotation;
+        }
+        set
+        {
+            rotation = value;
+            eulerDirty = false;
+            localRotation = FromEulerDegrees(value);
+            localDirty = true;
+            MarkWorldDirty();
+        }
+    }
+
+    [JsonIgnore]
+    public Quaternion LocalRotation
+    {
+        get => localRotation;
+        set
+        {
+            localRotation = NormalizeOrIdentity(value);
+            eulerDirty = true;
+            localDirty = true;
+            MarkWorldDirty();
+        }
+    }
+
+    [JsonIgnore]
+    public Quaternion WorldRotation
+    {
+        get
+        {
+            EnsureWorld();
+            return cachedWorldRotation;
+        }
+        set
+        {
+            var q = NormalizeOrIdentity(value);
+            LocalRotation = parent != null ? Quaternion.Inverse(parent.WorldRotation) * q : q;
+        }
+    }
+
+    public Vector3 Scale
+    {
+        get => scale;
+        set
+        {
+            if (scale == value) return;
+            scale = value;
+            localDirty = true;
+            MarkWorldDirty();
+        }
+    }
+
     public Vector4 Tint { get; set; } = Vector4.One;
-    public bool Enabled { get; set; } = true;
+    public bool Enabled
+    {
+        get => enabled;
+        set
+        {
+            if (enabled == value) return;
+            enabled = value;
+            BumpHierarchyStateVersion();
+            MarkActiveDirty();
+        }
+    }
     public float Roughness { get; set; } = -1;
     public float Metallic { get; set; } = -1;
     [JsonIgnore] // SceneFile embeds mesh buffers separately.
@@ -64,6 +221,19 @@ public partial class GameObject(string name)
     public string Source { get; set; } = "";
     public string AssetId { get; set; } = "";
     public string PrefabId { get; set; } = "";
+    // Only UI templates opt into code generation. Preserve the class across moves and instance edits.
+    [JsonPropertyOrder(-1), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UiClass { get; set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PrefabNodeId { get; internal set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PrefabOverrides? PrefabOverrides { get; set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? PrefabRevision { get; set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool PrefabComponentsKeyed { get; set; }
+    // Editor-only source revision for three-way comparison after a disk change.
+    internal PrefabAsset? PrefabBaseline { get; set; }
     public string MaterialId { get; set; } = "";
     [JsonIgnore] public Dictionary<string, string> AssetLinks { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     // Keep the serialized form of unlinked scenes stable for existing input recordings.
@@ -74,19 +244,155 @@ public partial class GameObject(string name)
         set => AssetLinks = new(value ?? [], StringComparer.OrdinalIgnoreCase);
     }
     public const float Rad = MathF.PI / 180f;
+
+    internal static Quaternion NormalizeOrIdentity(Quaternion q)
+    {
+        float lenSq = q.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq <= 1e-12f) return Quaternion.Identity;
+        return Quaternion.Normalize(q);
+    }
+
+    internal static Quaternion FromEulerDegrees(Vector3 degrees) =>
+        Quaternion.CreateFromYawPitchRoll(degrees.Y * Rad, degrees.X * Rad, degrees.Z * Rad);
+
+    internal static Vector3 ToEulerDegrees(Quaternion q)
+    {
+        var m = Matrix4x4.CreateFromQuaternion(NormalizeOrIdentity(q));
+        float cp = MathF.Sqrt(m.M31 * m.M31 + m.M33 * m.M33);
+        float yaw = cp < 1e-6f ? 0 : MathF.Atan2(m.M31, m.M33);
+        float roll = MathF.Atan2(m.M23 * MathF.Sin(yaw) - m.M21 * MathF.Cos(yaw),
+            m.M11 * MathF.Cos(yaw) - m.M13 * MathF.Sin(yaw));
+        return new Vector3(MathF.Atan2(-m.M32, cp), yaw, roll) / Rad;
+    }
+
     internal static Matrix4x4 Transform(Vector3 position, Vector3 rotation, Vector3 scale) =>
         Matrix4x4.CreateScale(scale) *
         Matrix4x4.CreateFromYawPitchRoll(rotation.Y * Rad, rotation.X * Rad, rotation.Z * Rad) *
         Matrix4x4.CreateTranslation(position);
-    Matrix4x4 Local => local ??= Transform(Position, Rotation, Scale);
 
+    void ComputeLocal()
+    {
+        if (!localDirty) return;
+        cachedLocal = Matrix4x4.CreateScale(scale) *
+            Matrix4x4.CreateFromQuaternion(localRotation) *
+            Matrix4x4.CreateTranslation(position);
+        localDirty = false;
+    }
+
+    // These four traversals only touch fields and do not call into user code.
+    // Pop clears each reference. Independent render and simulation threads must
+    // not share a stack, and a deep hierarchy must not recurse on the call stack.
+    [ThreadStatic] static Stack<GameObject>? hierarchyStack;
+
+    void MarkWorldDirty()
+    {
+        if (worldDirty) return;
+        worldDirty = true;
+        WorldRevision++;
+        if (children.Count == 0) return;
+        var stack = hierarchyStack ??= new Stack<GameObject>(children.Count);
+        for (int i = 0; i < children.Count; i++) stack.Push(children[i]);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node.worldDirty) continue;
+            node.worldDirty = true;
+            node.WorldRevision++;
+            var kids = node.children;
+            for (int i = 0; i < kids.Count; i++) stack.Push(kids[i]);
+        }
+    }
+
+    void EnsureWorld()
+    {
+        if (!worldDirty) return;
+        if (parent == null)
+        {
+            ComputeLocal();
+            cachedWorld = cachedLocal;
+            cachedWorldRotation = localRotation;
+            worldDirty = false;
+            return;
+        }
+        if (!parent.worldDirty)
+        {
+            ComputeLocal();
+            cachedWorld = cachedLocal * parent.cachedWorld;
+            cachedWorldRotation = NormalizeOrIdentity(parent.cachedWorldRotation * localRotation);
+            worldDirty = false;
+            return;
+        }
+        var chain = hierarchyStack ??= new Stack<GameObject>();
+        for (var cur = this; cur != null && cur.worldDirty; cur = cur.parent)
+            chain.Push(cur);
+        while (chain.Count > 0)
+        {
+            var node = chain.Pop();
+            node.ComputeLocal();
+            if (node.parent == null)
+            {
+                node.cachedWorld = node.cachedLocal;
+                node.cachedWorldRotation = node.localRotation;
+            }
+            else
+            {
+                node.cachedWorld = node.cachedLocal * node.parent.cachedWorld;
+                node.cachedWorldRotation = NormalizeOrIdentity(node.parent.cachedWorldRotation * node.localRotation);
+            }
+            node.worldDirty = false;
+        }
+    }
+
+    void MarkActiveDirty()
+    {
+        if (activeDirty) return;
+        activeDirty = true;
+        if (children.Count == 0) return;
+        var stack = hierarchyStack ??= new Stack<GameObject>(children.Count);
+        for (int i = 0; i < children.Count; i++) stack.Push(children[i]);
+        while (stack.Count > 0)
+        {
+            var node = stack.Pop();
+            if (node.activeDirty) continue;
+            node.activeDirty = true;
+            var kids = node.children;
+            for (int i = 0; i < kids.Count; i++) stack.Push(kids[i]);
+        }
+    }
+
+    void EnsureActive()
+    {
+        if (!activeDirty) return;
+        if (parent == null)
+        {
+            activeInHierarchy = enabled;
+            activeDirty = false;
+            return;
+        }
+        if (!parent.activeDirty)
+        {
+            activeInHierarchy = enabled && parent.activeInHierarchy;
+            activeDirty = false;
+            return;
+        }
+        var chain = hierarchyStack ??= new Stack<GameObject>();
+        for (var cur = this; cur != null && cur.activeDirty; cur = cur.parent)
+            chain.Push(cur);
+        while (chain.Count > 0)
+        {
+            var node = chain.Pop();
+            node.activeInHierarchy = node.enabled && (node.parent == null || node.parent.activeInHierarchy);
+            node.activeDirty = false;
+        }
+    }
+
+    [JsonIgnore]
     public Matrix4x4 World
     {
         get
         {
-            var result = Local;
-            for (var p = Parent; p != null; p = p.Parent) result *= p.Local;
-            return result;
+            EnsureWorld();
+            return cachedWorld;
         }
     }
 
@@ -102,9 +408,9 @@ public partial class GameObject(string name)
 
     public bool TrySetWorldPosition(Vector3 value)
     {
-        if (Parent != null)
+        if (parent != null)
         {
-            if (!Matrix4x4.Invert(Parent.World, out var inverse)) return false;
+            if (!Matrix4x4.Invert(parent.World, out var inverse)) return false;
             value = Vector3.Transform(value, inverse);
         }
         if (!float.IsFinite(value.X) || !float.IsFinite(value.Y) || !float.IsFinite(value.Z)) return false;
@@ -112,13 +418,13 @@ public partial class GameObject(string name)
         return true;
     }
 
+    [JsonIgnore]
     public bool ActiveInHierarchy
     {
         get
         {
-            for (GameObject? p = this; p != null; p = p.Parent)
-                if (!p.Enabled) return false;
-            return true;
+            if (activeDirty) EnsureActive();
+            return activeInHierarchy;
         }
     }
 
@@ -128,31 +434,48 @@ public partial class GameObject(string name)
         var copy = new GameObject(Name)
         {
             Position = Position,
-            Rotation = Rotation,
             Scale = Scale,
             Enabled = Enabled,
+            Persistent = Persistent,
             Tint = Tint,
             Roughness = Roughness,
             Metallic = Metallic,
             Source = Source
         };
+        copy.rotation = rotation;
+        copy.localRotation = localRotation;
+        copy.eulerDirty = eulerDirty;
+        copy.localDirty = true;
+        copy.worldDirty = true;
         copy.AssetId = AssetId;
         copy.ScriptId = ScriptId;
-        copy.UnitySource = UnitySource;
+        copy.CollaborationId=CollaborationId;
+        copy.Layer = Layer;
         copy.PrefabId = PrefabId;
+        copy.UiClass = UiClass;
+        copy.PrefabNodeId = PrefabNodeId;
+        copy.PrefabRevision = PrefabRevision;
+        copy.PrefabComponentsKeyed = PrefabComponentsKeyed;
+        copy.PrefabBaseline = PrefabBaseline;
+        copy.PrefabOverrides = PrefabOverrides?.Clone();
         copy.MaterialId = MaterialId;
         copy.AssetLinks = new(AssetLinks, StringComparer.OrdinalIgnoreCase);
         copy.Meshes.AddRange(Meshes);
+        copy.ImportedModel = ImportedModel;
         CopyGraphics(copy);
         foreach (var component in Components)
         {
             var cloned = component.Clone();
             cloned.ScriptId = component.ScriptId;
+            cloned.CollaborationId=component.CollaborationId;
+            cloned.PrefabComponentId=component.PrefabComponentId;
             copy.Components.Add(cloned);
         }
         return copy;
     }
 
+    /// <summary>World-space bounds. Animated meshes use conservative joint boxes
+    /// so querying bounds never requires expanding a GPU skin to CPU vertices.</summary>
     public (Vector3 Center, float Radius) Bounds()
     {
         Vector3 min = new(float.MaxValue), max = new(float.MinValue);
@@ -164,12 +487,19 @@ public partial class GameObject(string name)
     {
         var world = World;
         foreach (var mesh in Meshes)
+        {
+            if (mesh.Pose is { } pose)
+            {
+                pose.Attributes.IncludeBounds(pose, world, ref min, ref max);
+                continue;
+            }
             foreach (var v in mesh.Vertices)
             {
                 var p = Vector3.Transform(v.Position, world);
                 min = Vector3.Min(min, p);
                 max = Vector3.Max(max, p);
             }
+        }
     }
 
     internal (Vector3 Center, float Radius) FinishBounds(Vector3 min, Vector3 max) =>
@@ -178,41 +508,194 @@ public partial class GameObject(string name)
 
 public partial class Scene
 {
+    readonly List<GameObject> objectSnapshot = [];
+    readonly List<Component> componentSnapshot = [];
+    int iterationDepth;
+
     [JsonIgnore] public string? SourcePath { get; internal set; }
+
+    // Saving a backup or build snapshot must not change the active document.
+    public void SetDocumentPath(string? path)
+    {
+        SourcePath = string.IsNullOrEmpty(path) ? null : Path.GetFullPath(path);
+    }
+    [JsonIgnore] public int StructureVersion { get; private set; }
+    public void NotifyStructureChanged()
+    {
+        StructureVersion++;
+        if (PlaySession.Current?.Scene == this) PlaySession.NotifyUIChanged();
+    }
+
     public string Name { get; set; } = "新场景";
     public List<GameObject> Objects { get; } = new();
     public float SunIntensity { get; set; } = 1;
     public bool Shadows { get; set; } = true;
 
-    public void Start()
+    public void AddObject(GameObject obj)
     {
-        foreach (var owner in Objects)
-            foreach (var component in owner.Components)
-            {
-                component.Started = owner.ActiveInHierarchy && component.Enabled;
-                if (component.Started) component.Start(owner);
-            }
+        ArgumentNullException.ThrowIfNull(obj);
+        Objects.Add(obj);
+        NotifyStructureChanged();
     }
 
+    /// <summary>Remove a single node and promote its children, keeping their world transforms.
+    /// Returns false without mutation if preserving a child would require a sheared transform.</summary>
+    public bool RemoveObject(GameObject obj)
+    {
+        if (!Objects.Contains(obj)) return false;
+        foreach (var child in obj.Children)
+            if (!CanReparent(child, obj.Parent)) return false;
+        foreach (var child in obj.Children.ToArray())
+            Reparent(child, obj.Parent);
+        Objects.Remove(obj);
+        obj.Parent = null;
+        NotifyStructureChanged();
+        return true;
+    }
+
+    List<GameObject> SnapshotObjects(out bool pooled)
+    {
+        if (iterationDepth == 0)
+        {
+            objectSnapshot.Clear();
+            objectSnapshot.AddRange(Objects);
+            pooled = true;
+            return objectSnapshot;
+        }
+        pooled = false;
+        return new List<GameObject>(Objects);
+    }
+
+    List<Component> SnapshotComponents(GameObject owner, out bool pooled)
+    {
+        if (iterationDepth == 1)
+        {
+            componentSnapshot.Clear();
+            componentSnapshot.AddRange(owner.Components);
+            pooled = true;
+            return componentSnapshot;
+        }
+        pooled = false;
+        return new List<Component>(owner.Components);
+    }
+
+    // Appends leave every existing index intact. After an insertion or removal,
+    // the next stretch of the snapshot usually has the same displacement.
+    bool StillPresent(GameObject owner, int index, ref int offset)
+    {
+        int expected = index + offset;
+        if ((uint)expected < (uint)Objects.Count && ReferenceEquals(Objects[expected], owner)) return true;
+        int current = Objects.IndexOf(owner);
+        if (current < 0) return false;
+        offset = current - index;
+        return true;
+    }
+
+    public void Start()
+    {
+        int startVersion = StructureVersion;
+        int startCount = Objects.Count;
+        int offset = 0;
+        var owners = SnapshotObjects(out bool pooledObjects);
+        iterationDepth++;
+        try
+        {
+            for (int i = 0; i < owners.Count; i++)
+            {
+                var owner = owners[i];
+                if ((StructureVersion != startVersion || Objects.Count != startCount) && !StillPresent(owner, i, ref offset))
+                    continue;
+                if (owner.Components.Count == 0) continue;
+                var components = SnapshotComponents(owner, out bool pooledComponents);
+                try
+                {
+                    for (int j = 0; j < components.Count; j++)
+                    {
+                        var component = components[j];
+                        if ((j >= owner.Components.Count || !ReferenceEquals(owner.Components[j], component)) &&
+                            !owner.Components.Contains(component)) continue;
+                        bool shouldStart = owner.ActiveInHierarchy && component.Enabled;
+                        component.Started = shouldStart;
+                        if (shouldStart) component.Start(owner);
+                    }
+                }
+                finally { if (pooledComponents) componentSnapshot.Clear(); }
+            }
+        }
+        finally
+        {
+            iterationDepth--;
+            if (pooledObjects) objectSnapshot.Clear();
+        }
+    }
+
+    internal bool MeasureAnimation;
+    internal long AnimationTicks;
     /// <summary>Advance all active behaviours by dt seconds.</summary>
     public void Update(float dt)
     {
         if (!float.IsFinite(dt) || dt < 0) throw new ArgumentOutOfRangeException(nameof(dt));
-        foreach (var owner in Objects)
+        int startVersion = StructureVersion;
+        int startCount = Objects.Count;
+        int offset = 0;
+        var owners = SnapshotObjects(out bool pooledObjects);
+        iterationDepth++;
+        try
         {
-            if (owner.Components.Count == 0 || !owner.ActiveInHierarchy) continue;
-            foreach (var component in owner.Components)
+            for (int i = 0; i < owners.Count; i++)
             {
-                if (!component.Enabled) continue;
-                // Also covers behaviours attached or enabled after play began.
-                if (!component.Started)
+                var owner = owners[i];
+                if ((StructureVersion != startVersion || Objects.Count != startCount) && !StillPresent(owner, i, ref offset))
+                    continue;
+                if (owner.Components.Count == 0 || !owner.ActiveInHierarchy) continue;
+                if (owner.Components.Count == 1)
                 {
-                    component.Start(owner);
-                    component.Started = true;
+                    // A single local reference is already a complete snapshot.
+                    var only = owner.Components[0];
+                    if (only.Enabled) UpdateComponent(owner, only, dt);
+                    continue;
                 }
-                component.Update(owner, dt);
+                var components = SnapshotComponents(owner, out bool pooledComponents);
+                try
+                {
+                    for (int j = 0; j < components.Count; j++)
+                    {
+                        var component = components[j];
+                        if (!component.Enabled || !owner.ActiveInHierarchy) continue;
+                        if ((j >= owner.Components.Count || !ReferenceEquals(owner.Components[j], component)) &&
+                            !owner.Components.Contains(component))
+                            continue;
+                        UpdateComponent(owner, component, dt);
+                    }
+                }
+                finally { if (pooledComponents) componentSnapshot.Clear(); }
             }
         }
+        finally
+        {
+            iterationDepth--;
+            if (pooledObjects) objectSnapshot.Clear();
+        }
+        // Run one last pass when the final layout controller was disabled or removed.
+        if (iterationDepth == 0 && (uiLayoutRequested || HasDrivenRects)) RequestUiLayout();
+    }
+
+    void UpdateComponent(GameObject owner, Component component, float dt)
+    {
+        // Also covers behaviours attached or enabled after play began.
+        if (!component.Started)
+        {
+            component.Started = true;
+            component.Start(owner);
+            if (!component.Enabled || !owner.ActiveInHierarchy || !owner.Components.Contains(component)) return;
+        }
+        if (MeasureAnimation && component is AnimatorComponent)
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            component.Update(owner, dt);
+            AnimationTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+        }
+        else component.Update(owner, dt);
     }
 
     public Scene Clone()
@@ -223,9 +706,17 @@ public partial class Scene
     }
 }
 
+public enum SceneViewMode { Lit, Unlit, WorldNormal }
+
 public sealed record RenderFrame(int Width, int Height, Matrix4x4 View, Matrix4x4 Projection,
     Vector3 CameraPosition, Vector3 SunDirection, float SunIntensity, float Time, bool Shadows,
     bool Wireframe, bool Grid, GameObject? Selected)
 {
+    public SceneViewMode ViewMode { get; init; }
     public IReadOnlyCollection<GameObject>? Selection { get; init; }
+    /// <summary>Use this lens's background settings when previewing a specific scene camera.</summary>
+    public GameObject? CameraOverride { get; init; }
+    public string? AssetRoot { get; init; }
+    /// <summary>Optional project settings for this camera. Null uses the renderer's pipeline defaults.</summary>
+    public RenderPipelineAsset? Pipeline { get; init; }
 }

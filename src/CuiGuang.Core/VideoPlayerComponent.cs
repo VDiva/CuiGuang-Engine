@@ -23,6 +23,16 @@ public sealed class VideoPlayerComponent : GameComponent
     public event Action<double,double>? OnTimeChanged;
     public event Action<string>? OnError;
 
+    internal void RemoveListeners(ScriptLibrary library)
+    {
+        OnPrepared = library.Detach(OnPrepared);
+        OnCompleted = library.Detach(OnCompleted);
+        OnLoopPointReached = library.Detach(OnLoopPointReached);
+        OnSeekCompleted = library.Detach(OnSeekCompleted);
+        OnTimeChanged = library.Detach(OnTimeChanged);
+        OnError = library.Detach(OnError);
+    }
+
     bool commanded;
     VideoPlayback? playback;
     [JsonIgnore] public VideoPlayback? Playback
@@ -51,7 +61,7 @@ public sealed class VideoPlayerComponent : GameComponent
     {
         if (!commanded && PlayOnStart && !string.IsNullOrWhiteSpace(File)) Play();
         // Includes components created or enabled after the scene was bound.
-        global::FrameWork.FrameworkLauncher.NotifyUIChanged();
+        PlaySession.NotifyUIChanged();
     }
 
     public override Component Clone() => new VideoPlayerComponent
@@ -61,7 +71,6 @@ public sealed class VideoPlayerComponent : GameComponent
     };
 
     public void Play() => Play(File,Loop);
-    public void Play(UnityEngine.Video.VideoClip? clip, bool isLoop = false) => Play(clip?.AssetPath ?? "",isLoop);
     public void Play(string source, bool isLoop = false)
     {
         commanded = true;

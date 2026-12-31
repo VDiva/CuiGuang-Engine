@@ -45,11 +45,11 @@ internal sealed partial class ScriptProperties
         if(type==null && paths.TryGetValue("class:"+name,out var source) && new FileInfo(source) is {Exists:true,Length:<4194304} info
             && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
         {
-            tree=CSharpSyntaxTree.ParseText(File.ReadAllText(source)).GetCompilationUnitRoot();
+            tree=CSharpSyntaxTree.ParseText(File.ReadAllText(source),parseOptions).GetCompilationUnitRoot();
             type=Find(tree);
         }
         if (type==null) return null;
-        if (type.BaseList?.Types.Any(t=>t.Type.ToString().Split('.').Last()=="ScriptableObject")==true)
+        if (type.BaseList?.Types.Any(t=>t.Type.ToString().Split('.').Last()=="DataAsset")==true)
             return new("asset",name);
         if (!type.AttributeLists.SelectMany(a=>a.Attributes).Any(a=>AttributeName(a)=="Serializable"))
             return new("ref",name);
@@ -60,7 +60,7 @@ internal sealed partial class ScriptProperties
             var mods=field.Modifiers;
             if (mods.Any(SyntaxKind.ReadOnlyKeyword) || mods.Any(SyntaxKind.ConstKeyword) || mods.Any(SyntaxKind.StaticKeyword) ||
                 attrs.Contains("NonSerialized") || attrs.Contains("HideInInspector") ||
-                !(mods.Any(SyntaxKind.PublicKeyword) || attrs.Contains("SerializeField"))) continue;
+                !(mods.Any(SyntaxKind.PublicKeyword) || attrs.Contains("Serialize"))) continue;
             if(ShapeOf(tree,field.Declaration.Type,depth+1) is not {} shape) continue;
             foreach (var variable in field.Declaration.Variables)
                 fields[variable.Identifier.ValueText]=(shape,variable.Initializer?.Value);
@@ -152,7 +152,7 @@ internal sealed partial class ScriptProperties
         }
         else if(shape.Kind=="asset")
         {
-            var key="asset:ScriptableObject:"+shape.Class;
+            var key="asset:DataAsset:"+shape.Class;
             if (!refs.Options.TryGetValue(key,out var options))
                 refs.Options[key]=options=AssetNames(root,shape.Class!);
             var raw=node?.ToString();

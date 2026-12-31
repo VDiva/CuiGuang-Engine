@@ -17,6 +17,35 @@ partial class Studio
         // Try a deterministic mix of edge docks, tab merges, reorders and
         // detached windows. Every panel must still occur exactly once.
         var probe = DockLayout.Default();
+        Verify(probe.Root is { Vertical: false, A: { Vertical: true, A.Active: Pane.Scene, B.Active: Pane.Project },
+            B: { Vertical: true, A.Active: Pane.Hierarchy, B.Active: Pane.Inspector } }, "Default panel positions");
+        var previous = new DockLayout
+        {
+            Root = DockNode.Split(false, .81,
+                DockNode.Split(true, .755,
+                    DockNode.Split(false, .159 / .81, DockNode.Group(Pane.Hierarchy), DockNode.Group(Pane.Scene, Pane.Game)),
+                    DockNode.Group(Pane.Project, Pane.Console)), DockNode.Group(Pane.Inspector))
+        };
+        Verify(previous.IsPreviousDefault(1580, 960), "Previous factory layout");
+        previous.Root.Ratio = .76;
+        Verify(!previous.IsPreviousDefault(1580, 960), "Keep user-resized layout");
+        ShowPane(Pane.Project);
+        UpdateLayout();
+        var originalLayout = layout.Encode();
+        var viewportHeight = screen.ActualHeight;
+        ToggleDrawer();
+        UpdateLayout();
+        Verify(!projectBody.IsVisible && hierarchy.IsVisible && inspector.IsVisible && screen.ActualHeight > viewportHeight,
+            "Collapse content drawer");
+        ShowPane(Pane.Console);
+        UpdateLayout();
+        Verify(console.IsVisible, "Output log reopens collapsed drawer");
+        ShowPane(Pane.Project);
+        ToggleDrawer();
+        ToggleDrawer();
+        UpdateLayout();
+        Verify(projectBody.IsVisible && layout.Encode() == originalLayout && Math.Abs(screen.ActualHeight - viewportHeight) < 1,
+            "Restore drawer and splitter positions");
         var random = new Random(231);
         for (int i = 0; i < 500; i++)
         {
@@ -39,7 +68,12 @@ partial class Studio
         int foldedCount = hierarchy.Children.Count;
         Select(lamp);
         Verify(hierarchy.Children.Count > foldedCount && selectedNameCell != null, "Reveal selection");
-        Verify(MoveInHierarchy(lamp, parent, gate) && lamp.WorldPosition == before, "Reparent changed world position");
+        Verify(MoveInHierarchy(lamp, parent, gate) && lamp.Parent == parent, "Reparent rejected");
+        // Single-precision subtraction and addition of the new parent's offset can round by one ULP.
+        Verify(System.Numerics.Vector3.DistanceSquared(lamp.WorldPosition, before) <= 1e-12f,
+            $"Reparent changed world position from {before} to {lamp.WorldPosition}");
+        Verify(parent!.Children.SequenceEqual(scene.Objects.Where(obj => obj.Parent == parent)) &&
+               parent.Children.SkipWhile(obj => obj != lamp).Skip(1).FirstOrDefault() == gate, "Sibling order after reparent");
         Verify(!MoveInHierarchy(parent!, lamp), "Hierarchy cycle");
         Verify(RenameObject(lamp, "移动测试"), "Rename");
         History(false);

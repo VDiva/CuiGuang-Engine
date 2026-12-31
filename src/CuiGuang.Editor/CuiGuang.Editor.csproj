@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -11,14 +11,24 @@
     <AssemblyName>CuiGuang.Editor</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../extensions/CuiGuang.Adventure/CuiGuang.Adventure.csproj" />
+    <ProjectReference Include="../../extensions/CuiGuang.Demos/CuiGuang.Demos.csproj" />
     <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../CuiGuang.StudioBridge/GameAudio.cs" Link="GameAudio.cs" />
     <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
-    <Compile Include="../Shared/GameBuilder.cs" Link="GameBuilder.cs" />
     <Compile Include="../Shared/ProjectTables.cs" Link="ProjectTables.cs" />
+    <Compile Include="../Shared/UiPrefabScripts.cs" Link="UiPrefabScripts.cs" />
     <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
     <Compile Include="../Shared/UiTextInspector.cs" Link="UiTextInspector.cs" />
+    <Compile Include="../Shared/WaterFlowField.cs" Link="WaterFlowField.cs" />
+    <Compile Include="../Shared/SceneComponentField.cs" Link="SceneComponentField.cs" />
     <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />
+    <Compile Include="../Shared/SceneAssetApplication.cs" Link="SceneAssetApplication.cs" />
+    <Compile Include="../Shared/AnimationWatch.cs" Link="AnimationWatch.cs" />
+    <Compile Include="../Shared/BlueprintWatch*.cs" LinkBase="Debug" />
+    <Compile Include="../Shared/RegionMap.cs" LinkBase="World" />
+    <Compile Include="../Shared/ReferenceExplorer.cs" Link="ReferenceExplorer.cs" />
     <Compile Include="../Shared/ScriptIde.cs" Link="ScriptIde.cs" />
     <Compile Include="../Shared/DirectView.cs" Link="DirectView.cs" />
     <PackageReference Include="Vortice.Direct3D9" Version="3.6.2" />
@@ -31,4 +41,5 @@
   </ItemGroup>
   <Import Project="../../extensions/CuiGuang.PlayKit/AssetEditors.props" />
   <Import Project="../Shared/VlcMedia.props" />
+  <Import Project="../Shared/GameBuilder.props" />
 </Project>

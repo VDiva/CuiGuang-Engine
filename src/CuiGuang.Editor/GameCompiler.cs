@@ -1,41 +1,83 @@
-using System.Reflection.Metadata;
 using System.IO;
+using System.IO.Compression;
+using System.Numerics;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text;
 using CuiGuang.Core;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Operations;
+using Microsoft.CodeAnalysis.Text;
 
 namespace CuiGuang.Editor;
 
 static class GameCompiler
 {
     public record Issue(string Message, string? File, int Line);
-    public record Result(byte[]? Assembly, Issue[] Issues);
-    static readonly UsingDirectiveSyntax[] LegacyUsings = CSharpSyntaxTree.ParseText(
-        "using CuiGuang; using CuiGuang.Core; using System; using System.Collections; using System.Collections.Generic; using System.Linq; using System.Numerics;")
-        .GetCompilationUnitRoot().Usings.ToArray();
-
-    // A project may contain both old scripts relying on implicit imports and
-    // migrated scripts using UnityEngine.Vector3, Debug, GameObject and others.
-    // Add imports without newlines so diagnostics retain source line numbers.
-    static SyntaxTree ReadScript(string file)
+    public record Result(byte[]? Assembly, Issue[] Issues)
     {
-        var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file, encoding: Encoding.UTF8);
-        var root = tree.GetCompilationUnitRoot();
-        if (root.DescendantNodes().OfType<UsingDirectiveSyntax>().Any(u => u.Alias == null &&
-            u.Name?.ToString() is "UnityEngine" or "global::UnityEngine"))
-            return tree;
-        return tree.WithRootAndOptions(root.AddUsings(LegacyUsings), tree.Options);
+        public byte[]? Symbols { get; init; }
+        internal ScriptOptions? Options { get; init; }
     }
+
+    // Preview, static analysis, player builds and generated IDE projects must agree on #if branches.
+    internal sealed record ScriptOptions(CSharpParseOptions Parse, bool AllowUnsafe, bool DevelopmentBuild)
+    {
+        internal static ScriptOptions From(ProjectSettings? settings)
+        {
+            string[] symbols = settings?.DefineSymbols() ?? [];
+            bool development = settings?.DevelopmentBuild == true;
+            if (development) symbols = [.. symbols, "DEBUG", "DEVELOPMENT_BUILD"];
+            return new(CSharpParseOptions.Default.WithPreprocessorSymbols(symbols), settings?.AllowUnsafeCode == true, development);
+        }
+    }
+
+    static readonly string[] ImplicitUsings =
+    [
+        "CuiGuang", "CuiGuang.Core", "System", "System.Collections", "System.Collections.Generic",
+        "System.Linq", "System.Numerics"
+    ];
+
+    // Keep global imports in their own tree, just like the generated IDE project.
+    // Inserting them into user files changes the source hashes in the portable PDB.
+    static readonly SyntaxTree Imports = CSharpSyntaxTree.ParseText(
+        string.Join("\n", ImplicitUsings.Select(ns => $"global using global::{ns};")),
+        path: "CuiGuang.Implicit.g.cs", encoding: Encoding.UTF8);
+
+    static SyntaxTree ReadScript(string file, CSharpParseOptions parse)
+    {
+        using var stream = File.OpenRead(file);
+        var text = SourceText.From(stream, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: true);
+        return CSharpSyntaxTree.ParseText(text, parse, path: file);
+    }
+
     static readonly Lazy<MetadataReference[]> references = new(() =>
     {
-        var names = new[] { "System.Runtime", "System.Collections", "System.Linq", "System.Console", "System.Numerics.Vectors",
-            "System.Runtime.Extensions", "System.ObjectModel", "System.Collections.Concurrent", "System.Threading",
-            "System.Threading.Tasks","System.IO","System.Net.Primitives","System.Net.Sockets","System.Text.Json", "netstandard" };
-        return names.Select(n => Assembly.Load(n)).Append(typeof(object).Assembly).Append(typeof(Scene).Assembly)
-            .Distinct().Select(Reference).ToArray();
+        var names = new[]
+        {
+            "System.Runtime", "System.Collections", "System.Collections.Concurrent",
+            "System.Linq", "System.Console", "System.Numerics.Vectors",
+            "System.Runtime.Extensions", "System.ObjectModel",
+            "System.Threading", "System.Threading.Tasks", "System.Threading.Tasks.Parallel",
+            "System.IO", "System.Net.Primitives", "System.Net.Sockets", "System.Net.Http", "System.Private.Uri",
+            "System.Text.Json", "System.Text.RegularExpressions",
+            "System.Memory", "System.Buffers",
+            "System.Xml.ReaderWriter", "System.Xml.XDocument", "System.Private.Xml", "System.Private.Xml.Linq",
+            "System.Security.Cryptography", "System.Security.Cryptography.Primitives", "System.Security.Cryptography.Algorithms",
+            "System.ComponentModel", "System.ComponentModel.Primitives", "Microsoft.Win32.Primitives",
+            "netstandard"
+        };
+        var loaded = new List<Assembly> { typeof(object).Assembly, typeof(Scene).Assembly, typeof(CuiGuang.Gameplay.Quest).Assembly };
+        foreach (var name in names)
+        {
+            try { loaded.Add(Assembly.Load(name)); }
+            catch (FileNotFoundException) { }
+        }
+        return loaded.Distinct().Select(Reference).ToArray();
     });
 
     // Raw metadata also works when the editor is distributed as a single-file app.
@@ -46,101 +88,256 @@ static class GameCompiler
         return AssemblyMetadata.Create(ModuleMetadata.CreateFromMetadata((IntPtr)blob, size)).GetReference();
     }
 
+    static bool IsSafePath(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    internal static string[] PluginDirectories(IEnumerable<string> sources, string? projectRoot = null)
+    {
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void TryAddAssets(string? assetsDir)
+        {
+            if (string.IsNullOrWhiteSpace(assetsDir)) return;
+            string plugins = Path.Combine(assetsDir, "Plugins");
+            if (Directory.Exists(plugins) && IsSafePath(assetsDir) && IsSafePath(plugins))
+                dirs.Add(Path.GetFullPath(plugins));
+        }
+
+        if (!string.IsNullOrWhiteSpace(projectRoot))
+            TryAddAssets(Path.Combine(Path.GetFullPath(projectRoot), "Assets"));
+
+        foreach (var source in sources)
+        {
+            if (string.IsNullOrWhiteSpace(source)) continue;
+            try
+            {
+                for (var dir = new DirectoryInfo(Path.GetDirectoryName(Path.GetFullPath(source)) ?? "");
+                    dir != null; dir = dir.Parent)
+                {
+                    if (string.Equals(dir.Name, "Assets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryAddAssets(dir.FullName);
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { }
+        }
+        return dirs.Order(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    sealed record PluginImage(string Name, string Path, byte[] Bytes);
+
+    static string? ManagedName(byte[] bytes)
+    {
+        try
+        {
+            using var pe = new PEReader(new MemoryStream(bytes, writable: false));
+            if (!pe.HasMetadata || pe.PEHeaders.CorHeader?.Flags.HasFlag(CorFlags.ILOnly) != true) return null;
+            var metadata = pe.GetMetadataReader();
+            if (!metadata.IsAssembly) return null;
+            var name = metadata.GetString(metadata.GetAssemblyDefinition().Name);
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+        catch (BadImageFormatException) { return null; }
+    }
+
+    // Use one snapshot for Roslyn, the IDE and runtime embedding. A project DLL is
+    // never loaded into the editor's default context just to inspect its metadata.
+    static IEnumerable<PluginImage> ReadPlugins(IEnumerable<string> sources, string? projectRoot = null)
+    {
+        var opts = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
+        };
+        var seen = new Dictionary<string,PluginImage>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in PluginDirectories(sources, projectRoot))
+        {
+            foreach (var dll in Directory.EnumerateFiles(dir, "*.dll", opts).Order(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!IsSafePath(dll) || Path.GetRelativePath(dir, dll).Split(Path.DirectorySeparatorChar)
+                    .Any(part => part.StartsWith('.') || part.Equals("Editor", StringComparison.OrdinalIgnoreCase))) continue;
+                byte[] bytes = File.ReadAllBytes(dll);
+                if (ManagedName(bytes) is not { } name) continue;
+                if (string.Equals(name, typeof(Scene).Assembly.GetName().Name, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, typeof(CuiGuang.Gameplay.Quest).Assembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (seen.TryGetValue(name, out var previous))
+                {
+                    if (bytes.AsSpan().SequenceEqual(previous.Bytes)) continue;
+                    throw new InvalidDataException($"插件程序集重名 {name} · {previous.Path} · {dll}");
+                }
+                var plugin = new PluginImage(name, dll, bytes);
+                seen.Add(name, plugin);
+                yield return plugin;
+            }
+        }
+    }
+
     // Semantic analysis is shared by the add-component panel and the compiler.
     // The panel never emits or loads project assemblies.
-    internal static CSharpCompilation Analyze(IEnumerable<string> sources) =>
-        CSharpCompilation.Create("CuiGuangGame_" + Guid.NewGuid().ToString("N"), sources.Select(ReadScript), references.Value,
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
+    internal static CSharpCompilation Analyze(IEnumerable<string> sources, ScriptOptions options)
+    {
+        var list = sources as IReadOnlyList<string> ?? sources.ToArray();
+        return Analyze(list, OptimizationLevel.Debug, ReadPlugins(list), options);
+    }
 
-    public static Result Compile(string[] sources,bool forExport = false)
+    static CSharpCompilation Analyze(IEnumerable<string> sources, OptimizationLevel optimization, IEnumerable<PluginImage> plugins,
+        ScriptOptions options)
+    {
+        var refs = references.Value.Concat(plugins.Select(p => MetadataReference.CreateFromImage(p.Bytes))).ToArray();
+        return CSharpCompilation.Create(
+            "CuiGuangGame_" + Guid.NewGuid().ToString("N"),
+            sources.Select(path => ReadScript(path, options.Parse)).Prepend(Imports),
+            refs,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: optimization,
+                allowUnsafe: options.AllowUnsafe));
+    }
+
+    public static Result Compile(string[] sources, bool forExport = false, bool? debug = null, string? projectRoot = null)
     {
         if (sources.Length == 0) return new(null, []);
+        var options = ScriptOptions.From(ProjectSettings.Load(projectRoot));
+        bool emitDebug = debug ?? (!forExport || options.DevelopmentBuild);
         // Rebuilding unchanged business code must not produce a new DLL in a resource-only patch.
-        var compilation = Analyze(forExport ? sources.Order(StringComparer.OrdinalIgnoreCase) : sources);
+        var ordered = forExport ? sources.Order(StringComparer.OrdinalIgnoreCase).ToArray() : sources;
+        var optimization = emitDebug ? OptimizationLevel.Debug : OptimizationLevel.Release;
+        PluginImage[] plugins;
+        try
+        {
+            if (projectRoot != null && Directory.Exists(Path.Combine(projectRoot,"Assets","Plugins")))
+                new ProjectPackages(projectRoot).Validate();
+            plugins = ReadPlugins(ordered, projectRoot).ToArray();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        { return new(null, [new("CGPLUGIN001  " + e.Message, null, 0)]); }
+        var compilation = Analyze(ordered, optimization, plugins, options);
         if (forExport)
             compilation = compilation.WithAssemblyName("CuiGuangGame").WithOptions(compilation.Options.WithDeterministic(true));
         var networkIssues = new List<Issue>();
         compilation = NetworkMethods.Rewrite(compilation, networkIssues);
         if (networkIssues.Count != 0) return new(null, networkIssues.Take(50).ToArray());
-        using var stream = new MemoryStream();
-        var result = compilation.Emit(stream);
+        compilation = MotionMethods.Mark(compilation);
+
+        using var peStream = new MemoryStream();
+        // Scripts.dll is an authenticated unit during updates. Keep managed dependencies
+        // in the same unit instead of allowing executable files in content-only packages.
+        var resources = plugins.Select(plugin => new ResourceDescription(ScriptLibrary.PluginResourceName(plugin.Name),
+            () => new MemoryStream(plugin.Bytes, writable: false), isPublic: false));
+        var emitOptions = emitDebug ? new EmitOptions(debugInformationFormat: DebugInformationFormat.Embedded) : null;
+        var result = compilation.Emit(peStream, manifestResources: resources, options: emitOptions);
         var errors = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).Take(50).Select(d =>
         {
             var loc = d.Location.GetLineSpan();
             return new Issue(d.Id + "  " + d.GetMessage(), loc.Path, loc.StartLinePosition.Line + 1);
         }).ToArray();
-        return new(result.Success ? stream.ToArray() : null, errors);
+        if (!result.Success) return new(null, errors);
+        var assemblyBytes = peStream.ToArray();
+        byte[]? symbols = emitDebug ? ExtractEmbeddedPdb(assemblyBytes) : null;
+        return new(assemblyBytes, errors) { Symbols = symbols, Options = options };
+    }
+
+    static byte[]? ExtractEmbeddedPdb(byte[] peBytes)
+    {
+        try
+        {
+            using var pe = new PEReader(new MemoryStream(peBytes, writable: false));
+            foreach (var entry in pe.ReadDebugDirectory())
+            {
+                if (entry.Type != DebugDirectoryEntryType.EmbeddedPortablePdb) continue;
+                if (entry.DataSize < 8 || entry.DataPointer < 0 || entry.DataPointer + entry.DataSize > peBytes.Length)
+                    return null;
+                if (peBytes[entry.DataPointer] != (byte)'M' || peBytes[entry.DataPointer + 1] != (byte)'P' ||
+                    peBytes[entry.DataPointer + 2] != (byte)'D' || peBytes[entry.DataPointer + 3] != (byte)'B')
+                    return null;
+                int uncompressedSize = BitConverter.ToInt32(peBytes, entry.DataPointer + 4);
+                if (uncompressedSize <= 0 || uncompressedSize > 64 * 1024 * 1024) return null;
+                var pdb = new byte[uncompressedSize];
+                using var compressed = new MemoryStream(peBytes, entry.DataPointer + 8, entry.DataSize - 8, writable: false);
+                using var deflate = new DeflateStream(compressed, CompressionMode.Decompress);
+                deflate.ReadExactly(pdb);
+                return pdb;
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or BadImageFormatException or IOException) { }
+        return null;
     }
 
     public static string CreateIdeProject(string root)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         root = Path.GetFullPath(root);
-        var assets = Path.Combine(root,"Assets");
+        var assets = Path.Combine(root, "Assets");
         if (!Directory.Exists(assets)) throw new DirectoryNotFoundException("项目缺少 Assets 目录 · " + assets);
         var installed = Path.Combine(AppContext.BaseDirectory, "CuiGuang.Core.dll");
-        if (!File.Exists(installed)) throw new FileNotFoundException("找不到编辑器附带的 CuiGuang.Core.dll · " + installed,installed);
+        if (!File.Exists(installed)) throw new FileNotFoundException("找不到编辑器附带的 CuiGuang.Core.dll · " + installed, installed);
         string file = Path.Combine(root, "CuiGuang.Game.csproj");
         var current = new FileInfo(file);
         byte[]? original = null;
         if (current.Exists)
         {
-            if (current.Length > 256*1024 || current.Attributes.HasFlag(FileAttributes.ReparsePoint)) return file;
+            if (current.Length > 256 * 1024 || current.Attributes.HasFlag(FileAttributes.ReparsePoint)) return file;
             original = File.ReadAllBytes(file);
             if (!GeneratedIdeProject(Encoding.UTF8.GetString(original))) return file;
         }
 
-        // A global Using applies to every script. In a mixed project the native
-        // scripts use explicit imports to avoid shadowing UnityEngine names.
-        var options = new EnumerationOptions { RecurseSubdirectories = true,
-            IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System };
-        bool unity = Directory.EnumerateFiles(assets,"*.cs",options).Any(ImportsUnity);
-        var bytes = Encoding.UTF8.GetBytes(IdeProjectText(installed,unity));
+        var pluginDlls = ReadPlugins([], root)
+            .Select(plugin => (plugin.Name, Path.GetRelativePath(root, plugin.Path).Replace('\\', '/'))).ToArray();
+        var options = ScriptOptions.From(ProjectSettings.Load(root));
+        var bytes = Encoding.UTF8.GetBytes(IdeProjectText(installed, pluginDlls, options));
         if (original != null && original.AsSpan().SequenceEqual(bytes)) return file;
 
         string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            using (var output = new FileStream(temp,FileMode.CreateNew,FileAccess.Write)) output.Write(bytes);
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write)) output.Write(bytes);
             // Do not replace a project created or edited while the script scan was running.
             bool replace = original != null && File.Exists(file);
             if (replace && !original.AsSpan().SequenceEqual(File.ReadAllBytes(file))) return file;
-            File.Move(temp,file,overwrite:replace);
+            File.Move(temp, file, overwrite: replace);
             return file;
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
-    static bool ImportsUnity(string file)
+    static string EscapeMsBuildPath(string value)
     {
-        var text = File.ReadAllText(file);
-        return text.Contains("UnityEngine",StringComparison.Ordinal) &&
-            CSharpSyntaxTree.ParseText(text).GetCompilationUnitRoot().DescendantNodes().OfType<UsingDirectiveSyntax>()
-                .Any(u => u.Alias == null && u.Name?.ToString() is "UnityEngine" or "global::UnityEngine");
-    }
-
-    static string IdeProjectText(string installed, bool unity)
-    {
-        // Escape MSBuild syntax before XML. In particular a literal %xx or
-        // $(...) in the installation directory must not change the HintPath.
         var escaped = new StringBuilder();
-        foreach (char ch in installed)
+        foreach (char ch in value)
             if ("%$@();'*?".Contains(ch)) escaped.Append('%').Append(((int)ch).ToString("X2"));
             else escaped.Append(ch);
-        string path = System.Security.SecurityElement.Escape(escaped.ToString());
-        var imports = unity ? "" : string.Join("\n    ", LegacyUsings.Select(u => $"<Using Include=\"{u.Name}\" />"));
+        return System.Security.SecurityElement.Escape(escaped.ToString());
+    }
+
+    static string IdeProjectText(string installed, (string Name, string Path)[] plugins, ScriptOptions options)
+    {
+        string path = EscapeMsBuildPath(installed);
+        var defines = string.Join(";", options.Parse.PreprocessorSymbolNames.Select(EscapeMsBuildPath));
+        var imports = string.Join("\n    ", ImplicitUsings.Select(ns => $"<Using Include=\"{ns}\" />"));
+        string gameplay = Path.Combine(Path.GetDirectoryName(installed)!, "CuiGuang.Gameplay.dll");
+        var libraries = File.Exists(gameplay) ? plugins.Prepend(("CuiGuang.Gameplay", gameplay)) : plugins.AsEnumerable();
+        string pluginRefs = string.Concat(libraries.Select(item =>
+            $"\n    <Reference Include=\"{EscapeMsBuildPath(item.Item1)}\"><HintPath>{EscapeMsBuildPath(item.Item2)}</HintPath></Reference>"));
         var project = $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
-                <TargetFramework>net8.0</TargetFramework>
+                <TargetFramework>net10.0</TargetFramework>
                 <EnableDefaultItems>false</EnableDefaultItems>
                 <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
                 <ImplicitUsings>disable</ImplicitUsings>
+                <DisableImplicitConfigurationDefines>true</DisableImplicitConfigurationDefines>
+                <DefineConstants>{defines}</DefineConstants>
+                <AllowUnsafeBlocks>{(options.AllowUnsafe ? "true" : "false")}</AllowUnsafeBlocks>
               </PropertyGroup>
               <ItemGroup>
-                <Compile Include="Assets/**/*.cs" />
+                <Compile Include="Assets/**/*.cs" Exclude="Assets/**/Editor/**/*.cs;Assets/**/.*/**/*.cs;Assets/**/.*.cs" />
                 {imports}
-                <Reference Include="CuiGuang.Core"><HintPath>{path}</HintPath></Reference>
+                <Reference Include="CuiGuang.Core"><HintPath>{path}</HintPath></Reference>{pluginRefs}
               </ItemGroup>
             </Project>
             """;
@@ -153,40 +350,134 @@ static class GameCompiler
 
     static bool GeneratedIdeProject(string text)
     {
-        if (text.StartsWith(IdeMarker,StringComparison.Ordinal))
-        {
-            int line = text.IndexOf('\n');
-            return line >= 0 && text == MarkIdeProject(text[(line+1)..]);
-        }
+        if (!text.StartsWith(IdeMarker, StringComparison.Ordinal)) return false;
+        int line = text.IndexOf('\n');
+        return line >= 0 && text == MarkIdeProject(text[(line+1)..]);
+    }
+}
 
-        // Old editors wrote no marker. Recognize only their exact templates,
-        // including both historical indentations of the second Using line.
-        text = text.ReplaceLineEndings("\n");
-        int start = text.IndexOf("<HintPath>",StringComparison.Ordinal);
-        int end = text.IndexOf("</HintPath>",StringComparison.Ordinal);
-        if (start < 0 || end <= start + "<HintPath>".Length) return false;
-        string path = text[(start+"<HintPath>".Length)..end];
-        if (!Path.IsPathFullyQualified(path) || Path.GetFileName(path) != "CuiGuang.Core.dll" ||
-            System.Security.SecurityElement.Escape(System.Net.WebUtility.HtmlDecode(path)) != path) return false;
-        bool unity = text.Contains("<ImplicitUsings>disable</ImplicitUsings>",StringComparison.Ordinal);
-        string imports = unity ? "" : "<Using Include=\"CuiGuang\" /><Using Include=\"CuiGuang.Core\" />\n" +
-            "<Using Include=\"System.Numerics\" /><Using Include=\"System.Collections\" />";
-        var old = $"""
-            <Project Sdk="Microsoft.NET.Sdk">
-              <PropertyGroup>
-                <TargetFramework>net8.0</TargetFramework>
-                <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-                <ImplicitUsings>{(unity ? "disable" : "enable")}</ImplicitUsings>
-              </PropertyGroup>
-              <ItemGroup>
-                <Compile Include="Assets/**/*.cs" />
-                {imports}
-                <Reference Include="CuiGuang.Core"><HintPath>{path}</HintPath></Reference>
-              </ItemGroup>
-            </Project>
-            """;
-        old = old.ReplaceLineEndings("\n");
-        return text == old || text == old.Replace("\n<Using ","\n    <Using ");
+// Emit hints in a separate tree so the original methods, sequence points and source hashes
+// remain intact. Unrecognized operations keep the ordinary Behaviour callback.
+sealed class MotionMethods(IAssemblySymbol core, INamedTypeSymbol vector)
+{
+    public static CSharpCompilation Mark(CSharpCompilation compilation)
+    {
+        var core = compilation.SourceModule.ReferencedAssemblySymbols.First(a => a.Name == typeof(Scene).Assembly.GetName().Name);
+        const string marker = "CuiGuang.Core.BehaviourMotionAttribute";
+        if (!Same(compilation.GetTypeByMetadataName(marker), core.GetTypeByMetadataName(marker)) ||
+            compilation.GetSpecialType(SpecialType.System_Object).ContainingAssembly.GetTypeByMetadataName("System.Numerics.Vector3") is not { } vector)
+            return compilation;
+        var matcher = new MotionMethods(core, vector);
+        var hints = new StringBuilder();
+        var kernels = new BehaviourCompiler(core, vector.ContainingAssembly);
+        foreach (var tree in compilation.SyntaxTrees)
+        {
+            var model = compilation.GetSemanticModel(tree);
+            foreach (var method in tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>())
+            {
+                if (method.Identifier.ValueText is not ("Update" or "FixedUpdate" or "LateUpdate") ||
+                    method.ContainsDiagnostics || method.AttributeLists.Count != 0 || method.ParameterList.Parameters.Count != 0)
+                    continue;
+                var body = method.ExpressionBody?.Expression ??
+                    (method.Body?.Statements is [ExpressionStatementSyntax statement] ? statement.Expression : null);
+                if (body != null && matcher.Match(model, method, body) is { } hint) hints.Append(hint);
+                else kernels.TryCompile(model, method);
+            }
+        }
+        if (hints.Length == 0) return kernels.AddTo(compilation);
+        var generated = CSharpSyntaxTree.ParseText(hints.ToString(), path: "CuiGuang.Motion.g.cs", encoding: Encoding.UTF8);
+        var marked = compilation.AddSyntaxTrees(generated);
+        // A project can forbid references to its own type, e.g. [Obsolete(..., true)].
+        return kernels.AddTo(marked.GetSemanticModel(generated).GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)
+            ? compilation : marked);
+    }
+
+    static bool Same(ISymbol? a, ISymbol? b) => a != null && SymbolEqualityComparer.Default.Equals(a, b);
+    bool InCore(ISymbol member, string type) => Same(member.ContainingType, core.GetTypeByMetadataName(type));
+    static bool Self(IOperation? op) => op is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }
+        && (op.IsImplicit || op.Syntax is ThisExpressionSyntax);
+    static string? Field(IOperation value, INamedTypeSymbol owner) =>
+        value is IFieldReferenceOperation { Field: { IsStatic: false, IsVolatile: false, RefKind: RefKind.None } field } access &&
+        Self(access.Instance) && Same(field.ContainingType, owner) ? field.Name : null;
+    static bool Constant(IOperation value, out float number)
+    {
+        number = value.ConstantValue is { HasValue: true, Value: float f } ? f : float.NaN;
+        return float.IsFinite(number);
+    }
+    bool Product(IBinaryOperation op) => op.OperatorKind == BinaryOperatorKind.Multiply &&
+        Same(op.OperatorMethod?.ContainingType, vector) && op.RightOperand.Type?.SpecialType == SpecialType.System_Single;
+
+    string? Match(SemanticModel model, MethodDeclarationSyntax syntax, ExpressionSyntax body)
+    {
+        if (model.GetDeclaredSymbol(syntax) is not { MethodKind: MethodKind.Ordinary, ReturnsVoid: true } method ||
+            method.IsStatic || method.IsAsync || method.IsGenericMethod || method.IsVirtual || method.IsOverride ||
+            method.IsVararg || method.PartialDefinitionPart != null || method.ContainingType is not
+                { TypeKind: TypeKind.Class, ContainingType: null, IsGenericType: false, IsFileLocal: false } owner)
+            return null;
+
+        bool rotate;
+        IPropertyReferenceOperation receiver;
+        IOperation value;
+        switch (model.GetOperation(body))
+        {
+            case IInvocationOperation { TargetMethod.Name: "Translate" or "Rotate", Instance: IPropertyReferenceOperation target,
+                Arguments: [var arg] } call when InCore(call.TargetMethod, "CuiGuang.Transform"):
+                (rotate, receiver, value) = (call.TargetMethod.Name == "Rotate", target, arg.Value);
+                break;
+            case ICompoundAssignmentOperation { OperatorKind: BinaryOperatorKind.Add, Target: IPropertyReferenceOperation
+                { Property.Name: "position" or "eulerAngles", Instance: IPropertyReferenceOperation target } property } add
+                when InCore(property.Property, "CuiGuang.Transform") && Same(add.OperatorMethod?.ContainingType, vector):
+                (rotate, receiver, value) = (property.Property.Name == "eulerAngles", target, add.Value);
+                break;
+            default: return null;
+        }
+        if (receiver.Property.Name != "transform" || !InCore(receiver.Property, "CuiGuang.Behaviour") || !Self(receiver.Instance))
+            return null;
+
+        // Peel multiplications from the right, preserving Vector3 * scalar * deltaTime rounding.
+        bool delta = false;
+        if (value is IBinaryOperation { RightOperand: IPropertyReferenceOperation { Property.Name: "deltaTime" } time } dt &&
+            Product(dt) && InCore(time.Property, "CuiGuang.Time"))
+        {
+            delta = true;
+            value = dt.LeftOperand;
+        }
+        float scale = 1;
+        string scaleField = "", vectorField = "";
+        if (value is IBinaryOperation product && Product(product))
+        {
+            if (Field(product.RightOperand, owner) is { } field) scaleField = field;
+            else if (!Constant(product.RightOperand, out scale)) return null;
+            value = product.LeftOperand;
+        }
+        if (!Same(value.Type, vector)) return null;
+        Vector3 v = default;
+        if (Field(value, owner) is { } direction) vectorField = direction;
+        else if (value is IPropertyReferenceOperation { Property.IsStatic: true } unit && Same(unit.Property.ContainingType, vector))
+        {
+            v = unit.Property.Name switch
+            {
+                "UnitX" => Vector3.UnitX, "UnitY" => Vector3.UnitY, "UnitZ" => Vector3.UnitZ, "One" => Vector3.One, _ => default
+            };
+            if (v == default) return null;
+        }
+        else if (value is IObjectCreationOperation { Initializer: null, Arguments: var args } && args.Length is 1 or 3)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Parameter?.Ordinal != i || !Constant(args[i].Value, out float number)) return null;
+                v[i] = number;
+            }
+            if (args.Length == 1) v = new Vector3(v.X);
+        }
+        else return null;
+        if (body.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id => model.GetAliasInfo(id) != null)) return null;
+        var type = owner.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        var xyz = FormattableString.Invariant($"{v.X:R}f, {v.Y:R}f, {v.Z:R}f");
+        var scalar = FormattableString.Invariant($"{scale:R}f");
+        return $"[assembly: global::CuiGuang.Core.BehaviourMotionAttribute(typeof({type}), \"{method.Name}\", " +
+            $"{(rotate ? "true" : "false")}, {xyz}, {SyntaxFactory.Literal(vectorField).Text}, {scalar}, " +
+            $"{SyntaxFactory.Literal(scaleField).Text}, {(delta ? "true" : "false")})]\n";
     }
 }
 
@@ -242,7 +533,7 @@ static class NetworkMethods
                 }
                 return updated.WithMembers(SyntaxFactory.List(members));
             });
-            result = result.ReplaceSyntaxTree(tree, tree.WithRootAndOptions(rewritten, tree.Options));
+            result = result.ReplaceSyntaxTree(tree, CSharpSyntaxTree.Create(rewritten, (CSharpParseOptions)tree.Options, tree.FilePath, Encoding.UTF8));
         }
         return result;
     }

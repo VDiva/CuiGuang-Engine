@@ -1,0 +1,76 @@
+{
+  "$logic": ".cgstate",
+  "MovingClip": -1,
+  "JumpClip": -1,
+  "Nodes": [
+    {
+      "Clip": 1,
+      "X": 32,
+      "Y": 32
+    },
+    {
+      "Clip": 0,
+      "X": 320,
+      "Y": 32
+    }
+  ],
+  "Transitions": [
+    {
+      "From": 1,
+      "To": 0,
+      "Parameter": "Stop",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.16,
+      "AdditionalConditions": [
+        {
+          "Parameter": "Speed",
+          "Condition": 3,
+          "Threshold": 0.1
+        }
+      ]
+    },
+    {
+      "From": 0,
+      "To": 1,
+      "Parameter": "Resume",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.16,
+      "AdditionalConditions": [
+        {
+          "Parameter": "Speed",
+          "Condition": 2,
+          "Threshold": 0.1
+        }
+      ],
+      "MatchAny": true
+    }
+  ],
+  "Markers": [],
+  "StateBlends": {
+    "1": {
+      "Parameter": "Speed",
+      "Value": 0,
+      "SynchronizePhase": true,
+      "Nodes": [
+        {
+          "Clip": 0,
+          "Threshold": 0
+        },
+        {
+          "Clip": 1,
+          "Threshold": 1
+        },
+        {
+          "Clip": 2,
+          "Threshold": 3
+        }
+      ]
+    }
+  },
+  "Clip": 1,
+  "Speed": 1,
+  "Loop": true,
+  "FadeSeconds": 0.16
+}

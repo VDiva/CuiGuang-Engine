@@ -22,7 +22,8 @@ public sealed class BlackboardAsset : LogicAsset
     }
 }
 
-public enum BehaviorOp { Selector, Sequence, AtLeast, Set, Add, Act }
+public enum BehaviorOp { Selector, Sequence, AtLeast, Set, Add, Act,
+    See, Hear, InRange, Chase, ReturnHome, Patrol, Investigate, Stop }
 
 public sealed class BehaviorStep
 {
@@ -34,9 +35,13 @@ public sealed class BehaviorStep
     public List<BehaviorStep> Children { get; set; } = [];
 }
 
-public sealed class BehaviorAsset : LogicAsset
+public sealed partial class BehaviorAsset : LogicAsset
 {
     public float Interval { get; set; } = 1;
+    public float ViewAngle { get; set; } = 110;
+    public float EyeHeight { get; set; } = .8f;
+    public float MemorySeconds { get; set; } = 2;
+    public int ObstacleLayers { get; set; } = -1;
     public BehaviorStep Root { get; set; } = new()
     {
         Op = BehaviorOp.Sequence, Children = [new(), new() { Op = BehaviorOp.Add, Key = "Count" }]
@@ -45,6 +50,8 @@ public sealed class BehaviorAsset : LogicAsset
     public override void Validate()
     {
         Require(float.IsFinite(Interval) && Interval >= .02f, "行为树的执行间隔至少为 0.02 秒。");
+        Require(ViewAngle is >= 0 and <= 360 && EyeHeight is >= -100 and <= 100 && MemorySeconds is >= 0 and <= 3600,
+            "视野角为 0 至 360 度，视点偏移为 -100 至 100 米，记忆时长为 0 至 3600 秒。");
         Visit(Root, 1);
         static void Visit(BehaviorStep step, int depth)
         {
@@ -58,21 +65,43 @@ public sealed class BehaviorAsset : LogicAsset
             Require(step.Children.Count == 0, "条件和动作不能包含子节点。");
             if (step.Op == BehaviorOp.Act)
                 Require(Enum.IsDefined(step.Action) && step.Action != GameAction.None && step.Target != null, "请选择有效的引擎动作。");
+            else if (step.Op >= BehaviorOp.See)
+            {
+                Require(step.Value is >= 0 and <= 100000 && step.Target != null, "感知距离或移动速度必须为非负数字。");
+                if (step.Op is BehaviorOp.See or BehaviorOp.InRange or BehaviorOp.Patrol)
+                    Require(!string.IsNullOrWhiteSpace(step.Target), "请填写目标对象名或巡逻点。");
+            }
             else Require(!string.IsNullOrWhiteSpace(step.Key) && step.Key.Trim() == step.Key && float.IsFinite(step.Value),
                 "请填写有效的黑板键名和数值。");
         }
     }
 
-    public BehaviorNode<Dictionary<string, float>> Compile(Action<GameAction, string> execute)
+    public BehaviorNode<Dictionary<string, float>> Compile(Action<GameAction, string> execute) => Compile(execute,null);
+
+    internal BehaviorNode<Dictionary<string, float>> Compile(Action<GameAction, string> execute, BehaviorAgent? agent)
     {
-        Validate();
+        if (agent==null) Validate(); // A runtime agent validates the asset before indexing it.
+        int ordinal=0;
         return Build(Root);
-        BehaviorNode<Dictionary<string, float>> Build(BehaviorStep node) => node.Op switch
+        BehaviorNode<Dictionary<string, float>> Build(BehaviorStep node)
+        {
+            int id=++ordinal;
+            BehaviorNode<Dictionary<string,float>> tick=CompileNode(node);
+            if (agent==null) return tick;
+            return values =>
+            {
+                var result=tick(values);
+                agent.Record(id,node.Op,result);
+                return result;
+            };
+        }
+        BehaviorNode<Dictionary<string, float>> CompileNode(BehaviorStep node) => node.Op switch
         {
             BehaviorOp.Selector => BehaviorTree<Dictionary<string, float>>.Selector(node.Children.Select(Build).ToArray()),
             BehaviorOp.Sequence => BehaviorTree<Dictionary<string, float>>.Sequence(node.Children.Select(Build).ToArray()),
             BehaviorOp.AtLeast => BehaviorTree<Dictionary<string, float>>.Condition(b => b.TryGetValue(node.Key, out var n) && n >= node.Value),
             BehaviorOp.Act => _ => { execute(node.Action, node.Target); return NodeResult.Success; },
+            >= BehaviorOp.See => _ => agent?.Evaluate(node) ?? NodeResult.Failure,
             _ => b =>
             {
                 float result = node.Op == BehaviorOp.Add ? b.GetValueOrDefault(node.Key) + node.Value : node.Value;
@@ -247,6 +276,7 @@ public sealed class LogicAssetsComponent : GameComponent
     [JsonIgnore] public Dialogue? Conversation { get; private set; }
     [JsonIgnore] public Quest? Mission { get; private set; }
     [JsonIgnore] public Skill? Ability { get; private set; }
+    [JsonIgnore] public BehaviorAgent? Agent { get; private set; }
 
     BehaviorNode<Dictionary<string, float>>? tree;
     float elapsed;
@@ -263,15 +293,20 @@ public sealed class LogicAssetsComponent : GameComponent
         Mission = Quest?.Build();
         Ability = Skill?.Build();
         elapsed = 0;
-        tree = Behavior?.Compile((action, target) => PlaySession.Current?.Act(action, target, owner));
+        Agent=Behavior==null ? null : new BehaviorAgent(owner,Behavior,Values);
+        tree = Behavior?.Compile((action, target) => PlaySession.Current?.Act(action, target, owner),Agent);
     }
 
     public override void Update(GameObject owner, float dt)
     {
         if (tree == null || Behavior == null) return;
         elapsed += dt;
-        if (elapsed < Behavior.Interval) return;
-        elapsed %= Behavior.Interval;
-        tree(Values);
+        if (elapsed >= Behavior.Interval)
+        {
+            elapsed %= Behavior.Interval;
+            Agent!.BeginTick();
+            tree(Values);
+        }
+        Agent?.Move(dt);
     }
 }

@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <OutputType>WinExe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -11,7 +12,10 @@
   <ItemGroup>
     <ProjectReference Include="../../src/CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
+    <Compile Remove="Effects/FxGraph.cs;Effects/FxSampler.cs" />
     <Compile Include="../../src/Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../../src/CuiGuang.StudioBridge/GameAudio.cs" Link="GameAudio.cs" />
+    <Compile Include="../../src/CuiGuang.Editor/Creative/MaterialPreview.cs" Link="MaterialPreview.cs" />
     <PackageReference Include="BepuPhysics" Version="2.4.0" />
     <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <Content Include="Licenses/**/*" CopyToOutputDirectory="PreserveNewest" />

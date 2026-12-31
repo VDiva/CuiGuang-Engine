@@ -96,6 +96,14 @@ static void TestServices(string root)
     File.WriteAllText(slots.FileName(1), """{"Version":1,"Data":{"Id":"bad","Count":-1}}""");
     Check(slots.TryLoad(1, out recovered, out backup) && backup && recovered.Count == 1, "Keep good backup");
     Check(!new SaveSlots<ItemStack>(root, version: 2).TryLoad(2, out _, out _), "Reject unknown schema");
+    var upgraded = new SaveSlots<ItemStack>(root, version: 2, migrate: (old, data) => old == 1 ?
+        new(data.GetProperty("Id").GetString()!, data.GetProperty("Count").GetInt32() + 1) : null);
+    Check(upgraded.TryLoad(2, out var converted, out backup) && !backup && converted.Count == 3 &&
+        slots.TryLoad(2,out var legacy,out _) && legacy.Count == 2, "Migrate without modifying the original");
+    upgraded.Save(2, new("moon", 4));
+    Check(upgraded.TryLoad(2,out converted,out backup) && !backup && converted.Count == 4, "Latest schema skips migration");
+    File.WriteAllText(slots.FileName(2), "{");
+    Check(upgraded.TryLoad(2,out converted,out backup) && backup && converted.Count == 3, "Migrate legacy backup");
     Console.WriteLine("PASS  slots / corruption / pool / localization");
 }
 
@@ -103,8 +111,11 @@ static void TestAdventure(string root)
 {
     string scenePath = Path.Combine(root, "keeper.cgs");
     string saves = Path.Combine(root, "saves");
-    SceneFile.Save(AdventureDemo.Create(), scenePath);
+    var source = AdventureDemo.Create();
+    string fingerprint = CuiGuang.Runtime.InputTape.Fingerprint(source);
+    SceneFile.Save(source, scenePath);
     var original = SceneFile.Load(scenePath);
+    Check(CuiGuang.Runtime.InputTape.Fingerprint(original)==fingerprint, "Shared CGS2 mesh replay identity");
     var scene = original.Clone();
     using var game = new PlaySession(scene);
     GameObject Find(string name) => game.Find(name) ?? throw new Exception("Missing " + name);
@@ -182,7 +193,7 @@ static void TestAdventure(string root)
     Check(Says("Stand by") && Find("灯芯 · 2").Enabled, "Respawn");
     Check(original.Objects.Single(o => o.Name == "灯芯 · 2").Enabled &&
         !original.Objects.Single(o => o.Name == "青霜剑").Enabled, "Play mode leaves original intact");
-    Console.WriteLine("PASS  keeper CGS1 / PlaySession / dialogue / victory / save recovery / defeat / restart");
+    Console.WriteLine("PASS  keeper CGS2 / PlaySession / dialogue / victory / save recovery / defeat / restart");
 }
 
 TestBehavior();

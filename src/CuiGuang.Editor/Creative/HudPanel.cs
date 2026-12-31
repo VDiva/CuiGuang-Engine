@@ -77,8 +77,8 @@ sealed class HudPanel : CreativePanel
         (screen.Width, screen.Height) = Sizes[index];
         try
         {
-            var lens = new FlyCamera(); lens.Match(scene.Objects.Single(o => o.Source == World.Camera));
-            var sun = scene.Objects.Single(o => o.Source == World.Light);
+            var lens = new FlyCamera(); lens.Match(World.FindMainCamera(scene)!);
+            var sun = World.FindPrimaryLight(scene) ?? new GameObject("默认平行光");
             int w = (int)screen.Width, h = (int)screen.Height;
             var frame = new RenderFrame(w, h, lens.View, lens.Projection((float)w / h), lens.Position, World.Sun(sun),
                 sun.ActiveInHierarchy ? scene.SunIntensity : 0, 0, scene.Shadows, false, false, null);

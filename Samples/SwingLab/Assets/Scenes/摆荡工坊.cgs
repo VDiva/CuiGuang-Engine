@@ -1,0 +1,4783 @@
+{
+  "format": "CGS2",
+  "version": 2,
+  "name": "摆荡工坊",
+  "sunIntensity": 1,
+  "shadows": true,
+  "objects": [
+    {
+      "MaterialSlots": {},
+      "Name": "主相机",
+      "Position": {
+        "X": 0,
+        "Y": 3.5,
+        "Z": 8.55
+      },
+      "Rotation": {
+        "X": -17,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "environment",
+          "Bloom": 0.08,
+          "Enabled": true
+        },
+        {
+          "$component": "camera",
+          "FieldOfView": 52,
+          "NearPlane": 0.045,
+          "FarPlane": 350,
+          "Orthographic": false,
+          "OrthographicSize": 5,
+          "Depth": 0,
+          "ClearColor": {
+            "X": 0.072,
+            "Y": 0.125,
+            "Z": 0.19,
+            "W": 1
+          },
+          "SolidBackground": false,
+          "IsMain": true,
+          "Enabled": true
+        },
+        {
+          "$component": "thirdPersonCamera",
+          "Target": "玩家",
+          "LockTarget": "",
+          "PivotOffset": {
+            "X": 0,
+            "Y": 0.68,
+            "Z": 0
+          },
+          "Distance": 6.7,
+          "Yaw": 0,
+          "Pitch": 17,
+          "MouseSensitivity": 0.085,
+          "StickSpeed": 150,
+          "UseLocalInput": true,
+          "CollisionRadius": 0.22,
+          "CollisionMask": -1,
+          "RecoverySpeed": 8,
+          "FieldOfView": 57,
+          "SpeedFov": 10,
+          "AimFov": 40,
+          "AimDistance": 3,
+          "Shoulder": 0.5,
+          "Aiming": false,
+          "Enabled": true
+        }
+      ],
+      "Source": "camera",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "平行光",
+      "Position": {
+        "X": 0,
+        "Y": 4,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 52,
+        "Y": -28,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "light",
+          "Kind": 0,
+          "Color": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Intensity": 1.3,
+          "Range": 10,
+          "InnerAngle": 24,
+          "OuterAngle": 50,
+          "CastShadows": true,
+          "Enabled": true
+        }
+      ],
+      "Source": "light",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台",
+      "Position": {
+        "X": 0,
+        "Y": -0.26,
+        "Z": 1.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 6.2,
+        "Y": 0.52,
+        "Z": 6
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "collider",
+          "Shape": 0,
+          "Size": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Center": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Trigger": false,
+          "Static": true,
+          "Bounce": 0,
+          "Enabled": true
+        }
+      ],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 0,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 包边-1",
+      "Position": {
+        "X": -0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 2,
+      "PrimitiveId": 1,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 铜线-1",
+      "Position": {
+        "X": -0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 2,
+      "PrimitiveId": 2,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 桌腿-1.-1",
+      "Position": {
+        "X": -2.56,
+        "Y": -3.56,
+        "Z": -1.0200001
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 3,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 桌腿-1.1",
+      "Position": {
+        "X": -2.56,
+        "Y": -3.56,
+        "Z": 3.8200002
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 4,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 包边1",
+      "Position": {
+        "X": 0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 2,
+      "PrimitiveId": 5,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 铜线1",
+      "Position": {
+        "X": 0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 2,
+      "PrimitiveId": 6,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 桌腿1.-1",
+      "Position": {
+        "X": 2.56,
+        "Y": -3.56,
+        "Z": -1.0200001
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 7,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "起跳台 · 桌腿1.1",
+      "Position": {
+        "X": 2.56,
+        "Y": -3.56,
+        "Z": 3.8200002
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 8,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.35 -1 -1.28",
+      "Position": {
+        "X": -1.54,
+        "Y": 0.018,
+        "Z": -0.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 9,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.35 1 -1.28",
+      "Position": {
+        "X": -1.02,
+        "Y": 0.018,
+        "Z": -0.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 10,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.91 -1 -1.28",
+      "Position": {
+        "X": -1.54,
+        "Y": 0.018,
+        "Z": -0.91
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 11,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.91 1 -1.28",
+      "Position": {
+        "X": -1.02,
+        "Y": 0.018,
+        "Z": -0.91
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 12,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.35 -1 1.28",
+      "Position": {
+        "X": 1.02,
+        "Y": 0.018,
+        "Z": -0.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 13,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.35 1 1.28",
+      "Position": {
+        "X": 1.54,
+        "Y": 0.018,
+        "Z": -0.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 14,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.91 -1 1.28",
+      "Position": {
+        "X": 1.02,
+        "Y": 0.018,
+        "Z": -0.91
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 15,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -0.91 1 1.28",
+      "Position": {
+        "X": 1.54,
+        "Y": 0.018,
+        "Z": -0.91
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 16,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台",
+      "Position": {
+        "X": 0,
+        "Y": -0.019999996,
+        "Z": -4.12
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 5.1,
+        "Y": 0.52,
+        "Z": 3.22
+      },
+      "Tint": {
+        "X": 0.07,
+        "Y": 0.7,
+        "Z": 0.63,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "collider",
+          "Shape": 0,
+          "Size": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Center": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Trigger": false,
+          "Static": true,
+          "Bounce": 0,
+          "Enabled": true
+        }
+      ],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 17,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台 · 包边-1",
+      "Position": {
+        "X": -0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 19,
+      "PrimitiveId": 18,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台 · 铜线-1",
+      "Position": {
+        "X": -0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 19,
+      "PrimitiveId": 19,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台 · 包边1",
+      "Position": {
+        "X": 0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 19,
+      "PrimitiveId": 20,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台 · 铜线1",
+      "Position": {
+        "X": 0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 19,
+      "PrimitiveId": 21,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "移动平台 · 底托",
+      "Position": {
+        "X": 0,
+        "Y": -0.72,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.55,
+        "Y": 0.55,
+        "Z": 0.68
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 19,
+      "PrimitiveId": 22,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "导轨-1",
+      "Position": {
+        "X": 0,
+        "Y": -0.66,
+        "Z": -4.93
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 10,
+        "Y": 0.23,
+        "Z": 0.19
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 23,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "导轨1",
+      "Position": {
+        "X": 0,
+        "Y": -0.66,
+        "Z": -3.31
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 10,
+        "Y": 0.23,
+        "Z": 0.19
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 24,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台",
+      "Position": {
+        "X": 0,
+        "Y": -0.019999996,
+        "Z": -8.52
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 6.8,
+        "Y": 0.52,
+        "Z": 5.28
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "collider",
+          "Shape": 0,
+          "Size": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Center": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Trigger": false,
+          "Static": true,
+          "Bounce": 0,
+          "Enabled": true
+        }
+      ],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 25,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 包边-1",
+      "Position": {
+        "X": -0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 27,
+      "PrimitiveId": 26,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 铜线-1",
+      "Position": {
+        "X": -0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 27,
+      "PrimitiveId": 27,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 桌腿-1.-1",
+      "Position": {
+        "X": -2.8600001,
+        "Y": -3.32,
+        "Z": -10.580001
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 28,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 桌腿-1.1",
+      "Position": {
+        "X": -2.8600001,
+        "Y": -3.32,
+        "Z": -6.46
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 29,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 包边1",
+      "Position": {
+        "X": 0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 27,
+      "PrimitiveId": 30,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 铜线1",
+      "Position": {
+        "X": 0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 27,
+      "PrimitiveId": 31,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 桌腿1.-1",
+      "Position": {
+        "X": 2.8600001,
+        "Y": -3.32,
+        "Z": -10.580001
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 32,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂绳台 · 桌腿1.1",
+      "Position": {
+        "X": 2.8600001,
+        "Y": -3.32,
+        "Z": -6.46
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 33,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -8.2 -1 0",
+      "Position": {
+        "X": -0.26,
+        "Y": 0.258,
+        "Z": -8.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 34,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -8.2 1 0",
+      "Position": {
+        "X": 0.26,
+        "Y": 0.258,
+        "Z": -8.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 35,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -8.77 -1 0",
+      "Position": {
+        "X": -0.26,
+        "Y": 0.258,
+        "Z": -8.77
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": -47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 36,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "路标 -8.77 1 0",
+      "Position": {
+        "X": 0.26,
+        "Y": 0.258,
+        "Z": -8.77
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 47,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.17,
+        "Y": 0.032,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 37,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "支架-1",
+      "Position": {
+        "X": -4.35,
+        "Y": 0.12,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.32,
+        "Y": 13.25,
+        "Z": 0.38
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 38,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "支架铜箍-1",
+      "Position": {
+        "X": -4.35,
+        "Y": 6.62,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.52,
+        "Y": 0.51,
+        "Z": 0.56
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 39,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "支架1",
+      "Position": {
+        "X": 4.35,
+        "Y": 0.12,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.32,
+        "Y": 13.25,
+        "Z": 0.38
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 40,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "支架铜箍1",
+      "Position": {
+        "X": 4.35,
+        "Y": 6.62,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.52,
+        "Y": 0.51,
+        "Z": 0.56
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 41,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "横梁",
+      "Position": {
+        "X": 0,
+        "Y": 6.64,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 9.36,
+        "Y": 0.33,
+        "Z": 0.38
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 42,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "挂钩",
+      "Position": {
+        "X": 0,
+        "Y": 6.23,
+        "Z": -14.35
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.6,
+        "Y": 0.6,
+        "Z": 0.6
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "球体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 43,
+      "PrimitiveShape": "球体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点",
+      "Position": {
+        "X": 0,
+        "Y": -0.26,
+        "Z": -23.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 8,
+        "Y": 0.52,
+        "Z": 7.2
+      },
+      "Tint": {
+        "X": 0.07,
+        "Y": 0.7,
+        "Z": 0.63,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "collider",
+          "Shape": 0,
+          "Size": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Center": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Trigger": false,
+          "Static": true,
+          "Bounce": 0,
+          "Enabled": true
+        }
+      ],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 44,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 包边-1",
+      "Position": {
+        "X": -0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 46,
+      "PrimitiveId": 45,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 铜线-1",
+      "Position": {
+        "X": -0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 46,
+      "PrimitiveId": 46,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 桌腿-1.-1",
+      "Position": {
+        "X": -3.46,
+        "Y": -3.56,
+        "Z": -26.42
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 47,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 桌腿-1.1",
+      "Position": {
+        "X": -3.46,
+        "Y": -3.56,
+        "Z": -20.38
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 48,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 包边1",
+      "Position": {
+        "X": 0.476,
+        "Y": 0.15,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.044,
+        "Y": 0.79,
+        "Z": 1.003
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 46,
+      "PrimitiveId": 49,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 铜线1",
+      "Position": {
+        "X": 0.408,
+        "Y": 0.507,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.012,
+        "Y": 0.023,
+        "Z": 0.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 46,
+      "PrimitiveId": 50,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 桌腿1.-1",
+      "Position": {
+        "X": 3.46,
+        "Y": -3.56,
+        "Z": -26.42
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 51,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "落点 · 桌腿1.1",
+      "Position": {
+        "X": 3.46,
+        "Y": -3.56,
+        "Z": -20.38
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 6.3,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.4745,
+        "Y": 0.27299997,
+        "Z": 0.1495,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 52,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "靶环0",
+      "Position": {
+        "X": 0,
+        "Y": 0.014,
+        "Z": -23.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.65,
+        "Y": 0.009,
+        "Z": 4.65
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 53,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "靶环1",
+      "Position": {
+        "X": 0,
+        "Y": 0.031000001,
+        "Z": -23.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 3.5,
+        "Y": 0.009,
+        "Z": 3.5
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 54,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "靶环2",
+      "Position": {
+        "X": 0,
+        "Y": 0.048,
+        "Z": -23.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2.3500001,
+        "Y": 0.009,
+        "Z": 2.3500001
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 55,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "靶环3",
+      "Position": {
+        "X": 0,
+        "Y": 0.065000005,
+        "Z": -23.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.2000003,
+        "Y": 0.009,
+        "Z": 1.2000003
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 56,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "旗杆-1",
+      "Position": {
+        "X": -3.35,
+        "Y": 1.65,
+        "Z": -25.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.09,
+        "Y": 3.3,
+        "Z": 0.09
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 57,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "终点旗-1",
+      "Position": {
+        "X": -2.92,
+        "Y": 2.78,
+        "Z": -25.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.9,
+        "Y": 0.66,
+        "Z": 0.075
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 58,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "旗杆1",
+      "Position": {
+        "X": 3.35,
+        "Y": 1.65,
+        "Z": -25.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.09,
+        "Y": 3.3,
+        "Z": 0.09
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 59,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "终点旗1",
+      "Position": {
+        "X": 2.92,
+        "Y": 2.78,
+        "Z": -25.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.9,
+        "Y": 0.66,
+        "Z": 0.075
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 60,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "工坊地板",
+      "Position": {
+        "X": 0,
+        "Y": -6.7,
+        "Z": -12
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 60,
+        "Y": 0.45,
+        "Z": 65
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 61,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 0",
+      "Position": {
+        "X": -10.2,
+        "Y": -3.3,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 62,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 0",
+      "Position": {
+        "X": -10.2,
+        "Y": -0.20000005,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 63,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 0",
+      "Position": {
+        "X": -8.12,
+        "Y": -1.5999999,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 64,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 1",
+      "Position": {
+        "X": -10.2,
+        "Y": -2.6183066,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 65,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 1",
+      "Position": {
+        "X": -10.2,
+        "Y": 0.48169327,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 66,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 1",
+      "Position": {
+        "X": -8.12,
+        "Y": -0.9183066,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 67,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 2",
+      "Position": {
+        "X": -10.2,
+        "Y": -3.609764,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 68,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 2",
+      "Position": {
+        "X": -10.2,
+        "Y": -0.5097642,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 69,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 2",
+      "Position": {
+        "X": -8.12,
+        "Y": -1.909764,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 70,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 3",
+      "Position": {
+        "X": -10.2,
+        "Y": -3.8409352,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 71,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 3",
+      "Position": {
+        "X": -10.2,
+        "Y": -0.7409353,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 72,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 3",
+      "Position": {
+        "X": -8.12,
+        "Y": -2.1409352,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 73,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 4",
+      "Position": {
+        "X": -10.2,
+        "Y": -2.7444324,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 74,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 4",
+      "Position": {
+        "X": -10.2,
+        "Y": 0.35556746,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 75,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 4",
+      "Position": {
+        "X": -8.12,
+        "Y": -1.0444324,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 76,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 -1 5",
+      "Position": {
+        "X": -10.2,
+        "Y": -3.011517,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 77,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 -1 5",
+      "Position": {
+        "X": -10.2,
+        "Y": 0.08848286,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 78,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 -1 5",
+      "Position": {
+        "X": -8.12,
+        "Y": -1.311517,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 79,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 0",
+      "Position": {
+        "X": 10.2,
+        "Y": -3.3,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 80,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 0",
+      "Position": {
+        "X": 10.2,
+        "Y": -0.20000005,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 81,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 0",
+      "Position": {
+        "X": 8.12,
+        "Y": -1.5999999,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 82,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 1",
+      "Position": {
+        "X": 10.2,
+        "Y": -2.6183066,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 83,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 1",
+      "Position": {
+        "X": 10.2,
+        "Y": 0.48169327,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 84,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 1",
+      "Position": {
+        "X": 8.12,
+        "Y": -0.9183066,
+        "Z": -5.6
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 85,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 2",
+      "Position": {
+        "X": 10.2,
+        "Y": -3.609764,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 86,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 2",
+      "Position": {
+        "X": 10.2,
+        "Y": -0.5097642,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 87,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 2",
+      "Position": {
+        "X": 8.12,
+        "Y": -1.909764,
+        "Z": -11.2
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 88,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 3",
+      "Position": {
+        "X": 10.2,
+        "Y": -3.8409352,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 89,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 3",
+      "Position": {
+        "X": 10.2,
+        "Y": -0.7409353,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 90,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 3",
+      "Position": {
+        "X": 8.12,
+        "Y": -2.1409352,
+        "Z": -16.8
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 91,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 4",
+      "Position": {
+        "X": 10.2,
+        "Y": -2.7444324,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 92,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 4",
+      "Position": {
+        "X": 10.2,
+        "Y": 0.35556746,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 93,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 4",
+      "Position": {
+        "X": 8.12,
+        "Y": -1.0444324,
+        "Z": -22.4
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 94,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "储物格 1 5",
+      "Position": {
+        "X": 10.2,
+        "Y": -3.011517,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4,
+        "Y": 6.1,
+        "Z": 5.4
+      },
+      "Tint": {
+        "X": 0.23,
+        "Y": 0.32,
+        "Z": 0.35,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 95,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "木质顶板 1 5",
+      "Position": {
+        "X": 10.2,
+        "Y": 0.08848286,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.1,
+        "Y": 0.34,
+        "Z": 5.5
+      },
+      "Tint": {
+        "X": 0.73,
+        "Y": 0.42,
+        "Z": 0.23,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 96,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "拉手 1 5",
+      "Position": {
+        "X": 8.12,
+        "Y": -1.311517,
+        "Z": -28
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.26,
+        "Y": 0.16,
+        "Z": 1.65
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 97,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴0",
+      "Position": {
+        "X": -9.27,
+        "Y": 0.82,
+        "Z": -0.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 98,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖0 -1",
+      "Position": {
+        "X": -9.27,
+        "Y": 0.060000002,
+        "Z": -0.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 99,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖0 1",
+      "Position": {
+        "X": -9.27,
+        "Y": 1.5799999,
+        "Z": -0.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 100,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔0",
+      "Position": {
+        "X": -9.27,
+        "Y": 1.69,
+        "Z": -0.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 101,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴1",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.5016932,
+        "Z": -6.15
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 0.07,
+        "Y": 0.7,
+        "Z": 0.63,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 102,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖1 -1",
+      "Position": {
+        "X": 9.27,
+        "Y": 0.74169326,
+        "Z": -6.15
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 103,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖1 1",
+      "Position": {
+        "X": 9.27,
+        "Y": 2.2616932,
+        "Z": -6.15
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 104,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔1",
+      "Position": {
+        "X": 9.27,
+        "Y": 2.3716931,
+        "Z": -6.15
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 105,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴2",
+      "Position": {
+        "X": -9.27,
+        "Y": 0.5102358,
+        "Z": -11.75
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 106,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖2 -1",
+      "Position": {
+        "X": -9.27,
+        "Y": -0.2497642,
+        "Z": -11.75
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 107,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖2 1",
+      "Position": {
+        "X": -9.27,
+        "Y": 1.2702358,
+        "Z": -11.75
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 108,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔2",
+      "Position": {
+        "X": -9.27,
+        "Y": 1.3802358,
+        "Z": -11.75
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 109,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴3",
+      "Position": {
+        "X": 9.27,
+        "Y": 0.27906466,
+        "Z": -17.349998
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 110,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖3 -1",
+      "Position": {
+        "X": 9.27,
+        "Y": -0.48093534,
+        "Z": -17.349998
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 111,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖3 1",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.0390646,
+        "Z": -17.349998
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 112,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔3",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.1490647,
+        "Z": -17.349998
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 113,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴4",
+      "Position": {
+        "X": -9.27,
+        "Y": 1.3755674,
+        "Z": -22.949999
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 0.07,
+        "Y": 0.7,
+        "Z": 0.63,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 114,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖4 -1",
+      "Position": {
+        "X": -9.27,
+        "Y": 0.61556745,
+        "Z": -22.949999
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 115,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖4 1",
+      "Position": {
+        "X": -9.27,
+        "Y": 2.1355674,
+        "Z": -22.949999
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 116,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔4",
+      "Position": {
+        "X": -9.27,
+        "Y": 2.2455673,
+        "Z": -22.949999
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 117,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴5",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.108483,
+        "Z": -28.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.48,
+        "Y": 0.72,
+        "Z": 1.48
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 118,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖5 -1",
+      "Position": {
+        "X": 9.27,
+        "Y": 0.34848297,
+        "Z": -28.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 119,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "轴盖5 1",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.868483,
+        "Z": -28.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.95,
+        "Y": 0.105,
+        "Z": 1.95
+      },
+      "Tint": {
+        "X": 0.98,
+        "Y": 0.88,
+        "Z": 0.62,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 120,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "线轴孔5",
+      "Position": {
+        "X": 9.27,
+        "Y": 1.978483,
+        "Z": -28.55
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.54,
+        "Y": 0.009,
+        "Z": 0.54
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 121,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "玩家",
+      "Position": {
+        "X": 0,
+        "Y": 0.824,
+        "Z": 2.15
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.78,
+        "Y": 0.82,
+        "Z": 0.78
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "collider",
+          "Shape": 2,
+          "Size": {
+            "X": 1,
+            "Y": 2,
+            "Z": 1
+          },
+          "Center": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Trigger": false,
+          "Static": false,
+          "Bounce": 0,
+          "Enabled": true
+        },
+        {
+          "$component": "body",
+          "Mass": 1,
+          "Gravity": true,
+          "Drag": 0.08,
+          "Velocity": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "character",
+          "Speed": 5,
+          "JumpSpeed": 6.45,
+          "FaceMovement": true,
+          "UseLocalInput": true,
+          "CameraRelative": true,
+          "Acceleration": 40,
+          "Deceleration": 48,
+          "AirControl": 0.52,
+          "JumpBufferTime": 0.1,
+          "CoyoteTime": 0.1,
+          "MaxSlopeAngle": 56.6,
+          "InheritPlatformVelocity": true,
+          "Enabled": true
+        },
+        {
+          "$component": "rope",
+          "Anchor": "挂钩",
+          "AnchorOffset": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          "Attached": false,
+          "Length": 5.4,
+          "ReelSpeed": 0,
+          "Elasticity": 0,
+          "LaunchSpeed": 10,
+          "RopeRadius": 0.047,
+          "RopeColor": {
+            "X": 0.95,
+            "Y": 0.08,
+            "Z": 0.04,
+            "W": 1
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "script",
+          "ClassName": "SwingCourse",
+          "AssetPath": "6837f7c07fff4842b16a126fa5a2f3e3",
+          "Fields": {},
+          "Enabled": true
+        }
+      ],
+      "Source": "胶囊体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 122,
+      "PrimitiveShape": "胶囊体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "背包",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0.43
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.62,
+        "Y": 0.73,
+        "Z": 0.3
+      },
+      "Tint": {
+        "X": 0.93,
+        "Y": 0.105,
+        "Z": 0.048,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 124,
+      "PrimitiveId": 123,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "背包扣",
+      "Position": {
+        "X": 0,
+        "Y": 0.06,
+        "Z": 0.595
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.22,
+        "Y": 0.18,
+        "Z": 0.04
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 0.68,
+        "Z": 0.16,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 124,
+      "PrimitiveId": 124,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "护目镜",
+      "Position": {
+        "X": 0,
+        "Y": 0.42,
+        "Z": -0.462
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.73,
+        "Y": 0.2,
+        "Z": 0.13
+      },
+      "Tint": {
+        "X": 0.12,
+        "Y": 0.2,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 124,
+      "PrimitiveId": 125,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "玩法提示",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "摆荡工坊    /    01    沿白色箭头跳上绿色踏板",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 22,
+          "Color": "#FFF5D8",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "WASD  移动      空格  跳跃      E  挂绳      Q  松手      F  弹射      R  重置",
+          "X": 3,
+          "Y": 92,
+          "FontSize": 16,
+          "Color": "#F8F6EF",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    }
+  ]
+}

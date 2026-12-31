@@ -1,0 +1,182 @@
+using System.IO;
+using CuiGuang.Core;
+
+namespace CuiGuang;
+
+/// <summary>Captions and validation shared by the WPF and Rust inspectors.</summary>
+internal readonly record struct SceneComponentField(string Caption, string? Hint = null, (float Min, float Max)? Range = null, string? Header = null)
+{
+    public static string? WeatherConflict(Scene scene, ClimateComponent controller)
+    {
+        var other = scene.Objects.FirstOrDefault(o => o.Get<ClimateComponent>() is { } current && current != controller);
+        return other == null ? null : $"「{other.Name}」已有天气控制器。请先关闭或移除它。";
+    }
+
+    public static SceneComponentField? Describe(Component component, string name) => (component, name) switch
+    {
+        (AudioSourceComponent, nameof(AudioSourceComponent.Bus)) => new("混音分组", "Music 音乐，Sfx 音效，Voice 语音。主音量控制全部分组。"),
+        (UiControllerComponent, nameof(UiControllerComponent.Horizontal)) => new("水平滚动"),
+        (UiControllerComponent, nameof(UiControllerComponent.Vertical)) => new("垂直滚动"),
+        (UiControllerComponent, nameof(UiControllerComponent.ScrollSensitivity)) => new("滚轮灵敏度", "调节鼠标滚轮每次滚动的距离。"),
+        (UiControllerComponent, nameof(UiControllerComponent.ScrollOffset)) => new("滚动偏移", "从内容左上角向右、向下计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.ContentSize)) => new("内容尺寸", "设为 0 或关闭相应方向的滚动时，该方向跟随滑动框尺寸。"),
+        (UiControllerComponent, nameof(UiControllerComponent.Padding)) => new("内边距"),
+        (UiControllerComponent, nameof(UiControllerComponent.Spacing)) => new("子项间距", "X 为水平间距，Y 为垂直间距。"),
+        (UiControllerComponent, nameof(UiControllerComponent.ChildAlignment)) => new("子项对齐方式"),
+        (UiControllerComponent, nameof(UiControllerComponent.ReverseArrangement)) => new("反向排列"),
+        (UiControllerComponent, nameof(UiControllerComponent.ChildControlWidth)) => new("控制子项宽度"),
+        (UiControllerComponent, nameof(UiControllerComponent.ChildControlHeight)) => new("控制子项高度"),
+        (UiControllerComponent, nameof(UiControllerComponent.ChildForceExpandWidth)) => new("扩展子项宽度"),
+        (UiControllerComponent, nameof(UiControllerComponent.ChildForceExpandHeight)) => new("扩展子项高度"),
+        (UiControllerComponent, nameof(UiControllerComponent.CellSize)) => new("单元格尺寸", "X 为宽度，Y 为高度。"),
+        (UiControllerComponent, nameof(UiControllerComponent.Columns)) => new("固定列数", "优先按列数排列。列数和行数都为 0 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.Rows)) => new("固定行数", "列数为 0 时生效。"),
+        (UiControllerComponent, nameof(UiControllerComponent.StartAxis)) => new("排列方向"),
+        (UiControllerComponent, nameof(UiControllerComponent.StartCorner)) => new("起始角"),
+        (UiControllerComponent, nameof(UiControllerComponent.HorizontalFit)) => new("水平适配"),
+        (UiControllerComponent, nameof(UiControllerComponent.VerticalFit)) => new("垂直适配"),
+        (UiControllerComponent, nameof(UiControllerComponent.IgnoreLayout)) => new("忽略布局", "不参与父级布局组的排列。"),
+        (UiControllerComponent, nameof(UiControllerComponent.MinWidth)) => new("最小宽度", "设为 -1 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.MinHeight)) => new("最小高度", "设为 -1 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.PreferredWidth)) => new("首选宽度", "设为 -1 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.PreferredHeight)) => new("首选高度", "设为 -1 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.FlexibleWidth)) => new("宽度弹性权重", "按权重分配剩余宽度。设为 -1 时自动计算。"),
+        (UiControllerComponent, nameof(UiControllerComponent.FlexibleHeight)) => new("高度弹性权重", "按权重分配剩余高度。设为 -1 时自动计算。"),
+        (EnvironmentComponent, nameof(EnvironmentComponent.SkyRotation)) => new("水平旋转 (°)",
+            "绕竖直轴旋转全景贴图，同时改变环境反射的方向。", (-180, 180)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.SkyBrightness)) => new("天空亮度",
+            "调节天空和全景反射的亮度。1 为原始亮度。", (0, 4)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Ambient)) => new("环境光",
+            "调节物体表面受到的环境光照。", (0, 4)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.GlobalIllumination)) => new("全局光照",
+            "调节物体表面反射到周围的间接光强度。0 为关闭，1 为标准强度。", (0, 2)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.FogDensity)) => new("雾密度", "设为 0 关闭环境雾。", (0, 15)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Exposure)) => new("曝光 EV", "增加 1 EV 可使曝光量翻倍。", (-4, 4), "后处理"),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Bloom)) => new("泛光", Range: (0, 3)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.AmbientOcclusion)) => new("环境遮蔽", Range: (0, 2)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Vignette)) => new("暗角", Range: (0, 3)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Saturation)) => new("饱和度", Range: (0, 2)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Contrast)) => new("对比度", Range: (.1f, 2)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Temperature)) => new("色温偏移", Range: (-1, 1)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.FocusDistance)) => new("对焦距离 (米)", Range: (.05f, 100), Header: "景深"),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Aperture)) => new("模糊半径", "设为 0 关闭景深。", (0, 16)),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Reflections)) => new("屏幕空间反射", Range: (0, 1), Header: "渲染"),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Cascades)) => new("级联阴影"),
+        (EnvironmentComponent, nameof(EnvironmentComponent.Instancing)) => new("GPU 实例化"),
+        (LodGroupComponent, nameof(LodGroupComponent.VirtualGeometry)) => new("虚拟几何",
+            $"适用于至少 {VirtualGeometry.MinimumTriangles} 个三角形的静态网格，水面和半透明材质除外。其他网格仍按距离切换。"),
+        (LodGroupComponent, nameof(LodGroupComponent.PixelError)) => new("像素误差", "开启虚拟几何后生效。值越小，保留的细节越多。", (LodGroupComponent.MinPixelError, LodGroupComponent.MaxPixelError)),
+        (LodGroupComponent, nameof(LodGroupComponent.MediumDistance)) => new("中景距离 (米)", "按距离切换细节时生效。"),
+        (LodGroupComponent, nameof(LodGroupComponent.FarDistance)) => new("远景距离 (米)", "按距离切换细节时生效。"),
+        (LodGroupComponent, nameof(LodGroupComponent.CullDistance)) => new("剔除距离 (米)", "超过此距离时隐藏整个网格。设为 0 关闭距离剔除。"),
+        (ClimateComponent, nameof(ClimateComponent.Weather)) => new("天气", "选择全场景的天气。雷雨模式含短暂闪光。"),
+        (ClimateComponent, nameof(ClimateComponent.Density)) => new("天气强度", "调节雾的浓度或雨雪强度。", (0, 1)),
+        (ClimateComponent, nameof(ClimateComponent.Wind)) => new("风速", "负值改变风向，设为 0 停风。", (-5, 5)),
+        (ClimateComponent, nameof(ClimateComponent.Clouds)) => new("云层", "启用天气云层。"),
+        (ClimateComponent, nameof(ClimateComponent.DriveSun)) => new("昼夜循环", "开启后，运行时按时刻控制日照。关闭可保留场景的原有布光。"),
+        (ClimateComponent, nameof(ClimateComponent.Hour)) => new("起始时刻 (时)", "开启昼夜循环后生效，按 24 小时制设置。", (0, 24)),
+        (ClimateComponent, nameof(ClimateComponent.DaySeconds)) => new("一天时长 (秒)", "开启昼夜循环后生效，0 为固定时刻。"),
+        (Graphic2DComponent, "Texture") => new("图集路径", "填写项目路径或 GUID，例如 Assets/Sprites/Hero.png。"),
+        (Graphic2DComponent, "AtlasColumns") => new("图集列数"),
+        (Graphic2DComponent, "AtlasRows") => new("图集行数"),
+        (Graphic2DComponent, "SortingOrder") => new("绘制顺序", "数值较大的精灵后绘制。"),
+        (Graphic2DComponent, "Tint") => new("颜色", "红、绿、蓝、不透明度。1 为原色。"),
+        (SpriteRendererComponent, "Width") => new("精灵宽度"),
+        (SpriteRendererComponent, "Height") => new("精灵高度"),
+        (SpriteRendererComponent, "FlipX") => new("水平翻转"),
+        (SpriteRendererComponent, "FlipY") => new("垂直翻转"),
+        (SpriteRendererComponent, "Frame") => new("起始帧", "从图集左上角开始，从 0 编号。"),
+        (SpriteRendererComponent, "FrameCount") => new("连续帧数"),
+        (SpriteRendererComponent, "FramesPerSecond") => new("每秒帧数"),
+        (SpriteRendererComponent, "FrameSequence") => new("帧序列", "例如 0:0.1,2:0.4,1。冒号后为秒数，省略则使用每秒帧数。留空时播放连续帧。"),
+        (SpriteRendererComponent, "Loop") => new("循环播放"),
+        (SpriteRendererComponent, "Playing") => new("播放动画"),
+        (TilemapComponent, "Width") => new("地图列数"),
+        (TilemapComponent, "Height") => new("地图行数"),
+        (TilemapComponent, "Layers") => new("图层数"),
+        (TilemapComponent, "TileSize") => new("瓦片边长"),
+        (TilemapComponent, "SolidLayer") => new("碰撞图层", "从 0 开始编号。设为 -1 时关闭瓦片碰撞。"),
+        (TilemapComponent, "Tiles") => new("瓦片编号", "从左下角开始，逗号分列，/ 分行，| 分层。-1 表示空格，例如 0,1/2,-1|3。"),
+        (Rigidbody2DComponent, "Velocity") => new("速度"),
+        (Rigidbody2DComponent, "GravityScale") => new("重力倍率"),
+        (Rigidbody2DComponent, "Kinematic") => new("运动学刚体", "按设定速度移动，不受重力或接触冲量影响。"),
+        (Rigidbody2DComponent, "Mass") => new("质量"),
+        (Rigidbody2DComponent, "Drag") => new("阻力"),
+        (Collider2DComponent, "Offset") => new("中心偏移"),
+        (Collider2DComponent, "Size") => new("矩形尺寸"),
+        (Collider2DComponent, "Radius") => new("圆形半径"),
+        (Collider2DComponent, "Friction") => new("摩擦系数"),
+        (Collider2DComponent or ColliderComponent, "Shape") => new("形状"),
+        (Collider2DComponent, "Trigger") => new("触发器"),
+        (Collider2DComponent, "Bounce") => new("弹性"),
+        (NavAgentComponent, "AutoBakeNavMesh") => new("自动烘焙导航网格", "使用静态表面与导航连接，场景加载时自动烘焙。"),
+        (NavAgentComponent, "SmoothPath") => new("平滑路径"),
+        (NavAgentComponent, "CrowdAvoidance") => new("人群避让"),
+        (NavAgentComponent, "AvoidanceRadius") => new("避让半径"),
+        (NavLinkComponent, "StartOffset") => new("起点偏移", "相对于当前对象的局部坐标。"),
+        (NavLinkComponent, "EndOffset") => new("终点偏移", "相对于当前对象的局部坐标。"),
+        (NavLinkComponent, "Kind") => new("连接类型"),
+        (NavLinkComponent, "CostMultiplier") => new("代价倍率"),
+        (NavLinkComponent, "Bidirectional") => new("允许双向通行"),
+        _ => null
+    };
+
+    public static string PaddingCaption(int side) => "左右上下"[side] + "内边距";
+
+    public static string LayoutOption(string value) => value switch
+    {
+        nameof(UiFitMode.Unconstrained) => "不限制", nameof(UiFitMode.MinSize) => "最小尺寸",
+        nameof(UiFitMode.PreferredSize) => "首选尺寸",
+        nameof(UiGridAxis.Horizontal) => "水平", nameof(UiGridAxis.Vertical) => "垂直",
+        nameof(UiGridCorner.UpperLeft) => "左上", nameof(UiGridCorner.UpperRight) => "右上",
+        nameof(UiGridCorner.LowerLeft) => "左下", nameof(UiGridCorner.LowerRight) => "右下",
+        _ => UiTextInspector.Option(value)
+    };
+
+    public static string Option(string value) => value switch
+    {
+        nameof(SkyWeather.Clear) => "晴朗", nameof(SkyWeather.Rain) => "降雨", nameof(SkyWeather.Snow) => "飘雪",
+        nameof(SkyWeather.Thunderstorm) => "雷雨", nameof(SkyWeather.Fog) => "雾天",
+        "Box" => "矩形", "Circle" => "圆形", "Sphere" => "球体", "Capsule" => "胶囊",
+        "Cylinder" => "圆柱", "ConvexHull" => "凸包", "StaticMesh" => "静态网格",
+        "Floor" => "平地", "Slope" => "斜坡", "Stair" => "台阶", "Jump" => "跳跃",
+        "Lift" => "升降", "Drop" => "下落", "Portal" => "传送", _ => value
+    };
+
+    public static object Validate(Component component, System.Reflection.PropertyInfo property, object value)
+    {
+        if (component is UiControllerComponent { Kind:UiControllerKind.GridLayoutGroup })
+        {
+            if (property.Name is "Columns" or "Rows" && value is < 0)
+                throw new InvalidDataException("行数和列数不能为负。");
+            if (property.Name == "CellSize" && value is System.Numerics.Vector2 size && (size.X <= 0 || size.Y <= 0))
+                throw new InvalidDataException("单元格的宽度和高度必须大于零。");
+        }
+        if (component is UiControllerComponent { Kind:UiControllerKind.LayoutElement } &&
+            value is float dimension && dimension < 0 && dimension != -1)
+            throw new InvalidDataException("布局尺寸和权重应为非负数，设为 -1 时自动计算。");
+        if (component is UiControllerComponent { Kind:UiControllerKind.ScrollView } &&
+            value is < 0f or System.Numerics.Vector2 { X: < 0 } or System.Numerics.Vector2 { Y: < 0 })
+            throw new InvalidDataException("滑动框的内容尺寸、滚动偏移和滚轮灵敏度不能为负。");
+        if (component is ClimateComponent or EnvironmentComponent && value is float amount)
+        {
+            if (Describe(component, property.Name)?.Range is { } range) return Math.Clamp(amount,range.Min,range.Max);
+            if (property.Name == nameof(ClimateComponent.DaySeconds) && amount < 0)
+                throw new InvalidDataException("一天时长不能为负。");
+        }
+        if (property.Name is "Width" or "Height" or "TileSize" or "Radius" or "CostMultiplier" or "Mass"
+            or "AtlasColumns" or "AtlasRows" or "FrameCount" or "Layers" && Convert.ToSingle(value) <= 0)
+            throw new InvalidDataException("数值必须大于零。");
+        if (property.Name is "Frame" or "FramesPerSecond" or "Friction" or "Drag" && Convert.ToSingle(value) < 0)
+            throw new InvalidDataException("数值不能为负。");
+        if (property.Name is "AtlasColumns" or "AtlasRows" && (int)value > 4096)
+            throw new InvalidDataException("图集行列数不能超过 4096。");
+        if (component is TilemapComponent || property.Name == "FrameSequence")
+        {
+            try { property.SetValue(component.Clone(), value); }
+            catch (System.Reflection.TargetInvocationException error)
+            { throw new InvalidDataException(error.GetBaseException().Message); }
+        }
+        return value;
+    }
+}

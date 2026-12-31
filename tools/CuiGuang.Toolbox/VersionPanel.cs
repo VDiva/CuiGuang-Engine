@@ -210,7 +210,7 @@ sealed class VersionPanel : UserControl
         string names=string.Join("\n",picked.Take(10).Select(c=>c.Path))+(picked.Length>10?"\n…":"");
         if(!Ask($"{(r.Git?"提交至本地 Git 仓库":"直接提交至 SVN 服务器")}？共 {picked.Length} 项\n{r.Root}\n{names}\n\n{message.Text}")) return;
         var latest=(await r.Status()).Changes;
-        if(picked.Any(c=>!latest.Contains(c)) || !before.SequenceEqual(await Task.Run(()=>Fingerprints(r,picked))))
+        if(picked.Any(c=>!latest.Contains(c)) || !Enumerable.SequenceEqual(before,await Task.Run(()=>Fingerprints(r,picked))))
             throw new InvalidOperationException("工作区状态已变化，请刷新并重新选择。");
         Show(await r.Commit(picked,message.Text)); message.Clear(); await Refresh(r);
     });

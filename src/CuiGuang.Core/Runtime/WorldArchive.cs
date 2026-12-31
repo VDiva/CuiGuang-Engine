@@ -124,6 +124,7 @@ public sealed class WorldArchive
     readonly HashSet<Cell> cells;
     public float Size { get; }
     public int Count => cells.Count;
+    public IEnumerable<Cell> Cells => cells.Select(c=>c);
     public WorldArchive(string path)
     {
         pack = new(path);
@@ -196,12 +197,21 @@ public sealed class WorldArchive
                 if(!groups.TryGetValue(cell,out var list)) groups.Add(cell,list=[]);
                 return list;
             }
+            var rigs = new HashSet<GameObject>();
+            foreach (var obj in snapshot.Objects)
+            {
+                if (obj.Source is not (World.Camera or World.Light) &&
+                    !obj.Components.Any(c => c is CameraComponent or LightComponent { Kind: LightKind.Directional })) continue;
+                var rig = obj;
+                while (rig.Parent != null) rig = rig.Parent;
+                rigs.Add(rig);
+            }
             foreach (var o in snapshot.Objects)
             {
                 ct.ThrowIfCancellationRequested();
                 var root = o;
                 while (root.Parent != null) root = root.Parent;
-                if (root.Source is World.Light or World.Camera) { baseScene.Objects.Add(o); continue; }
+                if (rigs.Contains(root)) { baseScene.Objects.Add(o); continue; }
                 if (root.Get<WorldKitComponent>()!=null)
                 {
                     // Keep the editable height field, colliders, animated routes and weather resident.
@@ -253,18 +263,40 @@ public sealed class WorldArchive
         readonly SemaphoreSlim update = new(1);
         public Scene Scene { get; }
         public int LoadedCount => resident.Count;
+        public Cell[] LoadedCells => resident.Keys.ToArray();
         internal WorldStream(WorldArchive archive, Scene scene) { this.archive = archive; Scene = scene; anchors=scene.Objects.ToArray(); }
 
-        // Await on the owning synchronization context. No partial changes on I/O error or cancellation.
-        public async Task MoveAsync(Vector3 focus, int radius = 1, CancellationToken token = default)
+        public Task MoveAsync(Vector3 focus, int radius = 1, CancellationToken token = default) =>
+            MoveManyAsync([focus], radius: radius, token: token);
+
+        /// <summary>
+        /// Keep the union of all players' neighborhoods and optional predicted landing points.
+        /// Pass empty collections to release every streamed cell. Anchors always stay resident.
+        /// Invoke on the owning synchronization context. No partial changes on I/O error or cancellation.
+        /// </summary>
+        public async Task MoveManyAsync(IEnumerable<Vector3> focuses, IEnumerable<Vector3>? predictedLandings = null,
+            int radius = 1, CancellationToken token = default)
         {
+            ArgumentNullException.ThrowIfNull(focuses);
             if (radius is <0 or >32) throw new ArgumentOutOfRangeException(nameof(radius));
+            // Snapshot mutable player positions before waiting for the previous load.
+            var centers = new HashSet<Cell>();
+            foreach (var focus in predictedLandings == null ? focuses : focuses.Concat(predictedLandings))
+            {
+                token.ThrowIfCancellationRequested();
+                centers.Add(Cell.At(focus,archive.Size));
+            }
             await update.WaitAsync(token);
             try
             {
-                var center = Cell.At(focus,archive.Size);
-                var desired = archive.cells.Where(c => Math.Abs((long)c.X-center.X)<=radius &&
-                    Math.Abs((long)c.Z-center.Z)<=radius).ToHashSet();
+                var desired = new HashSet<Cell>();
+                foreach (var cell in archive.cells)
+                    foreach (var center in centers)
+                        if (Math.Abs((long)cell.X-center.X)<=radius && Math.Abs((long)cell.Z-center.Z)<=radius)
+                        {
+                            desired.Add(cell);
+                            break;
+                        }
                 var arrived = new System.Collections.Concurrent.ConcurrentDictionary<Cell,List<GameObject>>();
                 var jobs = new JobGraph();
                 foreach (var cell in desired.Except(resident.Keys))
@@ -279,7 +311,6 @@ public sealed class WorldArchive
                             {
                                 if ((uint)item>=chunk.Objects.Count || (uint)parent>=anchors.Length)
                                     throw new InvalidDataException("分区网格挂点无效");
-                                chunk.Objects[item].Parent=anchors[parent];
                             }
                         arrived[cell] = chunk.Objects;
                     });
@@ -287,10 +318,20 @@ public sealed class WorldArchive
                 token.ThrowIfCancellationRequested();
                 var gone = resident.Keys.Except(desired).ToArray();
                 var remove = gone.SelectMany(c=>resident[c]).ToHashSet();
+                foreach (var obj in remove)
+                    if (obj.Parent != null && !remove.Contains(obj.Parent)) obj.Parent = null;
                 Scene.Objects.RemoveAll(remove.Contains);
                 foreach (var cell in gone) resident.Remove(cell);
                 foreach (var (cell,list) in arrived.OrderBy(x=>x.Key.X).ThenBy(x=>x.Key.Z))
-                { resident.Add(cell,list); Scene.Objects.AddRange(list); }
+                {
+                    // Linking a node mutates the anchor's Children collection. Do this only
+                    // on the owner thread after all reads and cancellation checks succeed.
+                    if (archive.parents.TryGetValue(cell.Path, out var links))
+                        foreach (var (item, parent) in links) list[item].Parent = anchors[parent];
+                    resident.Add(cell,list);
+                    Scene.Objects.AddRange(list);
+                }
+                if (gone.Length != 0 || !arrived.IsEmpty) Scene.NotifyStructureChanged();
             }
             finally { update.Release(); }
         }

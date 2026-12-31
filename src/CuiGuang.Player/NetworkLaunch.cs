@@ -97,7 +97,7 @@ internal static class NetworkLaunch
         Debug.Log("WebSocket · " + url);
         if (!openBrowser) return;
         try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true })?.Dispose(); }
-        catch (System.ComponentModel.Win32Exception) { System.Windows.MessageBox.Show("请用浏览器打开 " + url); }
+        catch (System.ComponentModel.Win32Exception) { NativeWindow.Message("请用浏览器打开 " + url, "WebSocket"); }
     }
 
     // Called once after the host has successfully bound the port. Child instances are clients only.
@@ -133,6 +133,7 @@ internal static class NetworkLaunch
             {
                 info.ArgumentList.Add("--check");
                 info.ArgumentList.Add("--probe-client");
+                if (args.Contains("--warp")) info.ArgumentList.Add("--warp");
                 info.CreateNoWindow = true;
             }
             System.Diagnostics.Process.Start(info)?.Dispose();
@@ -141,9 +142,6 @@ internal static class NetworkLaunch
 
     public static int Serve(UpdateSession update, string[] args)
     {
-        var path = Path.Combine(Path.GetTempPath(), $"CuiGuangServer-{Environment.ProcessId}.log");
-        using var log = new StreamWriter(path, false) { AutoFlush = true };
-        Debug.Sink = message => log.WriteLine(message);
         try
         {
             if (update.Notice is { Length: > 0 } notice) Debug.Log(notice);
@@ -181,6 +179,5 @@ internal static class NetworkLaunch
             if (update.IsPending) throw;
             return 1;
         }
-        finally { Debug.Sink = null; }
     }
 }

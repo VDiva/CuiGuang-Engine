@@ -1,7 +1,5 @@
 using CuiGuang.Core;
 using CuiGuang.Runtime;
-using FrameWork;
-using Resources = UnityEngine.Resources;
 
 static class ExportChecks
 {
@@ -47,7 +45,7 @@ static class ExportChecks
         File.WriteAllText(Asset("Content/Resources/Items/plugin.dll"),"not exported");
         File.WriteAllText(Asset("Content/Resources/Twin.txt"),"first");
         File.WriteAllText(Asset("Characters/Resources/Twin.txt"),"second");
-        File.WriteAllText(Asset("FrameWork/Asset/Base/title.txt"),"legacy");
+        File.WriteAllText(Asset("Base/title.txt"),"legacy");
         File.WriteAllText(Asset("UI/English/title.txt"),"ordinary");
         new TableAsset().Save(Asset("Data/linked.cgtable"));
         File.WriteAllText(Asset("Models/hero.gltf"),
@@ -64,7 +62,7 @@ static class ExportChecks
         var enemy = new GameObject("Enemy");
         tree.Objects.Add(enemy);
         enemy.Add(new AudioSourceComponent { File="Assets/Sounds/Foes/enemy.wav" });
-        PrefabAsset.Save(tree,enemy,Asset("FrameWork/Asset/NPC/Enemy.prefab"));
+        PrefabAsset.Save(tree,enemy,Asset("NPC/Enemy.prefab"));
         enemy.Add(new VideoPlayerComponent { File="Video/cut.mp4" });
         PrefabAsset.Save(tree,enemy,Asset("Content/Resources/Foes/Mini.prefab"));
         PrefabAsset.Save(tree,enemy,Asset("Characters/Units/Scout.prefab"));
@@ -73,57 +71,55 @@ static class ExportChecks
         var scoutId = Id("Characters/Units/Scout.prefab");
         string[] excluded = ["Content/Resources/Items/code.cs","Content/Resources/Items/plugin.dll",
             "Editor/Resources/password.txt","Balance/Editor/keys.json","Balance/.local/notes.txt","Xlsx/Source.xlsx"];
-        void CheckRuntimeFiles()
+        void CheckRuntimeFiles(string root)
         {
-            Verify(ABMrg.Addresses.Count(a=>a.Path=="Assets/Scenery/Props/Crate.obj" && a.Id==crateId)==1,
+            var addresses = RuntimeAssets.InspectAssets(root);
+            Verify(addresses.Count(a=>a.Path=="Assets/Scenery/Props/Crate.obj" && a.Id==crateId)==1,
                 "missing or duplicated ordinary asset address");
             foreach (var path in excluded)
-                Verify(!ABMrg.Addresses.Any(a=>a.Path=="Assets/"+path) &&
+                Verify(!addresses.Any(a=>a.Path=="Assets/"+path) &&
                     Resources.Load<string>(path)==null && Resources.Load<byte[]>(path)==null,
                     "non-runtime address exposed: "+path);
             foreach (var bad in new[] {"../Settings", @"Assets\Balance\..\Settings.json",
                          "/Settings.json", @"\\server\Settings.json", "https://example.invalid/Settings.json"})
-                Verify(!ABMrg.HasAsset<string>(bad) && Resources.Load<string>(bad)==null,"unsafe address: "+bad);
-            Verify(ABMrg.Load<string>("Settings")=="""{"difficulty":3}""" &&
-                Resources.Load<UnityEngine.TextAsset>(@"Assets\Settings.json")?.text=="""{"difficulty":3}""" &&
-                ABMrg.Load<string>(@"StreamingAssets\private")=="""{"music":true}""" &&
+                Verify(Resources.Load<string>(bad)==null,"unsafe address: "+bad);
+            Verify(Resources.Load<string>("Settings")=="""{"difficulty":3}""" &&
+                Resources.Load<string>(@"Assets\Settings.json")=="""{"difficulty":3}""" &&
+                Resources.Load<string>(@"StreamingAssets\private")=="""{"music":true}""" &&
                 Resources.Load<string>("Assets/StreamingAssets/private")=="""{"music":true}""" &&
-                ABMrg.Load<string>("Assets/Balance/Levels/forest")=="""{"level":7}""" &&
+                Resources.Load<string>("Assets/Balance/Levels/forest")=="""{"level":7}""" &&
                 Resources.Load<string>(@"Balance\Levels\forest.json")=="""{"level":7}""",
                 "root, nested and StreamingAssets JSON");
-            Verify(ABMrg.Load<byte[]>("not-referenced").SequenceEqual(unusedSound) &&
+            Verify(Resources.Load<byte[]>("not-referenced")!.SequenceEqual(unusedSound) &&
                 Resources.Load<byte[]>("Sounds/not-referenced.wav")?.SequenceEqual(unusedSound)==true,
                 "unreferenced audio was unavailable");
-            var model = ABMrg.Load<byte[]>(@"Assets\Scenery\Props\Crate");
-            Verify(model.SequenceEqual(crate) && ReferenceEquals(model,ABMrg.Load<byte[]>(crateId)) &&
-                ABMrg.GetRefCount<byte[]>("Scenery/Props/Crate.obj")==2 &&
-                !ABMrg.ReleaseAsset<byte[]>("Crate") && ABMrg.ReleaseAsset<byte[]>(crateId),
+            var model = Resources.Load<byte[]>(@"Assets\Scenery\Props\Crate");
+            Verify(model!.SequenceEqual(crate) && ReferenceEquals(model,Resources.Load<byte[]>(crateId)),
                 "model path and GUID must share one cache slot");
             Verify(Resources.Load<byte[]>(crateId)?.SequenceEqual(crate)==true &&
                 Resources.Load<byte[]>("Crate")?.SequenceEqual(crate)==true,"model GUID and short name");
-            Verify(!ABMrg.HasAsset<string>("Twin") && !ABMrg.HasAsset<string>("title.txt") &&
-                Resources.Load<string>("Twin")==null && Resources.Load<string>("title")==null &&
-                ABMrg.Load<string>("Base/title.txt")=="legacy" && ABMrg.Load<string>("UI/English/title")=="ordinary" &&
+            Verify(Resources.Load<string>("Twin")==null && Resources.Load<string>("title")==null &&
+                Resources.Load<string>("Base/title.txt")=="legacy" && Resources.Load<string>("UI/English/title")=="ordinary" &&
                 Resources.Load<string>("Assets/Content/Resources/Twin.txt")=="first" &&
                 Resources.Load<string>("Characters/Resources/Twin")=="second",
                 "ambiguous names must require a qualified address");
-            var texts = Resources.LoadAll<UnityEngine.TextAsset>("");
-            Verify(texts.Count(t=>t.name=="readme")==1 && texts.Count(t=>t.name=="Twin")==2 &&
-                Resources.LoadAll<UnityEngine.TextAsset>("Twin").Length==2 &&
-                Resources.LoadAll<UnityEngine.TextAsset>(@"Assets\Content\Resources\Items").Length==1 &&
-                Resources.LoadAll<UnityEngine.TextAsset>("Items").Length==1,
+            var texts = Resources.LoadAll<string>("");
+            Verify(texts.Count(t=>t=="物品")==1 && texts.Count(t=>t is "first" or "second")==2 &&
+                Resources.LoadAll<string>("Twin").Length==2 &&
+                Resources.LoadAll<string>(@"Assets\Content\Resources\Items").Length==1 &&
+                Resources.LoadAll<string>("Items").Length==1,
                 "LoadAll should enumerate each physical file once regardless of aliases");
-            var scout = ABMrg.Load<PrefabAsset>("Characters/Units/Scout");
-            Verify(scout.Root.Name=="Enemy" && ReferenceEquals(scout,ABMrg.Load<PrefabAsset>(scoutId)) &&
-                ABMrg.Load<UnityEngine.GameObject>(@"Assets\Characters\Units\Scout.prefab").name=="Enemy" &&
-                Resources.Load<UnityEngine.GameObject>(scoutId)?.name=="Enemy" &&
-                Resources.Load<UnityEngine.GameObject>("Scout")?.name=="Enemy",
-                "ordinary prefab lookup and wrapper");
+            var scout = Resources.Load<PrefabAsset>("Characters/Units/Scout");
+            Verify(scout!.Root.Name=="Enemy" && ReferenceEquals(scout,Resources.Load<PrefabAsset>(scoutId)) &&
+                Resources.Load<PrefabAsset>(@"Assets\Characters\Units\Scout.prefab")?.Root.Name=="Enemy" &&
+                Resources.Load<PrefabAsset>(scoutId )?.Root.Name=="Enemy" &&
+                Resources.Load<PrefabAsset>("Scout")?.Root.Name=="Enemy",
+                "ordinary prefab lookup");
         }
         using (var preview = new PlaySession(World.Create(false)))
         {
             preview.Start(projectRoot:db.Root);
-            CheckRuntimeFiles();
+            CheckRuntimeFiles(db.Root);
         }
         var scene = World.Create(false);
         var a = new GameObject("Left") { AssetId=Id("Models/hero.gltf"),MaterialId=Id("Materials/hero.cgmi") };
@@ -174,17 +170,17 @@ static class ExportChecks
         Directory.Move(db.AssetRoot,Path.Combine(temp,"DisconnectedAssets"));
         using var player = new PlaySession(snapshot);
         player.Start(projectRoot:dest);
-        CheckRuntimeFiles();
-        Verify(Resources.Load<UnityEngine.TextAsset>("Items/readme")?.text=="物品" &&
-            Resources.LoadAll<UnityEngine.TextAsset>("Items").Length==1 &&
-            Resources.Load<UnityEngine.TextAsset>("Twin")==null &&
+        CheckRuntimeFiles(dest);
+        Verify(Resources.Load<string>("Items/readme")=="物品" &&
+            Resources.LoadAll<string>("Items").Length==1 &&
+            Resources.Load<string>("Twin")==null &&
             Resources.Load<string>("../Settings")==null, "resource aliases and isolation");
-        var template = Resources.Load<UnityEngine.GameObject>("Foes/Mini")!;
-        var instance = UnityEngine.Object.Instantiate(template);
-        Verify(RuntimeAssets.VideoPath(dest,instance.Raw.Get<VideoPlayerComponent>()!.File) == Exported("Video/cut.mp4"),
+        var template = Resources.Load<PrefabAsset>("Foes/Mini")!;
+        var instance = template.Instantiate(snapshot);
+        Verify(RuntimeAssets.VideoPath(dest,instance.Get<VideoPlayerComponent>()!.File) == Exported("Video/cut.mp4"),
             "spawned prefab video");
-        var npc = ABMrg.Load<PrefabAsset>("Enemy");
-        Verify(RuntimeAssets.AudioPath(dest,npc.Root.Get<AudioSourceComponent>()!.File)==Exported("Sounds/Foes/enemy.wav"),
+        var npc = Resources.Load<PrefabAsset>("Enemy");
+        Verify(RuntimeAssets.AudioPath(dest,npc!.Root.Get<AudioSourceComponent>()!.File)==Exported("Sounds/Foes/enemy.wav"),
             "late-loaded prefab sound");
         player.Dispose();
         Verify(Resources.Load<string>("Items/readme")==null,"resource cache retained after session");

@@ -1,128 +1,201 @@
-# 从 Unity 2022.3 迁移 C# 行为脚本
+# 淬光 C# 行为脚本
 
-淬光在 `CuiGuang.Core` 内提供一组 `UnityEngine` 同名 API，适合迁移只依赖基础生命周期、物体层级、键鼠输入和基础碰撞的脚本。运行时仍然使用淬光的场景、物理和 C# 程序集。请移植脚本源码，避免加载 Unity 的引擎 DLL。仅运行可信项目中的脚本。
+把脚本放入项目的 `Assets/Scripts`，编译后将行为类挂到场景对象上。引擎会为每个挂载点创建独立实例。只运行你信任的项目脚本和插件。
 
-## 最小可运行示例
+## 让物体左右移动
 
-将下面的代码保存到项目的 `Assets/Scripts/MoveHero.cs`。在编辑器中按 F6 编译，把脚本挂到一个游戏对象，再按 Ctrl+P。按 A 或 D 移动，在检查器中可以编辑移动速度。输出首次启动消息后，协程会等待半秒。
+将代码保存为 `Assets/Scripts/MoveHero.cs`，挂到场景中的立方体。开始运行后，点击游戏视口，按 A 或 D。检查器里的 `speed` 决定每秒移动的世界单位数。
 
 ```csharp
+using CuiGuang;
+using CuiGuang.Core;
 using System.Collections;
-using UnityEngine;
+using System.Numerics;
 
-public class MoveHero : MonoBehaviour
+[AddComponentMenu("示例/左右移动")]
+public sealed class MoveHero : Behaviour
 {
-    [SerializeField] float speed = 3f;
+    [Serialize, Range(0, 12)] float speed = 3f;
+
     IEnumerator Start()
     {
-        Debug.Log("已启动");
-        yield return new WaitForSeconds(0.5f);
-        Debug.Log("已就绪");
+        Debug.Log($"{gameObject.Name} 已就绪");
+        yield return new WaitForSeconds(.5f);
+        Debug.Log("按 A 或 D 移动");
     }
 
     void Update()
     {
-        float dx = Input.GetAxisRaw("Horizontal") * speed * Time.deltaTime;
-        transform.Translate(Vector3.right * dx, Space.World);
-    }
-
-    void OnTriggerEnter(Collider other)
-    {
-        Debug.Log("进入 " + other.gameObject.name);
+        float axis = Input.GetAxis("Horizontal");
+        transform.Translate(Vector3.UnitX * axis * speed * Time.deltaTime);
     }
 }
 ```
 
-项目可以同时包含淬光原生 `Behaviour` 和带 `using UnityEngine;` 的行为。编译器按文件选择默认导入，迁移文件需要显式引入 `System.Collections` 等所用命名空间。使用别名 `using U = UnityEngine;` 可以在原生脚本里只引用某个兼容类型。IDE 的 SDK 工程只能按项目设置默认导入，因此混合项目在 IDE 中也请给原生脚本显式添加 `using CuiGuang;`、`using CuiGuang.Core;` 以及所需的系统命名空间。已有工程文件会保留。
+脚本编译器自动引入 `CuiGuang`、`CuiGuang.Core`、`System`、`System.Collections`、`System.Collections.Generic`、`System.Linq` 和 `System.Numerics`。资源加载另加 `using CuiGuang.Runtime;`。普通 .NET 工程使用这些类型时，请自行写明所需命名空间。
 
-## 已实现的接口和行为
+## 用补间动画移动物体
 
-- **生命周期**。激活的对象调用 `Awake`，启用脚本后调用 `OnEnable`。场景初始脚本的 `Start` 在这些步骤完成后执行一次。运行中可用 `enabled`、`SetActive`，并能收到 `OnDisable`、`OnDestroy` 和会话结束时的 `OnApplicationQuit`。`RuntimeInitializeOnLoadMethod` 支持无参静态初始化函数。淬光将其分为场景脚本绑定前和绑定后两组。
-- **字段**。支持公开字段及私有 `[SerializeField]`，包括继承的私有字段。支持 `int`、`float`、`bool`、`string`、`Vector3` 与枚举。接受 Unity 文本中的 0/1 布尔值和 `FormerlySerializedAs` 旧字段名。`HideInInspector` 保留序列化值，`NonSerialized`、静态及只读字段不参与。Rust 检视面板识别 `[Header]`、`[Tooltip]`，用数字字面量指定边界的 `[Range]` 会显示滑杆。输入越界值时按边界修正，拖动一次只记录一步撤销。脚本在运行时仍可以自行赋值。
-- **添加组件**。选中对象，按 Ctrl+Shift+A 按中文名称、类型名或菜单路径查找。用 [AddComponentMenu](https://docs.unity3d.com/ScriptReference/AddComponentMenu.html) 指定脚本路径和顺序。挂载脚本时自动补齐 [RequireComponent](https://docs.unity3d.com/ScriptReference/RequireComponent.html) 声明的依赖，阻止重复添加标有 [DisallowMultipleComponent](https://docs.unity3d.com/ScriptReference/DisallowMultipleComponent.html) 的类型。运行时通过 `AddComponent<T>()` 或 `AddComponent(Type)` 添加时也会检查依赖。
-- **界面与点击**。支持[覆盖、摄像机和世界空间三种画布](workflow.md#画布模式和坐标)。`RectTransform` 支持锚点、轴心、局部深度、旋转、缩放和世界顶点。`Camera.WorldToScreenPoint`、`ScreenToWorldPoint` 和 `RectTransformUtility` 可在屏幕、控件与世界坐标间转换。未配置矩形的旧 HUD 仍按百分比布局。遮罩和复杂布局组尚不能完整还原。`UnityEngine.Events.UnityEvent` 支持零至四个参数。使用 `GetComponent<Button>().onClick.AddListener(方法名)` 注册运行时监听器。导入时会保留支持的本地 UI 持久化事件。含未解析目标或第三方参数的回调需要复查导入报告。
-- **物体与层级**。可创建对象、查找标签、读取层、通过 `GetComponent`、`TryGetComponent`、父子级查询及 `AddComponent` 访问脚本和物理组件。支持 `Instantiate` 克隆层级、`Destroy` 帧末或延时删除。`UnityEngine.GameObject.Wrap(raw)` 和 `.Raw` 能在原生对象与兼容视图间转换。
-- **变换**。支持世界与本地位置、四元数旋转、缩放、点和方向变换、`Find("A/B")`、`GetChild` 与 `SetParent`。保留世界变换时无法表示的剪切会被拒绝。兼容脚本的 `Vector3.forward` 为正 Z，淬光相机默认看向负 Z，迁移相机与移动代码请核对朝向。
-- **输入与协程**。支持常用键盘 `KeyCode`、鼠标前三键、数字方向轴，`Time.timeScale`、`unscaledDeltaTime` 等计时。鼠标位置沿用淬光视口坐标。`StartCoroutine` 运行到首次挂起，支持嵌套、句柄等待、取消、`yield return null`、`WaitForSeconds`、`WaitForSecondsRealtime`、`WaitUntil`、`WaitWhile`、`WaitForFixedUpdate` 和 `WaitForEndOfFrame`。停用对象会取消协程。仅禁用行为时已启动的协程继续推进。
-- **物理**。支持球体、轴对齐盒体与刚体的常用属性、力和冲量。碰撞与触发器提供 Enter、Stay、Exit，接受无参形式和对应的 `Collision` 或 `Collider` 参数，保留原生 `CuiGuang.Core.GameObject` 参数。Stay 每个固定步最多一次。碰撞参数只暴露对方的物体、变换、碰撞体及刚体。
-- **相机与文字**。`Camera.main` 返回首个激活的淬光相机，提供只读的 `fieldOfView`。画布文字可以沿用 [UI.Text 和 TMP 脚本](#画布文字与-textmeshpro)。
+在 `Start()` 中调用 `transform.DOLocalMoveY(1f, .5f).SetRelative().SetLoops(2, LoopType.Yoyo);`，物体会在半秒内沿父级 Y 轴上升一个单位，再用半秒回到原位。引擎会自动推进补间。串并行动作、UI 淡入和等待动画结束见 [DOTween 风格的补间动画](tweening.md)。
 
-## 画布文字与 TextMeshPro
+## 保留 Behaviour 写法，使用 ECS 调度
 
-把下面的脚本挂到画布中的文字对象。运行后会显示加粗的分数，数字保留一位小数。可用 `GetComponent<TMP_Text>()`、`GetComponent<TextMeshProUGUI>()` 或 `GetComponent<UnityEngine.UI.Text>()` 访问同一标签。运行时新建 `TextMeshProUGUI` 会自动补齐 `RectTransform`。
+运行时为每个挂载的 `Behaviour` 建立一个脚本实体。同一物体上挂两份同类脚本就有两个实体。原来的场景、检查器字段和 `GetComponent<T>()` 用法都不变。引擎分别为 `FixedUpdate`、`Update`、`LateUpdate` 建表，每个阶段只访问声明了该回调的脚本，按原挂载顺序执行。只写了 `Start` 的脚本不占这些表的条目。
+
+例如，把下面的脚本保存为 `Assets/Scripts/Drift.cs` 并挂到一个物体上。复制该物体后，可以给两个实例分别设置不同的速度。
 
 ```csharp
-using TMPro;
-using UnityEngine;
-
-public class ScoreLabel : MonoBehaviour
+public sealed class Drift : Behaviour
 {
-    void Awake()
-    {
-        var label = GetComponent<TMP_Text>();
-        label.richText = true;
-        label.alignment = TextAlignmentOptions.Center;
-        label.enableAutoSizing = true;
-        label.fontSizeMin = 14;
-        label.fontSizeMax = 32;
-        label.SetText("<b>得分</b> <color=#FFD26A>{0:0.0}</color>", 92.5f);
-        Debug.Log(label.GetParsedText());
-    }
+    public float Speed = 2f;
+    void Update() => transform.Translate(Vector3.UnitX * Speed * Time.deltaTime);
 }
 ```
 
-| 用途 | TMP 接口 | 迁移时需注意 |
-| --- | --- | --- |
-| 设置文字 | `text`、`SetText`、`SetCharArray`、`GetParsedText` | `SetText` 的数字参数使用 .NET 复合格式。解析后的字符串会去掉支持的富文本标签。 |
-| 控制排版 | `fontSize`、`fontStyle`、`alignment`、`enableWordWrapping`、`overflowMode`、`maxVisibleCharacters` | 支持九种对齐方式和加粗、斜体、下划线、删除线。超出矩形时可截断或显示省略号。 |
-| 调整间距 | `characterSpacing`、`wordSpacing`、`lineSpacing`、`paragraphSpacing` | 按画布单位增减间距。旧版 `UI.Text.lineSpacing` 仍接收行距倍数。 |
-| 设置颜色和描边 | `color`、`alpha`、`outlineColor`、`outlineWidth`、`enableVertexGradient`、`colorGradient` | 四角渐变会分别取上下两排的平均颜色。描边宽度从 0 到 1，取 1 时约为字号的十分之一。 |
+用引擎编译后运行，按 **F8** 查看「ECS 脚本实体」。在只有两份 `Drift` 的场景中，实体、Update 和运动组件各有 2 个，Fixed 和 Late 均为 0。面板统计已注册条目，包含暂时禁用的脚本。代码里也可以读取 `PlaySession.Current.Scripts.EcsStats`。
 
-富文本的 `<color=#RRGGBBAA>` 和 `ColorUtility` 把透明度放在最后，场景文件的八位颜色值采用 `#AARRGGBB`。旧版 `UI.Text` 还可用 `supportRichText`、`resizeTextForBestFit`、`resizeTextMinSize`、`resizeTextMaxSize` 与 `horizontalOverflow`。
+编译器会把上面的 `Update` 转成运动组件。它在执行时读取当前 `Speed`，立即通过原有 `Transform` 写入结果。其他脚本在同一帧对速度或位置的读写仍然有效。父子层级、UI 坐标转换、固定步长和时间缩放沿用原有规则。
 
-导入 Unity 文本场景或预制体时，转换器读取旧版 `m_FontData` 和常用 TMP 排版、颜色与渐变字段。它会在项目 `Assets` 内查找引用的 TTF、OTF 或 TMP 字体资源指向的源字体。每个可嵌入的字体文件上限为 24 MiB。找不到源字体时会尝试系统字体。TMP 的原始图集、材质预设和自定义着色器需另行适配。接口名称可对照 Unity 的 [TMP_Text 文档](https://docs.unity3d.com/Packages/com.unity.textmeshpro@3.0/api/TMPro.TMP_Text.html)。
+- 自动转换适用于顶层非泛型行为类中无特性、非虚、同步、无参数的 `void` 帧回调。整个方法只含一次 `transform.Translate(v)`、`transform.Rotate(v)`、`transform.position += v` 或 `transform.eulerAngles += v`。
+- `v` 可以是 `Vector3.UnitX`、`UnitY`、`UnitZ`、`One`、常量构造的 `Vector3` 或本类的向量字段。后面可依次乘以一个常量或本类的 `float` 字段，再乘以 `Time.deltaTime`。
+- 旧脚本程序集也可参与分阶段调度。要生成运动组件和下文的批处理代码，请使用新版引擎重新编译脚本，导出时使用配套的播放器模板。
 
-## 场景中已有对象和组件的引用
+### 怪物追击、冷却和攻击
 
-导入 Unity 文本场景或预制体时，脚本可以通过同一文档的 `fileID` 指向 `GameObject`、`Transform`、主相机、已转换组件或其他已编译的脚本。例如，一个跟随脚本可以把视角目标设为角色头部的变换。
+将下面的 `Monster` 挂到怪物上，在检查器里把 `Target` 指向玩家的 Transform。它和其他脚本一样支持复制和预制体，无需定义实体或编写系统。
 
 ```csharp
-using UnityEngine;
-
-public class Follow : MonoBehaviour
+public sealed class Monster : Behaviour
 {
-    [SerializeField] Transform target;
-    [SerializeField] Vector3 offset;
+    public Transform Target;
+    public float Speed = 3f;
+    public float AttackRange = 2f;
+    float cooldown;
 
-    void LateUpdate()
+    void Update()
     {
-        if (target) transform.position = target.position + offset;
+        if (Target == null) return;
+        cooldown -= Time.deltaTime;
+        var dir = Target.position - transform.position;
+        if (dir.Length() > AttackRange)
+            transform.Translate(Vector3.Normalize(dir) * Speed * Time.deltaTime);
+        else if (cooldown <= 0f)
+        {
+            cooldown = 1f;
+            Attack();
+        }
+    }
+
+    void Attack() => Debug.Log(gameObject.Name + " 攻击");
+}
+```
+
+引擎先在游戏线程读取目标、位置、速度和冷却值。编译器为同一回调生成只包含值类型的结构体，引擎将实例数据放进连续数组，批量计算距离、移动量、冷却和攻击条件。结果按原挂载顺序写回，命中时在游戏线程执行 `Attack()`。如果先执行的脚本移动了目标、修改了另一个实例的速度或禁用了它，后面的实例会核对输入，必要时丢弃计算结果、执行原方法或跳过该实例。
+
+| 写法 | 执行方式 |
+| --- | --- |
+| 本类的布尔、整数、浮点和向量字段，局部变量、四则运算、比较、条件分支和提前返回 | 可生成批处理代码 |
+| 常用 `MathF`、`Math`、向量运算，`Time`、常量键名的 `Input.GetAxis` / `GetKey` / `GetKeyDown` / `GetKeyUp` | 在游戏线程采样时间和输入，数值部分可批量计算 |
+| 自身及目标字段的变换读取，分支末尾的自身平移、旋转、位置或缩放写入 | 读取快照，游戏线程提交变换 |
+| 分支末尾调用本类无参数的普通 `void` 方法 | 计算是否触发，游戏线程按顺序调用一次 |
+| 自定义属性、任意集合遍历、网络、协程、动态创建和销毁等 | 保留原方法。若只有个别分支无法转换，进入该分支的实例可单独改用原方法 |
+
+同一阶段里连续的同一批处理回调组成一批。桌面多核环境中，一批有至少 1,024 条有效输入时使用 `Parallel.For`，每块 128 行。小批次、单核和浏览器使用串行计算。不同类型的回调之间会先提交前一批，以保持跨脚本的读写顺序。实际耗时还取决于输入采集、计算量和游戏线程写回的成本。
+
+**观察执行情况**　运行时按 F8，或读取 `PlaySession.Current.Scripts.BatchStats`。可批处理项是已注册的批处理回调数量，单句运动组件单独计数。计算行数和提交并行计算的行数按游戏帧累计，包含该帧内的所有物理步。回退行数统计批次中实际改用原方法的实例，主线程收尾次数统计生成代码触发的末尾方法调用。直接使用原方法的普通回调不计入回退行数。
+
+编译器保留原始方法和源码校验信息。直接调用原方法时仍执行原代码。自动转换成功的帧回调由生成代码执行，原方法体内的断点不会命中。要观察攻击等事件，可以在 `Attack()` 中设置断点。
+
+## 初始化、更新与清理
+
+| 回调 | 适合做的事 |
+| --- | --- |
+| `Awake()` | 第一次激活对象时缓存组件和字段引用 |
+| `OnEnable()`、`OnDisable()` | 成对地订阅和取消事件，响应行为或对象的启停 |
+| `Start()` | 首次启用后初始化玩法，可返回 `IEnumerator` |
+| `FixedUpdate()` | 在每次物理步进前调整速度和冲量 |
+| `Update()` | 处理本帧输入和玩法 |
+| `LateUpdate()` | 在普通更新后跟随目标 |
+| `OnApplicationQuit()`、`OnDestroy()` | 处理会话退出与实例销毁，释放自己持有的资源 |
+
+一个显示帧可能执行零次或多次物理步进。`FixedUpdate` 中的 `Time.deltaTime` 等于 `Time.fixedDeltaTime`，当前为 1/60 秒。普通更新读取缩放后的 `Time.deltaTime`。需要真实经过时间时读取 `Time.unscaledDeltaTime`。将 `Time.timeScale` 设为零会停止模拟时间推进。暂停整个 `PlaySession` 还会跳过常规更新和协程调度。
+
+`StartCoroutine(routine)` 会立即执行到第一次等待。可以保存返回的 `Coroutine`，随后用 `StopCoroutine(handle)` 停止它。停用整个对象或销毁行为时，引擎会清理挂起的协程。单独禁用行为时，需要停止的任务可在 `OnDisable` 里主动取消。
+
+| 等待表达式 | 恢复时机 |
+| --- | --- |
+| `yield return null` | 下一帧的普通协程阶段 |
+| `yield return new WaitForSeconds(.5f)` | 模拟时间经过半秒 |
+| `yield return new WaitForSecondsRealtime(.5f)` | 未缩放时间经过半秒，并且调度器正在运行 |
+| `yield return new WaitForFixedUpdate()` | 下一次物理步进后 |
+| `yield return new WaitForEndOfFrame()` | 帧末，晚于 `LateUpdate` |
+| `yield return new WaitUntil(() => ready)` | 条件首次为真 |
+| `yield return Child()` | 子迭代器结束 |
+
+## 字段、组件与层级
+
+- 公共可写字段和带 `[Serialize]` 的私有字段可供检查器编辑。`[HideInInspector]` 隐藏字段。`[FormerlySerializedAs("oldSpeed")]` 能让已保存的旧字段名继续读入。
+- 可直接声明 `GameObject`、`Transform`、具体组件、其他行为类和 `DataAsset` 字段，再在检查器里赋值。对象同名时优先使用引用。嵌套数据类可加 `[Serializable]`，集合可用数组或 `List<T>`。
+- `GetComponent<T>()` 包含已禁用的组件和运行中的脚本实例。`GetComponents<T>()` 返回全部匹配项。`gameObject.Get<T>()` 用于查找第一个已启用的引擎组件。
+- `[RequireComponent(typeof(RigidBodyComponent))]` 声明组件依赖。`[DisallowMultipleComponent]` 限制同一对象上重复安装该行为。
+- `gameObject.Position`、`Rotation`、`Scale` 在父级坐标系中，`Rotation` 使用角度。`WorldPosition` 和 `WorldRotation` 表示世界坐标与四元数。行为上的 `transform.position`、`transform.rotation` 也表示世界姿态。
+- `scene.Reparent(child, parent)` 默认保持世界变换。遇到不可逆父矩阵或无法表达的剪切时会返回 `false`。希望保留局部变换可传 `keepWorld: false`。
+- `Instantiate(template)` 复制对象树，`Destroy(target, delay)` 将移除安排在到期帧末。直接调用 `scene.RemoveObject(node)` 只移除该节点，并尝试保留子节点的世界姿态。删除整棵树可用 `scene.RemoveTree(root)`。
+
+## 输入与界面
+
+`Input.GetKeyDown(KeyCode.E)` 只在按下的那一帧为真。`GetKey` 检测持续按住，`GetKeyUp` 检测释放。也可以用 `Input.BindButton("Interact", KeyCode.E, KeyCode.JoystickButton0)` 在当前会话注册操作名，再调用 `Input.GetButtonDown("Interact")`。
+
+把下面的行为挂到按钮对象上，将 `panel` 指向另一棵界面子树。按钮点击后切换该面板的显示状态。
+
+```csharp
+using CuiGuang;
+using CuiGuang.Core;
+
+public sealed class PanelSwitch : Behaviour
+{
+    [Serialize] GameObject panel;
+    HudComponent button;
+
+    void Awake() => button = GetComponent<HudComponent>();
+    void OnEnable()
+    {
+        if (button != null) button.Clicked += Toggle;
+    }
+    void OnDisable()
+    {
+        if (button != null) button.Clicked -= Toggle;
+    }
+    void Toggle()
+    {
+        if (panel != null) panel.Enabled = !panel.Enabled;
     }
 }
 ```
 
-运行时先创建所有脚本实例，再绑定这些字段，最后调用 `Awake`。同名对象、未激活的子级、同一对象上的多个同类组件都可以区分。保存场景、重命名、重排和重新加载会保留引用。复制对象树或实例化预制体时，树内的引用指向对应副本，外部引用继续查找原场景中的目标。找不到目标、标识重复或字段类型不兼容时，该字段设为 `null`，控制台给出类名与字段名。Unity 的 `fileID: 0` 对应正常空值。
+滑块、开关和输入框分别提供 `SliderChanged`、`ToggleChanged`、`TextChanged`、`EditEnded` 事件。代码修改时可调用 `UiInput.SetSlider(control, value)`、`SetToggle`、`SetText`，结束编辑时调用 `UiInput.EndEdit(control)`。滑块会应用上下限及整数选项。文本框会应用字符限制。
 
-在原生 C# 工具中，使用 `ScriptLibrary.Reference(obj)`、`ScriptLibrary.Reference(obj, true)` 和 `ScriptLibrary.Reference(component)` 分别生成对象、变换和组件的字段值，直接写入 `ScriptComponent.Fields`。标识按需分配，工具不应自行拼接或使用对象名称。数组、List 和嵌套可序列化对象中的场景引用会在复制时重映射。独立资源 GUID 与跨场景引用仍需单独处理。
+## 碰撞与寻路
 
-## 迁移边界
+给移动物体添加 `RigidBodyComponent` 和 `ColliderComponent`，给地面添加启用 `Static` 的碰撞体。勾选 `Trigger` 可接收重叠事件。回调可写成 `void OnTriggerEnter(GameObject other)` 或 `void OnCollisionEnter(Collision hit)`，对应的持续和结束阶段为 `Stay`、`Exit`。
 
-淬光沿用原有主循环，顺序为 Update、组件更新、零次或多次 60 Hz FixedUpdate 与物理步进、普通协程、LateUpdate、帧末协程。这里的帧末指逻辑帧结束，不保证 GPU 已完成呈现。帧末删除在此后生效。暂停整个 PlaySession 会暂停脚本与协程。用 `SceneManager.LoadSceneAsync` 切换场景，`DontDestroyOnLoad` 可在同一次运行中保留根对象及其子树。结束运行后常驻对象会随会话释放。
+- 同一对象可挂多个实体碰撞体与触发器，分别设置中心偏移。刚体带动所有形状一起运动。静态实体碰撞体会固定整个对象。需要精确模拟胶囊、圆柱、凸包或静态三角网格时，请启用 BepuPhysics。凸包与三角网格采用对象自身的网格数据。轻量求解器对这些形状使用包围盒近似。
+- XY 平面玩法使用独立的 [2D 精灵、瓦片与碰撞组件](2d-components.md)，对应的脚本回调以 `2D` 结尾。
+- 从对象发射向下的射线可调用 `Physics.Raycast(gameObject.WorldPosition, -Vector3.UnitY, out var hit, 10)`。频繁查询附近物体时，给 `Physics.OverlapSphere` 传入可复用的 `PhysicsHit[]`，按返回的数量读取结果。`PhysicsHit` 位于 `CuiGuang.Core.PhysicsEngine`。
+- 项目设置中的“三维物理”可启用 BepuPhysics。预览和导出游戏在启动时读取 `ProjectSettings/Player.json` 的 `UseBepu3D`，默认关闭。切换后请重新验证碰撞、移动手感与回放。运行中可用 `PlaySession.Current.Physics.EnableBepu3D()` 切换。在第一次物理步进后，`TryGetBepuBody` 可获取对象的原生句柄。切换后端或重建碰撞体后要重新获取。
+- `NavAgentComponent.Target` 指定目标对象名。多层场景可用 `CuiGuang.Core.Navigation.RuntimeNavMesh.BakeScene(scene)` 烘焙静态表面，用 `AddOffMeshLink` 连接上下层，再赋给代理的 `NavMesh`。保存场景时会写入显式指定的导航网格，重载后自动恢复节点、连线、权重和通行状态。
+- 也可启用代理的 `AutoBakeNavMesh`，在场景中放置 `NavLinkComponent` 并设置起终点偏移、连接类型、代价倍率和通行方向。未显式指定网格的代理在运行时共享场景烘焙结果。清空 `NavMesh` 即可从手工网格切回自动烘焙。
 
-旧框架的 Actor 挂接、缓存组件和查找子节点可使用上述接口。YooAsset、HybridCLR、通用 UniTask、完整 UGUI、第三方插件、UnityEditor、复杂序列化引用、完整 PhysX 以及 2D 物理仍要逐项适配。已有 Unity 预制体和场景须先转换为淬光资源。编译成功并不能验证所有玩法交互。
+## 摄像机与场景切换
 
-## 回归检查
+原生相机和方向光可以放在带旋转的父节点下。`World.FindMainCamera(scene)` 选择当前激活场景中标记为 `IsMain` 的启用相机，深度较大的优先。`World.FindPrimaryLight(scene)` 优先使用启用的方向光组件。`FlyCamera.Match(camera)` 从场景相机读取视角，`Align(camera)` 将当前视角写回。
 
-```powershell
-dotnet run -c Release --project tests/CompatibilityChecks
-dotnet run -c Release --project tests/HudChecks
-dotnet run -c Release --project tests/MigrationChecks
-```
+`SceneManager.LoadSceneAsync("Assets/Levels/Tower.cgs", LoadSceneMode.Additive)` 会保留已有场景。等操作的 `isDone` 为真并检查 `error`，再调用 `SceneManager.SetActiveScene(SceneManager.GetSceneByName("Tower"))` 切换主视角。设为 `allowSceneActivation = false` 可暂缓切换，解码完成时进度约为 0.9。卸载可调用 `SceneManager.UnloadSceneAsync(handle)`。
 
-第一项使用编辑器实际的 Roslyn 编译器生成混合脚本程序集，覆盖字段重命名和隐藏、协程取消、触发及碰撞三个阶段、禁用再启用、动态添加行为、层级变换和延迟销毁。它还会导入一个包含重名子级和循环脚本引用的 Unity 文本场景，验证复制、预制体实例化、保存重载以及失效引用。
+## 项目入口与热重载
 
-第二项在 Windows 隐藏窗口中使用 WARP 检查 HUD 像素、按钮顺序、胜利条件、缩放和停止运行后的清理。音频测试使用内存输出，检查路径限制、音量、混音、暂停、循环和采样率转换，不打开扬声器。Rust Studio 游戏预览只播放本地项目 `Assets` 目录下的 WAV 和 MP3 文件，支持 8 至 192 kHz 单声道和双声道，MP3 依赖 Windows ACM 解码器。无 `RectTransform` 的旧 HUD 仍使用单行系统字体和十六进制颜色，最多显示 1024 个 UTF-16 代码单元。
+实现 `IGamePlugin` 的类可通过 `OnLoad(Scene scene)`、`OnFrame(float dt)`、`OnUnload()` 管理整个会话的功能，无需挂到场景对象。可参考[背包示例](../examples/Backpack/Assets/Scripts/BackpackDemo.cs)。
 
-第三项会导入 Unity 文本场景和预制体，验证旧版 `UI.Text` 与 TMP 样式、源字体解析、场景保存重载以及编译后的脚本赋值。
+托管依赖放入 `Assets/Plugins`。项目编译时会引用并嵌入这些依赖。重载时请停止自己创建的后台任务、清理外部事件和资源，避免旧脚本程序集仍被外部对象引用。
 
-迁移语义参考 Unity 2022.3 的[生命周期](https://docs.unity3d.com/2022.3/Documentation/Manual/ExecutionOrder.html)、[协程](https://docs.unity3d.com/2022.3/Documentation/ScriptReference/MonoBehaviour.StartCoroutine.html)和[字段序列化](https://docs.unity3d.com/2022.3/Documentation/Manual/script-Serialization.html)。
+[资源、数据资产与 Excel 配表](framework.md) · [原生脚本回归用例](../tests/CompatibilityChecks/Program.cs)

@@ -8,17 +8,124 @@ public static class World
     public const string Light = "light";
     public const string Camera = "camera";
 
-    public static Scene Create(bool garden = true)
+    public static Scene Create(bool empty = false)
     {
-        Scene scene = garden ? Garden.Create() : new Scene();
+        var scene = new Scene();
         scene.Objects.Insert(0, new GameObject("主摄像机") { Source = Camera, Position = new(0, 2.15f, 9) });
         scene.Objects.Insert(1, new GameObject("平行光") { Source = Light, Position = new(0, 4, 0), Rotation = new(4.67f, 4.57f, 0) });
-        if (!garden) scene.Objects.Add(Primitive("平面"));
+        if (!empty) scene.Objects.Add(Primitive("平面"));
         return scene;
     }
 
-    public static Vector3 Sun(GameObject light) => Vector3.Normalize(Vector3.TransformNormal(-Vector3.UnitZ,
-        Matrix4x4.CreateFromYawPitchRoll(-light.Rotation.Y * GameObject.Rad, light.Rotation.X * GameObject.Rad, 0)));
+    // Keep the original roles for older editor tools, while new projects expose
+    // both components to scripts and the inspector from their very first frame.
+    public static Scene CreateEditorScene(bool empty = false)
+    {
+        var scene = Create(empty);
+        var camera = FindMainCamera(scene)!;
+        var sun = FindPrimaryLight(scene)!;
+        camera.Add(new CameraComponent());
+        sun.Rotation = new(sun.Rotation.X,-sun.Rotation.Y,sun.Rotation.Z);
+        sun.Add(new LightComponent());
+        return scene;
+    }
+
+    public static bool IsCamera(GameObject obj) =>
+        obj.Get<CameraComponent>() != null ||
+        (obj.Source == Camera && obj.GetComponent<CameraComponent>() == null);
+
+    public static bool IsLight(GameObject obj) =>
+        obj.Get<LocalLightComponent>() != null || obj.Get<LightComponent>() != null ||
+        (obj.Source == Light && obj.GetComponent<LightComponent>() == null);
+
+    // A parented camera belongs to the scene that owns the root of its rig.
+    // A persistent rig can supply a missing view without overriding a level's own.
+    static SceneSession? ActiveScenes(Scene scene) =>
+        PlaySession.Current is { Scenes: { } scenes } play && play.Scene == scene
+            ? scenes : null;
+
+    public static GameObject? FindMainCamera(Scene scene)
+    {
+        if (scene.CapturedView is { } view) return view.Camera;
+        var scenes = ActiveScenes(scene);
+        GameObject? fallback = null;
+        var camera = FindCamera(scene, scenes?.Active, ref fallback);
+        if (camera == null && scenes != null) camera = FindCamera(scene, scenes.Persistent, ref fallback);
+        // Preserve a view for editing an entirely disabled camera rig.
+        return camera ?? fallback;
+    }
+
+    static GameObject? FindCamera(Scene scene, SceneSession.Loaded? owner, ref GameObject? fallback)
+    {
+        GameObject? primary = null, secondary = null, legacy = null;
+        float best = float.NegativeInfinity, other = float.NegativeInfinity;
+        foreach (var obj in scene.Objects)
+        {
+            if (obj.Source != Camera && obj.Components.Count == 0) continue;
+            var cam = obj.Components.Find(static component => component is CameraComponent) as CameraComponent;
+            if (cam == null && obj.Source != Camera) continue;
+            if (owner != null && owner.Host.Owner(obj) != owner) continue;
+            fallback ??= obj;
+            if (!obj.ActiveInHierarchy) continue;
+            if (cam is { Enabled: true })
+            {
+                if (cam.IsMain && cam.Depth >= best) { primary = obj; best = cam.Depth; }
+                if (!cam.IsMain && cam.Depth >= other) { secondary = obj; other = cam.Depth; }
+            }
+            else if (cam == null) legacy ??= obj;
+        }
+        return primary ?? legacy ?? secondary;
+    }
+
+    public static GameObject? FindPrimaryLight(Scene scene)
+    {
+        if (scene.CapturedView is { } view) return view.Sun;
+        var scenes = ActiveScenes(scene);
+        return FindLight(scene, scenes?.Active) ?? (scenes == null ? null : FindLight(scene, scenes.Persistent));
+    }
+
+    static GameObject? FindLight(Scene scene, SceneSession.Loaded? owner)
+    {
+        GameObject? legacy = null;
+        foreach (var obj in scene.Objects)
+        {
+            if (obj.Source != Light && obj.Components.Count == 0) continue;
+            var light = obj.Components.Find(static component => component is LightComponent) as LightComponent;
+            if (light == null && obj.Source != Light) continue;
+            if (!obj.ActiveInHierarchy || (owner != null && owner.Host.Owner(obj) != owner)) continue;
+            if (light is { Enabled: true, Kind: LightKind.Directional }) return obj;
+            if (light == null) legacy ??= obj;
+        }
+        return legacy;
+    }
+
+    // Source-only rigs historically used positive yaw to pan towards +X.
+    // Native components use the same quaternion convention as every other transform.
+    internal static Quaternion ViewRotation(GameObject owner)
+    {
+        if (owner.Source == Camera && owner.Get<CameraComponent>() == null ||
+            owner.Source == Light && owner.Get<LightComponent>() == null)
+        {
+            var r = owner.Rotation * GameObject.Rad;
+            var local = Quaternion.CreateFromYawPitchRoll(-r.Y, r.X, r.Z);
+            return owner.Parent is { } parent ? parent.WorldRotation * local : local;
+        }
+        return owner.WorldRotation;
+    }
+
+    internal static void AimCamera(GameObject camera, Vector3 worldDirection)
+    {
+        if (worldDirection.LengthSquared() <= 1e-10f) return;
+        var d = camera.Parent is { } parent
+            ? Vector3.Transform(worldDirection, Quaternion.Inverse(parent.WorldRotation)) : worldDirection;
+        float yaw = MathF.Atan2(d.X, -d.Z);
+        if (camera.Source != Camera || camera.Get<CameraComponent>() != null) yaw = -yaw;
+        camera.Rotation = new(MathF.Atan2(d.Y, new Vector2(d.X, d.Z).Length()) / GameObject.Rad,
+            yaw / GameObject.Rad, 0);
+    }
+
+    public static Vector3 Sun(GameObject light) =>
+        Vector3.Normalize(Vector3.Transform(-Vector3.UnitZ, ViewRotation(light)));
 
     public static GameObject Primitive(string shape)
     {
@@ -26,7 +133,13 @@ public static class World
         List<Vertex> v = new();
         List<int> t = new();
         void Add(int a, int b, int c, int d) => t.AddRange([a, b, c, c, d, a]);
-        if (shape is "圆柱体" or "胶囊体")
+        if (shape == "水流")
+        {
+            foreach (var (x, z) in new[] { (-1,-1),(-1,1),(1,1),(1,-1) })
+                v.Add(new(new(x * .5f, 0, z * .5f), Vector3.UnitY, Vector4.One, new((x+1)*.5f,(z+1)*.5f)));
+            Add(0,1,2,3);
+        }
+        else if (shape is "圆柱体" or "胶囊体")
         {
             // A cylinder has two separate rim normals. The capsule hemispheres
             // join the straight section tangentially. Unit diameter, height 2.
@@ -105,7 +218,8 @@ public static class World
                 if (plane) break;
             }
         }
-        result.Meshes.Add(new Mesh(v.ToArray(), t.ToArray(), new Material("标准材质")));
+        var material = shape == "水流" ? new Material("水面", .13f, Kind: (int)SurfaceModel.Water) : new Material("标准材质");
+        result.Meshes.Add(new Mesh(v.ToArray(), t.ToArray(), material));
         return result;
     }
 
@@ -114,7 +228,7 @@ public static class World
     // Cache local bounds for groups of consecutive triangles. Copies share the immutable
     // mesh and its index, even when a parent moves. Unused meshes can still be collected.
     [StructLayout(LayoutKind.Sequential)]
-    readonly record struct PickBox(Vector3 Min, Vector3 Max, int Start, int End)
+    internal readonly record struct PickBox(Vector3 Min, Vector3 Max, int Start, int End)
     {
         public bool Intersects(Vector3 p, Vector3 d, float near, float far)
         {
@@ -135,6 +249,7 @@ public static class World
     }
 
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, PickBox[]> pickBoxes = new();
+    internal static PickBox[] MeshBounds(Mesh mesh) => pickBoxes.GetValue(mesh, IndexMesh);
 
     [StructLayout(LayoutKind.Sequential)]
     struct PickQuery
@@ -203,12 +318,18 @@ public static class World
         float closest = far;
         foreach (var obj in scene.Objects)
         {
-            if (obj.Meshes.Count == 0 || !obj.ActiveInHierarchy || !Matrix4x4.Invert(obj.World, out var inverse)) continue;
+            if (!obj.ActiveInHierarchy || obj.Meshes.Count == 0 && obj.Get<Graphic2DComponent>() == null ||
+                !Matrix4x4.Invert(obj.World, out var inverse)) continue;
             var p = Vector3.Transform(origin, inverse);
             var d = Vector3.TransformNormal(direction, inverse);
-            foreach (var mesh in obj.Meshes)
+            for (int m = 0; m < obj.Meshes.Count + obj.Components.Count; m++)
             {
-                var boxes = pickBoxes.GetValue(mesh, IndexMesh);
+                Mesh mesh;
+                if (m < obj.Meshes.Count) mesh = obj.Meshes[m];
+                else if (obj.Components[m - obj.Meshes.Count] is Graphic2DComponent { Enabled: true, Geometry: { } graphic })
+                    mesh = graphic;
+                else continue;
+                var boxes = MeshBounds(mesh);
                 if (!boxes[0].Intersects(p, d, near, closest)) continue;
                 // A single 48-triangle block already passed the root test. Small
                 // primitives stay local to avoid pinning three arrays per hit.
@@ -261,40 +382,101 @@ public static class World
 public sealed class FlyCamera
 {
     public Vector3 Position = new(0, 2.15f, 9);
-    public float Yaw, Pitch;
+    public float Yaw, Pitch, Roll;
     public bool Orthographic;
     public float OrthoHeight = 8;
+    public float NearPlane = .045f;
     public float FarPlane = 350;
     public const float Fov = 52 * GameObject.Rad;
+    public float FieldOfView = Fov;
     public Vector3 Forward => Vector3.Transform(-Vector3.UnitZ, Quaternion.CreateFromYawPitchRoll(-Yaw, Pitch, 0));
     // At exactly +/-90 degrees the world-up cross product is singular. The
     // yaw-derived basis also keeps top and bottom orthographic views stable.
-    public Vector3 Right => new(MathF.Cos(Yaw), 0, MathF.Sin(Yaw));
+    public Vector3 Right
+    {
+        get
+        {
+            var right = new Vector3(MathF.Cos(Yaw), 0, MathF.Sin(Yaw));
+            return Roll == 0 ? right : right * MathF.Cos(Roll) + Vector3.Cross(right, Forward) * MathF.Sin(Roll);
+        }
+    }
     public Vector3 Up => Vector3.Cross(Right, Forward);
     public Matrix4x4 View => Matrix4x4.CreateLookAt(Position, Position + Forward, Up);
     public Matrix4x4 Projection(float aspect) => Orthographic
-        ? Matrix4x4.CreateOrthographic(OrthoHeight * aspect, OrthoHeight, .045f, FarPlane)
-        : Matrix4x4.CreatePerspectiveFieldOfView(Fov, aspect, .045f, FarPlane);
+        ? Matrix4x4.CreateOrthographic(OrthoHeight * aspect, OrthoHeight, NearPlane, FarPlane)
+        : Matrix4x4.CreatePerspectiveFieldOfView(FieldOfView, aspect, NearPlane, FarPlane);
 
     public void Look(float yaw, float pitch)
     {
         Yaw = yaw;
+        Roll = 0;
         Pitch = Math.Clamp(pitch, -MathF.PI / 2, MathF.PI / 2);
     }
 
     public void Match(GameObject camera)
     {
+        FieldOfView = Fov;
+        NearPlane = .045f;
         FarPlane = 350;
+        Orthographic = false;
+        if (camera.Get<CameraComponent>() is { } cam)
+        {
+            FieldOfView = cam.FieldOfView * GameObject.Rad;
+            NearPlane = cam.NearPlane;
+            FarPlane = MathF.Max(cam.NearPlane + .1f, cam.FarPlane);
+            Orthographic = cam.Orthographic;
+            if (Orthographic) OrthoHeight = cam.OrthographicSize * 2;
+        }
+        else if (camera.Get<CameraProjectionComponent>() is { Enabled: true, Orthographic: true } lens)
+        {
+            Orthographic = true;
+            OrthoHeight = lens.OrthographicSize * 2;
+        }
+        Position = camera.WorldPosition;
+        var orientation = World.ViewRotation(camera);
+        var forward = Vector3.Transform(-Vector3.UnitZ, orientation);
+        var right = Vector3.Transform(Vector3.UnitX, orientation);
+        var horizontal = new Vector2(forward.X, forward.Z).Length();
+        float yaw = horizontal < 1e-6f ? MathF.Atan2(right.Z, right.X) : MathF.Atan2(forward.X, -forward.Z);
+        Look(yaw, MathF.Atan2(forward.Y, horizontal));
+        Roll = MathF.Atan2(Vector3.Dot(right, Up), Vector3.Dot(right, Right));
+    }
+
+    /// <summary>Put a scene camera at this view, converting the world pose back into its parent's space.</summary>
+    public void Align(GameObject camera)
+    {
+        var orientation = Quaternion.CreateFromYawPitchRoll(-Yaw, Pitch, Roll);
+        camera.WorldPosition = Position;
+        if (camera.Get<CameraComponent>() is { } component)
+        {
+            camera.WorldRotation = orientation;
+            component.FieldOfView = FieldOfView / GameObject.Rad;
+            component.NearPlane = NearPlane;
+            component.FarPlane = FarPlane;
+            component.Orthographic = Orthographic;
+            if (Orthographic) component.OrthographicSize = OrthoHeight * .5f;
+            return;
+        }
+        if (camera.Source == World.Camera)
+        {
+            var local = camera.Parent is { } parent
+                ? Quaternion.Inverse(parent.WorldRotation) * orientation : orientation;
+            var angles = GameObject.ToEulerDegrees(local);
+            camera.Rotation = new(angles.X, -angles.Y, angles.Z);
+        }
+        else camera.WorldRotation = orientation;
         var lens = camera.Get<CameraProjectionComponent>();
-        Orthographic = lens is { Enabled:true, Orthographic:true };
-        if (Orthographic) OrthoHeight = lens!.OrthographicSize * 2;
-        Position = camera.Position;
-        Look(camera.Rotation.Y * GameObject.Rad, camera.Rotation.X * GameObject.Rad);
+        if (Orthographic)
+        {
+            lens ??= camera.Add(new CameraProjectionComponent());
+            lens.OrthographicSize = OrthoHeight * .5f;
+        }
+        if (lens != null) lens.Orthographic = Orthographic;
     }
 
     Vector3 Offset(float x, float y, float aspect) => (2 * x - 1) * aspect * Right + (1 - 2 * y) * Up;
     public Vector3 RayOrigin(float x, float y, float aspect) => Orthographic
         ? Position + OrthoHeight * .5f * Offset(x, y, aspect) : Position;
     public Vector3 Ray(float x, float y, float aspect) => Orthographic
-        ? Forward : Vector3.Normalize(Forward + MathF.Tan(Fov / 2) * Offset(x, y, aspect));
+        ? Forward : Vector3.Normalize(Forward + MathF.Tan(FieldOfView / 2) * Offset(x, y, aspect));
 }

@@ -12,10 +12,13 @@ public sealed class TcpTransport : INetworkTransport
 {
     const int IdleTimeoutMs = 30_000;
     const int QueueLimit = 1024 * 1024;
+    const int DefaultMaxPerIp = 4;
     readonly Dictionary<ulong, Peer> peers = [];
+    readonly Dictionary<IPAddress, int> connectionsByIp = [];
     readonly List<Peer> frame = [];
     readonly Socket? listener;
     readonly int capacity;
+    readonly int maxConnectionsPerIp;
     ulong nextId;
     bool disposed;
     bool polling;
@@ -23,10 +26,11 @@ public sealed class TcpTransport : INetworkTransport
     public bool IsServer => listener != null;
     public int Port { get; }
 
-    public static TcpTransport Listen(int port = 31242, int capacity = 16, string bindAddress = "127.0.0.1")
+    public static TcpTransport Listen(int port = 31242, int capacity = 16, string bindAddress = "127.0.0.1", int maxConnectionsPerIp = 0)
     {
         if (capacity is < 1 or > NetworkLimits.MaxPlayers) throw new ArgumentOutOfRangeException(nameof(capacity));
-        return new TcpTransport(new IPEndPoint(IPAddress.Parse(bindAddress), port), capacity);
+        if (maxConnectionsPerIp < 0) throw new ArgumentOutOfRangeException(nameof(maxConnectionsPerIp));
+        return new TcpTransport(new IPEndPoint(IPAddress.Parse(bindAddress), port), capacity, maxConnectionsPerIp);
     }
 
     public static TcpTransport Connect(string host, int port = 31242)
@@ -36,9 +40,10 @@ public sealed class TcpTransport : INetworkTransport
         return new TcpTransport(host, port);
     }
 
-    TcpTransport(IPEndPoint address, int capacity)
+    TcpTransport(IPEndPoint address, int capacity, int maxConnectionsPerIp)
     {
         this.capacity = capacity;
+        this.maxConnectionsPerIp = maxConnectionsPerIp;
         listener = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
@@ -70,6 +75,25 @@ public sealed class TcpTransport : INetworkTransport
         { return error.Message; }
     }
 
+    static IPAddress? RemoteAddress(Socket socket)
+    {
+        try
+        {
+            if (socket.RemoteEndPoint is IPEndPoint ep)
+                return ep.Address.IsIPv4MappedToIPv6 ? ep.Address.MapToIPv4() : ep.Address;
+        }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        return null;
+    }
+
+    void ReleaseIp(IPAddress? ip)
+    {
+        if (ip == null || !connectionsByIp.TryGetValue(ip, out int count)) return;
+        if (count <= 1) connectionsByIp.Remove(ip);
+        else connectionsByIp[ip] = count - 1;
+    }
+
     void Accept()
     {
         // Limit work even if new connections keep arriving while the room is full.
@@ -80,7 +104,17 @@ public sealed class TcpTransport : INetworkTransport
             catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock or SocketError.ConnectionReset
                 or SocketError.ConnectionAborted) { break; }
             if (peers.Count >= capacity) { socket.Dispose(); continue; }
-            var peer = new Peer(++nextId, socket);
+            var ip = RemoteAddress(socket);
+            if (ip != null)
+            {
+                int limit = maxConnectionsPerIp > 0
+                    ? maxConnectionsPerIp
+                    : IPAddress.IsLoopback(ip) ? capacity : Math.Min(capacity, DefaultMaxPerIp);
+                connectionsByIp.TryGetValue(ip, out int current);
+                if (current >= limit) { socket.Dispose(); continue; }
+                connectionsByIp[ip] = current + 1;
+            }
+            var peer = new Peer(++nextId, socket, ip);
             peers.Add(peer.Id, peer);
         }
     }
@@ -132,6 +166,7 @@ public sealed class TcpTransport : INetworkTransport
                 if (Environment.TickCount64 - peer.LastReceived >= IdleTimeoutMs) peer.Close("TCP 接收超时");
                 if (peer.Reason == null) continue;
                 peers.Remove(peer.Id);
+                ReleaseIp(peer.RemoteIp);
                 dispatch(new(NetworkEventKind.Disconnected, peer.Id, Reason: peer.Reason));
             }
         }
@@ -141,6 +176,11 @@ public sealed class TcpTransport : INetworkTransport
     public void Send(ulong peer, byte[] payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
+        Send(peer, payload.AsSpan(), DeliveryMode.Reliable);
+    }
+
+    public void Send(ulong peer, ReadOnlySpan<byte> payload, DeliveryMode mode = DeliveryMode.Reliable)
+    {
         if (payload.Length is < 1 or > NetworkLimits.MaxPacketSize) throw new ArgumentOutOfRangeException(nameof(payload));
         if (peers.TryGetValue(peer, out var link) && link.Ready && link.Reason == null) link.Queue(payload);
     }
@@ -157,9 +197,10 @@ public sealed class TcpTransport : INetworkTransport
         listener?.Dispose();
         foreach (var peer in peers.Values) peer.Close("TCP 已停止");
         peers.Clear();
+        connectionsByIp.Clear();
     }
 
-    sealed class Peer(ulong id, Socket socket)
+    sealed class Peer(ulong id, Socket socket, IPAddress? remoteIp = null)
     {
         readonly Queue<byte[]> pending = [];
         readonly byte[] header = new byte[4];
@@ -167,6 +208,7 @@ public sealed class TcpTransport : INetworkTransport
         int received, sent, queued;
         long lastWrite;
         public ulong Id => id;
+        public IPAddress? RemoteIp => remoteIp;
         public Task<string?>? Dialing { get; set; }
         public long LastReceived { get; private set; }
         public bool Ready { get; private set; }
@@ -225,7 +267,7 @@ public sealed class TcpTransport : INetworkTransport
             return null;
         }
 
-        public void Queue(byte[] packet)
+        public void Queue(ReadOnlySpan<byte> packet)
         {
             if (pending.Count >= 512 || queued + packet.Length + 4 > QueueLimit)
             {
@@ -234,7 +276,7 @@ public sealed class TcpTransport : INetworkTransport
             }
             var data = new byte[packet.Length + 4];
             BinaryPrimitives.WriteInt32BigEndian(data, packet.Length);
-            packet.CopyTo(data, 4);
+            packet.CopyTo(data.AsSpan(4));
             pending.Enqueue(data);
             queued += data.Length;
             if (pending.Count > 1) return;

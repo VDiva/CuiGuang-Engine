@@ -13,7 +13,7 @@ if (![IO.File]::Exists($Studio) -or [IO.Path]::GetExtension($Studio) -ne '.exe')
 if (!$Bridge) {
     $Bridge = Join-Path (Split-Path -Parent $Studio) 'bridge\CuiGuang.StudioBridge.exe'
     if (![IO.File]::Exists($Bridge)) {
-        $Bridge = "$PSScriptRoot\..\..\src\CuiGuang.StudioBridge\bin\Release\net8.0-windows\CuiGuang.StudioBridge.dll"
+        $Bridge = "$PSScriptRoot\..\..\src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.dll"
     }
 }
 $Bridge = (Resolve-Path -LiteralPath $Bridge).Path
@@ -66,10 +66,10 @@ try {
 # The script attaches itself to a runtime-only object. No CGS patching, precompiled
 # assembly or permanent scene change. Only this run's child inherits the marker path.
 $source = @'
-using UnityEngine;
+using CuiGuang;
 using System.IO;
 
-public sealed class DirectPlayProbe : MonoBehaviour
+public sealed class DirectPlayProbe : Behaviour
 {
     private const string Token = "__TOKEN__";
     private int frames;
@@ -77,7 +77,9 @@ public sealed class DirectPlayProbe : MonoBehaviour
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Install()
     {
-        new GameObject("Direct Play Probe").AddComponent<DirectPlayProbe>();
+        var probe = new GameObject("Direct Play Probe");
+        PlaySession.Current.Scene.Objects.Add(probe);
+        probe.AddComponent<DirectPlayProbe>();
     }
 
     private static void Mark(string stage)
@@ -87,7 +89,7 @@ public sealed class DirectPlayProbe : MonoBehaviour
             File.WriteAllText(Path.Combine(folder, stage + ".txt"), Token);
     }
 
-    private void Start() { if (Application.isPlaying) Mark("start"); }
+    private void Start() { if (PlaySession.Current != null) Mark("start"); }
     private void Update() { if (++frames == 3) Mark("running"); }
     private void OnDestroy() { Mark("stopped"); }
 }

@@ -11,21 +11,21 @@ static partial class Program
         doc.CreateProject(Path.Combine(output,"DependencyTest"));
         string file=Path.Combine(doc.ProjectRoot,"Assets","Scripts","Driver.cs");
         File.WriteAllText(file,"""
-            using UnityEngine;
+            using CuiGuang;
             namespace TestGame;
-            [RequireComponent(typeof(BoxCollider))]
+            [RequireComponent(typeof(ColliderComponent))]
             [DisallowMultipleComponent]
-            public abstract class Unique : MonoBehaviour {}
-            [AddComponentMenu("运动/角色", -10),RequireComponent(typeof(Support),typeof(Rigidbody))]
+            public abstract class Unique : Behaviour {}
+            [AddComponentMenu("运动/角色", -10),RequireComponent(typeof(Support),typeof(RigidBodyComponent))]
             public class Driver:Unique
             {
                 public Driver()=>throw new System.Exception("Must never run in the editor");
             }
             public class Other:Unique {}
             [AddComponentMenu("")]
-            public class Support:MonoBehaviour {}
-            [RequireComponent(typeof(Rigidbody),typeof(Camera))]
-            public class Impossible:MonoBehaviour {}
+            public class Support:Behaviour {}
+            [RequireComponent(typeof(RigidBodyComponent),typeof(string))]
+            public class Impossible:Behaviour {}
             """);
         void Change(string op,object data) => doc.Change(op,JsonSerializer.SerializeToElement(data),new FlyCamera());
         void Attach(string name) => Change("attachScript",new {path=file,className="TestGame."+name});

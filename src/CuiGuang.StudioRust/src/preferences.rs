@@ -7,7 +7,7 @@ pub(crate) struct Preferences {
     auto_backup: bool,
     backup_seconds: u64,
     pub clear_on_play: bool,
-    grid: bool,
+    pub grid: bool,
     snap: bool,
     move_step: f32,
     rotate_step: f32,
@@ -49,6 +49,60 @@ impl Preferences {
 }
 
 impl Studio {
+    pub(crate) fn snap_steps(&self, ctrl: bool) -> [f32; 3] {
+        if self.session.snap || ctrl {
+            self.session
+                .snap_steps
+                .unwrap_or_else(|| self.preferences.steps(true))
+        } else {
+            [0.; 3]
+        }
+    }
+
+    pub(crate) fn snap_menu(&self) -> Vec<native_menu::Item> {
+        use native_menu::Item;
+        let current = self.snap_steps(true);
+        let mut entries = vec![
+            if self.session.snap {
+                Item::Checked("启用增量吸附".into(), Action::Snap)
+            } else {
+                Item::Command("启用增量吸附".into(), Action::Snap)
+            },
+            Item::Separator,
+        ];
+        for (i, (name, values)) in [
+            ("移动", [0.01, 0.05, 0.1, 0.25, 0.5, 1., 2., 5., 10.]),
+            ("旋转", [1., 5., 10., 15., 22.5, 30., 45., 60., 90.]),
+            ("缩放", [0.01, 0.025, 0.05, 0.1, 0.125, 0.2, 0.25, 0.5, 1.]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let suffix = if i == 1 { "°" } else { "" };
+            let mut choices = vec![
+                Item::Disabled(format!("当前 {}{suffix}", current[i])),
+                Item::Separator,
+            ];
+            for v in values {
+                let mut steps = current;
+                steps[i] = v;
+                let action = Action::SetSnapSteps(Some(steps));
+                let label = format!("{v}{suffix}");
+                choices.push(if current[i] == v {
+                    Item::Checked(label, action)
+                } else {
+                    Item::Command(label, action)
+                });
+            }
+            entries.push(Item::Group(name, choices));
+        }
+        entries.extend([
+            Item::Separator,
+            Item::Command("恢复首选项步长".into(), Action::SetSnapSteps(None)),
+        ]);
+        entries
+    }
+
     pub fn apply_preferences(&mut self, data: Value, cx: &mut Context<Self>) {
         if self.check.is_some() || self.benchmark.is_some() {
             return;
@@ -63,6 +117,9 @@ impl Studio {
         }
         if next.snap != self.preferences.snap {
             self.session.snap = next.snap;
+        }
+        if next.steps(true) != self.preferences.steps(true) {
+            self.session.snap_steps = None;
         }
         if next.auto_backup != self.backup_timer.is_some()
             || next.backup_seconds != self.preferences.backup_seconds

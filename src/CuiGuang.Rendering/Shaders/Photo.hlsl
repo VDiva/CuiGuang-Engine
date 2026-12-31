@@ -46,7 +46,7 @@ float3 photoSky(float3 r)
     c += (1-c)*gild*exp2(-8*d)*.48;
     c = lerp(c,float3(1,.989,.818),1-smoothstep(.033-aa,.033+aa,d));
     c *= lerp(float3(.78,.89,1),float3(1.07,1.008,.939),saturate(dot(c,float3(.31,.55,.14))));
-    return saturate(c*sqrt(Sky.z));
+    return saturate(c);
 #endif
 }
 
@@ -69,7 +69,7 @@ float3 stillWater(float3 p,float3 v,float vis)
     float fres = .07+.93*pow(1-saturate(dot(n,v)),3.5);
     uint w, h;
     PlanarMirror.GetDimensions(w,h);
-    float3 reflected = w > 0 ? PlanarMirror.SampleLevel(BaseColorSampler,clamp(uv+ripple,.002,.998),.65+1.15*abs(fine)).rgb : float3(.32,.56,.61);
+    float3 reflected = w > 0 ? PlanarMirror.SampleLevel(BaseColorSampler,clamp(uv+ripple,.002,.998),.65+1.15*abs(fine)).rgb : fromSRGB(float3(.32,.56,.61));
     float alignment = length(r - SunIntensity.xyz);
     float spark = exp2(-alignment*78) * (1 + amp*.62*grain);
 #ifdef CG_MOON
@@ -79,7 +79,7 @@ float3 stillWater(float3 p,float3 v,float vis)
     float3 deep = float3(.006,.151,.183);
     float3 shine = float3(1,.512,.12);
 #endif
-    float3 color = lerp(deep*(1+1.7*broad+.29*fine),fromSRGB(reflected)*.84,.22+.66*fres);
+    float3 color = lerp(deep*(1+1.7*broad+.29*fine),reflected*.84,.22+.66*fres);
     return max(0,color * (.74+vis*.26) + shine * (spark*10+.12*exp2(-alignment*11))*vis);
 }
 
@@ -116,10 +116,8 @@ void stillLighting(float3 n, float3 v, float3 p, float rough, float kind, inout 
 {
 #ifdef CG_MOON
     ambient *= float3(.55,.88,1.57);
-    sun = float3(1.11,2.14,4.77)*SunIntensity.w;
 #else
     ambient *= float3(.72,.889,1.04);
-    sun *= float3(1.29,.986,.713);
 #endif
     if(kind == 2 && n.y > .65 && rough<.54)
     {
@@ -155,13 +153,13 @@ float3 stillHaze(float3 color,float3 ray,float range,float2 pixel)
     }
     float amount = scatter*stepLength;
 #ifdef CG_MOON
-    float3 haze = float3(.245,.355,.492)*(.0027*depth+.013*amount*(.24+amp));
-    haze += float3(.51,.56,.69)*.12*pow(phase,180);
+    float3 haze = fromSRGB(float3(.245,.355,.492))*(.0027*depth+.013*amount*(.24+amp));
+    haze += fromSRGB(float3(.51,.56,.69))*.12*pow(phase,180);
 #else
-    float3 haze = float3(.32,.57,.86)*.00185*depth + float3(1,.5,.134)*amount*(.007+.026*amp);
-    haze += float3(1,.47,.14)*.123*pow(phase,140);
+    float3 haze = fromSRGB(float3(.32,.57,.86))*.00185*depth + fromSRGB(float3(1,.5,.134))*amount*(.007+.026*amp);
+    haze += fromSRGB(float3(1,.47,.14))*.123*pow(phase,140);
 #endif
-    return color + haze*(1-color);
+    return color + haze;
 }
 
 #ifdef CG_STUDIO

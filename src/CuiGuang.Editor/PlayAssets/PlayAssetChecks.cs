@@ -26,6 +26,10 @@ partial class Studio
                 {
                     panel.ShowPreset(1);
                     if (!page.Dirty()) throw new InvalidDataException("更改粒子预设后未标记修改。");
+                    page.Undo!();
+                    if (page.Dirty()) throw new InvalidDataException("粒子文档撤销未恢复初始状态。");
+                    page.Redo!();
+                    if (!page.Dirty()) throw new InvalidDataException("粒子文档重做未恢复修改。");
                 }
                 File.Move(initial, renamed);
                 page.Save(renamed);
@@ -39,8 +43,31 @@ partial class Studio
             {
                 ApplyPlayAsset(item, target);
                 ApplyPlayAsset(item, target);
-                if (target.Components.OfType<ParticlesComponent>().Single().Rate <= 0)
-                    throw new InvalidDataException("没有应用粒子发射器。");
+                // The explosion preset emits bursts, so its continuous rate is zero.
+                // Verify that every output visible in the editor also spawns in the scene.
+                var emitter = target.Components.OfType<ParticlesComponent>().Single();
+                var expected = FxSampler.At(FxPresets.Create(1), .25f).Select(p => p.Layer).Order().ToArray();
+                var simulation = new SceneParticles();
+                simulation.Step(new Scene(), .25f, target);
+                if (emitter.Graph == null || expected.Length == 0 ||
+                    !simulation.Items.Select(p => p.Layer).Order().SequenceEqual(expected))
+                    throw new InvalidDataException("场景中的爆发粒子与编辑器预览不一致。");
+
+                var vortex = FxPresets.Create(6);
+                vortex.WriteFile(renamed, true);
+                ApplyPlayAsset(item, target);
+                var world = World.Create(false);
+                world.Objects.Add(target);
+                var path = Path.Combine(folder.FullName, "特效场景.cgs");
+                SceneFile.Save(world, path);
+                var restored = SceneFile.Load(path).Objects.Last();
+                simulation.Reset();
+                simulation.Step(new Scene(), .75f, restored);
+                var preview = FxSampler.At(vortex, .75f).ToArray();
+                if (preview.Length == 0 || simulation.Items.Count != preview.Length ||
+                    preview.Where((p, i) => p.Position() != simulation.Items[i].Position ||
+                        p.Position(p.Output.Tail) != simulation.Items[i].Tail).Any())
+                    throw new InvalidDataException("重载场景后，更新模块的粒子位置与预览不一致。");
             }
             if (item.Extension == ".cganim")
             {

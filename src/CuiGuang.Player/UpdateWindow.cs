@@ -1,91 +1,59 @@
-using System.Runtime.ExceptionServices;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 using CuiGuang.Updates;
 
 namespace CuiGuang.Player;
 
-sealed class UpdateWindow : Window
+internal sealed class UpdateWindow : IProgress<UpdateProgress>
 {
-    readonly TextBlock status = new() { Text = "正在检查版本…", TextWrapping = TextWrapping.Wrap, Foreground = Brushes.White };
-    readonly TextBlock percent = new() { Width = 54, TextAlignment = TextAlignment.Right, Foreground = Brushes.Gainsboro };
-    readonly ProgressBar bar = new() { Height = 7, IsIndeterminate = true, Maximum = 1, BorderThickness = new(0) };
-    readonly Button cancel = new() { Content = "取消更新", Padding = new(16, 5, 16, 5), HorizontalAlignment = HorizontalAlignment.Right };
+    // Progress is reported by workers. Coalesce updates and only touch controls on the UI thread.
+    UpdateProgress? latest;
+    void IProgress<UpdateProgress>.Report(UpdateProgress value) => Interlocked.Exchange(ref latest, value);
 
     public static UpdateSession Prepare(string gameRoot, bool interactive)
     {
         if (!interactive || !UpdateSession.IsConfigured(gameRoot))
             return UpdateSession.PrepareAsync(gameRoot).GetAwaiter().GetResult();
 
-        // The modal dispatcher keeps cancellation responsive while verification and I/O run off the UI thread.
         using var stop = new CancellationTokenSource();
-        var window = new UpdateWindow(stop);
-        UpdateSession? session = null;
-        ExceptionDispatchInfo? failure = null;
-        window.Loaded += async (_, _) =>
+        using var window = new NativeWindow("游戏更新", 460, 156);
+        InitCommonControls();
+        nint Control(string name, string text, int x, int y, int width, int height, int id = 0)
         {
-            var progress = new Progress<UpdateProgress>(window.Report);
-            try
+            const uint childVisible = 0x50000000;
+            var control = NativeWindow.CreateWindowExW(0, name, text, childVisible,
+                x, y, width, height, window.Handle, id, 0, 0);
+            if (control == 0) throw new Win32Exception();
+            NativeWindow.SendMessageW(control, 0x0030, GetStockObject(17), 0); // WM_SETFONT
+            return control;
+        }
+        var status = Control("STATIC", "正在检查版本…", 20, 20, 420, 40);
+        var bar = Control("msctls_progress32", "", 20, 65, 420, 10);
+        var cancel = Control("BUTTON", "取消更新", 332, 100, 108, 32, 2);
+        window.Show();
+
+        var progress = new UpdateWindow();
+        var task = UpdateSession.PrepareAsync(gameRoot, progress, stop.Token);
+        while (!task.IsCompleted)
+        {
+            window.Pump(allowFullscreenSwitch: false);
+            if (!stop.IsCancellationRequested && (window.Closing || window.CancelPressed))
             {
-                session = await UpdateSession.PrepareAsync(gameRoot, progress, stop.Token);
+                NativeWindow.EnableWindow(cancel, false);
+                NativeWindow.SetWindowTextW(status, "正在取消更新，检查本地版本…");
+                stop.Cancel();
             }
-            catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); }
-            finally { window.Close(); }
-        };
-        window.Closing += (_, e) =>
-        {
-            if (session != null || failure != null) return;
-            e.Cancel = true;
-            window.Cancel(stop);
-        };
-        window.ShowDialog();
-        failure?.Throw();
-        return session ?? throw new InvalidOperationException("无法确认游戏版本。");
+            if (!stop.IsCancellationRequested && Interlocked.Exchange(ref progress.latest, null) is { } report)
+            {
+                double amount = report.Total <= 0 ? 0 : Math.Clamp((double)report.Completed / report.Total, 0, 1);
+                NativeWindow.SetWindowTextW(status, report.Total <= 0 ? report.Message : $"{report.Message}    {amount:P0}");
+                NativeWindow.SendMessageW(bar, 0x0402, (int)(amount * 100), 0); // PBM_SETPOS
+            }
+            NativeWindow.Wait(33);
+        }
+        return task.GetAwaiter().GetResult();
     }
 
-    UpdateWindow(CancellationTokenSource stop)
-    {
-        Title = "游戏更新";
-        WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        ResizeMode = ResizeMode.NoResize;
-        Width = 460;
-        SizeToContent = SizeToContent.Height;
-        FontFamily = new FontFamily("Microsoft YaHei UI");
-        FontSize = 13;
-        Background = new SolidColorBrush(Color.FromRgb(30, 33, 38));
-        bar.Foreground = new SolidColorBrush(Color.FromRgb(255, 155, 72));
-        bar.Background = new SolidColorBrush(Color.FromRgb(63, 68, 76));
-        var panel = new StackPanel { Margin = new Thickness(24, 22, 24, 18) };
-        var progress = new DockPanel { Margin = new Thickness(0, 12, 0, 18) };
-        DockPanel.SetDock(percent, Dock.Right);
-        progress.Children.Add(percent);
-        progress.Children.Add(bar);
-        panel.Children.Add(status);
-        panel.Children.Add(progress);
-        panel.Children.Add(cancel);
-        Content = panel;
-        cancel.Click += (_, _) => Cancel(stop);
-        PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) Cancel(stop); };
-    }
-
-    void Cancel(CancellationTokenSource stop)
-    {
-        if (!cancel.IsEnabled) return;
-        cancel.IsEnabled = false;
-        status.Text = "正在取消更新，检查本地版本…";
-        percent.Text = "";
-        bar.IsIndeterminate = true;
-        stop.Cancel();
-    }
-
-    void Report(UpdateProgress value)
-    {
-        if (!cancel.IsEnabled || !IsVisible) return;
-        status.Text = value.Message;
-        bar.IsIndeterminate = value.Total <= 0;
-        bar.Value = value.Total > 0 ? Math.Clamp((double)value.Completed / value.Total, 0, 1) : 0;
-        percent.Text = bar.IsIndeterminate ? "" : bar.Value.ToString("P0");
-    }
+    [DllImport("comctl32.dll")] static extern void InitCommonControls();
+    [DllImport("gdi32.dll")] static extern nint GetStockObject(int index);
 }

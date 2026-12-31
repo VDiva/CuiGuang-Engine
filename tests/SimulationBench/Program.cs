@@ -12,9 +12,9 @@ AnimationTests.Run();
 Console.WriteLine("PASS simulation correctness");
 if (args.Contains("--check")) return;
 
-static void Measure(string name, Action action, int frames)
+static void Measure(string name, Action action, int frames, int warmup = 100)
 {
-    for (int i = 0; i < 100; i++) action();
+    for (int i = 0; i < warmup; i++) action();
     var times = new double[frames];
     var allocated = GC.GetAllocatedBytesForCurrentThread();
     for (int i = 0; i < frames; i++)
@@ -26,6 +26,13 @@ static void Measure(string name, Action action, int frames)
     allocated = (GC.GetAllocatedBytesForCurrentThread() - allocated) / frames;
     Array.Sort(times);
     Console.WriteLine($"{name} n={frames} median={times[frames / 2]:F3}ms p95={times[(int)(frames * .95)]:F3}ms alloc={allocated}B/step");
+}
+
+if (args.Contains("--frame"))
+{
+    // The short hierarchy steps can still be running tier-0 code after 100 iterations.
+    FrameBench.Run(static (name, action, frames) => Measure(name, action, frames, warmup: 600));
+    return;
 }
 
 // Full Step, including input, transform updates, collision resolution and terrain.
@@ -45,7 +52,59 @@ using (var game = new PlaySession(scene))
     Measure("Physics 4096 static + 256 moving", () => game.Step(Time.fixedDeltaTime), 240);
     if (scene.Objects.Count(o => o.Get<RigidBodyComponent>()?.Grounded == true) != 256)
         throw new InvalidOperationException("Missing ground contacts");
+    game.Paused = true;
+    Measure("Paused idle 4352 objects", () => game.Step(Time.fixedDeltaTime), 240);
 }
+
+// A long corridor shares one sweep interval. Only the moving boxes can make contacts.
+scene = new Scene();
+for (int i = 0; i < 2048; i++) Add(new(0, 0, i * 2), false);
+for (int i = 0; i < 32; i++) Add(new(0, 1, i * 128), true);
+using (var game = new PlaySession(scene))
+{
+    game.Start();
+    Measure("Physics corridor 2048 static + 32 moving", () => game.Step(Time.fixedDeltaTime), 240);
+    if (scene.Objects.Count(o => o.Get<RigidBodyComponent>()?.Grounded == true) != 32)
+        throw new InvalidOperationException("Missing corridor ground contacts");
+}
+
+// CPU work on the producer thread before a DirectFrames submission. No GPU or readback.
+scene = new Scene();
+var template = World.Primitive("立方体");
+template.Add(new MeshRendererComponent());
+template.Add(new LodGroupComponent());
+template.Add(new ColliderComponent { Static = true });
+template.MaterialSlots[0] = new MaterialSlot { Roughness = .6f };
+for (int i = 0; i < 4096; i++)
+{
+    var obj = template.Clone();
+    obj.Position = new(i % 64, 0, i / 64);
+    scene.Objects.Add(obj);
+}
+var shot = new RenderSnapshot();
+Measure("Render snapshot 4096 mesh owners", () =>
+{
+    scene.Objects[0].MaterialSlots[0].Roughness += .001f;
+    shot.Capture(scene);
+}, 240);
+if (shot.Scene.Objects.Count != scene.Objects.Count ||
+    shot.Scene.Objects[0].MaterialSlots[0].Roughness != scene.Objects[0].MaterialSlots[0].Roughness)
+    throw new InvalidOperationException("Stale render snapshot");
+
+// Spawn early in Update, then return the object to the pool between frames.
+scene = new Scene();
+var pooled = new GameObject("pooled");
+scene.Objects.Add(new GameObject("spawner") { Components = { new Spawn(scene, pooled) } });
+for (int i = 0; i < 4096; i++)
+    scene.Objects.Add(new GameObject("box") { Components = { new MeshRendererComponent() } });
+scene.Start();
+Measure("Scene update 4096 objects + spawn", () =>
+{
+    scene.Update(Time.fixedDeltaTime);
+    if (scene.Objects[^1] != pooled) throw new InvalidOperationException("Missing spawned object");
+    scene.Objects.RemoveAt(scene.Objects.Count - 1);
+    scene.NotifyStructureChanged();
+}, 240);
 
 // Parse once. Timings include pose evaluation and deformation.
 var temp = Directory.CreateTempSubdirectory("cg-animation-");
@@ -73,3 +132,8 @@ try
     if (!model.Meshes.SequenceEqual(pose)) throw new InvalidOperationException("Unexpected GPU re-upload");
 }
 finally { temp.Delete(true); }
+
+sealed class Spawn(Scene scene, GameObject pooled) : Component
+{
+    public override void Update(GameObject owner, float dt) => scene.AddObject(pooled);
+}

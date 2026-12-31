@@ -1,8 +1,7 @@
 using System.IO.Compression;
 using System.Text.Json;
 using CuiGuang.Core;
-using FrameWork;
-using Resources = UnityEngine.Resources;
+using CuiGuang.Runtime;
 
 static class ProjectAssetChecks
 {
@@ -11,7 +10,7 @@ static class ProjectAssetChecks
         if (!valid) throw new InvalidDataException(label);
     }
 
-    public static async Task Run(string temp)
+    public static void Run(string temp)
     {
         var db = ProjectDatabase.Create(Path.Combine(temp,"GlobalRelease"));
         string Put(string name,string value)
@@ -25,7 +24,7 @@ static class ProjectAssetChecks
         var old = Put("old.bytes","old");
         Put("Items/note.txt","project");
         Put("Packs/Resources/Items/note.txt","resources");
-        Put("FrameWork/Asset/Items/note.txt","framework");
+        Put("Other/Items/note.txt","another");
         Put("Items/Generic.asset","""{"type":"Generic","fields":{}}""");
         Put("Editor/private.json","{}");
         Put("Tools/Editor/Test.txt","editor");
@@ -40,7 +39,7 @@ static class ProjectAssetChecks
         var full = ContentRelease.Build(db.Root,null,release);
         Check(full.Changed.Length == 6 && full.After.Files.Any(f=>f.Guid==id),"unexpected release contents");
         ContentRelease.Rebuild(null,release,baseline);
-        Check(FrameworkLauncher.InspectAssets(baseline).SequenceEqual(FrameworkLauncher.InspectAssets(db.Root)),
+        Check(RuntimeAssets.InspectAssets(baseline).SequenceEqual(RuntimeAssets.InspectAssets(db.Root)),
             "full package paths and GUIDs");
         File.WriteAllText(config,"""{"versions":"2"}""");
         File.Delete(old);
@@ -56,15 +55,12 @@ static class ProjectAssetChecks
         using (var session = new PlaySession(World.Create(false)))
         {
             session.Start(projectRoot:updated);
-            using (var reader = new StreamReader(ABMrg.LoadStream(id)))
-                Check(reader.ReadToEnd() == """{"versions":"2"}""" && ABMrg.GetRefCount<string>(id) == 0,
+            using (var reader = new StreamReader(Resources.OpenStream(id)))
+                Check(reader.ReadToEnd() == """{"versions":"2"}""",
                     "stream updated content by GUID without populating the text cache");
-            await Config.InitializeAsync();
-            Check(Config.ClientVersion=="2" && ABMrg.GetRefCount<string>(id)==0,"config outside FrameWork");
-            Check(!ABMrg.HasAsset<byte[]>("old") && (await ABMrg.LoadAsync<byte[]>("地图/内容")).SequenceEqual("new"u8.ToArray()) &&
-                ABMrg.ReleaseAsset<byte[]>("Assets/地图/内容.bytes"),"new and removed content");
-            Check(await ABMrg.LoadAsync<string>("Items/note")=="project" &&
-                Resources.Load<string>("Assets/FrameWork/Asset/Items/note.txt")=="framework" &&
+            Check(Resources.Load<byte[]>("old")==null && Resources.Load<byte[]>("地图/内容")!.SequenceEqual("new"u8.ToArray()),"new and removed content");
+            Check(Resources.Load<string>("Items/note")=="project" &&
+                Resources.Load<string>("Assets/Other/Items/note.txt")=="another" &&
                 Resources.Load<string>("Assets/Packs/Resources/Items/note")=="resources" &&
                 Resources.Load<string>("note")==null && Resources.LoadAll<string>("Assets/Items").Length==1 &&
                 Resources.LoadAll<string>("Items").SequenceEqual(["project"]),
@@ -94,9 +90,9 @@ static class ProjectAssetChecks
     {
         static void Reject<T>(string address) where T : Exception
         {
-            try { using var unexpected = ABMrg.LoadStream(address); }
+            try { using var unexpected = Resources.OpenStream(address); }
             catch (T) { return; }
-            throw new InvalidDataException($"LoadStream accepted {address} instead of throwing {typeof(T).Name}");
+            throw new InvalidDataException($"OpenStream accepted {address} instead of throwing {typeof(T).Name}");
         }
 
         // Create the large fixture only after all content packages have been built.
@@ -115,7 +111,7 @@ static class ProjectAssetChecks
         session.Start(projectRoot:db.Root);
         Reject<InvalidDataException>("note.txt");
         Reject<InvalidDataException>("Generic"); // Generic.asset and Generic.mp4 have different types.
-        using (var asset = ABMrg.LoadStream("Assets/Items/Generic.asset"))
+        using (var asset = Resources.OpenStream("Assets/Items/Generic.asset"))
             Check(asset.ReadByte() == '{',"stream the raw registered script asset");
         foreach (var blocked in new[] { file,"../Items/Generic.mp4","Assets/Items/../Items/Generic.mp4",
             "Assets/Editor/private.json","Assets/Tools/Editor/Test.txt","Assets/Scripts/Source.cs",
@@ -123,19 +119,16 @@ static class ProjectAssetChecks
             Reject<FileNotFoundException>(blocked);
 
         long before = GC.GetAllocatedBytesForCurrentThread();
-        using (var first = ABMrg.LoadStream(path))
+        using (var first = Resources.OpenStream(path))
         {
-            using (var second = ABMrg.LoadStream(id))
+            using (var second = Resources.OpenStream(id))
             {
                 Check(first.CanRead && first.CanSeek && !first.CanWrite && first.Length == length &&
                     second.CanRead && second.CanSeek && !second.CanWrite && second.Length == length,
                     "read-only seekable streams by path and GUID");
                 first.Seek(-1,SeekOrigin.End);
                 Check(first.ReadByte() == 93 && second.Position == 0 && second.ReadByte() == 17 &&
-                    first.Position == length,"each LoadStream has its own cursor");
-                Check(ABMrg.GetRefCount<object>(id) == 0 && ABMrg.GetRefCount<byte[]>(path) == 0 &&
-                    !ABMrg.TryGetLoaded<object>(path,out _) && !ABMrg.TryGetLoaded<byte[]>(id,out _),
-                    "open streams bypass the asset cache");
+                    first.Position == length,"each OpenStream has its own cursor");
             }
             first.Position = 0;
             Check(first.ReadByte() == 17,"disposing one stream leaves the other usable");
@@ -143,8 +136,7 @@ static class ProjectAssetChecks
         Check(GC.GetAllocatedBytesForCurrentThread() - before < length / 4,
             "opening and probing large assets must not allocate a full-file buffer");
         File.Delete(file);
-        Check(ABMrg.HasAsset<byte[]>(id),"missing file is still indexed");
         Reject<FileNotFoundException>(id);
-        Console.WriteLine("PASS  LoadStream / independent cursors / bounded allocation / aliases / exclusions / missing file");
+        Console.WriteLine("PASS  OpenStream / independent cursors / bounded allocation / aliases / exclusions / missing file");
     }
 }

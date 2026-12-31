@@ -61,7 +61,7 @@ impl Studio {
             && let Some(mask) = self.session.flight.change(key, down, fast)
         {
             self.session.context_click = None;
-            self.viewport.post(json!({"op":"flight", "mask":mask}));
+            self.viewport.post(json!({"op":"flight", "mask":mask, "speed":self.session.layout.speed()}));
         }
     }
 

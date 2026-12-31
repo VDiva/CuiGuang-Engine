@@ -11,12 +11,22 @@ internal sealed class AssetTemplates
 {
     internal sealed record Config(string title, string file, string type, int order, Dictionary<string,object> fields);
 
+    static bool IsAssetMenuAttribute(INamedTypeSymbol? attr) =>
+        attr?.ToDisplayString() == "CuiGuang.AssetMenuAttribute";
+
+    static bool IsDataAssetType(INamedTypeSymbol type)
+    {
+        for (var parent = type.BaseType; parent != null; parent = parent.BaseType)
+            if (parent.ToDisplayString() == "CuiGuang.DataAsset") return true;
+        return false;
+    }
+
     // Analyze the same source set as Play without loading the project assembly.
     public static Config[] Configs(string root)
     {
         if(string.IsNullOrEmpty(root)) throw new InvalidOperationException("请先打开项目。");
-        string[] files=Directory.GetFiles(Path.Combine(root,"Assets"),"*.cs",StudioDocument.ScanOptions);
-        var compilation=GameCompiler.Analyze(files);
+        string[] files=Runtime.RuntimeAssets.GameScripts(root);
+        var compilation=GameCompiler.Analyze(files,GameCompiler.ScriptOptions.From(ProjectSettings.Load(root)));
         var choices=new Dictionary<string,Config>();
         foreach(var tree in compilation.SyntaxTrees)
         {
@@ -25,14 +35,16 @@ internal sealed class AssetTemplates
             {
                 if(model.GetDeclaredSymbol(decl) is not INamedTypeSymbol type || type.IsAbstract || type.IsGenericType ||
                     type.ContainingType!=null || !type.InstanceConstructors.Any(c=>c.Parameters.Length==0)) continue;
-                var menu=type.GetAttributes().FirstOrDefault(a=>a.AttributeClass?.ToDisplayString()=="UnityEngine.CreateAssetMenuAttribute");
-                if(menu==null) continue;
-                var baseType=type.BaseType;
-                while(baseType!=null && baseType.ToDisplayString()!="UnityEngine.ScriptableObject") baseType=baseType.BaseType;
-                if(baseType==null) continue;
-                object? Option(string name)=>menu.NamedArguments.FirstOrDefault(kv=>kv.Key==name).Value.Value;
-                string label=Option("menuName") as string ?? "";
-                string stem=Option("fileName") as string ?? "";
+                var menu=type.GetAttributes().FirstOrDefault(a=>IsAssetMenuAttribute(a.AttributeClass));
+                if(menu==null || !IsDataAssetType(type)) continue;
+                object? Option(string name, string alt, int positional)
+                {
+                    foreach (var kv in menu.NamedArguments)
+                        if (kv.Key == name || kv.Key == alt) return kv.Value.Value;
+                    return positional < menu.ConstructorArguments.Length ? menu.ConstructorArguments[positional].Value : null;
+                }
+                string label=Option("menuName", "MenuName", 0) as string ?? "";
+                string stem=Option("fileName", "FileName", 1) as string ?? "";
                 if(stem.EndsWith(".asset",StringComparison.OrdinalIgnoreCase)) stem=stem[..^6];
                 if(string.IsNullOrWhiteSpace(stem) || stem.IndexOfAny(Path.GetInvalidFileNameChars())>=0) stem=type.Name;
                 var name=type.ToDisplayString();
@@ -42,7 +54,7 @@ internal sealed class AssetTemplates
                     if(field.IsStatic || field.IsConst || field.IsReadOnly ||
                         field.GetAttributes().Any(a=>a.AttributeClass?.ToDisplayString()=="System.NonSerializedAttribute") ||
                         field.DeclaredAccessibility!=Microsoft.CodeAnalysis.Accessibility.Public &&
-                        !field.GetAttributes().Any(a=>a.AttributeClass?.Name is "SerializeField" or "SerializeFieldAttribute")) continue;
+                        !field.GetAttributes().Any(a=>a.AttributeClass?.Name is "Serialize" or "SerializeAttribute")) continue;
                     if(field.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not VariableDeclaratorSyntax {Initializer.Value:{} expr} ||
                        expr is not (LiteralExpressionSyntax or PrefixUnaryExpressionSyntax {Operand:LiteralExpressionSyntax})) continue;
                     var value=compilation.GetSemanticModel(expr.SyntaxTree).GetConstantValue(expr);
@@ -50,7 +62,7 @@ internal sealed class AssetTemplates
                        (value.Value is not float f || float.IsFinite(f)) && (value.Value is not double d || double.IsFinite(d)))
                         literals[field.Name]=value.Value;
                 }
-                choices[name]=new(string.IsNullOrWhiteSpace(label)?type.Name:label,stem,name,Option("order") as int? ?? 0,literals);
+                choices[name]=new(string.IsNullOrWhiteSpace(label)?type.Name:label,stem,name,Option("order", "Order", 2) as int? ?? 0,literals);
             }
         }
         return choices.Values.OrderBy(x=>x.order).ThenBy(x=>x.title,StringComparer.Ordinal).ThenBy(x=>x.type,StringComparer.Ordinal).ToArray();
@@ -67,28 +79,28 @@ internal sealed class AssetTemplates
 
     public string UIBindings(Scene scene,GameObject target,string className)
     {
-        var code=new StringBuilder("using UnityEngine;\n\npublic sealed class ").Append(className).AppendLine(" : MonoBehaviour").AppendLine("{");
+        var code=new StringBuilder("using CuiGuang;\nusing CuiGuang.Core;\n\npublic sealed class ").Append(className).AppendLine(" : Behaviour").AppendLine("{");
         var names=new HashSet<string>{className};
         foreach(var node in scene.DescendantsOf(target).Prepend(target))
         {
             foreach(var component in node.Components)
             {
-                string? type=component switch
+                (string? type, string? suffix)=component switch
                 {
-                    RectTransformComponent=>"UnityEngine.RectTransform",
-                    CanvasComponent=>"UnityEngine.Canvas",
-                    UiControllerComponent controller=>UiWidgets.FullName(controller.Kind.ToString()),
-                    HudComponent { Widget:{} widget }=>UiWidgets.FullName(widget.Kind.ToString()),
-                    HudComponent { Kind:HudKind.Button }=>"UnityEngine.UI.Button",
-                    HudComponent { Kind:HudKind.Label }=>"UnityEngine.UI.Text",
-                    _=>null
+                    RectTransformComponent=>("CuiGuang.Core.RectTransformComponent","RectTransform"),
+                    CanvasComponent=>("CuiGuang.Core.CanvasComponent","Canvas"),
+                    UiControllerComponent controller=>("CuiGuang.Core.UiControllerComponent",controller.Kind.ToString()),
+                    HudComponent { Widget:{} widget }=>("CuiGuang.Core.HudComponent",widget.Kind.ToString()),
+                    HudComponent { Kind:HudKind.Button }=>("CuiGuang.Core.HudComponent","Button"),
+                    HudComponent { Kind:HudKind.Label }=>("CuiGuang.Core.HudComponent","Text"),
+                    _=>((string?)null,(string?)null)
                 };
-                if(type==null) continue;
+                if(type==null || suffix==null) continue;
                 string safe=new(node.Name.Take(56).Select(c=>char.IsLetterOrDigit(c)?c:'_').ToArray());
-                string stem="ui_"+safe+"_"+type.Split('.').Last(), name=stem;
+                string stem="ui_"+safe+"_"+suffix, name=stem;
                 for(int n=2;!names.Add(name);n++) name=stem+"_"+n;
                 code.Append("    public global::").Append(type).Append(' ').Append(name).AppendLine(";");
-                bindings.Add((name,node,component is RectTransformComponent?null:component));
+                bindings.Add((name,node,component));
             }
         }
         if(bindings.Count==0) throw new InvalidOperationException("所选对象和子节点没有可绑定的 UI 组件。");

@@ -1,0 +1,175 @@
+{
+  "Version": 1,
+  "Seed": 337,
+  "Duration": 4,
+  "Layers": [
+    {
+      "Name": "\u91D1\u5C18",
+      "Emit": {
+        "Shape": "Cone",
+        "Path": "Fixed",
+        "X": -1.65,
+        "Y": 0,
+        "Z": 0,
+        "Radius": 0.18,
+        "Spread": 9,
+        "Speed": 1.5,
+        "Rate": 92,
+        "Burst": 0,
+        "Delay": 0,
+        "Duration": 4,
+        "Lifetime": 2.4,
+        "Triangles": null
+      },
+      "Move": {
+        "From": 0,
+        "Gravity": 0,
+        "Drag": 0,
+        "Wind": 0,
+        "Curl": 0,
+        "Updates": [
+          {
+            "Kind": "Vortex",
+            "Enabled": true,
+            "Strength": 0.81,
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          {
+            "Kind": "Attraction",
+            "Enabled": true,
+            "Strength": 0.85,
+            "X": 0,
+            "Y": 2.7,
+            "Z": 0
+          }
+        ]
+      },
+      "Life": {
+        "From": 0,
+        "Size": [
+          0.4,
+          1,
+          0.7,
+          0.4,
+          0.1
+        ],
+        "Opacity": [
+          0.2,
+          1,
+          0.8,
+          0.4,
+          0
+        ],
+        "Speed": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ColorMix": [
+          0,
+          0.25,
+          0.5,
+          0.75,
+          1
+        ],
+        "Start": "#FFBC50",
+        "End": "#FF5644"
+      },
+      "Draw": {
+        "From": 0,
+        "Enabled": true,
+        "Style": "Streak",
+        "Scale": 0.24,
+        "Tail": 0.2
+      }
+    },
+    {
+      "Name": "\u84DD\u7130",
+      "Emit": {
+        "Shape": "Cone",
+        "Path": "Fixed",
+        "X": 1.65,
+        "Y": 0,
+        "Z": 0,
+        "Radius": 0.18,
+        "Spread": 9,
+        "Speed": 1.5,
+        "Rate": 92,
+        "Burst": 0,
+        "Delay": 0,
+        "Duration": 4,
+        "Lifetime": 2.4,
+        "Triangles": null
+      },
+      "Move": {
+        "From": 1,
+        "Gravity": 0,
+        "Drag": 0,
+        "Wind": 0,
+        "Curl": 0,
+        "Updates": [
+          {
+            "Kind": "Vortex",
+            "Enabled": true,
+            "Strength": 0.81,
+            "X": 0,
+            "Y": 0,
+            "Z": 0
+          },
+          {
+            "Kind": "Attraction",
+            "Enabled": true,
+            "Strength": 0.85,
+            "X": 0,
+            "Y": 2.7,
+            "Z": 0
+          }
+        ]
+      },
+      "Life": {
+        "From": 1,
+        "Size": [
+          0.4,
+          1,
+          0.7,
+          0.4,
+          0.1
+        ],
+        "Opacity": [
+          0.2,
+          1,
+          0.8,
+          0.4,
+          0
+        ],
+        "Speed": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "ColorMix": [
+          0,
+          0.25,
+          0.5,
+          0.75,
+          1
+        ],
+        "Start": "#74EFFF",
+        "End": "#8375FF"
+      },
+      "Draw": {
+        "From": 1,
+        "Enabled": true,
+        "Style": "Streak",
+        "Scale": 0.24,
+        "Tail": 0.2
+      }
+    }
+  ]
+}

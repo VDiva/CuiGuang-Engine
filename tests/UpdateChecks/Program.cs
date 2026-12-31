@@ -27,13 +27,21 @@ static (string Path,string Hash)[] Snapshot(string root) =>
 var temporary=Directory.CreateTempSubdirectory("CG-Updates-");
 var db=ProjectDatabase.Create(Path.Combine(temporary.FullName,"Project"));
 string? cache=null;
-string? key=null;
+// Always sign fixtures with throwaway keys, even on a configured build agent.
+Environment.SetEnvironmentVariable(UpdateSettings.SigningKeyEnvVar, null);
+Environment.SetEnvironmentVariable(UpdateSettings.SigningKeyFileEnvVar, null);
 var builder=WebApplication.CreateSlimBuilder();
 builder.Logging.ClearProviders();
 builder.WebHost.UseUrls("http://127.0.0.1:0");
 await using var web=builder.Build();
 var requests=new ConcurrentQueue<(string File,string Range)>();
 var feed=new ConcurrentDictionary<string,byte[]>();
+int redirects=0;
+web.MapGet("/cdn/{**file}", (string file) =>
+{
+    Interlocked.Increment(ref redirects);
+    return Results.Redirect("/game/" + file, preserveMethod: true);
+});
 web.MapGet("/game/{**file}",(HttpContext context,string file)=>
 {
     requests.Enqueue((file,context.Request.Headers.Range.ToString()));
@@ -44,13 +52,33 @@ web.MapGet("/game/{**file}",(HttpContext context,string file)=>
 try
 {
     await web.StartAsync();
-    var url=web.Urls.Single()+"/game";
+    var url=web.Urls.Single()+"/cdn";
+    string NewSigningKey(string name)
+    {
+        string file=Path.Combine(temporary.FullName,name+".pem");
+        File.WriteAllText(file,UpdateSettings.GeneratePrivateKeyPem());
+        return file;
+    }
+    var firstKey=new UpdateSettings { SigningKeyPath=NewSigningKey("first") };
+    var nextKey=new UpdateSettings { SigningKeyPath=NewSigningKey("next") };
+    try
+    {
+        (firstKey with { TrustedPublicKeys=[nextKey.ExportPrivateKeyPem()] }).Save(db.Root);
+        throw new Exception("Private key accepted in a public key field");
+    }
+    catch (InvalidDataException) { Console.WriteLine("PASS private PEM excluded from player trust list"); }
+    (firstKey with { TrustedPublicKeys=[nextKey.ExportPublicKeyPem()] }).Save(db.Root);
     var fake=Path.Combine(temporary.FullName,"template.exe");
     File.WriteAllText(fake,"test");
     var player=args is ["--player",var exe] ? Path.GetFullPath(exe) : null;
     var output=temporary.CreateSubdirectory("Build").FullName;
     var scene=World.Create(false);
     var code=Path.Combine(db.AssetRoot,"Business.cs");
+    var source=Path.Combine(temporary.FullName,"VersionLabel.cs");
+    File.WriteAllText(source,"public static class VersionLabel { public static string Format(int n) => \"code\" + n; }");
+    var plugin=GameCompiler.Compile([source]).Assembly ?? throw new Exception("plugin fixture failed to compile");
+    var pluginDir=Directory.CreateDirectory(Path.Combine(db.AssetRoot,"Plugins"));
+    File.WriteAllBytes(Path.Combine(pluginDir.FullName,"VersionLabel.dll"),plugin);
     var config=Path.Combine(db.AssetRoot,"Balance.json");
     var obsolete=Path.Combine(db.AssetRoot,"Old.txt");
     File.WriteAllText(config,"v1");
@@ -63,7 +91,7 @@ try
         {
             public void OnLoad(Scene scene)
             {
-                string result="code{{n}} "+FrameWork.ABMrg.Load<string>("Balance");
+                string result=VersionLabel.Format({{n}})+" "+CuiGuang.Runtime.Resources.Load<string>("Balance");
                 Debug.Log(result);
                 if (System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory,"Game.exe")))
                     System.IO.File.WriteAllText(System.IO.Path.Combine(AppContext.BaseDirectory,"update-probe.txt"),result);
@@ -83,7 +111,6 @@ try
     PublishedUpdate Publish(string game,string version,PublishedUpdate? baseline=null)
     {
         (UpdateSettings.Load(db.Root) with {Enabled=true,Url=url,Version=version}).Save(db.Root);
-        key ??= UpdateSettings.Load(db.Root).KeyId;
         return UpdatePublisher.Publish(db.Root,game,baseline?.Directory);
     }
     async Task<PublishedUpdate> Delta(PublishedUpdate baseline,string version,params byte[][] changed)
@@ -170,12 +197,13 @@ try
     Upload(a);
     var original=feed["latest.json"];
     var manifest=Encoding.UTF8.GetString(original);
-    Check(manifest.Contains("Scripts.dll") && !manifest.Contains("NotShipped") && !manifest.Contains("Editor/") &&
+    Check(manifest.Contains("Scripts.dll") && !manifest.Contains("NotShipped") && !manifest.Contains("VersionLabel.dll") && !manifest.Contains("Editor/") &&
         !manifest.Contains("Business.cs") && !File.Exists(Path.Combine(first,"ProjectSettings","Updates.json")),
         "signed feed excludes the editor, source files and arbitrary DLLs");
     using(var start=await UpdateSession.PrepareAsync(first))
     {
-        Check(!start.IsPending && start.Notice==null && start.Version=="1.0" && requests.Count==1,"no download when current");
+        Check(!start.IsPending && start.Notice==null && start.Version=="1.0" && requests.Count==1 && redirects==1,
+            "loopback redirect accepted, no download when current");
         VerifyGame(start,"code1 v1");
     }
     if (player!=null) await RunPlayer("1.0","code1 v1");
@@ -254,43 +282,69 @@ try
     feed["latest.json"]=original;
     using (var older=await UpdateSession.PrepareAsync(first))
         Check(older.Version=="2.0" && !older.IsPending,"ignore stale signed release");
-    File.WriteAllText(config,"unconfirmed");
+    // The original bootstrap already trusts this second public key. Keep the
+    // original public key in the publisher's list to validate the previous feed.
+    (UpdateSettings.Load(db.Root) with {
+        SigningKeyPath=nextKey.SigningKeyPath,
+        TrustedPublicKeys=[firstKey.ExportPublicKey()]
+    }).Save(db.Root);
+    File.WriteAllText(config,"v3");
     var d=Publish(Export(),"3.0",c);
     Upload(d);
     using (var pending=await UpdateSession.PrepareAsync(first))
-        Check(pending.Version=="3.0" && pending.IsPending,"new candidate awaits successful startup");
+        Check(pending.Version=="3.0" && pending.IsPending,"pre-trusted signing key rotation accepted");
+    // Closing the window before its first frame disposes the session without Confirm().
     using (var recovered=await UpdateSession.PrepareAsync(first))
-        Check(!recovered.IsPending && recovered.Version=="2.0" && recovered.Notice!=null,"crash before confirmation rolls back");
+        Check(!recovered.IsPending && recovered.Version=="2.0" && recovered.Notice!=null,"close before confirmation rolls back");
+    using (var retry=await UpdateSession.PrepareAsync(first))
+    {
+        Check(retry.IsPending && retry.Version=="3.0","same release retries after early close");
+        VerifyGame(retry,"code2 v3");
+        retry.Confirm();
+    }
+    using (var confirmed=await UpdateSession.PrepareAsync(first))
+        Check(!confirmed.IsPending && confirmed.Version=="3.0","retry can confirm and persist the same revision");
     var invalidGame=Export();
     File.WriteAllText(Path.Combine(invalidGame,"Scripts.dll"),"invalid managed code");
     var bad=Publish(invalidGame,"3.1",d);
     Upload(bad);
-    if (player!=null) await RunPlayer("2.0","code2 v2");
-    else
+    if (player!=null) await RunPlayer("3.0","code2 v3");
+    for (int attempt=player==null ? 0 : 1; attempt<3; attempt++)
     {
         using var pending=await UpdateSession.PrepareAsync(first);
-        Check(pending.Rollback("bad image") && pending.Version=="2.0","immediate rollback");
+        Check(pending.Version=="3.1" && pending.Rollback("bad image") && pending.Version=="3.0",
+            "immediate rollback after failed startup " + (attempt+1));
     }
+    using (var paused=await UpdateSession.PrepareAsync(first))
+        Check(!paused.IsPending && paused.Version=="3.0" && paused.Notice!=null,
+            "only repeated failures pause the bad revision");
     await web.StopAsync();
     using (var offline=await UpdateSession.PrepareAsync(first))
     {
-        Check(offline.Version=="2.0" && offline.Notice!=null,"offline boot uses last known good version");
-        VerifyGame(offline,"code2 v2");
+        Check(offline.Version=="3.0" && offline.Notice!=null,"offline boot uses last known good version");
+        VerifyGame(offline,"code2 v3");
         File.WriteAllText(Path.Combine(offline.DataRoot,"Scripts.dll"),"altered");
         try { offline.ReadScripts(); throw new Exception("accepted changed DLL"); }
         catch (InvalidDataException) {}
     }
     using (var repaired=await UpdateSession.PrepareAsync(first))
-        Check(repaired.Version=="1.1" && !repaired.IsPending,"damaged active cache falls back to verified previous version");
+        Check(repaired.Version=="2.0" && !repaired.IsPending,"damaged active cache falls back to verified previous version");
     Check(File.ReadAllText(Path.Combine(first,"Assets","Balance.json"))=="v1","original distribution remains untouched");
+
+    new ProjectSettings { DevelopmentBuild=true, AllowUnsafeCode=true, ScriptingDefineSymbols="PATCH_TEST" }.Save(db.Root);
+    File.AppendAllText(code,"\n" + """
+        #if !DEBUG || !DEVELOPMENT_BUILD || !PATCH_TEST
+        #error Patch compilation lost project settings
+        #endif
+        public unsafe class DevelopmentProbe {}
+        """);
+    var debug=GameCompiler.Compile([code],forExport:true,projectRoot:db.Root);
+    Check(debug.Symbols is { Length: > 0 },"development patch includes embedded symbols");
+    var patch=await Delta(d,"3.0-dev",debug.Assembly!,File.ReadAllBytes(Path.Combine(db.Root,"ProjectSettings","Player.json")));
+    Check(patch.Changed==2,"incremental development build updates only player settings and scripts");
 }
 finally
 {
-    if (key!=null && CngKey.Exists("CuiGuang.Update."+key))
-    {
-        using var generated=CngKey.Open("CuiGuang.Update."+key);
-        generated.Delete();
-    }
     var updates=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CuiGuang","Updates");
     if (cache!=null && Path.GetDirectoryName(cache)==updates && Path.GetFileName(cache).Length==64 &&
         Path.GetFileName(cache).All(char.IsAsciiHexDigit) && Directory.Exists(cache))

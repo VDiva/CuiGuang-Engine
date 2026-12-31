@@ -1,3 +1,4 @@
+using System.Numerics;
 using CuiGuang.Core;
 
 namespace CuiGuang.Networking;
@@ -6,25 +7,55 @@ namespace CuiGuang.Networking;
 public sealed partial class NetworkManager
 {
     enum Message : byte { Hello = 1, Welcome, Room, Ready, Spawn, State, Destroy, Command, Rpc, Ping }
-    const uint Protocol = 0x324E4743; // CGN2
+    // Keep existing games on CGN2. CGN3 adds an optional local pose after the world pose.
+    uint Protocol => SyncPlatformParents ? 0x334E4743u : 0x324E4743u;
+    const int MaxSpawnsPerTick = 64;
+    const int MaxSpawnBytesPerTick = 256 * 1024;
+    const int MaxDestroysPerTick = 64;
+    const int PoseOnlyStateLength = sizeof(double) + 9 * sizeof(float);
+    bool IsPoseLength(long size) => SyncPlatformParents
+        ? size is PoseOnlyStateLength + sizeof(uint) or PoseOnlyStateLength + sizeof(uint) + 9 * sizeof(float)
+        : size == PoseOnlyStateLength;
+
     sealed class Connection
     {
         public uint Player;
         public long Accepted = Environment.TickCount64;
         public long Window = Environment.TickCount64;
         public int Requests;
+        public readonly HashSet<uint> KnownObjects = [];
+        public readonly Queue<uint> PendingSpawns = [];
+        public readonly HashSet<uint> PendingSpawnSet = [];
+        public readonly Queue<uint> PendingDestroys = [];
+        public int TickDestroys;
+        public int TickSpawns;
+        public int TickSpawnBytes;
+
+        public void EnqueueSpawn(uint netId)
+        {
+            if (!KnownObjects.Contains(netId) && PendingSpawnSet.Add(netId))
+                PendingSpawns.Enqueue(netId);
+        }
+
+        public void CancelSpawn(uint netId) => PendingSpawnSet.Remove(netId);
     }
 
     readonly PlaySession session;
     readonly Dictionary<ulong, Connection> peers = [];
     readonly Dictionary<uint, bool> players = [];
     readonly Dictionary<uint, NetworkIdentity> objects = [];
+    readonly Dictionary<uint, Vector3> observerPositions = [];
     uint nextPlayer, nextId;
     long nextPing;
     float elapsed;
+    double serverTime;
     int capacity;
     bool stopping;
+    bool filteredLastTick;
     string? playerPrefab;
+    bool syncPlatformParents;
+    int stateSendRate = 20;
+    Vector3? joinCheckpoint;
 
     internal NetworkManager(PlaySession game)
     {
@@ -43,9 +74,45 @@ public sealed partial class NetworkManager
     public NetworkIdentity? LocalPlayer => objects.Values.FirstOrDefault(x => x.IsPlayer && x.IsOwned);
     public string? LastError { get; private set; }
     public string GameKey { get; set; } = "CuiGuang";
+    /// <summary>Enable on both peers before connecting to synchronize direct network parents and local poses (CGN3).</summary>
+    public bool SyncPlatformParents
+    {
+        get => syncPlatformParents;
+        set
+        {
+            if (Active && value != syncPlatformParents) throw new InvalidOperationException("请在联机前选择平台同步模式。");
+            syncPlatformParents = value;
+        }
+    }
+    /// <summary>Maximum server state broadcasts per simulated second, bounded by Step frequency. Default is 20 Hz.</summary>
+    public int StateSendRate
+    {
+        get => stateSendRate;
+        set => stateSendRate = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+    /// <summary>Keep the running room, registered templates and spawned actors during local scene changes.</summary>
+    public bool KeepAliveOnSceneLoad { get; set; }
+    /// <summary>Server-selected world position for new and returning players. Null uses the prefab spawn point.</summary>
+    public Vector3? JoinCheckpoint
+    {
+        get => joinCheckpoint;
+        set
+        {
+            if (Active && !IsServer) throw new InvalidOperationException("只有服务端可以设置加入安全点。");
+            if (value is { } p && (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)))
+                throw new ArgumentOutOfRangeException(nameof(value));
+            joinCheckpoint = value;
+        }
+    }
+    /// <summary>Optional AOI distance culling radius in world units (values &lt;= 0 disable distance culling).</summary>
+    public float InterestRadius { get; set; }
+    /// <summary>Optional custom server-side AOI visibility predicate (playerId, identity) =&gt; visible.</summary>
+    public Func<uint, NetworkIdentity, bool>? InterestFilter { get; set; }
     public event Action<uint>? PlayerJoined;
     public event Action<uint>? PlayerLeft;
     public event Action<string>? Disconnected;
+
+    bool HasAoi => InterestRadius > 0 || InterestFilter != null;
 
     public void StartHost(INetworkTransport server, string? playerPrefab = null, int capacity = 16) =>
         Start(server, true, true, playerPrefab, capacity);
@@ -70,6 +137,7 @@ public sealed partial class NetworkManager
             playerPrefab = prefab;
             LastError = null;
             elapsed = 0;
+            serverTime = 0;
             nextPing = Environment.TickCount64 + 3000;
             if (server && client)
             {
@@ -109,25 +177,129 @@ public sealed partial class NetworkManager
     internal void Flush(float dt)
     {
         if (!IsServer) return;
+        serverTime += dt;
         elapsed += dt;
-        if (elapsed < .05f) return;
-        elapsed %= .05f;
+        float interval = 1f / StateSendRate;
+        if (elapsed < interval) return;
+        elapsed %= interval;
         try
         {
+            // 1. Destroy objects removed from the scene.
             foreach (var identity in objects.Values.ToArray())
             {
-                if (!session.Scene.Objects.Contains(identity.Actor) || identity.Actor.Parent != null)
-                {
+                if (!session.Scene.Objects.Contains(identity.Actor))
                     Destroy(identity);
-                    continue;
+            }
+
+            // 2. Broadcast state deltas to peers that already know each object, then commit baselines.
+            foreach (var identity in objects.Values.ToArray())
+            {
+                if (!identity.Spawned) continue;
+                FlushObjectState(identity);
+            }
+
+            // 3. Reconcile once more when filtering is turned off, so hidden actors return.
+            if (HasAoi || filteredLastTick)
+            {
+                filteredLastTick = HasAoi;
+                RefreshObservers();
+                foreach (var (peerId, connection) in peers.ToArray())
+                {
+                    if (connection.Player == 0) continue;
+                    foreach (uint knownId in connection.KnownObjects.ToArray())
+                    {
+                        if (!objects.TryGetValue(knownId, out var actor) || !IsInterested(connection.Player, actor, currentlyKnown: true))
+                        {
+                            connection.KnownObjects.Remove(knownId);
+                            if (actor != null) SendOrQueueDestroy(peerId, connection, knownId);
+                        }
+                    }
+                    foreach (var actor in objects.Values)
+                    {
+                        if (!actor.Spawned || connection.KnownObjects.Contains(actor.NetId)) continue;
+                        if (IsInterested(connection.Player, actor, currentlyKnown: false))
+                            connection.EnqueueSpawn(actor.NetId);
+                    }
                 }
-                var packet = State(identity, false);
-                if (identity.LastState.AsSpan().SequenceEqual(packet)) continue;
-                identity.LastState = packet;
-                Broadcast(packet);
+            }
+
+            // 4. Pace initial late-join and newly-entered AOI spawns smoothly across ticks.
+            foreach (var (peerId, connection) in peers.ToArray())
+            {
+                // Drain removals before spawning replacements. A player may leave
+                // and re-enter the same AOI while its old objects are still queued.
+                while (connection.TickDestroys < MaxDestroysPerTick && connection.PendingDestroys.TryDequeue(out uint old))
+                {
+                    Transport!.Send(peerId, Packet(Message.Destroy, w => w.Write(old)));
+                    connection.TickDestroys++;
+                }
+                connection.TickDestroys = 0;
+                // Immediate spawns (including the joining player's avatar) and
+                // queued snapshots share the same per-peer network tick budget.
+                if (connection.Player != 0 && connection.PendingDestroys.Count == 0 && connection.PendingSpawns.Count != 0)
+                    FlushPendingSpawns(peerId, connection);
+                connection.TickSpawns = 0;
+                connection.TickSpawnBytes = 0;
             }
         }
         catch (Exception ex) { Fail(ex.GetBaseException().Message); }
+    }
+
+    void RefreshObservers()
+    {
+        observerPositions.Clear();
+        if (InterestRadius <= 0) return;
+        foreach (var obj in objects.Values)
+            if (obj.IsPlayer && obj.OwnerId != 0) observerPositions[obj.OwnerId] = obj.Actor.WorldPosition;
+    }
+
+    bool IsInterested(uint playerId, NetworkIdentity identity, bool currentlyKnown)
+    {
+        if (!HasAoi || identity.OwnerId == playerId) return true;
+        if (InterestFilter != null && !InterestFilter(playerId, identity)) return false;
+        if (InterestRadius > 0 && observerPositions.TryGetValue(playerId, out var pos))
+        {
+            float radius = currentlyKnown ? InterestRadius * 1.1f : InterestRadius;
+            if (Vector3.DistanceSquared(pos, identity.Actor.WorldPosition) > radius * radius) return false;
+        }
+        return true;
+    }
+
+    bool HasKnownPeers(uint netId)
+    {
+        foreach (var connection in peers.Values)
+            if (connection.Player != 0 && connection.KnownObjects.Contains(netId)) return true;
+        return false;
+    }
+
+    void FlushPendingSpawns(ulong peerId, Connection connection)
+    {
+        int sentCount = connection.TickSpawns, sentBytes = connection.TickSpawnBytes;
+        while (sentCount < MaxSpawnsPerTick && sentBytes < MaxSpawnBytesPerTick && connection.PendingSpawns.Count > 0)
+        {
+            uint netId = connection.PendingSpawns.Peek();
+            if (!connection.PendingSpawnSet.Contains(netId) || !objects.TryGetValue(netId, out var actor) ||
+                !actor.Spawned || connection.KnownObjects.Contains(netId))
+            {
+                connection.PendingSpawns.Dequeue();
+                connection.PendingSpawnSet.Remove(netId);
+                continue;
+            }
+            if (!IsInterested(connection.Player, actor, currentlyKnown: false))
+            {
+                connection.PendingSpawns.Dequeue();
+                connection.PendingSpawnSet.Remove(netId);
+                continue;
+            }
+            var packet = WriteSpawn(actor);
+            if (sentCount > 0 && sentBytes + packet.Length > MaxSpawnBytesPerTick) break;
+            connection.PendingSpawns.Dequeue();
+            connection.PendingSpawnSet.Remove(netId);
+            Transport!.Send(peerId, packet);
+            connection.KnownObjects.Add(netId);
+            sentCount++;
+            sentBytes += packet.Length;
+        }
     }
 
     static byte[] Packet(Message kind, Action<BinaryWriter> write)
@@ -140,10 +312,74 @@ public sealed partial class NetworkManager
         return buffer.ToArray();
     }
 
-    void Broadcast(byte[] packet)
+    void Broadcast(byte[] packet, DeliveryMode mode = DeliveryMode.Reliable)
     {
         foreach (var (id, connection) in peers)
-            if (connection.Player != 0) Transport!.Send(id, packet);
+        {
+            if (connection.Player == 0) continue;
+            if (mode == DeliveryMode.Reliable) Transport!.Send(id, packet);
+            else Transport!.Send(id, packet, mode);
+        }
+    }
+
+    void BroadcastForObject(uint netId, byte[] packet, DeliveryMode mode = DeliveryMode.Reliable)
+    {
+        foreach (var (id, connection) in peers)
+        {
+            if (connection.Player == 0 || !connection.KnownObjects.Contains(netId)) continue;
+            if (mode == DeliveryMode.Reliable) Transport!.Send(id, packet);
+            else Transport!.Send(id, packet, mode);
+        }
+    }
+
+    void BroadcastSpawn(NetworkIdentity identity)
+    {
+        if (HasAoi && identity.IsPlayer && identity.OwnerId != 0)
+            observerPositions[identity.OwnerId] = identity.Actor.WorldPosition;
+        byte[]? packet = null;
+        foreach (var (id, connection) in peers)
+        {
+            if (connection.Player == 0 || connection.KnownObjects.Contains(identity.NetId)) continue;
+            if (!IsInterested(connection.Player, identity, currentlyKnown: false)) continue;
+            if (connection.PendingDestroys.Count > 0 || connection.PendingSpawns.Count > 0 || connection.TickSpawns >= MaxSpawnsPerTick ||
+                connection.TickSpawnBytes >= MaxSpawnBytesPerTick)
+            {
+                connection.EnqueueSpawn(identity.NetId);
+                continue;
+            }
+            packet ??= WriteSpawn(identity);
+            if (connection.TickSpawns > 0 && connection.TickSpawnBytes + packet.Length > MaxSpawnBytesPerTick)
+            {
+                connection.EnqueueSpawn(identity.NetId);
+                continue;
+            }
+            Transport!.Send(id, packet);
+            connection.KnownObjects.Add(identity.NetId);
+            connection.TickSpawns++;
+            connection.TickSpawnBytes += packet.Length;
+        }
+    }
+
+    void SendOrQueueDestroy(ulong peerId, Connection connection, uint netId)
+    {
+        if (connection.PendingDestroys.Count > 0 || connection.TickDestroys >= MaxDestroysPerTick)
+            connection.PendingDestroys.Enqueue(netId);
+        else
+        {
+            Transport!.Send(peerId, Packet(Message.Destroy, w => w.Write(netId)));
+            connection.TickDestroys++;
+        }
+    }
+
+    void BroadcastDestroy(uint netId)
+    {
+        foreach (var (id, connection) in peers)
+        {
+            if (connection.Player == 0) continue;
+            connection.CancelSpawn(netId);
+            if (!connection.KnownObjects.Remove(netId)) continue;
+            SendOrQueueDestroy(id, connection, netId);
+        }
     }
 
     void Dispatch(NetworkEvent e)
@@ -194,8 +430,16 @@ public sealed partial class NetworkManager
                 case Message.Room when !IsServer: ReadRoom(reader); break;
                 case Message.Spawn when !IsServer: ReadSpawn(reader); break;
                 case Message.State when !IsServer:
-                    if (!objects.TryGetValue(reader.ReadUInt32(), out var target)) throw new InvalidDataException();
-                    ReadState(target, reader, false);
+                    uint targetId = reader.ReadUInt32();
+                    byte flags = reader.ReadByte();
+                    if (!objects.TryGetValue(targetId, out var target))
+                    {
+                        // Ignore stale unreliable pose datagrams arriving after Destroy/AOI despawn.
+                        if (flags == 1 && IsPoseLength(reader.BaseStream.Length - reader.BaseStream.Position))
+                            break;
+                        throw new InvalidDataException();
+                    }
+                    ReadStateDelta(target, flags, reader);
                     break;
                 case Message.Destroy when !IsServer:
                     uint id = reader.ReadUInt32();
@@ -244,21 +488,23 @@ public sealed partial class NetworkManager
             w.Write(assigned);
         }));
         link.Player = assigned;
-        // A late joiner gets a fresh snapshot, including unchanged states, before subsequent deltas.
+        // Join spawns the player's own avatar first (establishing AOI observer position), then enqueue existing objects
+        // into the per-peer paced spawn queue so large rooms never overflow the 512-packet transport send queue.
+        Join(assigned);
+        RefreshObservers();
         foreach (var actor in objects.Values)
         {
-            Transport.Send(peer, State(actor, true));
-            // If the state changes back before the next tick the new peer still needs that update.
-            actor.LastState = [];
+            if (!actor.Spawned || link.KnownObjects.Contains(actor.NetId)) continue;
+            if (IsInterested(assigned, actor, currentlyKnown: false))
+                link.EnqueueSpawn(actor.NetId);
         }
-        Join(assigned);
     }
 
     void Join(uint player)
     {
         players.Add(player, false);
         PublishRoom();
-        if (playerPrefab != null) SpawnInternal(playerPrefab, player, true, null);
+        if (playerPrefab != null) SpawnInternal(playerPrefab, player, true, JoinCheckpoint);
         PlayerJoined?.Invoke(player);
     }
 
@@ -328,8 +574,11 @@ public sealed partial class NetworkManager
             Transport = null;
             peers.Clear();
             players.Clear();
+            observerPositions.Clear();
             LocalPlayerId = nextId = nextPlayer = 0;
-            IsClient = Room.Started = stopping = false;
+            serverTime = 0;
+            joinCheckpoint = null;
+            IsClient = Room.Started = stopping = filteredLastTick = false;
         }
     }
 
@@ -340,7 +589,13 @@ public sealed partial class NetworkManager
         config = null;
         LastError = null;
         Room.AllowLateJoin = true;
+        stateSendRate = 20;
+        KeepAliveOnSceneLoad = syncPlatformParents = false;
+        joinCheckpoint = null;
+        InterestRadius = 0;
+        InterestFilter = null;
         factories.Clear();
+        templates.Clear();
         PlayerJoined = PlayerLeft = null;
         Disconnected = null;
     }

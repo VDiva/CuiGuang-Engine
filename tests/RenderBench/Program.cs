@@ -5,6 +5,21 @@ using CuiGuang.Core;
 using CuiGuang.Rendering;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args.Contains("--pipeline"))
+{
+    PipelineChecks.Run();
+    return;
+}
+if (args.Contains("--clusters"))
+{
+    ClusterChecks.Run(args.Contains("--million"), args.Contains("--timings"));
+    return;
+}
+if (args is ["--character", var modelPath, ..] && (args.Length == 2 || args is [_, _, "--prewarm"]))
+{
+    CharacterBench.Run(modelPath, args.Length == 3);
+    return;
+}
 if (args is ["--compare", var before, var after])
 {
     FrameChecks.Compare(before, after);
@@ -15,6 +30,21 @@ if (args.Contains("--require-rust") && !Equals(native, "Rust")) throw new Invali
 if (args.Contains("--profiles"))
 {
     ProfileChecks.Run();
+    return;
+}
+if (args.Contains("--sprites"))
+{
+    SpriteChecks.Run();
+    return;
+}
+if (args.Contains("--water"))
+{
+    WaterChecks.Run();
+    return;
+}
+if (args.Contains("--gi"))
+{
+    IndirectLightChecks.Run();
     return;
 }
 using var gpu = new Renderer();
@@ -31,7 +61,7 @@ var modes = args.Contains("--effects") ? new[] {"Fly", "NoAO", "NoBloom", "NoPos
 foreach (string mode in modes)
 {
     bool dense = mode.EndsWith("Instances");
-    var scene = World.Create(!dense);
+    var scene = dense ? World.Create() : Garden.Create();
     var env = new EnvironmentComponent();
     if (mode == "SSR+DoF") { env.Reflections = .85f; env.Aperture = 4; }
     if (mode is "NoAO" or "NoPostLights") env.AmbientOcclusion = 0;

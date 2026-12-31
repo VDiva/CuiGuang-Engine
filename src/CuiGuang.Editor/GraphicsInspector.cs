@@ -38,18 +38,18 @@ partial class Studio
             }),
             ("性能优先", "", () => EditEnvironment(e =>
             {
-                e.Bloom = e.AmbientOcclusion = e.Aperture = e.Reflections = 0;
+                e.Bloom = e.AmbientOcclusion = e.Aperture = e.Reflections = e.GlobalIllumination = 0;
                 e.Cascades = false; e.Instancing = true;
             })),
             ("均衡画质", "", () => EditEnvironment(e =>
             {
                 e.Bloom = e.AmbientOcclusion = 1;
-                e.Aperture = e.Reflections = 0;
+                e.Aperture = e.Reflections = e.GlobalIllumination = 0;
                 e.Instancing = e.Cascades = true;
             })),
-            ("高画质 · 屏幕空间反射", "", () => EditEnvironment(e =>
+            ("高画质 · 全局光照与屏幕空间反射", "", () => EditEnvironment(e =>
             {
-                e.Bloom = 1; e.AmbientOcclusion = 1.15f; e.Reflections = .85f;
+                e.Bloom = e.GlobalIllumination = 1; e.AmbientOcclusion = 1.15f; e.Reflections = .85f;
                 e.Instancing = e.Cascades = true;
             })));
     }
@@ -73,7 +73,7 @@ partial class Studio
         if (env == null || change != null)
         {
             Remember();
-            if (env == null) sun.Components.Add(env = new EnvironmentComponent());
+            if (env == null) sun.Components.Add(env = EnvironmentComponent.ForPreset(renderPipeline?.Preset ?? RenderPipelinePreset.BuiltIn));
             if (change != null) { env.Enabled = true; change(env); }
         }
         closedSections.Remove("环境与天空");
@@ -111,7 +111,21 @@ partial class Studio
                     EnvironmentInspector(obj, env);
                     break;
                 case LodGroupComponent lod:
-                    var group = GraphicsSection(obj, lod, "cube", "自动细节层次", "LOD");
+                    var group = GraphicsSection(obj, lod, "cube", "多级细节与虚拟几何", "LOD");
+                    var toggle = Tick(lod.VirtualGeometry, () =>
+                    {
+                        Remember();
+                        lod.VirtualGeometry = !lod.VirtualGeometry;
+                        RebuildInspector();
+                    });
+                    toggle.ToolTip = SceneComponentField.Describe(lod, nameof(lod.VirtualGeometry))?.Hint;
+                    Property(group, "虚拟几何", toggle);
+                    if (lod.VirtualGeometry)
+                    {
+                        Range(group, "像素误差", lod.PixelError, LodGroupComponent.MinPixelError,
+                            LodGroupComponent.MaxPixelError, v => lod.PixelError = v);
+                        group.Children.Add(Text("静态网格的像素误差越小，细节越多", Muted, 10.5).Margin(0, 3));
+                    }
                     Range(group, "中景距离", lod.MediumDistance, 0, 150, v => lod.MediumDistance = v);
                     Range(group, "远景距离", lod.FarDistance, 0, 350, v => lod.FarDistance = v);
                     Range(group, "剔除距离", lod.CullDistance, 0, 350, v => lod.CullDistance = v);
@@ -138,6 +152,12 @@ partial class Studio
         ColorField(body, "颜色", light.Color, c => light.Color = c);
         Range(body, "亮度", light.Intensity, 0, 200, v => light.Intensity = v);
         Range(body, "范围 (m)", light.Range, .01f, 100, v => light.Range = v);
+        Property(body, "投射阴影", Tick(light.CastShadows, () =>
+        {
+            Remember();
+            light.CastShadows = !light.CastShadows;
+            RebuildInspector();
+        }));
         if (light is SpotLightComponent cone)
         {
             Range(body, "内锥角", cone.InnerAngle, 0, 175, v => cone.InnerAngle = v);
@@ -146,7 +166,7 @@ partial class Studio
         }
         if (scene.Objects.Sum(o => o.Components.OfType<LocalLightComponent>().Count(l => l.Enabled && o.ActiveInHierarchy))
             > Renderer.MaxLocalLights)
-            body.Children.Add(Text($"仅前 {Renderer.MaxLocalLights} 个活动光源参与渲染", Accent, 11));
+            body.Children.Add(Text($"仅离摄像机最近的 {Renderer.MaxLocalLights} 个活动光源参与渲染", Accent, 11));
     }
 
     void EnvironmentInspector(GameObject obj, EnvironmentComponent env)
@@ -157,6 +177,11 @@ partial class Studio
             Range(body, "水平旋转", env.SkyRotation, -180, 180, v => env.SkyRotation = v);
         Range(body, "天空亮度", env.SkyBrightness, 0, 4, v => env.SkyBrightness = v);
         Range(body, "环境光", env.Ambient, 0, 4, v => env.Ambient = v);
+        Range(body, "全局光照", env.GlobalIllumination, 0, 2, v => env.GlobalIllumination = v);
+        Field(body, "自定义太阳光", env.SunRadiance.HasValue,
+            enabled => env.SunRadiance = (bool)enabled ? new Vector3(4.3f, 4.15f, 3.95f) : null);
+        if (env.SunRadiance is { } radiance)
+            Field(body, "线性 RGB", radiance, rgb => env.SunRadiance = Vector3.Max((Vector3)rgb, Vector3.Zero));
         ColorField(body, "雾色叠加", env.FogTint, c => env.FogTint = c);
         Range(body, "雾密度", env.FogDensity, 0, 15, v => env.FogDensity = v);
         Property(body, "级联阴影", Tick(env.Cascades, () => { Remember(); env.Cascades = !env.Cascades; RebuildInspector(); }));
@@ -214,21 +239,52 @@ partial class Studio
             return;
         }
         var tint = slot.Tint ?? obj.Tint;
-        ColorField(body, "颜色", new(tint.X, tint.Y, tint.Z), c => slot.Tint = new Vector4(c, 1));
+        ColorField(body, "颜色", new(tint.X, tint.Y, tint.Z), c => slot.Tint = new Vector4(c, (slot.Tint ?? obj.Tint).W));
+        Field(body, "表面模型", slot.Surface?.Model ?? SurfaceModel.Inherit, value =>
+            slot.Surface = (SurfaceModel)value == SurfaceModel.Inherit ? null : new() { Model = (SurfaceModel)value });
+        if (slot.Surface is { } settings)
+        {
+            var model = settings.Model == SurfaceModel.Inherit ? (SurfaceModel)material.Kind : settings.Model;
+            if (model != SurfaceModel.Water)
+            {
+                Range(body, "纹理变化", settings.GrainStrength ?? SurfaceSettings.DefaultGrain(model), 0, 1,
+                    v => slot.Surface = slot.Surface! with { GrainStrength = v });
+                Field(body, "纹理频率", settings.GrainScale ?? SurfaceSettings.DefaultScale(model),
+                    v => slot.Surface = slot.Surface! with { GrainScale = (Vector2)v }, positive: true);
+                Field(body, "透光 RGB", settings.Transmission ?? SurfaceSettings.DefaultTransmission(model),
+                    v => slot.Surface = slot.Surface! with { Transmission = Vector3.Max((Vector3)v, Vector3.Zero) });
+            }
+            if (model == SurfaceModel.Lamp)
+                Range(body, "灯光半径", settings.LampRadius ?? 1.4f, 0, 20, v => slot.Surface = slot.Surface! with { LampRadius = v });
+            Field(body, "覆盖反射强度", settings.Reflection.HasValue,
+                enabled => slot.Surface = slot.Surface! with { Reflection = (bool)enabled ? .83f : null });
+            if (settings.Reflection is { } reflection)
+                Range(body, "屏幕反射", reflection, 0, 1, v => slot.Surface = slot.Surface! with { Reflection = v });
+        }
+        Field(body, "透明模式", slot.AlphaMode, value => slot.AlphaMode = (MaterialAlphaMode)value);
+        if (slot.AlphaMode != MaterialAlphaMode.Opaque)
+            Range(body, "不透明度", tint.W, 0, 1, v => slot.Tint = (slot.Tint ?? obj.Tint) with { W = v });
+        if (slot.AlphaMode == MaterialAlphaMode.Mask)
+            Range(body, "裁剪阈值", slot.AlphaCutoff, 0, 1, v => slot.AlphaCutoff = v);
+        var faces = Btn((slot.DoubleSided switch { true => "双面", false => "单面", null => "自动" }) + "   ▾", "背面剔除", () => { });
+        void SetFaces(bool? value) { Remember(); slot.DoubleSided = value; RebuildInspector(); }
+        faces.Click += (_,_) => Menu(faces, ("自动", "", () => SetFaces(null)),
+            ("单面", "", () => SetFaces(false)), ("双面", "", () => SetFaces(true)));
+        Property(body, "渲染面", faces);
         Range(body, "金属度", slot.Metallic >= 0 ? slot.Metallic : obj.Metallic >= 0 ? obj.Metallic : material.Metallic,
             0, 1, v => slot.Metallic = v);
         Range(body, "粗糙度", slot.Roughness >= 0 ? slot.Roughness : obj.Roughness >= 0 ? obj.Roughness : material.Roughness,
             0, 1, v => slot.Roughness = v);
         Range(body, "自发光", slot.Emission >= 0 ? slot.Emission : material.Emission, 0, 8, v => slot.Emission = v);
         MapField(body, "基础色", slot.Albedo, v => slot.Albedo = v, fallback: mesh.BaseColorBgra != null ? "模型贴图" : "未指定");
-        MapField(body, "法线贴图", slot.Normal, v => slot.Normal = v);
+        MapField(body, "法线贴图", slot.Normal, v => slot.Normal = v, srgb: false);
         if (slot.Normal != null) Range(body, "法线强度", slot.NormalStrength, 0, 3, v => slot.NormalStrength = v);
         MapField(body, "ORM 贴图", slot.Orm, v =>
         {
             slot.Orm = v;
             if (v != null && slot.Metallic < 0) slot.Metallic = 1;
             if (v != null && slot.Roughness < 0) slot.Roughness = 1;
-        });
+        }, srgb: false);
         if (slot.Orm != null)
             body.Children.Add(Text("R 遮蔽    G 粗糙度    B 金属度", Muted, 10.5));
         Range(body, "平铺 U", slot.Tiling.X, .01f, 16, v => slot.Tiling = new(v, slot.Tiling.Y));
@@ -272,7 +328,7 @@ partial class Studio
     }
 
     void MapField(StackPanel body, string label, TextureMap? map, Action<TextureMap?> change, bool sky = false,
-        string fallback = "未指定")
+        string fallback = "未指定", bool srgb = true)
     {
         var choose = Btn(Text(map?.Name ?? (sky ? "程序天空" : fallback), map != null ? Fg : Soft, 11.5),
             map == null ? "导入贴图，像素数据随场景保存" : $"{map.Name}  ·  {map.Width} × {map.Height}",
@@ -282,6 +338,33 @@ partial class Studio
         var clear = Tool("close", "清除此贴图", () => { Remember(); change(null); RebuildInspector(); }, 23);
         clear.IsEnabled = map != null;
         Property(body, label, Docked(null, clear, choose));
+        if (map is not { Valid: true, Radiance: false }) return;
+        if (map.Compression != TextureCompression.None)
+        {
+            Property(body, "显存格式", Text($"{map.Compression} · {map.StoredByteCount / 1024d:N1} KiB", Muted, 11));
+            return;
+        }
+        bool supported = (map.Width | map.Height) % 4 == 0;
+        var compress = Btn("压缩为 BC1 / BC3", supported
+            ? "按透明度自动选择有损压缩格式，可撤销。原图片文件不变。"
+            : "需要宽高均为 4 的倍数。", () => { });
+        compress.IsEnabled = supported;
+        compress.Click += async (_,_) =>
+        {
+            compress.IsEnabled = false;
+            try
+            {
+                var result = await Task.Run(() => map.Compress(srgb));
+                // A selection change, undo or scene reload may have retired this slot.
+                if (!compress.IsLoaded || playing) return;
+                Remember();
+                change(result);
+                RebuildInspector();
+            }
+            catch (Exception error) { Report(error); }
+            finally { compress.IsEnabled = true; }
+        };
+        Property(body, "贴图压缩", compress);
     }
 
     void ImportMap(Action<TextureMap> accept, bool sky = false)

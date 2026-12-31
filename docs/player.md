@@ -1,0 +1,84 @@
+# Windows 独立播放器
+
+在完整编辑器中打开可信项目，按 **Ctrl+Shift+B** 进入「构建设置与导出」。选择启动场景，在项目的 `Assets` 之外选择输出目录，再点击「构建」。源码启动的编辑器会按需使用 .NET 10 SDK 发布播放器，发行包则使用随附的 `Player` 目录。
+
+把生成的 `Game-场景名/` **整个目录**交给玩家。入口是 `Game.exe`，程序随附 .NET 运行时。请保留场景、`Assets/`、`ProjectSettings/`、`Scripts.dll`、`cuiguang_native.dll`、`libvlc/` 和许可文件等实际生成的内容。启用[启动热更新](hot-update.md)时还需保留 `GameUpdate.json`。
+
+## 项目设置
+
+打开「编辑 → 项目设置」，也可以从构建窗口左侧进入。设置保存在 `ProjectSettings/Player.json`，请将它和所选图标一起提交到版本库。旧项目沿用原来的窗口、后台运行和日志行为。
+
+| 页面 | 选项 | 使用方法 |
+| --- | --- | --- |
+| 玩家设置 | 游戏图标 | 选择或拖入 PNG、JPG 或 ICO。建议使用 1024 × 1024 的正方形 PNG，单边最多 4096 像素，文件不超过 16 MB。非方形图标等比居中。 |
+| 玩家设置 | 产品名称、公司名称、版本号 | 生成 Windows 可执行文件的详细信息，产品名称留空时窗口标题跟随场景。 |
+| 发布与运行 | 后台运行 | 默认开启。关闭后，单机游戏在窗口失焦时暂停，重新获得焦点后恢复。联机时继续处理游戏和网络消息。 |
+| 发布与运行 | 单实例 | 默认关闭。开启时，同一 Windows 登录会话中按应用标识判重，留空则按安装目录判重。联机启动参数、服务器和自动检查可多开。 |
+| 发布与运行 | 玩家日志 | 默认写入临时目录。关闭后仍保留服务器日志和自动检查的失败报告。 |
+| 分辨率与显示 | 切换全屏 | 默认允许 F11 切换。关闭快捷键仍可设置全屏启动。 |
+| 输入映射 | 动作名、键位、触屏文字 | 支持组合键、长按、双击和玩家改键。详见[输入和存档](player-options.md)。 |
+| 音频混音 | 主音量、音乐、音效、语音 | 音频源可选择混音分组。详见[音量控制](player-options.md#音频混音)。 |
+
+项目外的图标会在保存时复制到 `Assets/Icons/`，同名文件自动加编号。清除图标只解除引用。若图片已移动，请重新选择。完整构建会将 16、24、32、48、64、128 和 256 像素的图标写入 `Game.exe`。更改图标、可执行文件属性或单实例策略时需要重新分发完整包。热更新可以更换游戏数据和脚本，不能改写已安装的可执行文件。
+
+## 脚本编译
+
+Windows 使用 .NET 10 JIT，其他四个导出目标使用 .NET WebAssembly。引擎将 C# 编译为 `Scripts.dll` 并动态加载。后端随目标平台确定，当前没有 Unity IL2CPP 转译链或 Native AOT 发布管线。
+
+- 「脚本宏定义」使用英文分号分隔，例如 `DEMO;LOCAL_SAVE`。项目脚本可以用 `#if DEMO` 选择分支。预览、生成的 IDE 工程、完整构建和增量包共用这些设置。
+- 「开发构建」默认关闭。开启后定义 `DEBUG` 和 `DEVELOPMENT_BUILD`，关闭导出脚本优化并内嵌调试符号。调试信息可能包含源码路径，请在正式发布前确认已关闭。编辑器预览原有的调试能力不受影响。
+- 只有需要指针等操作时才开启「不安全代码」。修改编译设置后重新编译脚本或重新进入运行模式。
+
+## 运行与排查
+
+播放器使用 Win32 窗口，默认通过 D3D11 和 DXGI 交换链直接显示场景、视频及 HUD。默认按 F11 切换全屏，Alt+F4 关闭，Esc 交给游戏脚本。项目设置中的渲染高度限制内部画面高度，窗口尺寸变化时保留宽高比。最小化时暂停音频和视频，联网游戏仍会处理网络消息。
+
+| 启动参数 | 用途 |
+| --- | --- |
+| `--warp` | 使用软件渲染，内部画面最高 450 像素，用来排查显卡或驱动差异。 |
+| `--check` | 隐藏窗口，加载实际场景及脚本，通常绘制 12 帧后退出。此模式不创建音效输出设备。 |
+| `--check --net-local 1` | 在[联网示例](networking.md)中额外启动一个本机客户端，等待双人入房后截图。 |
+| `--server --server-seconds 30` | 启动无窗口服务器，30 秒后结束。省略 `--server-seconds 30` 可持续运行。 |
+
+在游戏目录内打开 PowerShell，运行一次自检。测试会执行项目代码，若项目启用了热更新也会检查更新。当前工作目录需可写。
+
+```powershell
+$process = Start-Process -FilePath ".\Game.exe" -WorkingDirectory $PWD.Path -ArgumentList "--check" -WindowStyle Hidden -Wait -PassThru
+if ($process.ExitCode -ne 0) { throw "播放器检查失败，退出码 $($process.ExitCode)" }
+Get-Content -LiteralPath ".\player-check.txt" -Encoding UTF8
+```
+
+`player.png` 是交换链截图，`player-check.txt` 记录设备名、三角形数、绘制次数、脚本数和实际渲染分辨率。失败时查看 `player-error.log` 及 `%TEMP%\CuiGuangPlayer-进程号.log`。服务器日志为 `%TEMP%\CuiGuangServer-进程号.log`。
+
+## 使用托管插件
+
+1. 将自编译的 .NET 10 兼容纯托管 DLL 及其托管依赖放在 `Assets/Plugins/`，允许子目录。在 `Assets/Scripts` 的脚本中引用插件公开的类型。
+2. 按 F6 编译。插件按程序集名解析，文件名可以不同。相同程序集名对应不同内容时构建会报错，请只保留一个版本。隐藏目录、`Editor` 目录、文件链接和原生 DLL 不参与脚本引用。
+3. 构建并运行游戏。插件随编译后的脚本一起嵌入 `Scripts.dll`，无需手动复制到游戏目录。变更插件后重新编译，热更新会将整个 `Scripts.dll` 作为一个文件校验、分发。
+
+插件与游戏脚本在同一进程运行，请仅使用可信代码。自定义原生依赖需要单独分发。Steamworks 使用[专门的导出路径](steam.md)。
+
+## 音频与视频
+
+给对象添加 `AudioSourceComponent`，将 `File` 指向项目内的文件，例如 `Assets/Audio/Step.wav`。`PlayOnStart` 控制是否自动播放，`Loop` 控制循环，`Volume` 取 0 到 1。WAV、MP3、M4A、WMA 支持单声道或双声道，压缩格式的可用编码取决于本机解码器。请使用本地项目文件，避免目录链接或远程 URL。
+
+默认按双声道播放。环境声可启用 `Spatial`，相机会作为监听点，声源位置跟随所属对象。默认从距离 1.5 开始衰减，距离 45 处静音，可用 `MinDistance` 和 `MaxDistance` 调整。移除组件或所属对象后，相应的空间声和循环声停止。编辑器预览和播放器使用相同的 44.1 kHz 混音器，最多同时播放 64 个声音。短 WAV 在会话内缓存，长音频按需读取。
+
+`VideoPlayerComponent` 可以播放 `Assets` 下的视频、内存数据或可读取且可定位的流。下例在脚本中读取自定义资源包，需手动分发该资源包。`Play` 接管流并在停止、失败或更换视频时关闭它。
+
+```csharp
+var pack = new CuiGuang.Runtime.AssetPack("Assets.cgpack");
+var video = GetComponent<VideoPlayerComponent>();
+if (video != null)
+    video.Play(pack.OpenStream("Assets/Movies/Intro.mp4"));
+```
+
+## 从源码验证导出
+
+在源码根目录运行下列命令。第二条命令会创建临时项目，编译示例，嵌入插件，删除插件源文件，再运行导出的游戏并验证脚本执行结果及截图。第三条命令在内存中验证混音、空间声及暂停行为。
+
+```powershell
+dotnet publish src/CuiGuang.Player -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:DebugType=None -o work/player-check
+dotnet run --project tests/NetworkCompilerChecks -c Release -- --player work/player-check/CuiGuang.Player.exe
+dotnet run --project tests/HudChecks -c Release
+```

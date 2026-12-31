@@ -6,6 +6,7 @@ namespace CuiGuang.Core;
 public static class NativeEngine
 {
     public const string Library = "cuiguang_native";
+    public const uint ExpectedAbiVersion = 3;
 
     [DllImport(Library, EntryPoint = "cg_abi_version", CallingConvention = CallingConvention.Cdecl)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
@@ -20,7 +21,7 @@ public static class NativeEngine
         return false;
 #else
         if (Environment.GetEnvironmentVariable("CUIGUANG_MANAGED") == "1") return false;
-        try { return AbiVersion() == 3; }
+        try { return AbiVersion() == ExpectedAbiVersion; }
         catch (Exception e) when (e is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {
             return false;

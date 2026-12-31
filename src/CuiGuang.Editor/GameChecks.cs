@@ -1,5 +1,7 @@
 using System.IO;
 using System.Numerics;
+using System.Windows.Controls;
+using System.Windows.Input;
 using CuiGuang.Core;
 
 namespace CuiGuang.Editor;
@@ -88,7 +90,30 @@ partial class Studio
             "clear console before startup logs");
         var initial=session!;
         Require(playing && initial.Goal==6,"play");
+        void EditBrightness(string value)
+        {
+            var row = inspector.Children.OfType<StackPanel>().SelectMany(section => section.Children.OfType<DockPanel>())
+                .Single(row => row.Children[0] is TextBlock { Text: "Brightness" });
+            var input = (TextBox)row.Children[^1];
+            input.Text = value;
+            input.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice, Environment.TickCount, input, null)
+                { RoutedEvent = Keyboard.LostKeyboardFocusEvent });
+        }
+        var preview = selected.Get<ScriptComponent>()!;
+        var instance = initial.Scripts.Lookup(preview);
+        PausePreview();
+        ShowObject(selected);
+        EditBrightness("4");
+        Require(paused && !selected.ActiveInHierarchy && initial.Scripts.TryReadField(preview, "Brightness", out var raw)
+            && raw == "4", "inspect a hidden object while paused");
+        ShowObject(selected);
+        PausePreview();
+        EditBrightness("3");
         for (int i=0;i<15;i++) { CuiGuang.Input.Sample([]); initial.Step(1/60f); }
+        Require(selected.ActiveInHierarchy && selected.Get<PointLightComponent>()!.Intensity is > 2.75f and < 3.25f &&
+            initial.Scripts.Lookup(preview) == instance, "edit a running script without restarting it");
+        Require(!dirty && past.Count == 0 && beforePlay!.Objects[beforeSelection].Get<ScriptComponent>()!.Fields["Brightness"] == "2.5",
+            "runtime inspector leaves the scene and undo history intact");
         Require(logs.Any(line=>line.EndsWith("Ready")) && logs.Any(line=>line.EndsWith("Trial plugin loaded")),"coroutine and plugin");
         var lastGood=scripts;
         File.WriteAllText(path,sample+"\nthis is invalid C#");

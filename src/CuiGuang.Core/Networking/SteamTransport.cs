@@ -154,23 +154,30 @@ public sealed class SteamTransport : INetworkTransport
         }
     }
 
-    bool Write(ulong remote, Kind kind, ReadOnlySpan<byte> data = default)
+    bool Write(ulong remote, Kind kind, ReadOnlySpan<byte> data = default, DeliveryMode mode = DeliveryMode.Reliable)
     {
         var packet = new byte[Header + data.Length];
         BinaryPrimitives.WriteUInt64LittleEndian(packet, LobbyId);
         packet[Header - 1] = (byte)kind;
         data.CopyTo(packet.AsSpan(Header));
-        if (api.Send(remote, packet)) return true;
-        Drop(remote, "Steam 发送失败。");
+        if (api.Send(remote, packet, mode)) return true;
+        // A dropped pose is recovered by the next snapshot or reliable rest confirmation.
+        // Reliable control messages and the heartbeat still detect a lost connection.
+        if (mode == DeliveryMode.Reliable) Drop(remote, "Steam 发送失败。");
         return false;
     }
 
     public void Send(ulong peer, byte[] payload)
     {
         ArgumentNullException.ThrowIfNull(payload);
+        Send(peer, payload.AsSpan(), DeliveryMode.Reliable);
+    }
+
+    public void Send(ulong peer, ReadOnlySpan<byte> payload, DeliveryMode mode = DeliveryMode.Reliable)
+    {
         if (payload.Length is < 1 or > NetworkLimits.MaxPacketSize) throw new ArgumentOutOfRangeException(nameof(payload));
         ulong remote = IsServer ? peer : owner;
-        if (!ended && (IsServer || peer == 0) && peers.ContainsKey(remote)) Write(remote, Kind.Data, payload);
+        if (!ended && (IsServer || peer == 0) && peers.ContainsKey(remote)) Write(remote, Kind.Data, payload, mode);
     }
 
     public void Disconnect(ulong peer)

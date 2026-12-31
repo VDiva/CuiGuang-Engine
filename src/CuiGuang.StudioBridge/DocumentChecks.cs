@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CuiGuang.Core;
+using Microsoft.CodeAnalysis.CSharp;
 
 namespace CuiGuang.StudioBridge;
 
@@ -13,9 +14,18 @@ static partial class Program
             Console.WriteLine("PASS " + label);
         }
         Directory.CreateDirectory(output);
+        SkyboxFacesChecks.Run();
+        CheckSkySettings(output);
+        CheckPlacement(output);
+        CheckLevelEditing();
+        CheckWorldTools();
         CheckFlight();
+        CheckPlayInput();
+        CheckPlayInspector(output);
+        CheckScriptReload(output);
         CheckIdeProject(output);
         CheckObjectCreation(output);
+        CheckUiPrefabs(Path.Combine(output, "UiPrefabProject"));
         var doc = new StudioDocument();
         var cam = new FlyCamera();
         void Change(string op, object fields) => doc.Change(op, JsonSerializer.SerializeToElement(fields), cam);
@@ -36,6 +46,21 @@ static partial class Program
         Verify(doc.Scene.Objects.Count == 12,"undo delete");
         doc.History(true);
         Verify(doc.Scene.Objects.Count == 10,"redo delete");
+        Change("layer",new {id=2,value=5});
+        var layers = JsonSerializer.SerializeToElement(new {id=2,ids=new[]{2,3},value=31});
+        doc.Change("layer",layers,cam);
+        var delta = doc.TryTakeIncrementalIds("layer",layers);
+        Verify(delta is { } change && change.Updated.SequenceEqual(new[]{2,3}) &&
+            change.Selection?.SequenceEqual(new[]{2,3}) == true &&
+            JsonSerializer.SerializeToElement(doc.NodeUpdatedMessage(change.Updated))
+                .GetProperty("updates").EnumerateArray().All(item=>item.GetProperty("node").GetProperty("layer").GetInt32()==31),
+            "inspector layer and multiple selection");
+        doc.History(false);
+        Verify(doc.Scene.Objects[2].Layer==5 && doc.Scene.Objects[3].Layer==0,"undo layer change");
+        doc.History(true);
+        try { Change("layer",new {ids=new[]{2,3},value=32}); throw new Exception("invalid layer accepted"); }
+        catch (ArgumentOutOfRangeException) { }
+        Verify(doc.Scene.Objects[2].Layer==31 && doc.Scene.Objects[3].Layer==31,"redo layer and reject invalid layer");
         Change("addComponent",new {id=2,type="Rotate"});
         Change("property",new {id=2,index=1,name="DegreesPerSecond",value="270"});
         var path=Path.Combine(output,"saved.cgs");
@@ -47,6 +72,7 @@ static partial class Program
         doc.Save(path,true);
         doc.Open(path);
         Verify(doc.Scene.Objects[2].Position.X == 1,"save and reopen");
+        Verify(doc.Scene.Objects[2].Layer==31 && doc.Scene.Objects[3].Layer==31,"save and reopen layers");
         File.SetLastWriteTimeUtc(path,DateTime.UtcNow.AddHours(-1));
         try { doc.Save(path,true); throw new Exception("overwrote external edit"); }
         catch (IOException) { Console.WriteLine("PASS external change detected"); }
@@ -77,8 +103,16 @@ static partial class Program
         doc.RestoreBackup(Path.GetFileName(checkpoint));
         Verify(doc.Scene.Objects[2].Name=="Bridge" && doc.Dirty && doc.FilePath=="" && doc.ExplicitProject
             && SceneFile.Load(alternate).Objects[2].Name!="Bridge","restore as unsaved scene with original intact");
+        var projectSettings = ProjectSettings.Load(doc.ProjectRoot);
+        projectSettings.PhysicsLayers.Names[31] = "角色";
+        projectSettings.Save(doc.ProjectRoot);
+        doc.ReloadSettings();
+        var labels = JsonSerializer.SerializeToElement(doc.Message("loaded","test")).GetProperty("layerLabels");
+        Verify(labels.GetArrayLength()==32 && labels[31].GetString()=="31 · 角色" && labels[1].GetString()=="1",
+            "inspector refreshes project layer names without changing layer IDs");
         doc.Save(Path.Combine(output,"standalone.cgs"),false);
-        Verify(!doc.ExplicitProject && doc.ProjectRoot.Length==0 && doc.ProjectFile.Length==0,"standalone save detaches project");
+        Verify(!doc.ExplicitProject && doc.ProjectRoot.Length==0 && doc.ProjectFile.Length==0 &&
+            doc.LayerLabels().Length==0,"standalone save detaches project and layer names");
         doc.CreateProject(Path.Combine(output,"Inspector"));
         Change("create",new {shape="cube"});
         int editedObject=doc.Selected;
@@ -110,31 +144,34 @@ static partial class Program
 
         string source=Path.Combine(doc.ProjectRoot,"Assets","Scripts","Probe.cs");
         File.WriteAllText(source,"""
-            using UnityEngine;
-            public sealed class Probe : MonoBehaviour
+            using CuiGuang;
+            public sealed class Probe : Behaviour
             {
                 enum Tone { Cold = 2, Warm = 7 }
                 public Probe() => throw new System.Exception("Inspector cannot instantiate a script.");
                 [Header("运动参数"), Tooltip("每秒移动的距离"), Range(-2.5f, 3.5f)]
                 public float Speed = -1.25f;
-                [SerializeField, UnityEngine.RangeAttribute(max: 10, min: -2)]
+                [Serialize, CuiGuang.RangeAttribute(max: 10, min: -2)]
                 [Tooltip("重复次数")]
                 private int count = 9;
-                [UnityEngine.SerializeField] private string text = "初始";
-                [SerializeField] private Tone tone = Tone.Warm;
+                [Serialize] private string text = "初始";
+                [Serialize] private Tone tone = Tone.Warm;
                 [Header("位置与显示"), Tooltip("局部偏移")]
                 public Vector3 Offset = new(1.2f, -3, 4);
                 public bool Visible = true;
                 [Header("场景引用"), Tooltip("要观察的对象")] public GameObject Subject;
-                [SerializeField] Transform Pivot;
-                public SphereCollider Hit;
-                public Camera View;
+                [Serialize] Transform Pivot;
+                public ColliderComponent Hit;
+                public GameObject View;
                 public static int Shared;
                 public readonly int ReadOnly = 9;
                 public const int Constant = 400;
                 [HideInInspector] public int Hidden;
                 [System.NonSerialized] public float Transient;
                 private float Secret;
+            #if FEATURE_TUNING
+                public int Tuning = 42;
+            #endif
             }
             """);
         Change("attachScript",new {path=source});
@@ -163,6 +200,13 @@ static partial class Program
             "Roslyn source literals without evaluating a throwing constructor");
         Verify(!new[]{"ReadOnly","Hidden","Transient","Shared","Constant","Secret"}.Any(fields.ContainsKey),
             "script field visibility");
+        var defaults = ProjectSettings.Load(doc.ProjectRoot);
+        (defaults with { ScriptingDefineSymbols="FEATURE_TUNING" }).Save(doc.ProjectRoot);
+        doc.ReloadSettings();
+        Verify(!fields.ContainsKey("Tuning") && ReadFields()["Tuning"]=="42","inspector observes project symbols without source edits");
+        defaults.Save(doc.ProjectRoot);
+        doc.ReloadSettings();
+        Verify(!ReadFields().ContainsKey("Tuning"),"inspector removes disabled conditional fields");
         void Set(string name,string value) => Change("property",new {index=2,name,value});
         Set("Speed","300");
         Verify(ReadFields()["Speed"]=="3.5","float slider upper bound");
@@ -201,8 +245,8 @@ static partial class Program
         doc.Selected=editedObject;
         var subject=Option("GameObject",editedObject+1);
         var pivot=Option("Transform",1);
-        var hit=Option("SphereCollider",1);
-        var view=Option("Camera",1);
+        var hit=Option("ColliderComponent",1);
+        var view=Option("GameObject",1);
         Set("Subject",subject);
         Set("Pivot",pivot);
         Set("Hit",hit);
@@ -254,6 +298,8 @@ static partial class Program
         Reject("script",sub,"class");
         Reject("script",sub,"9Player");
         Reject("script",sub,"bad name");
+        Reject("script",sub,"Start");
+        Reject("scriptAttach",sub,"Update");
         Reject("prefab",sub,".hidden");
         d.Selected=d.Scene.Objects.IndexOf(d.MainCamera);
         Reject("prefab",sub,"Camera");
@@ -267,6 +313,16 @@ static partial class Program
         Change("create",new {shape="cube"});
         int cube = d.Selected;
         var attached = Create("scriptAttach",nested,"旋转组件");
+        if (Path.GetDirectoryName(script)!=nested || Path.GetDirectoryName(attached)!=nested)
+            throw new InvalidDataException("Manual scripts must use the selected folder.");
+        foreach (var file in new[] { script, attached })
+        {
+            var name = Path.GetFileNameWithoutExtension(file);
+            var expected = SyntaxFactory.ParseCompilationUnit(
+                $$"""using CuiGuang; public class {{name}} : Behaviour { void Start() {} void Update() {} }""");
+            if (!SyntaxFactory.AreEquivalent(expected, SyntaxFactory.ParseCompilationUnit(File.ReadAllText(file))))
+                throw new InvalidDataException("New scripts must contain only empty Start and Update methods.");
+        }
         var compiled = CuiGuang.Editor.GameCompiler.Compile([script,attached]);
         if (compiled.Assembly == null) throw new InvalidDataException(string.Join(" / ",compiled.Issues.Select(i=>i.Message)));
         if (d.Object.Get<ScriptComponent>()?.ClassName!="旋转组件") throw new InvalidDataException("Missing new script");
@@ -286,17 +342,22 @@ static partial class Program
         int instance=d.Selected;
         if (d.Scene.Objects[cube].PrefabId!=d.Object.PrefabId) throw new InvalidDataException("Prefab link missing.");
         Change("addComponent",new {type="Rotate"});
+        d.Scene.Objects[cube].Layer=6;
         Change("applyPrefab",new {confirmed=true});
+        Change("refreshPrefab",new {id=cube});
+        if(d.Object.Get<RotateComponent>()==null || d.Object.Layer!=6)
+            throw new InvalidDataException("Prefab sync lost either template or local change.");
+        d.History(false);
         d.Scene.Objects[cube].Position=new(3,4,5);
         Change("revertPrefab",new {id=cube});
-        if(d.Object.Get<RotateComponent>()==null || d.Object.Position!=new System.Numerics.Vector3(3,4,5))
+        if(d.Object.Get<RotateComponent>()==null || d.Object.Layer!=0 || d.Object.Position!=new System.Numerics.Vector3(3,4,5))
             throw new InvalidDataException("Prefab change or placement lost.");
         d.History(false);
         if(d.Scene.Objects[cube].Get<RotateComponent>()!=null) throw new InvalidDataException("Prefab undo failed.");
         File.SetLastWriteTimeUtc(prefab,File.GetLastWriteTimeUtc(prefab).AddSeconds(5));
         try {Change("applyPrefab",new {confirmed=true});throw new Exception("External change overwritten.");}
         catch(IOException) {}
-        Console.WriteLine("PASS prefab link, apply, revert, undo, external conflict");
+        Console.WriteLine("PASS prefab link, apply, sync with overrides, revert, undo, external conflict");
         int child=d.Scene.Objects.IndexOf(d.Scene.DescendantsOf(d.Scene.Objects[cube]).Single());
         int count=d.Scene.Objects.Count;
         int[] ids=[cube,child,instance];
@@ -311,11 +372,20 @@ static partial class Program
         if(d.Scene.Objects.Count!=count-4) throw new InvalidDataException("Batch deletion failed.");
         d.History(false);
         var history=new FrameHistory();
-        for(int n=0;n<130;n++) history.Add(n*.016,n*.016+.003,n*.016+.014);
+        for(int n=0;n<130;n++) history.Add(n*.016,n*.016+.003,n*.016+.014,n,1,new(1,2,3,4,5),new(256,n,1,200,3));
         var stats=JsonSerializer.SerializeToElement(history.Report());
         if(stats.GetProperty("samples").GetArrayLength()!=120 || Math.Abs(stats.GetProperty("p95").GetDouble()-16)>.00001)
             throw new InvalidDataException("Profiler ring failed.");
         Console.WriteLine("PASS batch toggle, undo, duplicate, delete, rolling CPU profile");
+        var frames=stats.GetProperty("timeline");
+        if(frames[0].GetProperty("renderStats").GetProperty("TransformUpdates").GetInt32()!=10 ||
+            frames[119].GetProperty("renderStats").GetProperty("TransformUpdates").GetInt32()!=129 ||
+            frames[119].GetProperty("renderStats").GetProperty("DrawCalls").GetInt32()!=3)
+            throw new InvalidDataException("Render ECS counters do not match the selected frames.");
+        Console.WriteLine("PASS render ECS counters stay with their frames in the profiler history");
+        if(frames.GetArrayLength()!=120 || frames[0].GetProperty("id").GetInt32()!=10 || frames[119].GetProperty("id").GetInt32()!=129 ||
+            frames[119].GetProperty("step").GetProperty("animation").GetDouble()!=4 || frames[0].GetProperty("gpu").ValueKind!=JsonValueKind.Null ||
+            Math.Abs(frames[119].GetProperty("submit").GetDouble()-10)>.0001)throw new InvalidDataException("帧分析编号或分段时间不正确。");
         var play=d.Scene.Clone();
         var initial=play.Objects.ToArray();
         initial[cube].Position=new(6,2,4);
@@ -337,16 +407,16 @@ static partial class Program
         Console.WriteLine("PASS runtime position and transform capture, reordered objects, undo, stale object rejection");
         var definition=Path.Combine(sub,"Loadout.cs");
         File.WriteAllText(definition,"""
-            using UnityEngine;
+            using CuiGuang;
             namespace Game.Configs;
-            [CreateAssetMenu(menuName="配置/角色",fileName="初始装备.asset",order=-2)]
-            public class Loadout:ScriptableObject {
+            [AssetMenu(MenuName="配置/角色",FileName="初始装备.asset",Order=-2)]
+            public class Loadout:DataAsset {
                 public Loadout()=>throw new System.Exception("do not instantiate");
                 public int count=-2;
-                [SerializeField] private string title="铜剑";
+                [Serialize] private string title="铜剑";
                 public int other=System.Environment.TickCount;
             }
-            public class Equip : MonoBehaviour { public Loadout item; }
+            public class Equip : Behaviour { public Loadout item; }
             """);
         var config=AssetTemplates.Configs(d.ProjectRoot).Single();
         if(config.title!="配置/角色" || config.file!="初始装备" || config.type!="Game.Configs.Loadout") throw new InvalidDataException("Config menu");
@@ -366,7 +436,7 @@ static partial class Program
         Change("property",new {index=0,name="item",value=configAddress});
         if (d.Object.Get<ScriptComponent>()!.Fields["item"]!="@a:"+configAddress)
             throw new InvalidDataException("Config reference must retain the full asset path");
-        Console.WriteLine("PASS CreateAssetMenu in selected folder, full reference, namespace, literal defaults, no execution or overwrite");
+        Console.WriteLine("PASS AssetMenu in selected folder, full reference, namespace, literal defaults, no execution or overwrite");
         Change("create",new {shape="empty"});
         int view=d.Selected;
         Change("addComponent",new {type="Canvas"});
@@ -377,6 +447,8 @@ static partial class Program
         }
         d.Selected=view;
         string ui=Create("uiBindings",sub,"LoginView");
+        if (ui!=Path.Combine(assets,"Auto","AutoScript","LoginView.cs") || File.Exists(Path.Combine(sub,"LoginView.cs")))
+            throw new InvalidDataException("UI bindings must use Assets/Auto/AutoScript regardless of the selected folder.");
         var bound=d.Object.Get<ScriptComponent>()!;
         var buttons=bound.Fields.Where(p=>p.Key.Contains("_Button")).ToArray();
         if(buttons.Length!=2 || buttons.Select(b=>b.Value).Distinct().Count()!=2 || buttons.Any(b=>!b.Value.StartsWith("@c:")))

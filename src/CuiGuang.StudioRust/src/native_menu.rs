@@ -54,11 +54,11 @@ pub fn build_menu(items: &[Item], actions: &mut Vec<Action>) -> Option<HMENU> {
     }
 }
 
-pub fn choose(owner: HWND, items: &[Item]) -> Option<Action> {
+pub fn choose_at(owner: HWND, items: &[Item], anchor: Option<(i32, i32)>) -> Option<Action> {
     let mut actions = Vec::new();
     let menu = build_menu(items, &mut actions)?;
     // SAFETY: this fresh popup is consumed by track_menu.
-    let index = unsafe { commands::track_menu(menu, owner) }?;
+    let index = unsafe { commands::track_menu(menu, owner, anchor) }?;
     actions.get(index).copied()
 }
 

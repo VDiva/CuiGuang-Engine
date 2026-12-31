@@ -32,8 +32,8 @@ partial class Studio
             }
             if (project != null)
             {
-                project.Refresh();
-                if ((compilationFailed || !ProjectScripts().SequenceEqual(compiledIndex)) && !await CompileScripts()) return;
+                var current = PrepareScriptSources(project);
+                if (!ScriptsCurrent(current) && !await CompileScripts(current)) return;
                 if (playing || closingWorkspace) return;
             }
             BeginTape(tape);

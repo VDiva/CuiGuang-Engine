@@ -16,7 +16,7 @@ internal static class XlsxCode
     static string CodeType(string type) => type switch
     {
         "string" or "int" or "bool" or "float" or "long" or "double" or "int[]" or "float[]" or "string[]" => type,
-        "Vector2" or "Vector3" => "UnityEngine." + type,
+        "Vector2" or "Vector3" => "System.Numerics." + type,
         _ => throw new InvalidDataException($"不支持的配置表类型「{type}」。")
     };
 
@@ -109,11 +109,11 @@ internal static class XlsxCode
         var code = new StringBuilder();
         code.AppendLine("using System.Collections.Generic;");
         code.AppendLine("using System.Globalization;");
-        code.AppendLine("using FrameWork;");
+        code.AppendLine("using CuiGuang.Runtime;");
         code.AppendLine("namespace Xlsx;");
         code.AppendLine($"public enum {row}_Key {{ {string.Join(", ", keys.Select(k => "@" + k))} }}");
         code.AppendLine($"public enum {row}_Type {{ {string.Join(", ", sheet.Names.Select(n => "@" + n))} }}");
-        code.AppendLine($"public sealed class {row} : UnityEngine.ScriptableObject {{");
+        code.AppendLine($"public sealed class {row} : CuiGuang.DataAsset {{");
         for (int i = 0; i < sheet.Names.Length; i++)
         {
             if (i < sheet.Descriptions.Length && !string.IsNullOrWhiteSpace(sheet.Descriptions[i]))
@@ -125,7 +125,7 @@ internal static class XlsxCode
             code.AppendLine($"    public {CodeType(sheet.Types[i])} @{sheet.Names[i]};");
         }
         code.AppendLine("}");
-        code.AppendLine($"public sealed class XlsxAsset_{name} : UnityEngine.ScriptableObject, IXlsxAsset {{");
+        code.AppendLine($"public sealed class XlsxAsset_{name} : CuiGuang.DataAsset, IXlsxAsset {{");
         code.AppendLine($"    public List<{row}> Rows = new();");
         code.AppendLine("    public void Read(CuiGuang.Core.TableAsset table) {");
         code.AppendLine($"        var next = new List<{row}>(table.Rows.Count);");
@@ -147,7 +147,7 @@ internal static class XlsxCode
         code.AppendLine("    static long version = -1;");
         code.AppendLine($"    static List<{row}> rows;");
         code.AppendLine($"    static XlsxData<{first},{row}> one;");
-        code.AppendLine("    static void EnsureLoaded() { if (version != ABMrg.IndexVersion) Update(); }");
+        code.AppendLine("    static void EnsureLoaded() { if (version != Resources.IndexVersion) Update(); }");
         code.AppendLine($"    public static List<{row}> data {{ get {{ EnsureLoaded(); return rows; }} }}");
         code.AppendLine($"    public static XlsxData<{first},{row}> XlsxDataAsOneKey {{ get {{ EnsureLoaded(); return one; }} }}");
         if (pair.Length > 0)
@@ -163,7 +163,7 @@ internal static class XlsxCode
         if (pair.Length > 0)
             code.AppendLine($"        pair = new(() => new {pair}(r => r.@{sheet.Names[0]}, r => r.@{sheet.Names[1]}, next));");
         code.AppendLine("        rows = next;");
-        code.AppendLine("        version = ABMrg.IndexVersion;");
+        code.AppendLine("        version = Resources.IndexVersion;");
         code.AppendLine("    }");
         code.AppendLine("}");
         return code.ToString();

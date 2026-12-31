@@ -68,7 +68,7 @@ static partial class Program
         File.WriteAllBytes(source+".meta",savedMeta);
         Console.WriteLine("PASS material inheritance, parent GUID, allowlist, reserved names, paths and metadata conflicts");
         var scene=SceneFile.Load(Write(".cgs","备用场景"));
-        if(scene.Name!="备用场景" || !scene.Objects.Single(n=>n.Source==World.Camera).Get<CameraProjectionComponent>()!.Orthographic)
+        if(scene.Name!="备用场景" || !World.FindMainCamera(scene)!.Get<CameraComponent>()!.Orthographic)
             throw new InvalidDataException("Created scene lost project projection");
         string blank=Write(".prefab","空白对象");
         db.Refresh();
@@ -124,7 +124,7 @@ static partial class Program
         dir=Path.GetDirectoryName(doc.FilePath)!;
         original=doc.Object;
         var level=SceneFile.Load(Write(".cgs","新关卡"));
-        if (level.Name!="新关卡" || level.Objects.Single(n=>n.Source==World.Camera).Get<CameraProjectionComponent>()?.Orthographic!=false ||
+        if (level.Name!="新关卡" || World.FindMainCamera(level)!.Get<CameraComponent>()?.Orthographic!=false ||
             ProjectDatabase.Open(doc.ProjectFile).LastScene()?.Path!=doc.FilePath)
             throw new InvalidDataException("3D projection or startup scene changed");
         Console.WriteLine("PASS 3D scene template preserves perspective and current startup scene");
@@ -232,6 +232,24 @@ static partial class Program
         if (doc.Object.Get<ParticlesComponent>()!=null || doc.Object.AssetLinks.ContainsKey(".cgfx"))
             throw new InvalidDataException("Undo did not remove effect");
         Console.WriteLine("PASS linked particle effect apply, update, disabled output rejection and undo");
+        var state=new StateMachineAsset {
+            Clip=1, Speed=.75f, JumpClip=2, Transitions=[new(1,2,"Jump",AnimationCondition.Trigger)],
+            Markers=[new(2,.1f,"LiftOff")]
+        };
+        string controller=Path.Combine(dir,"跳跃.cgstate");
+        state.Save(controller);
+        doc.Change("applyAsset",JsonSerializer.SerializeToElement(new { path=controller }),camera);
+        var snapshot=JsonSerializer.SerializeToElement(doc.Message("changed","check"));
+        if (snapshot.GetProperty("nodes")[snapshot.GetProperty("id").GetInt32()].GetProperty("controller").GetString()!=controller)
+            throw new InvalidDataException("Linked animation controller was not exposed to Studio");
+        Create(".cgstate","跳跃副本");
+        if (LogicAsset.Load(Path.Combine(dir,"跳跃副本.cgstate")) is not StateMachineAsset {
+            Clip:1, Speed:.75f, JumpClip:2, Transitions:[{Parameter:"Jump"}], Markers:[{Function:"LiftOff"}] })
+            throw new InvalidDataException("Animation controller lost the selected animator settings");
+        doc.History(false);
+        if (doc.Object.AssetLinks.ContainsKey(".cgstate")) throw new InvalidDataException("Undo kept a stale controller link");
+        Console.WriteLine("PASS animation controller link, copy from animator and undo");
+        CheckLinkedAssets(output);
         return 0;
     }
 }

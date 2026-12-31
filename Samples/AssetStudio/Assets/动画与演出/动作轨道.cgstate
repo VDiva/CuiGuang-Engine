@@ -1,0 +1,121 @@
+{
+  "$logic": ".cgstate",
+  "Clip": 1,
+  "Nodes": [
+    {
+      "Clip": 0,
+      "X": 24,
+      "Y": 38
+    },
+    {
+      "Clip": 1,
+      "X": 284,
+      "Y": 38
+    },
+    {
+      "Clip": 2,
+      "X": 284,
+      "Y": 219
+    }
+  ],
+  "Transitions": [
+    {
+      "From": 0,
+      "To": 1,
+      "Parameter": "Speed",
+      "Condition": 2,
+      "Threshold": 0.01
+    },
+    {
+      "From": 1,
+      "To": 0,
+      "Parameter": "Speed",
+      "Condition": 3,
+      "Threshold": 0.01
+    },
+    {
+      "From": 1,
+      "To": 2,
+      "Parameter": "Speed",
+      "Condition": 2,
+      "Threshold": 1.5
+    },
+    {
+      "From": 2,
+      "To": 1,
+      "Parameter": "Speed",
+      "Condition": 3,
+      "Threshold": 1.5
+    }
+  ],
+  "Tracks": {
+    "Feet": {
+      "1": {
+        "Group": "步态",
+        "Left": 0.07,
+        "Right": 0.57
+      },
+      "2": {
+        "Group": "步态",
+        "Left": 0.21,
+        "Right": 0.71
+      }
+    },
+    "Pins": [
+      {
+        "Bone": "左手",
+        "Target": {
+          "X": -0.38,
+          "Y": 1,
+          "Z": 0.12
+        },
+        "Pole": {
+          "X": -0.67,
+          "Y": 1.15,
+          "Z": -0.39
+        },
+        "Weight": 0.29
+      }
+    ],
+    "Windows": {
+      "1": [
+        {
+          "Start": 0.07,
+          "End": 0.33,
+          "Enter": "OnPlant",
+          "Exit": "OnLift"
+        }
+      ]
+    },
+    "Montages": [
+      {
+        "Name": "打招呼",
+        "Slot": "上半身",
+        "RootBone": "右肩",
+        "Sections": [
+          {
+            "Name": "举手",
+            "Clip": 3
+          },
+          {
+            "Name": "挥手",
+            "Clip": 4,
+            "Loop": true,
+            "Windows": [
+              {
+                "Start": 0.25,
+                "End": 0.72,
+                "Enter": "WaveBegin",
+                "Exit": "WaveEnd"
+              }
+            ]
+          },
+          {
+            "Name": "放下",
+            "Clip": 5
+          }
+        ]
+      }
+    ]
+  }
+}

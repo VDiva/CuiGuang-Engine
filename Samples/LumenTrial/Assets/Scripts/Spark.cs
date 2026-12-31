@@ -24,7 +24,18 @@ public sealed class Spark : Behaviour
 }
 public sealed class TrialPlugin : IGamePlugin
 {
-    public void OnLoad(Scene scene) => Debug.Log("Trial plugin loaded");
+    public void OnLoad(Scene scene)
+    {
+        Debug.Log("Trial plugin loaded");
+        foreach (var owner in scene.Objects)
+        {
+            if (owner.Name != "界面与输入") continue;
+            foreach (var rule in owner.GetComponents<VisualLogicComponent>())
+                if (rule.Event == EventKind.KeyPress && rule.Key == "R" && rule.Action == GameAction.Restart) return;
+            owner.Add(new VisualLogicComponent { Event = EventKind.KeyPress, Key = "R", Action = GameAction.Restart });
+            return;
+        }
+    }
     public void OnFrame(float deltaTime) { }
     public void OnUnload() => Debug.Log("Trial plugin unloaded");
 }

@@ -203,15 +203,21 @@ if (args.Contains("--require-rust") && !NativeEngine.Enabled)
     throw new InvalidOperationException("Rust library missing, incompatible or disabled.");
 Console.WriteLine($"Engine backend: {NativeEngine.Backend}");
 CheckGeometry();
+ClusterTreeTests.Run();
 var temporary = Directory.CreateTempSubdirectory("CuiGuangTests-");
 try
 {
     CheckFiles(temporary.FullName);
+    ProductionTests.Run(temporary.FullName);
     ComponentTests.Run(temporary.FullName);
     HierarchyTests.Run();
     ProjectTests.Run();
+    NativeDocumentTests.Run(temporary.FullName);
+    AdventureTests.Run(temporary.FullName, MakeTriangle);
     AnimationTests.Run();
     PhysicsTests.Run();
+    TwoDPhysicsTests.Run();
+    ParticleTests.Run();
     Console.WriteLine("PASS  Project database / animations / fixed-step physics / navigation");
 }
 finally { temporary.Delete(recursive: true); }

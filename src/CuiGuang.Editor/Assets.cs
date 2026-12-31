@@ -37,9 +37,13 @@ partial class Studio
     int assetPage;
     Button? currentTile;
 
-    UIElement ProjectActions() =>
-        Row(Tool("plus", "新建资源或对象", AddAssetMenu),
-            Tool("import", "导入资源", ImportAssets), projectSearch).Margin(4);
+    UIElement ProjectActions()
+    {
+        var add = Btn(Caption("plus", "新建"), "新建资源或对象", AddAssetMenu);
+        add.Background = B("#23703F");
+        add.Height = 24;
+        return Row(add, Btn(Caption("import", "导入", Soft), "导入资源", ImportAssets), projectSearch).Margin(4);
+    }
 
     UIElement BuildProjectBody()
     {
@@ -48,8 +52,8 @@ partial class Studio
         var search = Search(assetFilter, "搜索资源").Margin(6, 0);
         search.Width = 155;
         projectSearch.Child = search;
-        var tree = projectTree = Box(Scroll(folders.Margin(6, 8)), "#212429");
-        tree.Width = 174;
+        var tree = projectTree = Box(Scroll(folders.Margin(5, 5)), "#1B1B1B");
+        tree.Width = 188;
         tree.ContextMenu = FolderMenu(0);
         strip.Content = tiles.Margin(8, 3);
 
@@ -80,7 +84,7 @@ partial class Studio
         address.Click += (_, _) => ProjectLocationMenu(address);
         address.HorizontalAlignment = HorizontalAlignment.Left;
         var assetHead = Docked(null, Row(compactSearch, arrows), address.Margin(5));
-        var grid = Below(Box(assetHead, "#24272D", 29), strip);
+        var grid = Below(Box(assetHead, Header, 29), strip);
         var root = projectBody = Box(Docked(tree, null, grid));
         EnableProjectDrops();
 
@@ -142,7 +146,7 @@ partial class Studio
                     var thumb = project.ThumbnailPath(file);
                     if (System.IO.File.Exists(thumb)) System.IO.File.Delete(thumb);
                 }
-                SyncProject();
+                RefreshProject();
                 Log("资源和缩略图已刷新");
             });
             return;
@@ -170,13 +174,16 @@ partial class Studio
         ("打开场景…", "Ctrl+O", () => OpenScene()),
         ("刷新缩略图", "", RefreshThumbnails));
 
+    bool assetsPending;
     void RebuildAssets()
     {
+        if (deferredDesktop && !drawerOpen) { assetsPending = true; return; }
+        assetsPending = false;
         CloseMediaPreview();
         folders.Children.Clear(); tiles.Children.Clear(); currentTile = null;
         strip.ScrollToHome();
         if (assetPage != FolderPage) activeFolder = null;
-        projectTree.ContextMenu = project == null ? FolderMenu(0) : ResourceMenu(null);
+        projectTree.ContextMenu = project == null ? FolderMenu(0) : ResourceMenu(null, project.AssetRoot);
         projectBody.ContextMenu = project != null ? ResourceMenu(project.Find(activeFolder))
             : AssetMenu(("创建空对象", "Ctrl+Shift+N", () => CreateShape("空对象")),
                 ("添加立方体", "", () => CreateShape("立方体")), ("新建场景", "Ctrl+N", () => Reset(false)),
@@ -271,7 +278,7 @@ partial class Studio
     Vector3 RayAt(Point at) => camera.Ray((float)(at.X / screen.ActualWidth), (float)(at.Y / screen.ActualHeight),
         (float)(screen.ActualWidth / screen.ActualHeight));
 
-    void AddTile(string name, string icon, BitmapSource? picture, string tip, Action action, ContextMenu menu,
+    void AddTile(string name, string icon, BitmapSource? picture, string tip, Action action, ContextMenu? menu = null,
         object? resource = null, ProjectAsset? entry = null)
     {
         if (!name.Contains(assetFilter.Text.Trim(), StringComparison.CurrentCultureIgnoreCase)) return;
@@ -280,39 +287,41 @@ partial class Studio
         var kind = AssetKindOf(entry?.Extension ?? "");
         var caption = Text(kind != null ? System.IO.Path.GetFileNameWithoutExtension(name) : name, Fg, 11);
         caption.MaxWidth = 67; caption.ToolTip = name;
-        var label = Row(Icon(icon, icon == "scene" ? Accent : Muted, 13).Margin(0, 0, 4), caption).Margin(0, 5, 0, 0);
-        label.HorizontalAlignment = HorizontalAlignment.Center;
-        if (entry == null) dock.Children.Add(image);
-        else
+        string color = icon switch
         {
-            var surface = new Grid { Width = 85, Height = 72, Background = B("#2D3037") };
-            string color = entry.IsFolder ? "#E0AD6B" : kind?.Group switch
+            "folder" => SelectedGold, "scene" => "#E69D48", "cube" => "#63BCD6",
+            "material" or "sphere" => "#7EC674",
+            _ => kind?.Group switch
             {
                 "基础" => "#84BCEB", "动画与演出" => "#BCA3F0", "界面与特效" => "#F2B46E",
                 "世界与关卡" => "#81C9B1", "AI 与玩法" => "#8EC9DB", _ => Soft
-            };
-            var glyph = Icon(icon, color, 34);
-            surface.Children.Add(glyph); surface.Children.Add(image);
-            if (kind != null)
-            {
-                var stripe = new Border { Background = B(color), Height = 2, VerticalAlignment = VerticalAlignment.Bottom };
-                surface.Children.Add(stripe);
-                if (!entry.IsModel && entry.Extension is not (".cgmat" or ".cgmi" or ".prefab" or ".cgs"))
-                {
-                    glyph.Margin = new Thickness(0,0,0,14);
-                    var typeTitle = Text(kind.Label, color, 10).Margin(0, 5);
-                    typeTitle.HorizontalAlignment = HorizontalAlignment.Center;
-                    typeTitle.VerticalAlignment = VerticalAlignment.Bottom;
-                    surface.Children.Add(typeTitle);
-                }
             }
-            dock.Children.Add(surface);
+        };
+        var label = Row(Icon(icon, Soft, 13).Margin(0, 0, 4), caption).Margin(0, 5, 0, 0);
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        var surface = new Grid { Width = 85, Height = 72, Background = B("#191919") };
+        if (entry != null)
+        {
+            var glyph = Icon(icon, color, 34);
+            surface.Children.Add(glyph);
+            if (kind != null && !entry.IsModel && entry.Extension is not (".cgmat" or ".cgmi" or ".prefab" or ".cgs"))
+            {
+                glyph.Margin = new Thickness(0,0,0,14);
+                var typeTitle = Text(kind.Label, color, 10).Margin(0, 5);
+                typeTitle.HorizontalAlignment = HorizontalAlignment.Center;
+                typeTitle.VerticalAlignment = VerticalAlignment.Bottom;
+                surface.Children.Add(typeTitle);
+            }
             QueueThumbnail(entry, image);
         }
+        surface.Children.Add(image);
+        surface.Children.Add(new Border { Background = B(color), Height = 2, VerticalAlignment = VerticalAlignment.Bottom });
+        dock.Children.Add(surface);
         dock.Children.Add(label);
         var tile = Btn(dock, tip, () => { }, 94).Margin(2, 2);
         tile.Padding = new(2); tile.Height = 103;
-        tile.ContextMenu = menu;
+        if (entry != null) AttachResourceMenu(tile, entry);
+        else tile.ContextMenu = menu;
         tile.Tag = entry;
         void Choose()
         {

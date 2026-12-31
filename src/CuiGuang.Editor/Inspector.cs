@@ -16,6 +16,9 @@ partial class Studio
     readonly HashSet<string> closedSections = [];
     Button componentButton = null!;
     ScrollViewer inspectorScroll = null!;
+    CheckBox? persistentToggle;
+    bool? InspectedPersistence => playing && selected.Parent == null && SelectedObjects.Count == 1 &&
+        (lockedObject == null || lockedObject == selected) ? selected.Persistent : null;
 
     void ShowMediaPreview(ProjectAsset item)
     {
@@ -75,6 +78,63 @@ partial class Studio
         };
     }
     void SyncNumbers() { foreach (var update in numberRefresh) update(); }
+
+    int? InspectedLayer
+    {
+        get
+        {
+            if (lockedObject != null) return lockedObject.Layer;
+            return SelectedObjects.Count > 1 && SelectedObjects.Any(o => o.Layer != selected.Layer) ? null : selected.Layer;
+        }
+    }
+
+    void SetInspectedLayer(int layer)
+    {
+        if (InspectedLayer == layer) return;
+        Remember();
+        if (lockedObject != null) lockedObject.Layer = layer;
+        else foreach (var target in SelectedObjects) target.Layer = layer;
+        SyncNumbers();
+    }
+
+    string LayerTitle(int layer) =>
+        physicsLayers.GetName(layer) is { Length: > 0 } name ? name : $"未命名层 {layer}";
+
+    ContextMenu LayerMenu(FrameworkElement? anchor = null)
+    {
+        var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
+        var current = InspectedLayer;
+        var used = scene.Objects.Select(o => o.Layer).ToHashSet();
+        var others = new MenuItem { Header = "其他未命名层", InputGestureText = "›" };
+        foreach (int layer in Enumerable.Range(0, PhysicsLayers.Count))
+        {
+            bool visible = used.Contains(layer) || physicsLayers.GetName(layer).Length != 0;
+            MenuCommand(visible ? menu : others, LayerTitle(layer), () => SetInspectedLayer(layer), layer == current ? "✓" : "");
+        }
+        if (others.HasItems) menu.Items.Add(others);
+        if (project != null && !playing)
+        {
+            MenuDivider(menu);
+            MenuCommand(menu, "添加层…", () => OpenSettings(SettingsPage.Layers));
+        }
+        return menu;
+    }
+
+    void InspectLayer()
+    {
+        var label = Text("");
+        var button = Btn(Docked(null, Icon("down", Soft, 13), label), "在项目设置中配置层名称和碰撞矩阵", () => { });
+        button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        button.Background = B(Header);
+        button.Height = 24;
+        System.Windows.Automation.AutomationProperties.SetName(button, "物理层");
+        button.Click += (_, _) => LayerMenu(button).IsOpen = true;
+        void Refresh() => label.Text = InspectedLayer is int layer ? LayerTitle(layer) : "—";
+        Refresh();
+        numberRefresh.Add(Refresh);
+        inspector.Children.Add(Docked(Text("物理层", Soft).Margin(0, 0, 8), null, button).Margin(12, 0, 12, 4));
+    }
+
     static bool UiOnly(GameObject obj) => obj.Meshes.Count == 0 && obj.Get<RectTransformComponent>() != null;
     static bool UiRoot(GameObject obj) => obj.Parent?.Get<RectTransformComponent>() == null &&
         obj.Components.Any(c => c is CanvasComponent);
@@ -155,14 +215,32 @@ partial class Studio
             Remember(); obj.Name = s; RebuildHierarchy();
         });
         var tick = Tick(obj.Enabled, () => ShowObject(obj));
-        var row = Docked(Icon(key, color, 28).Margin(0, 0, 10), null, Docked(tick.Margin(0, 0, 7), null, name));
-        inspector.Children.Add(row.Margin(12, 15, 12, 9));
+        var row = Docked(Icon(key, color, 23).Margin(0, 0, 9), null, Docked(tick.Margin(0, 0, 7), null, name));
+        inspector.Children.Add(row.Margin(12, 9, 12, 4));
         inspector.Children.Add(Docked(Text("类型", Soft).Margin(0, 0, 14), Btn(lockedObject == null ? "锁定" : "已锁定", "切换检查器锁定", () => { lockedObject = lockedObject == null ? obj : null; RebuildInspector(); }),
-            Text(lockedObject == null && SelectedObjects.Count > 1 ? $"已选 {SelectedObjects.Count} 个对象" : obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(14, 0, 14, 14));
+            Text(lockedObject == null && SelectedObjects.Count > 1 ? $"已选 {SelectedObjects.Count} 个对象" : obj == Light ? "平行光" : obj == MainCamera ? "摄像机" : "游戏对象", Fg)).Margin(12, 0, 12, 4));
+        InspectLayer();
+        persistentToggle = null;
+        if (InspectedPersistence is bool keep)
+        {
+            var toggle = persistentToggle = new CheckBox
+            {
+                Content = "跨场景常驻", IsChecked = keep, Foreground = B(Fg),
+                ToolTip = "切换场景时保留此对象和所有子级，仅本次运行有效。"
+            };
+            toggle.Click += (_, _) =>
+            {
+                if (toggle != persistentToggle || obj != selected || InspectedPersistence == null || !scene.Objects.Contains(obj)) return;
+                obj.Persistent = toggle.IsChecked == true;
+                RevealSelected();
+                RebuildHierarchy();
+            };
+            inspector.Children.Add(toggle.Margin(12, 2, 12, 6));
+        }
         if (obj.Parent != null)
         {
             var parent = Btn(Caption("tree", obj.Parent.Name, Soft), "选择父对象", () => Select(obj.Parent));
-            inspector.Children.Add(Docked(Text("父级", Soft).Margin(0, 0, 14), null, parent).Margin(14, 0, 14, 8));
+            inspector.Children.Add(Docked(Text("父级", Soft).Margin(0, 0, 14), null, parent).Margin(12, 0, 12, 4));
         }
         if (!UiOnly(obj) || UiLayout.IsWorldRoot(obj)) InspectTransform(obj);
         if (obj == Light)
@@ -224,7 +302,7 @@ partial class Studio
             if (c is not (LocalLightComponent or EnvironmentComponent or LodGroupComponent)) InspectFields(obj, c);
         Button add = componentButton = Btn(Caption("plus", "添加组件"), "添加物理、动画、界面或行为  Ctrl+Shift+A", () => { });
         add.Click += (_, _) => ComponentMenu(add, obj);
-        add.Background = B("#333740"); add.BorderBrush = B("#454950"); add.BorderThickness = new(1);
+        add.Background = B(Header); add.BorderBrush = B("#484848"); add.BorderThickness = new(1);
         inspector.Children.Add(add.Margin(14, 10));
     }
 
@@ -259,7 +337,7 @@ partial class Studio
     }
     StackPanel Section(string icon, string title, string english, Action? reset = null)
     {
-        var body = new StackPanel().Margin(13, 7, 13, 10);
+        var body = new StackPanel().Margin(12, 4, 12, 6);
         var btn = Btn("", "展开 / 收起", () => { });
         btn.HorizontalContentAlignment = HorizontalAlignment.Left;
         void Refresh()
@@ -272,7 +350,7 @@ partial class Studio
         btn.Click += (_, _) => { if (!closedSections.Add(title)) closedSections.Remove(title); Refresh(); };
         Refresh();
         var restore = reset == null ? null : Tool("rotate", "重置" + title, reset, 28);
-        inspector.Children.Add(Box(Docked(null, restore, btn), "#2E3138", 31));
+        inspector.Children.Add(Box(Docked(null, restore, btn), Header, 28));
         inspector.Children.Add(body);
         return body;
     }

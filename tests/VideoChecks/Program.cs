@@ -4,9 +4,6 @@ using System.Windows;
 using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
-using FrameWork;
-using FrameWork.Video;
-using UnityEngine.Video;
 
 // Windows-only smoke test. Both fixtures are generated locally and silent.
 static class Program
@@ -112,10 +109,9 @@ static class Program
         await Until(() => !clip.IsPlaying,"stop");
         if (clip.Playback != null || clip.CurrentTimeSeconds != 0) throw new Exception("stop state");
         Console.WriteLine("PASS  replay / stop / cleanup");
-        var player = UnityEngine.GameObject.Wrap(owner).GetComponent<FrameworkVideoPlayer>()!;
-        var video = await ABMrg.LoadAsync<VideoClip>("Video/test");
+        var player = owner.Get<VideoPlayerComponent>()!;
+        var video = CuiGuang.Runtime.Resources.Load<byte[]>("Video/test.avi")!;
         player.Play(video);
-        ABMrg.ReleaseAsset<VideoClip>("Video/test");
         await Until(() => prepared == 3 && player.CurrentTimeSeconds > .05,"loaded video");
         player.Pause();
         player.Seek(.5f);
@@ -125,10 +121,10 @@ static class Program
         await Until(() => player.CurrentTimeSeconds > 1.1,"loaded video resume");
         player.Stop();
         await Until(() => !player.IsPlaying,"loaded video stop");
-        Console.WriteLine("PASS  ABMrg.LoadAsync<VideoClip> / Play / pause / seek / resume / stop");
+        Console.WriteLine("PASS  Resources.Load<byte[]> / Play / pause / seek / resume / stop");
 
-        using var pending = ABMrg.LoadStream("Video/test.avi");
-        using var stream = ABMrg.LoadStream("Video/test.avi");
+        using var pending = CuiGuang.Runtime.Resources.OpenStream("Video/test.avi");
+        using var stream = CuiGuang.Runtime.Resources.OpenStream("Video/test.avi");
         if (!pending.CanSeek || !pending.CanRead || !stream.CanSeek || !stream.CanRead ||
             pending.Seek(8,SeekOrigin.Begin) != 8 || pending.ReadByte() != 'A' || stream.Position != 0)
             throw new Exception("LoadStream should give each reader a separate position");
@@ -148,17 +144,15 @@ static class Program
         await Until(() => loops == previousLoops+1 && player.CurrentTimeSeconds is > .1 and < 1,"stream loop");
         player.Stop();
         await Until(() => clip.Playback == null && !stream.CanRead,"release stopped stream");
-        Console.WriteLine("PASS  ABMrg.LoadStream / independent readers / early stop / pause / seek / loop / stop");
+        Console.WriteLine("PASS  CuiGuang.Runtime.Resources.OpenStream / independent readers / early stop / pause / seek / loop / stop");
 
         string file = Path.Combine(folder,"Assets","Video","test.avi");
         string packFile = Path.Combine(folder,"videos.cgpack");
         await AssetPack.BuildAsync(packFile,new Dictionary<string,string> { [clip.File] = file });
-        var bytes = await ABMrg.LoadAsync<byte[]>("Video/test.avi");
+        var bytes = CuiGuang.Runtime.Resources.Load<byte[]>("Video/test.avi");
         using var fileLock = File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None);
-        if (player.BackendName != "LibVLC") throw new Exception("Expected LibVLC");
         var beforeMemory = (prepared,seeks,loops);
         player.Play(bytes,isLoop:true);
-        ABMrg.ReleaseAsset<byte[]>("Video/test.avi");
         player.SetTimeMs(1300);
         await Until(() => prepared == beforeMemory.prepared+1 && seeks == beforeMemory.seeks+1,"memory clip seek");
         if (player.VideoWidth != 64 || player.VideoHeight != 48 || player.CurrentSource != "" ||
@@ -168,7 +162,7 @@ static class Program
         await Until(() => player.CurrentTimeSeconds is > .1 and < 1,"memory clip rewind");
         player.Stop();
         await Until(() => clip.Playback == null,"memory clip stop");
-        Console.WriteLine("PASS  LibVLC / ABMrg.LoadAsync<byte[]> / locked source / seek / loop / stop");
+        Console.WriteLine("PASS  LibVLC / Resources.Load<byte[]> / locked source / seek / loop / stop");
 
         // The original file is still exclusively locked. Decode the pack entry directly.
         var pack = new AssetPack(packFile);

@@ -63,17 +63,183 @@ internal sealed class NetworkScript
     // A strong static Type dictionary would prevent editor script reloads from unloading.
     static readonly ConditionalWeakTable<Type, Layout> layouts = new();
     readonly Layout layout;
+    readonly object?[] lastVars;
+    readonly List<object?>?[] lastLists;
+    readonly int[] lastListVersions;
+    readonly List<SyncListChange>?[] pendingListOps;
+    readonly bool[] pendingListReplaceAll;
+    readonly byte[] dirtyMask;
+    bool hasSnapshot;
     public readonly NetworkBehaviour Instance;
     public string Signature => layout.Signature;
+    public bool HasDirty { get; private set; }
+
     public NetworkScript(NetworkBehaviour script)
     {
         Instance = script;
         layout = layouts.GetValue(script.GetType(), static t => new Layout(t));
+        int count = layout.Variables.Length;
+        lastVars = new object?[count];
+        lastLists = new List<object?>?[count];
+        lastListVersions = new int[count];
+        pendingListOps = new List<SyncListChange>?[count];
+        pendingListReplaceAll = new bool[count];
+        dirtyMask = new byte[(count + 7) / 8];
+        for (int i = 0; i < count; i++)
+        {
+            if (!layout.Variables[i].List) continue;
+            lastLists[i] = [];
+            pendingListOps[i] = [];
+        }
     }
 
     IList Items(FieldInfo f) => f.GetValue(Instance) as IList ?? throw new InvalidOperationException($"请初始化 {f.Name}。");
 
-    public void Write(BinaryWriter writer)
+    void SetDirtyBit(int index) => dirtyMask[index >> 3] |= (byte)(1 << (index & 7));
+    static bool HasBit(ReadOnlySpan<byte> mask, int index) => (mask[index >> 3] & (1 << (index & 7))) != 0;
+
+    static bool ListsEqual(List<object?> prev, IList current)
+    {
+        if (prev.Count != current.Count) return false;
+        for (int i = 0; i < prev.Count; i++)
+            if (!Equals(prev[i], current[i])) return false;
+        return true;
+    }
+
+    static void CopyList(IList source, List<object?> target)
+    {
+        target.Clear();
+        for (int i = 0; i < source.Count; i++) target.Add(source[i]);
+    }
+
+    public void Snapshot()
+    {
+        for (int i = 0; i < layout.Variables.Length; i++)
+        {
+            var v = layout.Variables[i];
+            if (!v.List) lastVars[i] = v.Field.GetValue(Instance);
+            else
+            {
+                var list = Items(v.Field);
+                if (list.Count > MaxList) throw new InvalidOperationException($"同步列表 {v.Field.Name} 超过 {MaxList} 项。");
+                CopyList(list, lastLists[i]!);
+                if (list is ISyncList tracked)
+                {
+                    tracked.DiscardChanges();
+                    lastListVersions[i] = tracked.ChangeVersion;
+                }
+            }
+        }
+        Array.Clear(dirtyMask);
+        hasSnapshot = true;
+        HasDirty = false;
+    }
+
+    public bool PrepareDelta()
+    {
+        Array.Clear(dirtyMask);
+        HasDirty = false;
+        for (int i = 0; i < layout.Variables.Length; i++)
+        {
+            var v = layout.Variables[i];
+            if (!v.List)
+            {
+                object? current = v.Field.GetValue(Instance);
+                if (!hasSnapshot || !Equals(lastVars[i], current))
+                {
+                    SetDirtyBit(i);
+                    HasDirty = true;
+                }
+                continue;
+            }
+
+            var list = Items(v.Field);
+            if (list.Count > MaxList) throw new InvalidOperationException($"同步列表 {v.Field.Name} 超过 {MaxList} 项。");
+            var ops = pendingListOps[i]!;
+            ops.Clear();
+            pendingListReplaceAll[i] = false;
+            var prev = lastLists[i]!;
+
+            if (!hasSnapshot)
+            {
+                SetDirtyBit(i);
+                pendingListReplaceAll[i] = true;
+                HasDirty = true;
+                continue;
+            }
+
+            if (list is ISyncList tracked && tracked.ChangeVersion != lastListVersions[i])
+            {
+                bool clean = tracked.TryDrainChanges(ops);
+                if (clean && ops.Count > 0 && ops.Count <= list.Count + 2)
+                {
+                    SetDirtyBit(i);
+                    HasDirty = true;
+                }
+                else if (!ListsEqual(prev, list))
+                {
+                    ops.Clear();
+                    SetDirtyBit(i);
+                    pendingListReplaceAll[i] = true;
+                    HasDirty = true;
+                }
+                else
+                {
+                    // Mutations cancelled out to identical contents; sync version without sending bytes.
+                    ops.Clear();
+                    lastListVersions[i] = tracked.ChangeVersion;
+                }
+                continue;
+            }
+
+            // Fallback diff when mutated through base List<T> / IList reference.
+            if (ListsEqual(prev, list)) continue;
+            SetDirtyBit(i);
+            HasDirty = true;
+            if (list.Count == 0)
+                ops.Add(new(SyncListOp.Clear, 0, null));
+            else if (list.Count == prev.Count)
+            {
+                for (int k = 0; k < list.Count; k++)
+                    if (!Equals(prev[k], list[k])) ops.Add(new(SyncListOp.Set, k, list[k]));
+                if (ops.Count > Math.Max(1, list.Count / 2)) { ops.Clear(); pendingListReplaceAll[i] = true; }
+            }
+            else if (list.Count > prev.Count)
+            {
+                bool prefixSame = true;
+                for (int k = 0; k < prev.Count; k++)
+                    if (!Equals(prev[k], list[k])) { prefixSame = false; break; }
+                if (prefixSame && list.Count - prev.Count <= Math.Max(4, list.Count / 2))
+                    for (int k = prev.Count; k < list.Count; k++) ops.Add(new(SyncListOp.Add, k, list[k]));
+                else pendingListReplaceAll[i] = true;
+            }
+            else pendingListReplaceAll[i] = true;
+        }
+        return HasDirty;
+    }
+
+    public void CommitDelta()
+    {
+        for (int i = 0; i < layout.Variables.Length; i++)
+        {
+            if (hasSnapshot && !HasBit(dirtyMask, i)) continue;
+            var v = layout.Variables[i];
+            if (!v.List) lastVars[i] = v.Field.GetValue(Instance);
+            else
+            {
+                var list = Items(v.Field);
+                CopyList(list, lastLists[i]!);
+                if (list is ISyncList tracked) lastListVersions[i] = tracked.ChangeVersion;
+                pendingListOps[i]!.Clear();
+                pendingListReplaceAll[i] = false;
+            }
+        }
+        Array.Clear(dirtyMask);
+        hasSnapshot = true;
+        HasDirty = false;
+    }
+
+    public void WriteFull(BinaryWriter writer)
     {
         foreach (var v in layout.Variables)
         {
@@ -88,7 +254,55 @@ internal sealed class NetworkScript
         }
     }
 
-    public void Read(BinaryReader reader)
+    public void WriteDelta(BinaryWriter writer)
+    {
+        if (dirtyMask.Length == 0) return;
+        writer.Write(dirtyMask);
+        for (int i = 0; i < layout.Variables.Length; i++)
+        {
+            if (!HasBit(dirtyMask, i)) continue;
+            var v = layout.Variables[i];
+            if (!v.List)
+            {
+                Wire.Write(writer, v.Type, v.Field.GetValue(Instance));
+                continue;
+            }
+            if (pendingListReplaceAll[i])
+            {
+                var list = Items(v.Field);
+                if (list.Count > MaxList) throw new InvalidOperationException($"同步列表 {v.Field.Name} 超过 {MaxList} 项。");
+                writer.Write((ushort)1);
+                writer.Write((byte)SyncListOp.ReplaceAll);
+                writer.Write((ushort)list.Count);
+                foreach (var value in list) Wire.Write(writer, v.Type, value);
+            }
+            else
+            {
+                var ops = pendingListOps[i]!;
+                writer.Write((ushort)ops.Count);
+                foreach (var op in ops)
+                {
+                    writer.Write((byte)op.Op);
+                    switch (op.Op)
+                    {
+                        case SyncListOp.Clear: break;
+                        case SyncListOp.Add: Wire.Write(writer, v.Type, op.Value); break;
+                        case SyncListOp.Set:
+                        case SyncListOp.Insert:
+                            writer.Write((ushort)op.Index);
+                            Wire.Write(writer, v.Type, op.Value);
+                            break;
+                        case SyncListOp.RemoveAt:
+                            writer.Write((ushort)op.Index);
+                            break;
+                        default: throw new InvalidOperationException();
+                    }
+                }
+            }
+        }
+    }
+
+    public void ReadFull(BinaryReader reader)
     {
         foreach (var v in layout.Variables)
         {
@@ -100,7 +314,76 @@ internal sealed class NetworkScript
                 var list = Items(v.Field);
                 list.Clear();
                 for (int i = 0; i < count; ++i) list.Add(Wire.Read(reader, v.Type));
+                if (list is ISyncList tracked) tracked.DiscardChanges();
             }
+        }
+    }
+
+    public void ReadDelta(BinaryReader reader)
+    {
+        if (dirtyMask.Length == 0) throw new InvalidDataException();
+        Span<byte> mask = stackalloc byte[dirtyMask.Length];
+        if (reader.Read(mask) != mask.Length) throw new EndOfStreamException();
+        int rem = layout.Variables.Length & 7;
+        if (rem != 0 && (mask[^1] & ~((1 << rem) - 1)) != 0) throw new InvalidDataException();
+
+        for (int i = 0; i < layout.Variables.Length; i++)
+        {
+            if (!HasBit(mask, i)) continue;
+            var v = layout.Variables[i];
+            if (!v.List)
+            {
+                v.Field.SetValue(Instance, Wire.Read(reader, v.Type));
+                continue;
+            }
+            var list = Items(v.Field);
+            int opCount = reader.ReadUInt16();
+            if (opCount is 0 or > MaxList + 1) throw new InvalidDataException();
+            for (int opIndex = 0; opIndex < opCount; opIndex++)
+            {
+                var op = (SyncListOp)reader.ReadByte();
+                switch (op)
+                {
+                    case SyncListOp.Clear:
+                        list.Clear();
+                        break;
+                    case SyncListOp.Add:
+                        if (list.Count >= MaxList) throw new InvalidDataException();
+                        list.Add(Wire.Read(reader, v.Type));
+                        break;
+                    case SyncListOp.Set:
+                        {
+                            int idx = reader.ReadUInt16();
+                            if (idx >= list.Count) throw new InvalidDataException();
+                            list[idx] = Wire.Read(reader, v.Type);
+                            break;
+                        }
+                    case SyncListOp.Insert:
+                        {
+                            int idx = reader.ReadUInt16();
+                            if (idx > list.Count || list.Count >= MaxList) throw new InvalidDataException();
+                            list.Insert(idx, Wire.Read(reader, v.Type));
+                            break;
+                        }
+                    case SyncListOp.RemoveAt:
+                        {
+                            int idx = reader.ReadUInt16();
+                            if (idx >= list.Count) throw new InvalidDataException();
+                            list.RemoveAt(idx);
+                            break;
+                        }
+                    case SyncListOp.ReplaceAll:
+                        {
+                            int count = reader.ReadUInt16();
+                            if (count > MaxList) throw new InvalidDataException();
+                            list.Clear();
+                            for (int k = 0; k < count; ++k) list.Add(Wire.Read(reader, v.Type));
+                            break;
+                        }
+                    default: throw new InvalidDataException();
+                }
+            }
+            if (list is ISyncList tracked) tracked.DiscardChanges();
         }
     }
 
@@ -144,7 +427,7 @@ internal static class Wire
         { 0 => false, 1 => true, _ => throw new InvalidDataException() };
 
     public static float Single(float v) => float.IsFinite(v) ? v : throw new InvalidDataException("网络浮点数无效。");
-    static double Double(double v) => double.IsFinite(v) ? v : throw new InvalidDataException("网络浮点数无效。");
+    public static double Double(double v) => double.IsFinite(v) ? v : throw new InvalidDataException("网络浮点数无效。");
     public static Vector3 Vector(BinaryReader r) => new(Single(r.ReadSingle()), Single(r.ReadSingle()), Single(r.ReadSingle()));
     public static void Vector(BinaryWriter w, Vector3 v)
     {
@@ -187,9 +470,9 @@ internal static class Wire
             case double v: w.Write(Double(v)); break;
             case null: case string: Text(w, (string?)value); break;
             case Vector2 v: w.Write(Single(v.X)); w.Write(Single(v.Y)); break;
-            case Vector3 v: Vector(w,v); break;
-            case Vector4 v: Vector(w,new(v.X,v.Y,v.Z)); w.Write(Single(v.W)); break;
-            case Quaternion q: Vector(w,new(q.X,q.Y,q.Z)); w.Write(Single(q.W)); break;
+            case Vector3 v: Vector(w, v); break;
+            case Vector4 v: Vector(w, new(v.X, v.Y, v.Z)); w.Write(Single(v.W)); break;
+            case Quaternion q: Vector(w, new(q.X, q.Y, q.Z)); w.Write(Single(q.W)); break;
             default: throw new InvalidOperationException();
         }
         if (w.BaseStream.Position > NetworkLimits.MaxPacketSize) throw new InvalidOperationException("网络对象数据过大。");

@@ -58,6 +58,7 @@ partial class Studio
         if (from.Count == 0) return;
         (redoMode ? past : future).Push((scene.Clone(), scene.Objects.IndexOf(selected)));
         (scene, int i) = from.Pop();
+        scene.SetDocumentPath(filePath);
         selected = scene.Objects[Math.Clamp(i, 0, scene.Objects.Count - 1)];
         dirty = true; RevealSelected(); RefreshAll(); Log(redoMode ? "已重做" : "已撤销");
     }
@@ -74,6 +75,7 @@ partial class Studio
     bool Save(bool saveAs = false)
     {
         if (playing) { Log("请先停止运行，再保存场景"); return false; }
+        if (loadedScene == null) LoadDeferredScene();
         string? target = filePath;
         if (target == null || saveAs)
         {
@@ -86,6 +88,7 @@ partial class Studio
             var data = scene.Clone();
             data.Name = Path.GetFileNameWithoutExtension(target);
             SceneFile.Save(data, target);
+            scene.SetDocumentPath(target);
             scene.Name = data.Name; filePath = target; dirty = false;
             TrackSceneFile(); Log("已保存  ·  " + target); RefreshAll(); return true;
         }
@@ -107,11 +110,12 @@ partial class Studio
 
     void Reset(bool garden)
     {
-        if (CanDiscard()) ReplaceScene(World.Create(garden), null);
+        if (CanDiscard()) ReplaceScene(garden ? Garden.Create() : World.CreateEditorScene(), null);
     }
 
     void ReplaceScene(Scene next, string? path)
     {
+        deferredDesktop = false;
         ClosePages(documents.Where(d => d.Owner != null), false);
         ActivatePage(null);
         scene = next; filePath = path; past.Clear(); future.Clear(); dirty = false;
@@ -120,24 +124,6 @@ partial class Studio
         folded = false; RevealSelected(); sceneTime = 0;
         thumbnails.Clear(); gameView = false; wireframe = false;
         Home(); RefreshAll(); TrackSceneFile(); Log("已打开  ·  " + scene.Name);
-    }
-
-    static (byte[]?, int, int) DecodeTexture(ReadOnlyMemory<byte> content)
-    {
-        using var stream = new MemoryStream(content.ToArray());
-        var bmp = new BitmapImage();
-        bmp.BeginInit();
-        bmp.CacheOption = BitmapCacheOption.OnLoad; bmp.StreamSource = stream; bmp.EndInit();
-        BitmapSource image = bmp;
-        if (Math.Max(bmp.PixelWidth, bmp.PixelHeight) > 4096)
-        {
-            var scale = 4096.0 / Math.Max(bmp.PixelWidth, bmp.PixelHeight);
-            image = new TransformedBitmap(bmp, new ScaleTransform(scale, scale));
-        }
-        image = new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
-        var data = new byte[image.PixelWidth * image.PixelHeight * 4];
-        image.CopyPixels(data, image.PixelWidth * 4, 0);
-        return (data, image.PixelWidth, image.PixelHeight);
     }
 
     void ImportFiles(string[] paths)
@@ -149,9 +135,11 @@ partial class Studio
         for (int i = 0; i < paths.Length; i++) Import(paths[i], (i - (paths.Length - 1) * .5f) * 2.2f);
     }
 
-    static GameObject LoadModel(string path)
+    static GameObject LoadModel(string path) => LoadModel(path, out _);
+
+    static GameObject LoadModel(string path, out ModelImportReport report)
     {
-        var obj = ModelLoader.Load(path, DecodeTexture);
+        var obj = ModelLoader.Load(path, out report);
         var (center, radius) = obj.Bounds();
         if (!float.IsFinite(radius) || !float.IsFinite(center.Length())) throw new InvalidDataException("模型尺寸无效。");
         obj.Scale = new(1 / radius);
@@ -168,7 +156,7 @@ partial class Studio
         }
         try
         {
-            var obj = LoadModel(path);
+            var obj = LoadModel(path, out var report);
             var stored = StoreImportedModel(path, obj);
             float factor = obj.Scale.X;
             obj.Position = camera.Position + camera.Forward * 4 + camera.Right * offset - obj.Bounds().Center;
@@ -176,7 +164,7 @@ partial class Studio
             else assetPage = 2;
             assetFilter.Text = ""; ShowPane(Pane.Project);
             Insert(obj);
-            Log("已导入  ·  " + Path.GetFileName(path) + "  ·  初始缩放 " + factor.ToString("0.####"));
+            Log("已导入  ·  " + Path.GetFileName(path) + "  ·  初始缩放 " + factor.ToString("0.####") + "  ·  " + report);
         }
         catch (Exception ex) { Report(ex); }
     }
@@ -213,13 +201,13 @@ partial class Studio
 
     void AlignCamera()
     {
-        Remember(); MainCamera.Position = camera.Position; MainCamera.Rotation = new(camera.Pitch / GameObject.Rad, camera.Yaw / GameObject.Rad, 0);
+        Remember(); camera.Align(MainCamera);
         Select(MainCamera); Log("游戏摄像机已对齐场景视角");
     }
     void Duplicate()
     {
         if (DuplicateSelection()) return;
-        if (selected.Source is World.Light or World.Camera) { Log("当前版本支持一个主摄像机和一个平行光"); return; }
+        if (selected.Source is World.Light or World.Camera) { Log("请用创建菜单添加新的摄像机或平行光。"); return; }
         Remember();
         selected = scene.DuplicateTree(selected);
         selected.TrySetWorldPosition(selected.WorldPosition + new Vector3(.55f, 0, 0));
@@ -245,6 +233,7 @@ partial class Studio
     readonly GameSurface gameSurface = new();
     void EndGame()
     {
+        if(session!=null) BlueprintWatch.Local.Stop();
         session?.Dispose(); session = null; gameSurface.Dispose();
     }
     void BeginGame()
@@ -255,6 +244,7 @@ partial class Studio
             foreach (var keeper in scene.Objects.SelectMany(o=>o.Components).OfType<CuiGuang.Gameplay.AdventureComponent>())
                 keeper.UseSaveDirectory(playbackSaves ?? Path.GetFullPath("work/check/saves"));
         session = new(scene);
+        BlueprintWatch.Local.Begin(session,beforePlay!);
         gameSurface.Bind(session, ProjectRoot);
         session.SceneChanged += () =>
         {
@@ -264,6 +254,7 @@ partial class Studio
             RefreshAll();
         };
         session.Start(scripts, ProjectRoot);
+        ApplyProjectSettings(session.Settings);
     }
     void TogglePlay()
     {
@@ -292,14 +283,15 @@ partial class Studio
     void PausePreview()
     {
         if (!playing) return;
-        paused = !paused;
+        if(BlueprintWatch.Local.Paused) BlueprintWatch.Local.Resume(false);
+        else paused = !paused;
         UpdateToolbar();
     }
     void StepPreview()
     {
         if (!playing) return;
-        paused = true;
-        Advance(1f / 60);
+        if(BlueprintWatch.Local.Paused) BlueprintWatch.Local.Resume(true);
+        else { paused = true; Advance(1f / 60); }
         UpdateToolbar();
     }
     void Shortcuts(object sender, KeyEventArgs e)

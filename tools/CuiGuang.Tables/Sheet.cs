@@ -58,7 +58,7 @@ internal sealed class Sheet
 {
     public string Name { get; }
     public Field[] Schema { get; }
-    // Non-null only for Unity workbooks with description, type and field name rows.
+    // Non-null only for workbooks with description, type and field name rows.
     public string[]? Descriptions { get; }
     public DataTable Data { get; } = new() { Locale = CultureInfo.InvariantCulture };
     public string Header => string.Join(",", Schema.Select(f => f.Header));

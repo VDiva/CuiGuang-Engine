@@ -1,6 +1,6 @@
 using CuiGuang.Core;
 using CuiGuang.Editor;
-using U = UnityEngine;
+using CuiGuang;
 
 static class RequirementChecks
 {
@@ -13,82 +13,81 @@ static class RequirementChecks
     {
         string path = Path.Combine(folder, "Dependencies.cs");
         File.WriteAllText(path, """
-            using UnityEngine;
             namespace DependencyTests
             {
-                [RequireComponent(typeof(Rigidbody), typeof(BoxCollider))]
+                [RequireComponent(typeof(RigidBodyComponent), typeof(ColliderComponent))]
                 [DisallowMultipleComponent]
-                public abstract class Driver : MonoBehaviour {}
+                public abstract class Driver : Behaviour {}
 
-                [RequireComponent(typeof(Left), typeof(Right), typeof(SphereCollider))]
-                [RequireComponent(typeof(Collider), typeof(BoxCollider))]
+                [RequireComponent(typeof(Left), typeof(Right), typeof(AnimatorComponent))]
+                [RequireComponent(typeof(ColliderComponent), typeof(Transform))]
                 public class Vehicle : Driver
                 {
                     void Awake()
                     {
                         var l = GetComponent<Left>();
-                        if (GetComponent<Rigidbody>() && GetComponent<BoxCollider>() &&
-                            GetComponent<SphereCollider>() && GetComponent<Right>() && l)
+                        if (GetComponent<RigidBodyComponent>() != null && GetComponent<ColliderComponent>() != null &&
+                            GetComponent<AnimatorComponent>() != null && GetComponent<Right>() != null && l != null)
                             Debug.Log("driver-" + l.setting);
                     }
                 }
                 public class Rival : Driver { void Awake() => Debug.Log("unexpected-rival"); }
 
                 [RequireComponent(typeof(Right))]
-                public class Left : MonoBehaviour
+                public class Left : Behaviour
                 {
                     public int setting = 1;
                     void Awake()
                     {
-                        if (GetComponent<Right>() && GetComponent<Vehicle>()) Debug.Log("left");
+                        if (GetComponent<Right>() != null && GetComponent<Vehicle>() != null) Debug.Log("left");
                     }
                 }
                 [RequireComponent(typeof(Left))]
-                public class Right : MonoBehaviour
+                public class Right : Behaviour
                 {
                     void Awake()
                     {
-                        if (GetComponent<Left>() && GetComponent<Vehicle>()) Debug.Log("right");
+                        if (GetComponent<Left>() != null && GetComponent<Vehicle>() != null) Debug.Log("right");
                     }
                 }
 
-                [RequireComponent(typeof(Rigidbody), typeof(string))]
-                public class Invalid : MonoBehaviour { void Awake() => Debug.Log("unexpected-invalid"); }
+                [RequireComponent(typeof(RigidBodyComponent), typeof(string))]
+                public class Invalid : Behaviour { void Awake() => Debug.Log("unexpected-invalid"); }
 
-                public class Explosion : MonoBehaviour
+                public class Explosion : Behaviour
                 {
                     public Explosion() => throw new System.Exception("invalid-constructor");
                 }
-                [RequireComponent(typeof(BoxCollider), typeof(Explosion))]
-                public class Failing : MonoBehaviour {}
+                [RequireComponent(typeof(ColliderComponent), typeof(Explosion))]
+                public class Failing : Behaviour {}
 
                 [RequireComponent(typeof(Free))]
-                public class Free : MonoBehaviour {}
+                public class Free : Behaviour {}
 
-                [RequireComponent(typeof(Canvas))]
-                public class DynamicUi : MonoBehaviour {}
+                [RequireComponent(typeof(CanvasComponent))]
+                public class DynamicUi : Behaviour {}
 
-                public class Factory : MonoBehaviour
+                public class Factory : Behaviour
                 {
                     void Start()
                     {
-                        var obj = new GameObject("dynamic");
+                        var obj = new GameObject("dynamic"); scene.AddObject(obj);
                         var v = obj.AddComponent<Vehicle>();
-                        if (v && !obj.AddComponent<Vehicle>() && !obj.AddComponent(typeof(Rival))
+                        if (v != null && obj.AddComponent<Vehicle>() == null && obj.AddComponent<Rival>() == null
                             && obj.GetComponents<Driver>().Length == 1) Debug.Log("dynamic-ready");
-                        var invalid = new GameObject("rejected");
-                        if (!invalid.AddComponent<Invalid>() && !invalid.AddComponent<Failing>()
-                            && !invalid.GetComponent<Rigidbody>() && !invalid.GetComponent<BoxCollider>())
+                        var invalid = new GameObject("rejected"); scene.AddObject(invalid);
+                        if (invalid.AddComponent<Invalid>() == null && invalid.AddComponent<Failing>() == null
+                            && invalid.GetComponent<RigidBodyComponent>() == null && invalid.GetComponent<ColliderComponent>() == null)
                             Debug.Log("atomic");
-                        var free = new GameObject("free");
+                        var free = new GameObject("free"); scene.AddObject(free);
                         free.AddComponent<Free>();
                         free.AddComponent<Free>();
                         if (free.GetComponents<Free>().Length == 2) Debug.Log("two");
-                        var ui = new GameObject("canvas");
-                        ui.SetActive(false);
+                        var ui = new GameObject("canvas"); scene.AddObject(ui);
+                        ui.Enabled=false;
                         ui.AddComponent<DynamicUi>();
-                        if (ui.GetComponent<Canvas>() && ui.transform is RectTransform &&
-                            ui.GetComponents<RectTransform>().Length == 1) Debug.Log("ui-ready");
+                        if (ui.GetComponent<CanvasComponent>() != null &&
+                            ui.GetComponents<RectTransformComponent>().Length == 1) Debug.Log("ui-ready");
                     }
                 }
             }
@@ -115,9 +114,9 @@ static class RequirementChecks
             Check(logs.Count(x => x == "driver-17") == 1 && logs.Count(x => x == "left") == 1 &&
                 logs.Count(x => x == "right") == 1, "cyclic and forward dependency binding before Awake");
             Check(actor.Components.OfType<RigidBodyComponent>().Single() == original && original.Mass == 7,
-                "inherited Rigidbody must be reused");
-            Check(actor.Components.OfType<ColliderComponent>().Count() == 2, "multiple attributes / collider reuse");
-            Check(U.GameObject.Wrap(actor).GetComponents<U.MonoBehaviour>().Length == 3 &&
+                "inherited RigidBodyComponent must be reused");
+            Check(actor.Components.OfType<ColliderComponent>().Count() == 1 && actor.Get<AnimatorComponent>() != null, "multiple attributes / collider reuse");
+            Check(actor.GetComponents<Behaviour>().Length == 3 &&
                 logs.Any(x => x.Contains("DisallowMultipleComponent")), "base-class exclusion");
             Check(invalid.Components.Count == 1 && logs.All(x => !x.StartsWith("unexpected")),
                 "invalid scene dependency must not mutate owner or run script");
@@ -138,9 +137,9 @@ static class RequirementChecks
         foreach (var expected in new[] { "driver-1", "dynamic-ready", "atomic", "two", "ui-ready" })
             Check(logs.Contains(expected), "dynamic component dependency " + expected);
         Check(play.Find("rejected")!.Components.Count == 0, "failed closure left components");
-        var spawned = U.GameObject.Wrap(play.Find("dynamic")!);
-        Check(spawned.GetComponents<U.Rigidbody>().Length == 1 && spawned.GetComponents<U.Collider>().Length == 2 &&
-            spawned.GetComponents<U.MonoBehaviour>().Length == 3, "dynamic body or script duplicates");
+        var spawned = play.Find("dynamic")!;
+        Check(spawned.GetComponents<RigidBodyComponent>().Length == 1 && spawned.GetComponents<ColliderComponent>().Length == 1 &&
+            spawned.GetComponents<Behaviour>().Length == 3, "dynamic body or script duplicates");
         Console.WriteLine("PASS  RequireComponent / cycles / inherited DisallowMultipleComponent / atomic rejection / reload");
     }
 }

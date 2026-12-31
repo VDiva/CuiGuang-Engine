@@ -15,7 +15,7 @@ pub enum Tool {
 
 pub struct Gesture {
     pub start: Point<Pixels>,
-    pub before: Transform,
+    pub dpi: f32,
     pub changed: bool,
     pub handle: handles::Hit,
     pub ui: Option<handles::UiDrag>,
@@ -23,6 +23,7 @@ pub struct Gesture {
 
 #[derive(Clone, Copy)]
 pub enum Menu {
+    Modes,
     File,
     Edit,
     Create,
@@ -32,8 +33,19 @@ pub enum Menu {
     AssetContext,
     Projects,
     Window,
+    Layout,
+    CameraSpeed,
+    ViewOptions,
+    ViewCamera,
+    ViewShading,
+    ViewShow,
+    ViewComposition,
+    SnapSteps,
+    ProjectOptions,
+    AssetTypes,
     Help,
     Context,
+    Layers,
 }
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,11 +53,19 @@ pub enum DialogPage {
     Build,
     Run,
     Project,
+    Layers,
     Preferences,
 }
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    EditView(views::Command),
+    ViewTool(view_tools::Command),
+    SetSnapSteps(Option<[f32; 3]>),
+    Workspace(&'static str),
+    World(world::Mode),
+    Tiles(tiles::Tool),
+    Palette,
     Open,
     Project,
     Hub,
@@ -56,11 +76,17 @@ pub enum Action {
     Dialog(DialogPage),
     CloseWindow,
     ResetLayout,
+    SaveLayout,
+    SplitPanels(bool),
+    FullDrawer,
+    DockTools,
+    CameraSpeed(usize),
     Guide,
     About,
     Backup,
     RestoreBackup,
     Classic,
+    ModelStudio,
     Import,
     Home,
     Focus,
@@ -71,9 +97,16 @@ pub enum Action {
     Undo,
     Redo,
     Enabled,
+    SetLayer(u8),
     Reset,
     Expand,
     Snap,
+    Pivot,
+    LocalAxes,
+    Hide,
+    ShowAll,
+    Isolate,
+    Place(&'static str),
     Tool(Tool),
     Axis(usize),
     Create(&'static str),
@@ -83,6 +116,14 @@ pub enum Action {
     ApplyAsset,
     MaterialInstance,
     CopyAssetPath,
+    OrganizeAsset(project::AssetOp),
+    ReferenceGraph,
+    SyncLinked,
+    AutoSync,
+    ProjectColumns(bool),
+    ProjectFilter(&'static str),
+    ProjectList(bool),
+    CollapseFolders,
     RevealAsset,
     Duplicate,
     Delete,
@@ -97,10 +138,14 @@ pub enum Action {
     PlaneView,
     Projection,
     Bottom(bool),
+    ToggleDrawer(bool),
+    AnimationController,
+    SkySettings,
     Diagnose,
     Profiler,
     ApplyPrefab,
     KeepTransforms(bool),
+    RefreshPrefab,
     RevertPrefab,
     RevealSource,
     OpenSource,
@@ -115,9 +160,12 @@ pub enum Action {
     Paste,
     Demo,
     Reload,
+    RestartBridge,
+    RecoverLatest,
+    DismissRecovery,
 }
 
-fn confirm(window: &Window, text: &str) -> bool {
+pub(crate) fn confirm(window: &Window, text: &str) -> bool {
     let body = text.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     // SAFETY: the owner is live and body is a terminated string for this modal call.
     unsafe {
@@ -139,6 +187,11 @@ impl Action {
                 | Guide
                 | About
                 | ResetLayout
+                | SaveLayout
+                | SplitPanels(_)
+                | FullDrawer
+                | DockTools
+                | CameraSpeed(_)
                 | CloseWindow
                 | Hub
                 | NewProject
@@ -148,6 +201,7 @@ impl Action {
                 | Reload
                 | Expand
                 | Bottom(_)
+                | ToggleDrawer(_)
                 | Profiler
                 | RevealSource
                 | OpenSource
@@ -155,6 +209,18 @@ impl Action {
                 | OpenAsset
                 | RevealAsset
                 | CopyAssetPath
+                | ReferenceGraph
+                | AutoSync
+                | ProjectColumns(_)
+                | ProjectFilter(_)
+                | ProjectList(_)
+                | CollapseFolders
+                | SelectAll
+                | Enabled
+                | SetLayer(_)
+                | Hide
+                | ShowAll
+                | Isolate
                 | KeepTransforms(_)
                 | Clear
                 | Home
@@ -166,6 +232,8 @@ impl Action {
                 | PlaneView
                 | Tool(_)
                 | Search
+                | RestartBridge
+                | DismissRecovery
         )
     }
 }
@@ -180,7 +248,7 @@ impl Studio {
         let item = |label: &str, action: Action| {
             let enabled = (!s.playing || action.available_during_play())
                 && match action {
-                    Undo => self.doc.undo,
+                    Undo => self.doc.undo || s.world.draft(),
                     Redo => self.doc.redo,
                     Paste => s.copied.is_some(),
                     Backup | RestoreBackup => self.doc.project_explicit,
@@ -189,16 +257,29 @@ impl Studio {
                     _ => true,
                 };
             let checked = match action {
+                World(mode) => s.world.mode == Some(mode),
                 View(game) => s.game == game,
-                Bottom(console) => {
-                    !self.wide && !s.profiling && s.source.is_none() && s.console == console
+                Bottom(console) | ToggleDrawer(console) => {
+                    !self.wide && !s.drawer_closed && !s.profiling && s.source.is_none() && s.console == console
                 }
                 Profiler => !self.wide && s.profiling,
+                Palette => s.placement_palette,
                 Expand => self.wide,
                 Grid => self.grid,
-                Wire => self.wire,
+                Wire => self.display.mode == view_tools::Mode::Wire,
                 Live => self.live,
                 Snap => s.snap,
+                Pivot => s.center_pivot,
+                LocalAxes => s.local_axes,
+                Isolate => s.isolated,
+                AutoSync => !s.links.paused,
+                CameraSpeed(i) => s.layout.speed_index == i,
+                FullDrawer => s.layout.full_drawer,
+                DockTools => s.layout.toolbar_docked,
+                SplitPanels(split) => s.layout.split() == split && !s.layout.details_left,
+                ProjectColumns(one) => s.assets.tree.one_column == one,
+                ProjectList(list) => (s.assets.tree.zoom < 0.1) == list,
+                ProjectFilter(term) => s.assets.filter == term && !s.assets.embedded,
                 Pause => s.paused,
                 _ => false,
             };
@@ -210,7 +291,41 @@ impl Studio {
                 Command(label.to_owned(), action)
             }
         };
+        let view_options = || {
+            vec![
+                item("显示网格\tG", Grid),
+                item("包围盒中心轴心", Pivot),
+                item("局部坐标轴", LocalAxes),
+                item("临时隐藏所选\tH", Hide),
+                item("隔离所选\tI", Isolate),
+                item("显示全部\tShift+H", ShowAll),
+                item("线框模式", Wire),
+                item("实时渲染", Live),
+                item("重置视角\tHome", Home),
+            ]
+        };
         match kind {
+            super::Menu::Modes => vec![
+                item("选择与移动\tShift+1", Tool(super::Tool::Move)),
+                item("快速放置", Palette),
+                Separator,
+                item("地形雕刻\tShift+2", World(world::Mode::Terrain)),
+                item("植被绘制\tShift+3", World(world::Mode::Foliage)),
+                item("样条路径\tShift+4", World(world::Mode::Spline)),
+                item("白盒建模\tShift+5", World(world::Mode::Blocks)),
+                item("模型工作台…", ModelStudio),
+                Group("独立草图窗口", vec![
+                    item("地形雕刻…", Workspace("terrain")),
+                    item("植被绘制…", Workspace("foliage")),
+                    item("样条路径…", Workspace("spline")),
+                    item("白盒建模…", Workspace("blocks")),
+                ]),
+                Separator,
+                item("属性矩阵…", Workspace("matrix")),
+                item("分区地图与图层…", Workspace("regions")),
+                item("场景差异与合并…", Workspace("changes")),
+                item("多轨时间轴与运镜…", Workspace("sequence")),
+            ],
             super::Menu::File => vec![
                 item("新建场景\tCtrl+N", New),
                 item("打开场景或项目…\tCtrl+O", Open),
@@ -261,29 +376,84 @@ impl Studio {
                 item("项目设置…", Dialog(DialogPage::Project)),
                 item("首选项…", Dialog(DialogPage::Preferences)),
             ],
-            super::Menu::Window => vec![
-                item("场景", View(false)),
-                item("游戏", View(true)),
-                item("项目", Bottom(false)),
-                item("控制台", Bottom(true)),
-                item("帧分析\tF8", Profiler),
-                Separator,
-                Group(
-                    "场景视图",
-                    vec![
-                        item("显示网格\tG", Grid),
-                        item("线框模式", Wire),
-                        item("实时渲染", Live),
-                        item("重置视角\tHome", Home),
-                    ],
-                ),
-                item("最大化视口\tShift+Space", Expand),
-                item("恢复默认布局", ResetLayout),
-                Separator,
-                item("检查项目脚本\tF6", Diagnose),
-                item("完整编辑器", Classic),
-            ],
+            super::Menu::CameraSpeed => layout::SPEEDS.iter().enumerate()
+                .map(|(i,(label,_))| item(label, CameraSpeed(i))).collect(),
+            super::Menu::Window | super::Menu::Layout => {
+                let mut entries = vec![
+                    item("关卡视口", View(false)),
+                    item("游戏", View(true)),
+                    item("内容浏览器\tCtrl+Space", ToggleDrawer(false)),
+                    item("输出日志", Bottom(true)),
+                    item("帧分析\tF8", Profiler),
+                    item("动画控制器", AnimationController),
+                    item("天空与环境", SkySettings),
+                    Separator,
+                ];
+                if matches!(kind, super::Menu::Window) {
+                    entries.push(Group("场景视图", view_options()));
+                }
+                entries.extend([
+                    item("最大化视口\tShift+Space", Expand),
+                    item("固定视口工具栏", DockTools),
+                    Separator,
+                    item("大纲和细节停靠在右侧", SplitPanels(false)),
+                    item("左侧大纲，右侧细节", SplitPanels(true)),
+                    item("底部面板占满窗口宽度", FullDrawer),
+                    Separator,
+                    item("保存为启动布局", SaveLayout),
+                    item("恢复默认布局", ResetLayout),
+                ]);
+                if matches!(kind, super::Menu::Window) {
+                    entries.extend([
+                        Separator,
+                        item("检查项目脚本\tF6", Diagnose),
+                        item("完整编辑器", Classic),
+                    ]);
+                }
+                entries
+            }
+            super::Menu::ViewCamera => self.camera_menu(),
+            super::Menu::ViewShading => self.shading_menu(),
+            super::Menu::ViewShow => self.show_menu(),
+            super::Menu::ViewComposition => self.composition_menu(),
+            super::Menu::SnapSteps => self.snap_menu(),
+            super::Menu::ViewOptions => {
+                let mut entries = if s.game {
+                    vec![item("实时渲染", Live)]
+                } else {
+                    view_options()
+                };
+                entries.push(item("天空与环境", SkySettings));
+                if s.can_preview_camera() {
+                    entries.push(Separator);
+                    if s.can_edit_views() {
+                        entries.push(Group("视角与摄像机", self.camera_menu()));
+                    }
+                    entries.extend([Group("视图模式", self.shading_menu()),
+                        Group("显示", self.show_menu()), Group("构图", self.composition_menu())]);
+                    entries.push(Group("吸附步长", self.snap_menu()));
+                    entries.extend(self.view_menu());
+                }
+                entries.extend([Separator, item("固定视口工具栏", DockTools),
+                    item("最大化视口\tShift+Space", Expand)]);
+                entries
+            }
             super::Menu::Help => vec![item("操作指南\tF1", Guide), item("关于淬光 Studio", About)],
+            super::Menu::ProjectOptions => vec![
+                item("单栏布局", ProjectColumns(true)),
+                item("双栏布局", ProjectColumns(false)),
+                Separator,
+                item("列表", ProjectList(true)),
+                item("缩略图", ProjectList(false)),
+                Separator,
+                item("折叠所有文件夹", CollapseFolders),
+                item("自动同步关联资源", AutoSync),
+                item("在资源管理器中显示", RevealAsset),
+                item("刷新\tCtrl+R", Refresh),
+            ],
+            super::Menu::AssetTypes => std::iter::once(item("全部类型", ProjectFilter("")))
+                .chain(project::ASSET_TYPES.iter().map(|&(label, term)| item(label, ProjectFilter(term))))
+                .collect(),
             super::Menu::Projects => vec![
                 item("新建项目…", NewProject),
                 item("打开项目文件夹…", Project),
@@ -291,10 +461,11 @@ impl Studio {
                 Separator,
                 item("打开 C# 工程", CodeProject),
             ],
-            super::Menu::Assets | super::Menu::AssetContext => asset_menu::items(target),
+            super::Menu::Assets | super::Menu::AssetContext => self.organizer_menu(kind, target),
             super::Menu::Create | super::Menu::Root | super::Menu::Context => {
                 object_menu::items(kind)
             }
+            super::Menu::Layers => object_menu::layers(&self.doc, s.playing),
             super::Menu::Components => Vec::new(), // Uses the searchable component popup.
         }
     }
@@ -316,15 +487,31 @@ fn native_menu<'a>(entries: impl Iterator<Item = &'a str>, owner: HWND) -> Optio
             let text = title.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
             AppendMenuW(menu, MF_STRING, i + 1, text.as_ptr());
         }
-        track_menu(menu, owner)
+        track_menu(menu, owner, None)
     }
 }
 
 // Takes ownership of the popup, including all attached submenus.
-pub(super) unsafe fn track_menu(menu: HMENU, owner: HWND) -> Option<usize> {
+pub(super) unsafe fn track_menu(
+    menu: HMENU,
+    owner: HWND,
+    anchor: Option<(i32, i32)>,
+) -> Option<usize> {
     unsafe {
         let mut p = windows_sys::Win32::Foundation::POINT::default();
-        GetCursorPos(&mut p);
+        let mut info = WINDOWINFO {
+            cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        // Toolbar anchors are client pixels. Context menus follow the pointer.
+        if let Some((x, y)) = anchor
+            && GetWindowInfo(owner, &mut info) != 0
+        {
+            p.x = info.rcClient.left + x;
+            p.y = info.rcClient.top + y;
+        } else {
+            GetCursorPos(&mut p);
+        }
         let id = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -341,7 +528,7 @@ pub(super) unsafe fn track_menu(menu: HMENU, owner: HWND) -> Option<usize> {
 
 impl Studio {
     pub fn drop_reference(&mut self, source: usize, index: usize, field: usize, w: &Window) {
-        if self.loading || self.saving || self.session.busy || self.session.playing {
+        if !self.inspector_ready() {
             return;
         }
         let id = self.doc.id;
@@ -373,7 +560,7 @@ impl Studio {
                 options[choice]
             }
         };
-        if prop.value.as_str() != Some(value.as_str()) {
+        if prop.value.as_str() != Some(value.as_str()) || self.doc.mixed(index, prop) == Some(true) {
             self.request(
                 json!({"op":"property","id":id,"index":index,"name":prop.name,"value":value}),
             );
@@ -386,8 +573,20 @@ impl Studio {
         }
     }
 
+    pub(crate) fn toggle_plane_view(&mut self) {
+        if let Some((projection, grid)) = self.session.before_2d.take() {
+            self.session.ortho = projection;
+            self.set_grid(grid);
+        } else {
+            self.session.before_2d = Some((self.session.ortho, self.grid));
+            self.session.ortho = true;
+            self.set_grid(true);
+        }
+        self.viewport.post(json!({"op":"planeView","value":self.session.before_2d.is_some()}));
+    }
+
     pub fn set_tool(&mut self) {
-        self.session.gesture = None;
+        self.abort_gesture();
         self.session.handles.clear();
         let tool = match self.session.tool {
             Tool::Pan => "pan",
@@ -400,19 +599,7 @@ impl Studio {
             .post(json!({"op":"tool","tool":tool,"axis":axis}));
     }
     pub fn apply_asset(&mut self, path: &Path) -> bool {
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        let op = match ext.as_str() {
-            "prefab" => "instantiate",
-            "cgmat" | "cgmi" => "material",
-            "cgfx" => "effect",
-            "cs" => "attachScript",
-            "obj" | "glb" | "gltf" => "import",
-            _ => return false,
-        };
+        let Some(op) = asset_menu::apply_op(path) else { return false };
         if !self.loading && !self.session.busy && !self.session.playing && !self.saving {
             self.request(json!({"op":op,"path":path,"id":self.doc.id}));
         }
@@ -424,7 +611,7 @@ impl Studio {
         if assets.embedded {
             return None;
         }
-        assets.files.get(self.session.selected_asset?)
+        assets.entries().get(self.session.selected_asset?)
     }
 
     pub fn selected_media(&self) -> Option<&project::Entry> {
@@ -442,13 +629,15 @@ impl Studio {
         let file = self.selected_file().map(|e| e.path.clone());
         self.session.assets.refresh();
         self.session.selected_asset =
-            file.and_then(|p| self.session.assets.files.iter().position(|e| e.path == p));
+            file.and_then(|p| self.session.assets.entries().iter().position(|e| e.path == p));
     }
 
     pub fn open_selected(&mut self, w: &Window, cx: &mut Context<Self>) {
         let Some(entry) = self.selected_file().cloned() else {
             return;
         };
+        self.session.assets.shortcuts.visit(entry.path.clone());
+        self.session.assets.shortcuts.folder_selected = false;
         if entry.icon == "folder" {
             self.session.selected_asset = None;
             self.session.assets.go(entry.path);
@@ -457,13 +646,25 @@ impl Studio {
         } else if project::resource_extension(&entry.path) == Some(".prefab") {
             self.apply_asset(&entry.path);
         } else if entry.openable {
-            self.open_asset(&entry.path, w);
+            self.open_asset(&entry.path, w, cx);
         } else {
             cx.reveal_path(&entry.path);
         }
     }
 
-    fn edit_resource(&mut self, path: &Path) {
+    fn animation_controller(&mut self) {
+        let file = self.selected_file()
+            .filter(|item| project::resource_extension(&item.path) == Some(".cgstate"))
+            .map(|item| item.path.clone())
+            .or_else(|| self.doc.nodes.get(self.doc.id)?.controller.clone());
+        if let Some(path) = file {
+            self.edit_resource(&path);
+        } else {
+            self.begin_asset(NewAsset::Resource(".cgstate"));
+        }
+    }
+
+    pub fn edit_resource(&mut self, path: &Path) {
         let Some(editor) = &self.classic else {
             self.error("未找到资源编辑器，请检查安装目录中的 classic 文件夹。");
             return;
@@ -478,19 +679,24 @@ impl Studio {
             self.error("请先打开该资源所属的项目。");
             return;
         };
-        match editor.edit_asset(&project, path) {
-            Ok(()) if matches!(project::resource_extension(path), Some(".cgmat" | ".cgmi")) => {
-                self.log("已启动材质编辑器。保存后，可将材质重新拖到目标对象以更新外观。")
-            }
-            Ok(()) if project::resource_extension(path) == Some(".cgfx") => {
-                self.log("已启动特效编辑器。保存后，可将特效拖到目标对象以更新粒子组件。")
+        let controller = project::resource_extension(path) == Some(".cgstate");
+        let model = self.doc.nodes.get(self.doc.id).filter(|_| controller)
+            .and_then(|node| node.animation_source.as_deref());
+        match editor.edit_asset(&project, path, model) {
+            Ok(()) if links::supported(path) => {
+                let how = if self.session.links.paused {
+                    "自动同步已暂停，可右键资源更新关联对象。"
+                } else {
+                    "首次使用请拖到目标对象，之后保存资源会自动同步。"
+                };
+                self.log(format!("已打开 {}   ·   {how}", path.file_name().unwrap_or_default().to_string_lossy()));
             }
             Ok(()) => self.log(format!("已启动资源编辑器，正在打开 {}", path.display())),
             Err(err) => self.error(format!("无法打开资源，{err}")),
         }
     }
 
-    pub fn open_asset(&mut self, path: &Path, w: &Window) {
+    pub fn open_asset(&mut self, path: &Path, w: &Window, cx: &mut Context<Self>) {
         if self.loading || self.session.busy || self.saving {
             return;
         }
@@ -503,18 +709,18 @@ impl Studio {
             self.open_script(path, 1);
         } else if self.session.playing {
             self.error("请先停止运行。");
-        } else if matches!(ext.as_str(), "cgs" | "cgproject" | "unity" | "prefab") {
+        } else if matches!(ext.as_str(), "cgs" | "cgproject" | "prefab") {
             if !self.doc.dirty() || confirm_discard(w) {
                 self.stop_flight();
-                self.loading = true;
+                self.recovery_prompt = None;
                 self.opening = Self::scene_label(path);
                 self.status = "正在加载…".into();
-                self.viewport.post(json!({"op":"load","path":path}));
+                self.load_request(json!({"op":"load","path":path}));
             }
         } else if project::resource_extension(path).is_some() {
             self.edit_resource(path);
-        } else if matches!(ext.as_str(), "obj" | "glb" | "gltf") {
-            self.apply_asset(path);
+        } else if model_studio::supported(path) {
+            self.open_model_studio(Some(path), cx);
         } else {
             self.error("无法打开此类型的文件。");
         }
@@ -529,7 +735,7 @@ impl Studio {
                 if folder {
                     "选择项目目录"
                 } else if import {
-                    "导入模型"
+                    "在模型工作台中打开"
                 } else {
                     "打开场景或项目"
                 }
@@ -543,11 +749,13 @@ impl Studio {
                 let _ = this.update_in(cx, |s, w, cx| {
                     let file = if folder {
                         super::hub::project_file(path)
+                    } else if import && !model_studio::supported(path) {
+                        Err("请选择 FBX、OBJ、GLB 或 glTF 模型文件。".into())
                     } else {
                         Ok(path.clone())
                     };
                     match file {
-                        Ok(p) => s.open_asset(&p, w),
+                        Ok(p) => s.open_asset(&p, w, cx),
                         Err(e) => s.error(e),
                     }
                     cx.notify();
@@ -612,6 +820,7 @@ impl Studio {
     }
 
     pub fn display_bottom(&mut self, console: bool) {
+        self.session.drawer_closed = false;
         if self.session.profiling {
             self.session.profiling = false;
             self.viewport.post(json!({"op":"profile","value":false}));
@@ -640,11 +849,52 @@ impl Studio {
         });
     }
     pub fn act(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        self.act_at(action, None, w, cx);
+    }
+
+    pub fn act_at(
+        &mut self,
+        action: Action,
+        anchor: Option<Point<Pixels>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use Action::*;
+        if !matches!(action, Place(_) | Snap | SetSnapSteps(_) | Menu(super::Menu::SnapSteps) | Grid | Wire) && self.session.place_kind.take().is_some() {
+            self.cancel_placement();
+        }
+        if matches!(action, RestartBridge) {
+            self.auto_restarts = 0;
+            self.restart_bridge(cx);
+            cx.notify();
+            return;
+        }
+        if matches!(action, DismissRecovery) {
+            self.recovery_prompt = None;
+            cx.notify();
+            return;
+        }
         if self.loading || self.session.busy || self.saving {
             return;
         }
+        if self.session.world.mode.is_some() {
+            self.cancel_world_pointer();
+            let exit = matches!(action, Tool(_) | Axis(_) | Place(_) | Palette | View(true) | PlaneView | Tiles(_)
+                | Play | New | Open | Project | NewProject | Hub | Workspace(_) | Dialog(_)
+                | AnimationController | SkySettings | Create(_) | CreateChild(_) | SelectAll | Delete | Duplicate
+                | Menu(super::Menu::Components) | Import | Paste | OpenAsset | ApplyAsset);
+            if (exit || matches!(action,World(mode) if Some(mode)!=self.session.world.mode))
+                && !self.confirm_world_change(w) {return;}
+            if matches!(action,Save|SaveAs|Backup|Redo) && self.hold_world_draft() {
+                cx.notify();
+                return;
+            }
+            if exit {self.exit_world();}
+        }
         self.stop_flight();
+        if self.session.playing && matches!(action, Play | Stop | Pause | Step | Reload | View(_)) {
+            self.cancel_inspector_input();
+        }
         self.finish_scrub();
         if self.entry.as_ref().is_some_and(|(_, s)| !s.is_empty()) {
             self.error("请按 Enter 确认数值，或按 Esc 取消输入。");
@@ -663,21 +913,25 @@ impl Studio {
         }
         if let Menu(kind) = action {
             let target = if matches!(kind, super::Menu::AssetContext) {
-                self.selected_file().map(|entry| entry.path.clone())
+                self.asset_target()
             } else {
                 None
             };
             let items = self.menu_items(kind, target.as_deref());
+            let anchor = anchor.map(|p| {
+                let physical = |v: Pixels| (f32::from(v) * w.scale_factor()).round() as i32;
+                (physical(p.x), physical(p.y))
+            });
             // TrackPopupMenu runs a nested Windows message loop. Release the
             // editor and window borrows before it can dispatch another close.
             cx.spawn_in(w, async move |this, cx| {
                 let Ok(owner) = this.update_in(cx, |_, w, _| viewport::native_id(w)) else {
                     return;
                 };
-                if let Some(chosen) = native_menu::choose(owner, &items) {
+                if let Some(chosen) = native_menu::choose_at(owner, &items, anchor) {
                     let _ = this.update_in(cx, |s, w, cx| {
                         if let Some(path) = target.as_ref()
-                            && s.selected_file().map(|e| &e.path) != Some(path)
+                            && s.asset_target().as_ref() != Some(path)
                         {
                             return;
                         }
@@ -690,13 +944,18 @@ impl Studio {
             return;
         }
         if self.session.playing && !action.available_during_play() {
-            self.error("停止运行后可编辑场景。");
+            self.error("请先停止运行再执行此操作。");
             cx.notify();
             return;
         }
         self.session.text = None;
         let id = self.doc.id;
+        if matches!(action, Tool(_) | Axis(_) | World(_) | Place(_) | View(true) | Play | Open |
+            Delete | Duplicate | New | OpenAsset | ApplyAsset | SelectAll | Paste | Create(_) | CreateChild(_)) {
+            self.exit_tiles();
+        }
         match action {
+            Tiles(tool) => self.tile_tool(tool),
             CloseWindow => {
                 // Route through the ordinary window close handler, including its save prompt.
                 unsafe { PostMessageW(viewport::native_id(w), WM_CLOSE, 0, 0) };
@@ -704,10 +963,18 @@ impl Studio {
             Guide | About => {
                 let text = if matches!(action, Guide) {
                     "场景编辑    Q / W / E / R 切换工具，F 聚焦，G 显示网格\n\
+                     视口    O 切换投影，Shift+G 纯净视图，Alt+1 / 2 / 3 光照、线框、无光照\n\
                      右键转向，WASD 移动，Q / E 升降，Shift 加速\n\
+                     空白处拖动框选，向右选中心，向左选相交物体，Ctrl 切换，Shift 追加\n\
+                     H 临时隐藏，Shift+H 恢复全部，I 隔离或退出隔离\n\
+                     「模式」打开地形、植被、样条、白盒建模、属性矩阵和多轨时间轴\n\
+                     在内容浏览器中选择「＋ → 新建 FBX 模型」，或双击已有模型打开工作台。\n\
+                     拖动 OBJ、GLB 或 glTF 到视口，或右键选择「添加到场景」放置模型。\n\
+                     拖动时 Ctrl 吸附，Esc 取消。切换中心或各自轴心后可整组旋转与缩放\n\
                      Ctrl+Shift+A 添加组件，Ctrl+S 保存，Ctrl+Alt+S 备份\n\n\
                      Ctrl+P 运行或停止，Ctrl+Shift+P 暂停，Ctrl+Alt+P 单步\n\
-                     F6 检查脚本，F8 查看帧分析\n\n\
+                     Shift+F1 释放鼠标，单击游戏画面恢复控制。运行时的细节修改在停止后还原。\n\
+                     Ctrl+Space 展开或收起内容浏览器，F6 检查脚本，F8 查看帧分析\n\n\
                      Ctrl+Shift+B 打开构建设置，Ctrl+B 打开构建并运行\n\
                      在「编辑」中打开项目设置和首选项，按 Ctrl+F 搜索。".to_owned()
                 } else {
@@ -720,12 +987,32 @@ impl Studio {
             ResetLayout => {
                 self.wide = false;
                 self.display_bottom(false);
-                (self.session.left, self.session.right, self.session.bottom) = Session::DEFAULT_LAYOUT;
+                self.session.layout = layout::Layout::default();
+                (self.session.outliner, self.session.right, self.session.bottom) = Session::DEFAULT_LAYOUT;
+                self.session.assets.tree = project::Tree::default();
+                self.browse_folder(self.session.assets.root.clone());
             }
+            SaveLayout => match self.session.save_layout() {
+                Ok(()) => self.log("当前布局已保存，下次启动时生效。"),
+                Err(error) => self.error(format!("无法保存布局，{error}")),
+            },
+            SplitPanels(split) => {
+                self.wide = false;
+                self.session.layout.tree_left = split;
+                self.session.layout.details_left = false;
+                self.session.layout.details_first = false;
+            }
+            FullDrawer => {
+                self.wide = false;
+                self.session.drawer_closed = false;
+                self.session.layout.full_drawer = !self.session.layout.full_drawer;
+            }
+            DockTools => self.session.layout.toolbar_docked = !self.session.layout.toolbar_docked,
+            CameraSpeed(i) if i < layout::SPEEDS.len() => self.session.layout.speed_index = i,
             New | Demo if !self.doc.dirty() || confirm_discard(w) => {
-                self.loading = true;
+                self.recovery_prompt = None;
                 self.opening = if matches!(action, New) { "新场景" } else { "云霞渡" }.into();
-                self.viewport.post(if matches!(action, New) {
+                self.load_request(if matches!(action, New) {
                     json!({"op":"new"})
                 } else {
                     json!({"op":"load","path":""})
@@ -735,6 +1022,7 @@ impl Studio {
             Open | Project | Import => {
                 self.prompt_open(matches!(action, Project), matches!(action, Import), w, cx)
             }
+            RecoverLatest => self.recover_latest_backup(w),
             _ if self.doc.nodes.is_empty() => return,
             Save if !self.doc.path.as_os_str().is_empty() => {
                 self.save_copy(self.doc.path.clone(), true);
@@ -745,6 +1033,17 @@ impl Studio {
             }
             Backup => self.viewport.post(json!({"op":"backup"})),
             RestoreBackup => self.restore_backup(w),
+            World(mode) => self.activate_world(mode),
+            Workspace(mode) => {
+                let owner = viewport::native_id(w) as isize;
+                self.request(json!({"op":"workspace","mode":mode,"ids":self.doc.ids(),"owner":owner}));
+            }
+            Palette => {
+                self.session.placement_palette = !self.session.placement_palette;
+                if self.session.placement_palette {
+                    self.wide = false;
+                }
+            }
             Dialog(page) => {
                 let owner = viewport::native_id(w) as isize;
                 self.request(json!({"op":"dialog", "page":page, "owner":owner}));
@@ -771,12 +1070,22 @@ impl Studio {
                 self.session.ortho = self.doc.ortho;
                 self.viewport.post(json!({"op":"home"}));
             }
+            Focus if self.session.world.mode.is_some() => self.world_phase("focus",None),
+            EditView(command) => self.edit_view(command),
+            ViewTool(command) => self.view_tool(command),
             Focus => self.viewport.post(json!({"op":"focus"})),
             Align => self.request(json!({"op":"alignCamera"})),
-            Enabled if !self.doc.group.is_empty()=>self.request(json!({"op":"enabled","ids":self.doc.ids(),"value":!self.doc.nodes[id].state.enabled})),
+            SetLayer(layer) if self.inspector_ready() && id < self.doc.nodes.len()
+                && self.doc.selected_layer() != Some(layer) => {
+                self.request(json!({"op":"layer","ids":self.doc.ids(),"id":id,"value":layer}));
+            }
+            Enabled if self.session.playing || !self.doc.group.is_empty() => {
+                self.request(json!({"op":"enabled","id":id,"ids":self.doc.ids(),"value":!self.doc.nodes[id].state.enabled}));
+            }
             Reset if !self.doc.group.is_empty()=>self.request(json!({"op":"reset","ids":self.doc.ids()})),
             Enabled => self.change(|state| state.enabled = !state.enabled),
             Reset => self.change(|state| state.values = [0., 0., 0., 0., 0., 0., 1., 1., 1.]),
+            Undo if self.session.world.draft() => self.world_phase("back",None),
             Undo if self.doc.undo => self.request(json!({"op":"undo"})),
             Redo if self.doc.redo => self.request(json!({"op":"redo"})),
             Expand => {
@@ -796,21 +1105,32 @@ impl Studio {
                 self.set_tool();
             }
             Snap => self.session.snap = !self.session.snap,
-            PlaneView => {
-                if let Some((projection, grid)) = self.session.before_2d.take() {
-                    self.session.ortho = projection;
-                    self.set_grid(grid);
-                } else {
-                    self.session.before_2d = Some((self.session.ortho, self.grid));
-                    self.session.ortho = true;
-                    self.set_grid(true);
-                }
-                self.viewport.post(json!({"op":"planeView","value":self.session.before_2d.is_some()}));
+            SetSnapSteps(steps) => {
+                self.session.snap_steps = steps;
+                if steps.is_some() { self.session.snap = true; }
             }
+            Pivot | LocalAxes => {
+                if matches!(action, Pivot) { self.session.center_pivot ^= true; }
+                else { self.session.local_axes ^= true; }
+                self.sync_pivot();
+            }
+            Hide => self.set_visibility("hide",self.doc.ids()),
+            ShowAll => self.set_visibility("all",vec![]),
+            Isolate => self.set_visibility(if self.session.isolated {"restore"} else {"isolate"}, self.doc.ids()),
+            Place(shape) => {
+                if self.session.game { self.act(View(false), w, cx); }
+                self.session.place_kind = Some(shape);
+                self.status = "移动到视口预览 · 单击放置 · Ctrl 吸附 · Esc 取消".into();
+            }
+            PlaneView => self.toggle_plane_view(),
             Grid => self.set_grid(!self.grid),
-            Wire | Live | Projection => {
+            Wire => {
+                use view_tools::Mode;
+                let mode = if self.display.mode == Mode::Wire { Mode::Lit } else { Mode::Wire };
+                self.view_tool(view_tools::Command::Shading(mode));
+            }
+            Live | Projection => {
                 let (op, field) = match action {
-                    Wire => ("wire", &mut self.wire),
                     Projection => ("projection", &mut self.session.ortho),
                     _ => ("live", &mut self.live),
                 };
@@ -822,7 +1142,9 @@ impl Studio {
             Create(shape) => self.request(json!({"op":"create","shape":shape})),
             CreateAsset(NewAsset::Config)=>self.request(json!({"op":"assetMenu"})),
             CreateAsset(kind) => self.begin_asset(kind),
+            OrganizeAsset(op) => self.organize_asset(op, w, cx),
             OpenAsset => self.open_selected(w, cx),
+            ModelStudio => self.open_model_studio(None, cx),
             ApplyAsset => {
                 if let Some(entry) = self.selected_file().cloned() {
                     self.apply_asset(&entry.path);
@@ -840,9 +1162,46 @@ impl Studio {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(entry.path.display().to_string()));
                 }
             }
+            ReferenceGraph => {
+                if let Some(entry) = self.selected_file() {
+                    self.viewport.post(json!({"op":"referenceGraph","path":entry.path}));
+                }
+            }
+            SyncLinked => {
+                if let Some(entry) = self.selected_file() {
+                    self.viewport.post(json!({"op":"refreshLinks","root":self.doc.project_root,
+                        "manual":true,"paths":[entry.path]}));
+                }
+            }
+            AutoSync => {
+                self.session.links.paused = !self.session.links.paused;
+                self.session.links.reset();
+                self.log(if self.session.links.paused {
+                    "已暂停自动同步。可右键资源手动更新场景中的关联对象。"
+                } else {
+                    "已开启自动同步，下次保存资源时会刷新场景中的关联对象。"
+                });
+            }
+            ProjectColumns(one) => {
+                self.session.assets.tree.one_column = one;
+                self.browse_folder(self.session.assets.folder.clone());
+            }
+            ProjectFilter(term) => {
+                self.session.assets.embedded = false;
+                self.set_asset_search(term.into());
+            }
+            ProjectList(list) => {
+                self.session.assets.tree.one_column = false;
+                self.session.assets.tree.zoom = if list { 0. } else { 0.51 };
+                self.refresh_assets();
+            }
+            CollapseFolders => {
+                self.session.assets.tree.collapse();
+                self.refresh_assets();
+            }
             RevealAsset => {
                 let a = &self.session.assets;
-                let item = self.session.selected_asset.and_then(|n| a.files.get(n));
+                let item = self.selected_file();
                 cx.reveal_path(item.map_or(&a.folder, |entry| &entry.path));
             }
             Delete => self.request(json!({"op":"delete","id":id,"ids":self.doc.ids()})),
@@ -858,6 +1217,10 @@ impl Studio {
                 if let Some(path)=&self.doc.nodes[id].prefab && confirm(w,&format!("将当前子树写入预制体？\n{}\n\n此操作会覆盖磁盘资源，不能通过场景撤销恢复。", path.display())){
                     self.request(json!({"op":"applyPrefab","id":id,"confirmed":true}));
                 }
+            }
+            RefreshPrefab=>{
+                let owner = viewport::native_id(w) as isize;
+                self.request(json!({"op":"workspace","mode":"prefab","ids":[id],"owner":owner}));
             }
             RevertPrefab=>self.request(json!({"op":"revertPrefab","id":id})),
             KeepTransforms(position) if self.session.playing=>{
@@ -881,7 +1244,10 @@ impl Studio {
                 self.begin_text(Field::RenameInTree, self.doc.nodes[id].name.clone());
             }
             InspectorRename => self.begin_text(Field::Rename, self.doc.nodes[id].name.clone()),
-            Search => self.begin_text(Field::Search, self.doc.filter.clone()),
+            Search => {
+                self.wide = false;
+                self.begin_text(Field::Search, self.doc.filter.clone());
+            }
             Remove(index) => self.request(json!({"op":"removeComponent","id":id,"index":index})),
             Play if !self.session.playing => {
                 if self.doc.project_explicit {
@@ -902,6 +1268,16 @@ impl Studio {
                 self.wide = false;
                 self.display_bottom(console);
             }
+            ToggleDrawer(console) => {
+                let close = !self.wide && !self.session.drawer_closed && !self.session.profiling
+                    && self.session.console == console;
+                self.wide = false;
+                self.display_bottom(console);
+                self.session.drawer_closed = close;
+                self.session.assets.tree.focus = false;
+            }
+            AnimationController => self.animation_controller(),
+            SkySettings => self.request(json!({"op":"skySettings"})),
             Diagnose=>{
                 self.wide=false;
                 self.display_bottom(true);
@@ -911,6 +1287,7 @@ impl Studio {
             }
             Profiler=>{
                 self.wide=false;
+                self.session.drawer_closed=false;
                 if self.session.profiling{self.display_bottom(self.session.console);}
                 else{
                     self.session.profiling=true;
@@ -927,6 +1304,7 @@ impl Studio {
                 }
             }
             Refresh => {
+                self.session.thumbnails.changed(&[]);
                 self.refresh_assets();
                 if self.doc.project_explicit {
                     self.viewport.post(json!({"op":"refreshTables"}));
@@ -942,6 +1320,35 @@ impl Studio {
         let stroke = &event.keystroke;
         let k = stroke.key.as_str();
         let m = stroke.modifiers;
+        if self.session.playing && m.control && k == "p" && !event.is_held {
+            self.cancel_inspector_input();
+        }
+        if k == "escape" && self.session.tiles.target.is_some() && self.session.text.is_none() && self.entry.is_none() {
+            self.exit_tiles();
+            self.status = "已退出瓦片绘制".into();
+            cx.notify();
+            return;
+        }
+        if k == "escape" && self.session.place_kind.take().is_some() {
+            self.cancel_placement();
+            self.status = "已取消放置".into();
+            cx.notify();
+            return;
+        }
+        if k == "escape" && self.session.gesture.is_some() {
+            self.abort_gesture();
+            cx.notify();
+            return;
+        }
+        if k == "escape" && cx.stop_active_drag(window) {
+            self.cancel_placement();
+            cx.notify();
+            return;
+        }
+        if k == "escape" && self.session.docking.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.session.slider.is_some() {
             if k == "escape" {
                 self.session.slider = None;
@@ -953,8 +1360,9 @@ impl Studio {
             self.text_key(stroke, window, cx);
             return;
         }
-        if k == "escape" && self.selected_media().is_some() {
+        if k == "escape" && !self.session.playing && self.selected_file().is_some() && !self.wide {
             self.dismiss_media();
+            self.session.selected_asset = None;
             cx.notify();
             return;
         }
@@ -971,7 +1379,7 @@ impl Studio {
                     if let Ok(n) = value.parse::<f32>()
                         && n.is_finite()
                     {
-                        self.change(|state| state.values[axis] = n);
+                        self.set_axis_value(axis,n,true);
                     } else {
                         self.entry = Some((axis, value));
                     }
@@ -988,16 +1396,24 @@ impl Studio {
             cx.notify();
             return;
         }
-        if !m.control
-            && self.session.playing
-            && self.session.game
+        if self.session.playing && self.session.game && m.shift && k == "f1" {
+            self.release_game_input();
+            cx.notify();
+            return;
+        }
+        if self.accepts_game_input()
             && !matches!(k, "escape" | "f1" | "f8")
+            && !(m.control && k == "p")
         {
-            if let Some(key) = game_key(k)
-                && self.session.held.insert(key.clone())
-            {
-                self.viewport
-                    .post(json!({"op":"key","key":key,"down":true}));
+            if !self.session.composing {
+                self.game_modifiers();
+                if let Some(key) = game_key(k) {
+                    self.game_button(&key, true);
+                }
+                // GPUI filters control characters from WM_CHAR.
+                if k == "backspace" {
+                    self.viewport.post(json!({"op":"text","text":"\u{8}"}));
+                }
             }
             return;
         }
@@ -1014,7 +1430,27 @@ impl Studio {
         if event.is_held && (flight::Flight::is_direction(k) || (m.control && k == "p")) {
             return;
         }
+        if self.session.assets.tree.focus && !self.wide && !self.session.drawer_closed && !self.session.console
+            && !self.session.profiling && self.project_key(k, m.control, window, cx) {
+            cx.notify();
+            return;
+        }
+        if self.world_key(event, window, cx) {return;}
+        if !m.control && self.session.can_preview_camera()
+            && let Some(command) = view_tools::shortcut(k, m.alt, m.shift)
+        {
+            if !event.is_held { self.act(Action::ViewTool(command), window, cx); }
+            return;
+        }
+        if !m.shift && !event.is_held
+            && let Some(command) = views::shortcut(k, m.control, m.alt)
+            && self.session.allows_view_command(command)
+        {
+            self.act(Action::EditView(command), window, cx);
+            return;
+        }
         let action = match (m.control, k) {
+            (true, "space") if !event.is_held => Action::ToggleDrawer(false),
             (true, "s") if m.alt => Action::Backup,
             (true, "s") if m.shift => Action::SaveAs,
             (true, "s") => Action::Save,
@@ -1044,7 +1480,7 @@ impl Studio {
             (true, "f") if m.shift => Action::Align,
             (true, "f") => Action::Search,
             (true, "r") => Action::Refresh,
-            (false, "escape") if self.session.playing => Action::Stop,
+            (_, "escape") if self.session.playing => Action::Stop,
             (false, "escape") if self.wide => Action::Expand,
             (false, "delete") => Action::Delete,
             (false, "f2") => Action::Rename,
@@ -1057,6 +1493,10 @@ impl Studio {
             (false, "z") => Action::Axis(2),
             (false, "f") => Action::Focus,
             (false, "g") => Action::Grid,
+            (false, "o") if self.session.can_edit_views() && !event.is_held => Action::Projection,
+            (false, "h") if m.shift => Action::ShowAll,
+            (false, "h") => Action::Hide,
+            (false, "i") if !event.is_held => Action::Isolate,
             (false, "home") => Action::Home,
             (false, "space") => Action::Expand,
             (false, "left" | "right")
@@ -1100,22 +1540,27 @@ impl Studio {
 
     pub fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.flight_input(&event.keystroke.key, false, event.keystroke.modifiers.shift);
-        if let Some(key) = game_key(&event.keystroke.key)
-            && self.session.held.remove(&key)
-        {
-            self.viewport
-                .post(json!({"op":"key","key":key,"down":false}));
+        if let Some(key) = game_key(&event.keystroke.key) {
+            self.game_button(&key, false);
         }
     }
 
     pub fn release_keys(&mut self) {
+        self.session.tiles.points.clear();
+        self.cancel_world_pointer();
+        self.abort_gesture();
+        self.session.place_kind = None;
+        self.session.docking = None;
+        self.session.resize = None;
         self.stop_flight();
         self.drag = None;
         self.session.orbit = false;
         self.session.gesture = None;
-        for key in self.session.held.drain() {
-            self.viewport
-                .post(json!({"op":"key","key":key,"down":false}));
+        self.session.cursor.release();
+        self.session.composing = false;
+        self.session.held.clear();
+        if self.session.playing {
+            self.viewport.post(json!({"op":"clearInput"}));
         }
     }
 
@@ -1131,15 +1576,18 @@ impl Studio {
         }
         self.session.text = None;
         self.entry = None;
+        if self.viewport.over_preview(event.position) { return; }
         if self.session.game {
-            if self.session.playing && !self.session.paused && event.button == MouseButton::Left {
+            self.session.game_released = false;
+            if self.accepts_game_input() {
+                self.session.cursor.capture(&self.viewport);
+                self.game_modifiers();
                 let bounds = self.viewport.bounds.get();
                 let p = event.position - bounds.origin;
-                self.session.held.insert("Mouse0".into());
-                self.viewport
-                    .post(json!({"op":"key","key":"Mouse0","down":true}));
+                self.game_button(play_input::mouse_name(event.button), true);
+                let op = if event.button == MouseButton::Left { "click" } else { "pointer" };
                 self.viewport.post(
-                    json!({"op":"click","x":p.x/bounds.size.width,"y":p.y/bounds.size.height}),
+                    json!({"op":op,"x":p.x/bounds.size.width,"y":p.y/bounds.size.height}),
                 );
             }
             cx.notify();
@@ -1148,19 +1596,41 @@ impl Studio {
         if self.looking() {
             return;
         }
+        if self.tile_press(event) || self.world_press(event) {
+            cx.notify();
+            return;
+        }
+        if let Some(shape) = self.session.place_kind.take() {
+            if event.button == MouseButton::Left {
+                self.place_shape(shape, event.position, event.modifiers.control, true);
+            } else {
+                self.cancel_placement();
+            }
+            cx.notify();
+            return;
+        }
         if event.button != MouseButton::Left
             || event.modifiers.alt
             || self.session.tool == Tool::Pan
         {
             self.drag = Some((event.button, event.position));
-            self.session.context_click = (event.button == MouseButton::Right
+            // A short left click with the hand tool can operate the orientation
+            // overlay. Keep ordinary panning immediate outside its corner.
+            let bounds = self.viewport.bounds.get();
+            let orientation = event.button == MouseButton::Left
+                && self.session.tool == Tool::Pan
+                && self.session.before_2d.is_none()
+                && bounds.right() - event.position.x < px(110.)
+                && event.position.y - bounds.top() < px(110.);
+            self.session.context_click = ((event.button == MouseButton::Right || orientation)
+                && self.session.world.mode.is_none()
                 && !self.session.playing
                 && !event.modifiers.alt)
                 .then_some(event.position);
             self.session.orbit = event.modifiers.alt
                 && event.button == MouseButton::Left
                 && self.session.before_2d.is_none();
-        } else if !self.session.playing {
+        } else {
             let p = event.position - self.viewport.bounds.get().origin;
             let dpi = w.scale_factor();
             let (x, y) = (f32::from(p.x) * dpi, f32::from(p.y) * dpi);
@@ -1172,6 +1642,7 @@ impl Studio {
                 y,
             );
             self.session.gesture = Some(Gesture {
+                dpi,
                 handle: hit,
                 ui: self
                     .session
@@ -1179,17 +1650,18 @@ impl Studio {
                     .filter(|_| self.session.tool == Tool::Move && self.doc.group.is_empty())
                     .and_then(|rect| rect.hit(self.doc.id, x, y, dpi, hit)),
                 start: event.position,
-                before: self.doc.nodes[self.doc.id].state,
                 changed: false,
             });
         }
         cx.notify();
     }
 
-    pub fn pointer_up(&mut self, e: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn pointer_up(&mut self, e: &gpui::MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
         if self.benchmark.is_some() {
             return;
         }
+        self.game_button(play_input::mouse_name(e.button), false);
+        if self.tile_release(e) || self.world_release(e) {cx.notify(); return;}
         if e.button == MouseButton::Right {
             let bounds = self.viewport.bounds.get();
             let clicked = self.looking()
@@ -1207,38 +1679,63 @@ impl Studio {
             }
         }
         if self.drag.is_some_and(|(button, _)| button == e.button) {
+            if e.button == MouseButton::Left
+                && self.session.context_click.take().is_some_and(|p| click_distance(p, e.position) < 4.)
+            {
+                let b = self.viewport.bounds.get();
+                if b.contains(&e.position) {
+                    let p = e.position - b.origin;
+                    self.viewport.post(json!({
+                        "op":"pick", "orientationOnly":true,
+                        "x":p.x/b.size.width, "y":p.y/b.size.height
+                    }));
+                }
+            }
             self.drag = None;
             self.session.orbit = false;
         }
         if e.button == MouseButton::Left {
-            if self.session.held.remove("Mouse0") {
-                self.viewport
-                    .post(json!({"op":"key","key":"Mouse0","down":false}));
+            if let Some(mut drag) = self.session.docking.take() {
+                drag.update(e.position, w.viewport_size());
+                if let Some(target) = drag.target {
+                    self.session.layout.place(drag.panel, target);
+                }
             }
             self.finish_slider(e.position.x);
             self.finish_scrub();
             self.session.hierarchy_drag = None;
             self.session.resize = None;
-            if let Some(drag) = self.session.gesture.take()
-                && !drag.changed
-                && f32::from(e.position.x - drag.start.x).abs()
-                    + f32::from(e.position.y - drag.start.y).abs()
-                    < 4.
-            {
-                let b = self.viewport.bounds.get();
-                let p = e.position - b.origin;
-                self.viewport
-                    .post(json!({"op":"pick","x":p.x/b.size.width,"y":p.y/b.size.height}));
+            if let Some(drag) = self.session.gesture.take() {
+                if drag.changed && drag.ui.is_none() {
+                    if drag.handle == handles::Hit::Miss {
+                        self.box_select(drag.start, e.position, true, e.modifiers);
+                    } else {
+                        self.viewport.post(json!({"op":"transformDrag","end":"commit"}));
+                    }
+                } else if !drag.changed && click_distance(e.position, drag.start) < 4. {
+                    if let Some([x,y]) = asset_menu::viewport_point(self.viewport.bounds.get(), e.position) {
+                        self.viewport.post(json!({"op":"pick","x":x,"y":y,
+                            "ctrl":e.modifiers.control, "shift":e.modifiers.shift}));
+                    }
+                }
             }
         }
         cx.notify();
     }
 
     pub fn motion(&mut self, event: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if cx.has_active_drag() { self.session.place_kind = None; }
+        if let Some(shape) = self.session.place_kind {
+            self.place_shape(shape, event.position, event.modifiers.control, false);
+            return;
+        }
         if self.benchmark.is_some() {
             return;
         }
-        if self.session.game && self.session.playing && !self.session.paused {
+        if self.accepts_game_input() {
+            if self.session.cursor.motion(&self.viewport) {
+                return;
+            }
             let bounds = self.viewport.bounds.get();
             if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
                 let p = event.position - bounds.origin;
@@ -1256,6 +1753,15 @@ impl Studio {
             cx.notify();
             return;
         }
+        if let Some(drag) = self.session.docking.as_mut() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                drag.update(event.position, w.viewport_size());
+            } else {
+                self.session.docking = None;
+            }
+            cx.notify();
+            return;
+        }
         if let Some((panel, start, original)) = self.session.resize {
             if !event.dragging() {
                 self.session.resize = None;
@@ -1264,27 +1770,29 @@ impl Studio {
             let size = w.viewport_size();
             let x = f32::from(event.position.x) - start;
             let y = f32::from(event.position.y) - start;
+            let layout = self.session.layout;
             match panel {
-                0 => {
-                    self.session.left = (original + x).clamp(
-                        180.,
-                        (f32::from(size.width) - self.session.right - 480.).max(180.),
-                    )
+                0 => self.session.outliner = original + if layout.details_first { -y } else { y },
+                1 => self.session.right = original + if layout.details_left { x } else { -x },
+                5 => self.session.layout.tree_width = original + if layout.tree_left { x } else { -x },
+                3 => {
+                    let sides = if layout.full_drawer { 0. } else { self.session.side_width() };
+                    self.session.assets.tree.width = (original + x).clamp(
+                        120., (f32::from(size.width) - sides - 226.).max(120.),
+                    );
                 }
-                1 => {
-                    self.session.right = (original - x).clamp(
-                        276.,
-                        (f32::from(size.width) - self.session.left - 480.).max(276.),
-                    )
+                4 => {
+                    self.session.assets.tree.zoom = (original + x / 72.).clamp(0., 1.);
+                    self.session.assets.reveal.set(self.session.selected_asset);
                 }
-                _ => {
-                    self.session.bottom =
-                        (original - y).clamp(108., (f32::from(size.height) - 350.).max(108.))
-                }
+                2 => self.session.bottom = original - y,
+                _ => return,
             }
+            self.session.fit_panels(size.width.into(), size.height.into());
             cx.notify();
             return;
         }
+        if self.tile_motion(event) || self.world_motion(event, cx) {return;}
         self.apply_motion(event, cx);
     }
 
@@ -1293,9 +1801,7 @@ impl Studio {
             self.stop_flight();
             return;
         }
-        let steps = self
-            .preferences
-            .steps(self.session.snap || event.modifiers.control);
+        let steps = self.snap_steps(event.modifiers.control);
         if let Some(scrub) = self.scrub.as_mut() {
             if !event.dragging() {
                 self.finish_scrub();
@@ -1305,16 +1811,17 @@ impl Studio {
             if !scrub.changed && dx.abs() < 2. {
                 return;
             }
-            let record = !scrub.changed;
-            scrub.changed = true;
             let a = scrub.axis;
             let value = scrub.before.values[a] + dx * [0.025, 0.5, 0.01][a / 3];
-            self.doc.nodes[self.doc.id].state.values[a] = snap(value, steps[a / 3]);
-            self.sync(record);
+            let next = snap(value, steps[a / 3]);
+            if !self.doc.ids().iter().any(|&i| self.doc.nodes[i].state.values[a] != next) { return; }
+            let record = !scrub.changed;
+            scrub.changed = true;
+            self.set_axis_value(a, next, record);
             cx.notify();
         } else if let Some(g) = self.session.gesture.as_mut() {
             if !event.dragging() {
-                self.session.gesture = None;
+                self.abort_gesture();
                 return;
             }
             let delta = event.position - g.start;
@@ -1322,11 +1829,16 @@ impl Studio {
             if !g.changed && dx.abs() + dy.abs() < 4. {
                 return;
             }
+            // Scene clicks can select a runtime object. Gizmo, marquee and
+            // canvas drags are still edit-scene operations.
+            if self.session.playing {
+                self.session.gesture = None;
+                return;
+            }
             if let Some(drag) = g.ui {
                 if drag.id != self.doc.id
                     || self.saving
                     || self.session.busy
-                    || self.session.playing
                 {
                     self.session.gesture = None;
                     return;
@@ -1363,17 +1875,17 @@ impl Studio {
                 cx.notify();
                 return;
             }
+            let first = !g.changed;
+            g.changed = true;
             let Some((axis, dx, dy)) = g.handle.project(self.session.tool, dx, -dy) else {
+                let start = g.start;
+                self.box_select(start, event.position, false, event.modifiers);
                 return;
             };
-            let values = drag_values(g.before.values, self.session.tool, axis, dx, dy, steps);
-            if values != self.doc.nodes[self.doc.id].state.values {
-                let record = !g.changed;
-                g.changed = true;
-                self.doc.nodes[self.doc.id].state.values = values;
-                self.sync(record);
-                cx.notify();
-            }
+            let step = steps[match self.session.tool { Tool::Rotate => 1, Tool::Scale => 2, _ => 0 }];
+            let dpi = if self.session.tool == Tool::Move { g.dpi } else { 1. };
+            self.viewport.post(json!({"op":"transformDrag","first":first,
+                "axis":axis.map_or(-1, |i| i as i32),"dx":dx*dpi,"dy":dy*dpi,"step":step}));
         } else if let Some((button, previous)) = self.drag {
             if event.pressed_button != Some(button) {
                 if !self.looking() {
@@ -1430,6 +1942,15 @@ fn game_key(key: &str) -> Option<String> {
         "tab" => "Tab",
         "backspace" => "Back",
         "shift" => "LeftShift",
+        "home" => "Home",
+        "end" => "End",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        _ if key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n)) => {
+            return Some(key.to_uppercase());
+        }
         _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => {
             return Some(key.to_uppercase());
         }
@@ -1449,48 +1970,40 @@ fn snap(value: f32, step: f32) -> f32 {
     }
 }
 
-fn drag_values(
-    mut values: [f32; 9],
-    mode: Tool,
-    axis: Option<usize>,
-    x: f32,
-    y: f32,
-    steps: [f32; 3],
-) -> [f32; 9] {
-    let (row, delta) = match mode {
-        Tool::Pan => return values,
-        Tool::Move => (0, [x * 0.02, y * 0.02, x * 0.02]),
-        Tool::Rotate => (1, [y * 0.5, x * 0.5, x * 0.5]),
-        Tool::Scale => (2, [(x + y) * 0.01; 3]),
-    };
-    for i in 0..3 {
-        if let Some(lock) = axis {
-            if i != lock {
-                continue;
-            }
-        } else if row != 2 && i == 2 {
-            continue;
-        }
-        let index = 3 * row + i;
-        let value = snap(values[index] + delta[i], steps[row]);
-        values[index] = if row == 2 && value.abs() < 0.001 {
-            0.001
-        } else {
-            value
-        };
-    }
-    values
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn play_allows_inspection_and_visibility_only_among_scene_edits() {
+        use Action::*;
+        for action in [SelectAll, Enabled, Hide, Isolate, ShowAll, KeepTransforms(false)] {
+            assert!(action.available_during_play());
+        }
+        for action in [Save, SaveAs, Undo, Redo, Delete, Create("cube"), Duplicate,
+            Remove(0), Unparent, ApplyPrefab, Rename, InspectorRename] {
+            assert!(!action.available_during_play());
+        }
+    }
+
+    #[test]
+    fn gameplay_keys_match_player_codes() {
+        for (key, name) in [
+            ("w", "W"), ("1", "D1"), ("f11", "F11"),
+            ("pageup", "PageUp"), ("enter", "Return"), ("backspace", "Back"),
+        ] {
+            assert_eq!(game_key(key).as_deref(), Some(name));
+        }
+        assert!(game_key("f25").is_none());
+    }
+
     #[test]
     fn dialog_pages_match_bridge_and_require_edit_mode() {
         for (page, key) in [
             (DialogPage::Build, "build"),
             (DialogPage::Run, "run"),
             (DialogPage::Project, "project"),
+            (DialogPage::Layers, "layers"),
             (DialogPage::Preferences, "preferences"),
         ] {
             assert_eq!(json!(page), key);
@@ -1506,29 +2019,12 @@ mod tests {
         assert_eq!(reference_owner("墙壁   #0.1"), None);
     }
     #[test]
-    fn constrained_drag_respects_snap_and_untouched_axes() {
-        let initial = [1., 2., 3., 0., 0., 0., 1., 1., 1.];
-        let steps = Preferences::default().steps(true);
-        assert_eq!(
-            drag_values(initial, Tool::Move, Some(2), 34., 22., steps)[..3],
-            [1., 2., 3.5]
-        );
-        assert_eq!(
-            drag_values(initial, Tool::Rotate, None, 38., -60., steps)[3..6],
-            [-30., 15., 0.]
-        );
-        assert_eq!(
-            drag_values(initial, Tool::Scale, None, 45., 5., steps)[6..],
-            [1.5, 1.5, 1.5]
-        );
-        assert_eq!(
-            drag_values(initial, Tool::Pan, None, 1., 1., [0.; 3]),
-            initial
-        );
-        assert_eq!(
-            drag_values(initial, Tool::Move, Some(2), 34., 22., [0.25, 30., 0.5])[..3],
-            [1., 2., 3.75]
-        );
+    fn transform_snap_steps_and_camera_plane_drag() {
+        let [position, rotation, scale] = Preferences::default().steps(true);
+        assert_eq!(snap(3.68, position), 3.5);
+        assert_eq!(snap(-31., rotation), -30.);
+        assert_eq!(snap(1.48, scale), 1.5);
         assert_eq!(snap(0.3125, 0.), 0.3125);
+        assert_eq!(handles::Hit::Center.project(Tool::Move, 30., 20.), Some((None,30.,-20.)));
     }
 }

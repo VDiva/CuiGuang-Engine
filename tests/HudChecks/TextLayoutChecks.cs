@@ -57,5 +57,39 @@ static class TextLayoutChecks
         Check(effects.Quads.Count == 11 && effects.Quads.Count(q=>q.Scale==0) == 3 &&
             effects.Quads[1].Scale > effects.Quads[2].Scale && effects.Quads[3].Softness == 4,
             "highlight, underline, strike, scale, shadow, glow and outline layers");
+
+        var measure = UiLayout.MeasureText ?? throw new Exception("missing text measurement");
+        var scene = new Scene();
+        var label = SceneObjectFactory.Create(scene,"tmpText");
+        var caption = label.Get<HudComponent>()!;
+        caption.Text = "<b>第一行</b><br><size=125%>第二行内容</size>\nA V";
+        caption.FontSize = 28;
+        caption.Typography = basic with { CharacterSpacing=.7f, LineSpacing=3, ParagraphSpacing=4 };
+        var natural = measure(caption,float.PositiveInfinity);
+        var wrapped = measure(caption,84);
+        Check(natural == Layout(caption.Text,2000,2000,caption.Typography).PreferredSize &&
+            wrapped == Layout(caption.Text,84,2000,caption.Typography).PreferredSize && wrapped.Y > natural.Y,
+            "preferred text size matches rich SDF runs, manual lines and constrained wrapping");
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        for (int i=0;i<64;i++)
+        {
+            measure(caption,float.PositiveInfinity);
+            measure(caption,84);
+        }
+        Check(GC.GetAllocatedBytesForCurrentThread()-start < 4096,"layout reuses both text measurements");
+
+        label.Get<RectTransformComponent>()!.SizeDelta = new(84,10);
+        label.Add(new UiControllerComponent { Kind=UiControllerKind.ContentSizeFitter,
+            HorizontalFit=UiFitMode.Unconstrained, VerticalFit=UiFitMode.PreferredSize });
+        UiLayout.Rebuild(scene,800,600);
+        Check(UiLayout.TryResolve(label,800,600,out var box) && box.Width==84 && Math.Abs(box.Height-wrapped.Y)<1,
+            "fixed-width fitter adopts the rendered multiline height");
+        caption.Text = "AV";
+        caption.Typography = fit;
+        Check(measure(caption,84) == Layout("AV",84,2000,fit).PreferredSize,
+            "changed text and auto-size settings invalidate cached measurements");
+        var button = new HudComponent { Kind=HudKind.Button, Text="A <i>button</i>", FontSize=28 };
+        Check(measure(button,24) == Layout(button.Text,24,2000,UiTextStyle.Button).PreferredSize,
+            "button caption measures without control padding or implicit wrapping");
     }
 }

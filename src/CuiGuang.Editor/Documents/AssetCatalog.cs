@@ -12,6 +12,8 @@ partial class Studio
 {
     enum AssetFamily { Native, Creative, Logic, Play }
     sealed record AssetKind(string Extension, string Label, string Group, string Icon, AssetFamily Family, bool Place = true);
+    // UI and ordinary prefabs share the same file format and editor.
+    static readonly AssetKind uiPrefab = new(".prefab", "UI 预制体", "基础", "panels", AssetFamily.Native);
     static readonly AssetKind[] assetKinds =
     [
         new(".cgs", "场景", "基础", "scene", AssetFamily.Native, false),
@@ -21,11 +23,11 @@ partial class Studio
         new(".cgmat", "材质", "基础", "material", AssetFamily.Creative),
         new(".cgmi", "材质实例", "基础", "sphere", AssetFamily.Creative),
         new(".cgclip", "动画序列", "动画与演出", "play", AssetFamily.Logic),
-        new(".cgstate", "动画状态机", "动画与演出", "tree", AssetFamily.Logic),
+        new(".cgstate", "动画控制器", "动画与演出", "tree", AssetFamily.Logic),
         new(".cganim", "角色动画", "动画与演出", "game", AssetFamily.Play),
         new(".cgtimeline", "时间轴", "动画与演出", "clock", AssetFamily.Creative),
         new(".cgui", "UI 界面", "界面与特效", "panels", AssetFamily.Creative),
-        new(".cg2d", "2D 工程", "界面与特效", "frame", AssetFamily.Native, false),
+        new(".cg2d", "2D 工程", "界面与特效", "frame", AssetFamily.Native),
         new(".cgfx", "粒子特效", "界面与特效", "sun", AssetFamily.Play),
         new(".cgworld", "地形与植被", "世界与关卡", "leaf", AssetFamily.Creative),
         new(".cgphys", "物理场景", "世界与关卡", "cube", AssetFamily.Play, false),
@@ -75,11 +77,22 @@ partial class Studio
                 owner = new() { Header = Caption(group.First().Icon, group.Key), InputGestureText = "›" };
                 root.Items.Add(owner);
             }
-            foreach (var entry in group)
+            void AddOption(AssetKind entry)
             {
                 var option = new MenuItem { Header = Caption(entry.Icon, entry.Label), InputGestureText = entry.Extension };
                 option.Click += (_, _) => RequestResource(entry, directory);
                 owner.Items.Add(option);
+            }
+            foreach (var entry in group)
+            {
+                AddOption(entry);
+                if (entry.Extension == ".prefab") AddOption(uiPrefab);
+            }
+            if (group.Key == "基础" && ModelStudioAvailable)
+            {
+                var model = new MenuItem { Header = Caption("cube", "新建 FBX 模型…"), InputGestureText = ".fbx" };
+                model.Click += (_, _) => ProjectAction(() => RequestFbx(directory));
+                owner.Items.Add(model);
             }
         }
         return root;
@@ -92,27 +105,45 @@ partial class Studio
         ProjectAction(() =>
         {
             directory ??= CurrentFolder;
-            string stem = kind.Extension == ".cs" ? "PlayerController" :
+            string stem = kind == uiPrefab ? "NewPanel" : kind.Extension == ".cs" ? "NewBehaviourScript" :
                 kind.Extension == ".xlsx" && ProjectTables.InFolder(project.Root, directory) ? "Test" : parentMaterial != null
                 ? Path.GetFileNameWithoutExtension(parentMaterial.Path) + "_实例" : "新建" + kind.Label;
+            bool Taken(string candidate)
+            {
+                static bool Exists(string file) => Path.Exists(file) || Path.Exists(file + ".meta");
+                if (Exists(Path.Combine(directory, candidate + kind.Extension))) return true;
+                if (kind != uiPrefab) return false;
+                var output = UiPrefabScripts.Output(project.Root, candidate);
+                return Exists(output.Code) || Exists(output.Business);
+            }
             string proposed = stem;
-            for (int i = 1; Path.Exists(Path.Combine(directory, proposed + kind.Extension)); i++) proposed = stem + i;
+            for (int i = 1; Taken(proposed); i++) proposed = stem + i;
             if (ProjectNamePrompt("新建" + kind.Label, proposed, kind.Extension) is not string name) return;
-            var item = CreateResourceFile(directory, name, kind.Extension, path => CreateAsset(kind, path, parentMaterial));
+            var item = CreateFromTemplate(directory, name, kind, parentMaterial);
             if (scriptOwner != null && scene.Objects.Contains(scriptOwner)) AttachScript(item.Path, scriptOwner);
             Log("已创建  ·  " + item.Name + "    双击编辑");
+            if (kind.Extension == ".cgstate") UseResource(item);
         });
     }
 
-    ProjectAsset CreateResourceFile(string directory, string name, string extension, Action<string> write)
+    ProjectAsset CreateFromTemplate(string directory, string name, AssetKind kind, ProjectAsset? parent = null) =>
+        CreateResourceFile(directory, name, kind.Extension, path => CreateAsset(kind, path, parent), uiGenerated: kind == uiPrefab);
+
+    ProjectAsset CreateResourceFile(string directory, string name, string extension, Action<string> write, bool uiGenerated = false)
     {
         var path = project!.Destination(directory, name + extension);
         if (Path.Exists(path) || Path.Exists(path + ".meta")) throw new IOException("已有同名资源，请换一个名称。");
         write(path);
-        SyncProject();
+        SyncProject(generatedPrefab: uiGenerated ? path : null);
         var item = project.At(path) ?? throw new IOException("项目未能识别新资源。");
+        RevealCreatedAsset(item);
+        return item;
+    }
+
+    void RevealCreatedAsset(ProjectAsset item)
+    {
         assetFilter.Clear();
-        BrowseFolder(directory);
+        BrowseFolder(Path.GetDirectoryName(item.Path)!);
         if (activePage != null && !drawerOpen) ToggleDrawer();
         else if (activePage == null) ShowPane(Pane.Project);
         if (tiles.Children.OfType<Button>().FirstOrDefault(b => b.Tag is ProjectAsset a && a.Id == item.Id) is { } tile)
@@ -120,7 +151,6 @@ partial class Studio
             Highlight(tile, true); currentTile = tile;
             Dispatcher.InvokeAsync(() => tile.BringIntoView());
         }
-        return item;
     }
 
     void CreateAsset(AssetKind kind, string path, ProjectAsset? parent = null)
@@ -129,10 +159,12 @@ partial class Studio
         switch (kind.Extension)
         {
             case ".cgs":
-                var world = World.Create(false); world.Name = name;
+                var world = World.CreateEditorScene(false); world.Name = name;
                 SceneFile.Save(world, path); break;
+            case ".prefab" when kind == uiPrefab:
+                UiPrefabScripts.Create(project!.Root, path); break;
             case ".prefab":
-                var tree = World.Create(false);
+                var tree = World.CreateEditorScene(false);
                 var root = primitives[0].Clone(); root.Name = name;
                 tree.Objects.Add(root); PrefabAsset.Save(tree, root, path); break;
             case ".cs": WriteNewScript(path); break;

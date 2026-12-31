@@ -16,6 +16,7 @@ partial class Studio
     readonly List<Border> panelHosts = [];
     readonly Dictionary<Pane, Window> floatingWindows = [];
     DockLayout layout = null!;
+    DockNode? collapsedBrowser;
     Pane? zoom;
     bool expanded => zoom != null;
     bool closingWorkspace, rebuilding;
@@ -27,14 +28,14 @@ partial class Studio
         var sceneActions = BuildScreen();
         var plus = Tool("plus", "添加游戏对象", () => { });
         plus.Click += (_, _) => ShowCreateMenu(plus);
-        panels[Pane.Scene] = new("场景", "cube", screen, sceneActions);
+        panels[Pane.Scene] = new("视口", "cube", screen, sceneActions);
         panels[Pane.Game] = new("游戏", "game", gameScreen, Row(Text("主摄像机", Soft, 11.5).Margin(8),
             Tool("expand", "最大化游戏视口", () => ToggleZoom(Pane.Game))));
-        panels[Pane.Hierarchy] = new("层级", "tree", BuildHierarchyBody(), plus);
+        panels[Pane.Hierarchy] = new("世界大纲", "tree", BuildHierarchyBody(), plus);
         inspectorScroll = Scroll(inspector);
-        panels[Pane.Inspector] = new("属性检查器", "sliders", inspectorScroll, Tool("more", "对象操作", ObjectMenu));
-        panels[Pane.Project] = new("项目", "folder", BuildProjectBody(), ProjectActions());
-        panels[Pane.Console] = new("控制台", "console", Scroll(console),
+        panels[Pane.Inspector] = new("细节", "sliders", inspectorScroll, Tool("more", "对象操作", ObjectMenu));
+        panels[Pane.Project] = new("内容浏览器", "folder", BuildProjectBody(), ProjectActions());
+        panels[Pane.Console] = new("输出日志", "console", Scroll(console),
             Tool("trash", "清空控制台", ClearConsole));
         layout = LoadLayout() ?? DockLayout.Default(Width, Height);
         gameView = layout.Find(Pane.Game)?.Active == Pane.Game && layout.Find(Pane.Scene)?.Active != Pane.Scene;
@@ -46,7 +47,11 @@ partial class Studio
     DockLayout? LoadLayout()
     {
         if (args.Contains("--check")) return null;
-        try { return File.Exists(LayoutFile) ? DockLayout.Parse(File.ReadAllText(LayoutFile)) : null; }
+        try
+        {
+            var saved = File.Exists(LayoutFile) ? DockLayout.Parse(File.ReadAllText(LayoutFile)) : null;
+            return saved?.IsPreviousDefault(Width, Height) == true ? null : saved;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
@@ -69,6 +74,7 @@ partial class Studio
     void ResetLayout()
     {
         zoom = null;
+        collapsedBrowser = null;
         layout = DockLayout.Default(ActualWidth, ActualHeight);
         gameView = false;
         BuildWorkspace();
@@ -104,6 +110,7 @@ partial class Studio
         }
         else if (layout.Find(pane) is { } node)
         {
+            if (collapsedBrowser == node) { collapsedBrowser = null; rebuild = true; }
             if (zoom != null && zoom != pane) { zoom = null; rebuild = true; }
             if (node.Active != pane) { node.Active = pane; rebuild = true; }
             if (rebuild) BuildWorkspace();
@@ -143,6 +150,9 @@ partial class Studio
     UIElement BuildBranch(DockNode node)
     {
         if (node.A == null) return BuildGroup(node, false);
+        // Leave the split and its exact proportions in the model while the drawer is closed.
+        if (node.A == collapsedBrowser) return BuildBranch(node.B!);
+        if (node.B == collapsedBrowser) return BuildBranch(node.A);
         bool stacked = node.Vertical;
         var area = new Grid { ClipToBounds = true };
         var one = BuildBranch(node.A);
@@ -155,11 +165,11 @@ partial class Studio
             ResizeBehavior = GridResizeBehavior.PreviousAndNext,
             Background = B(Edge), ShowsPreview = true, Focusable = false
         };
-        divider.MouseEnter += (_, _) => divider.Background = B("#C7834F");
+        divider.MouseEnter += (_, _) => divider.Background = B(FocusBlue);
         divider.MouseLeave += (_, _) => divider.Background = B(Edge);
         double Minimum(DockNode child) => stacked
             ? (child.Tabs.Contains(Pane.Project) ? 175 : 118)
-            : (child.Tabs.Contains(Pane.Inspector) ? 246 : 164);
+            : (child.Leaves().Any(g => g.Tabs.Contains(Pane.Inspector)) ? 260 : 164);
         if (stacked)
         {
             area.RowDefinitions.Add(new() { Height = new(node.Ratio, GridUnitType.Star), MinHeight = Minimum(node.A) });
@@ -211,7 +221,7 @@ partial class Studio
         var actions = new Border { Child = spec.Actions, VerticalAlignment = VerticalAlignment.Center };
         var body = new Border { Child = spec.Body, ClipToBounds = true };
         panelHosts.Add(actions); panelHosts.Add(body);
-        var header = Box(Docked(null, Row(actions, options), scroller), Header, 33);
+        var header = Box(Docked(null, Row(actions, options), scroller), Dark, 33);
         surface.Children.Add(Below(header, body));
         // When narrow, keep every tab reachable and give the tools a row of their own.
         var toolRow = new Border { Background = B(Header), Visibility = Visibility.Collapsed };
@@ -225,9 +235,8 @@ partial class Studio
         void Fit()
         {
             var wideTools = id is Pane.Scene or Pane.Project;
-            double needed = (id == Pane.Scene ? 390 : wideTools ? 255 : id == Pane.Game ? 110 : 32) + Math.Min(200, 76 * node.Tabs.Count) + 26;
-            bool stacked = id == Pane.Project
-                ? surface.ActualWidth < 240 : wideTools && surface.ActualWidth < needed;
+            double needed = spec.Actions.DesiredSize.Width + Math.Min(230, tabs.DesiredSize.Width) + 26;
+            bool stacked = wideTools && surface.ActualWidth < needed;
             if (stacked && actions.Child != null)
             {
                 actions.Child = null;
@@ -257,9 +266,12 @@ partial class Studio
     Border MakeTab(Pane pane, bool current)
     {
         var spec = panels[pane];
-        var tab = Box(Caption(spec.Icon, spec.Name, current ? Fg : Soft).Margin(11), current ? Bg : Header, 33);
-        tab.BorderThickness = new Thickness(0, 0, 0, 2);
-        tab.BorderBrush = B(current ? Accent : "Transparent");
+        var tab = Box(Row(Icon(spec.Icon, current ? Accent : Muted),
+            Text(spec.Name, current ? Fg : Soft, 12.5, current).Margin(6, 0, 0)).Margin(13),
+            current ? Bg : Dark, 31).Margin(1, 2, 0, 0);
+        tab.CornerRadius = new(4, 4, 0, 0);
+        tab.BorderThickness = new Thickness(0, 2, 0, 0);
+        tab.BorderBrush = B(current ? FocusBlue : "Transparent");
         tab.ToolTip = spec.Name + "    拖动停靠  ·  双击最大化  ·  右键选项";
         tab.Cursor = Cursors.Hand;
         if ((pane is Pane.Scene or Pane.Hierarchy) && !current)
@@ -271,8 +283,8 @@ partial class Studio
                     Dispatcher.BeginInvoke(() => ShowPane(pane));
             };
         }
-        tab.MouseEnter += (_, _) => { if (!current) tab.Background = B("#373B42"); };
-        tab.MouseLeave += (_, _) => { if (!current) tab.Background = B(Header); };
+        tab.MouseEnter += (_, _) => { if (!current) tab.Background = B(Header); };
+        tab.MouseLeave += (_, _) => { if (!current) tab.Background = B(Dark); };
         tab.MouseRightButtonUp += (_, e) => { e.Handled = true; PanelMenu(pane); };
         tab.MouseLeftButtonDown += (_, e) =>
         {

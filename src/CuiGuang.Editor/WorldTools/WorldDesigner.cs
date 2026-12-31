@@ -20,7 +20,7 @@ sealed class WorldDesigner : UserControl
     readonly Button[] tabs = new Button[6];
     readonly List<State> past=[],future=[];
     int revision, nextRevision, saved;
-    record State(WorldPlan Plan,ClimateComponent Sky,bool Enabled,Vector2[] Draft,int Revision);
+    record State(WorldPlan Plan,ClimateComponent Sky,bool Enabled,WorldLine Draft,int Revision);
     WorldPlan Plan => map.Plan;
     ClimateComponent sky;
     bool useSky;
@@ -32,7 +32,7 @@ sealed class WorldDesigner : UserControl
     Random random;
     Vector2? last;
 
-    public WorldDesigner(string title,WorldAsset asset,Action<WorldAsset> newScene)
+    public WorldDesigner(string title,WorldAsset asset,Action<WorldAsset>? newScene, string mode="terrain")
     {
         Background=B(Dark); Foreground=B(Fg);
         HorizontalContentAlignment=HorizontalAlignment.Stretch;
@@ -48,10 +48,10 @@ sealed class WorldDesigner : UserControl
             Text(title,Soft));
         var fresh=Btn("在新场景打开","使用草稿创建带主摄像机的新场景",()=>
         {
-            try { newScene(Export()); }
+            try { newScene?.Invoke(Export()); }
             catch(Exception ex) { hint.Text=ex.Message; }
         });
-        var top = Box(Docked(heading,Row(fresh,Line(),grid),stats.Margin(20,0)).Margin(16),Header,49);
+        var top = Box(Docked(heading,newScene == null ? grid : Row(fresh,Line(),grid),stats.Margin(20,0)).Margin(16),Header,49);
         var switcher=new UniformGrid{Columns=3,Rows=2};
         string[] labels=["地形","植被","样条","白盒","生成","天气"];
         string[] keys=["scene","leaf","move","cube","sliders","sun"];
@@ -89,7 +89,8 @@ sealed class WorldDesigner : UserControl
             else return;
             e.Handled=true;
         };
-        SelectPage(Page.Ground); Refresh();
+        SelectPage(mode switch { "foliage" => Page.Plants, "spline" => Page.Spline, "blocks" => Page.Blocks,
+            _ => Page.Ground }); Refresh();
     }
 
     void Remember()
@@ -97,7 +98,9 @@ sealed class WorldDesigner : UserControl
         if(past.Count>=32) past.RemoveAt(0);
         past.Add(Snapshot());future.Clear();revision=++nextRevision;
     }
-    State Snapshot()=>new(Plan.Copy(),(ClimateComponent)sky.Clone(),useSky,[..map.Draft],revision);
+    WorldLine DraftLine()=>new((LineKind)line,[..map.Draft],width,
+        (LineKind)line==LineKind.River ? map.RiverSpeed : speed);
+    State Snapshot()=>new(Plan.Copy(),(ClimateComponent)sky.Clone(),useSky,DraftLine(),revision);
     void History(bool redoMode)
     {
         var source=redoMode?future:past;
@@ -106,7 +109,8 @@ sealed class WorldDesigner : UserControl
         var state=source[^1];source.RemoveAt(source.Count-1);
         map.Plan=state.Plan;seed=Plan.Seed;random=new(seed);
         sky=state.Sky;useSky=state.Enabled;revision=state.Revision;
-        map.Draft.Clear();map.Draft.AddRange(state.Draft);
+        map.Draft.Clear();
+        if (state.Draft.Nodes.Length>0) RestoreDraft(state.Draft);
         SelectPage(page);Refresh(true);
     }
     void Refresh(bool surface=false)
@@ -214,10 +218,14 @@ sealed class WorldDesigner : UserControl
                 map.Tool=(LineKind)line;map.LineWidth=width;
                 if (line==3) Range("巡游速度  /  m·s⁻¹",speed,.1f,15,.1f,v=>speed=v);
                 else Range(line==2?"围栏高度  /  m":"线宽  /  m",width,.2f,8,.1f,v=>width=map.LineWidth=v);
+                if (map.Tool==LineKind.River)
+                    Range("流速  /  m·s⁻¹",map.RiverSpeed,-50,50,.1f,v=>map.RiverSpeed=v);
                 Command("完成线条   Enter",Finish,true);
                 Command("编辑最后一条",EditLast);
                 Command("放弃当前线条   Esc",()=>{Remember();map.Draft.Clear();Refresh();});
-                Note("至少放置两个点。移动路径会生成一颗往返运行的光球，进入预览后可以看到。");
+                Note(map.Tool==LineKind.River
+                    ? "至少放置两个点。箭头显示水流方向，正值沿绘制方向，负值逆向。流速为 0 时水流停止。"
+                    : "至少放置两个点。移动路径会生成一颗往返运行的光球，进入预览后可以看到。");
                 break;
             case Page.Blocks:
                 hint.Text="单击放置  ·  右键移除附近的建筑";
@@ -252,15 +260,20 @@ sealed class WorldDesigner : UserControl
                 if (useSky)
                 {
                     TitleRow("天空");
-                    Choice(["晴朗","降雨","飘雪","雷雨"],(int)sky.Weather,i=>{Remember();sky.Weather=(SkyWeather)i;});
-                    Range("起始时间  /  时",sky.Hour,0,23.9f,.1f,v=>sky.Hour=v,true);
-                    Range("一天时长  /  秒",sky.DaySeconds,0,900,5,v=>sky.DaySeconds=v,true);
+                    Choice(Enum.GetNames<SkyWeather>().Select(SceneComponentField.Option).ToArray(),(int)sky.Weather,i=>{Remember();sky.Weather=(SkyWeather)i;});
+                    Range("天气强度",sky.Density,0,1,.01f,v=>sky.Density=v,true);
                     Range("风速",sky.Wind,-5,5,.1f,v=>sky.Wind=v,true);
-                    Range("降水强度",sky.Density,0,1,.01f,v=>sky.Density=v,true);
                     TitleRow("立体云层");
                     Choice(["开启","关闭"],sky.Clouds?0:1,i=>{Remember();sky.Clouds=i==0;});
+                    TitleRow("日照");
+                    Choice(["昼夜循环","保留布光"],sky.DriveSun?0:1,i=>{Remember();sky.DriveSun=i==0;});
+                    if (sky.DriveSun)
+                    {
+                        Range("起始时间  /  时",sky.Hour,0,23.9f,.1f,v=>sky.Hour=v,true);
+                        Range("一天时长  /  秒",sky.DaySeconds,0,900,5,v=>sky.DaySeconds=v,true);
+                    }
                 }
-                Note("一天时长设为 0 可固定时刻。运行时会驱动全场景平行光和环境参数，雷雨模式含闪光效果。");
+                Note("开启昼夜循环后，运行时会按时刻调整全场景日照。一天时长设为 0 可固定时刻。雷雨模式含短暂闪光。");
                 break;
         }
         map.InvalidateVisual();
@@ -275,15 +288,21 @@ sealed class WorldDesigner : UserControl
     {
         if (Plan.Lines.Count==0 || map.Draft.Count>0) {hint.Text="请先完成当前线条，且草图中需已有路径。";return;}
         Remember(); var curve=Plan.Lines[^1];Plan.Lines.RemoveAt(Plan.Lines.Count-1);
-        line=(int)curve.Kind;width=curve.Width;speed=curve.Speed;
-        map.Draft.AddRange(curve.Nodes);SelectPage(Page.Spline);Refresh();
+        RestoreDraft(curve);SelectPage(Page.Spline);Refresh();
+    }
+    void RestoreDraft(WorldLine curve)
+    {
+        line=(int)curve.Kind;width=curve.Width;
+        if (curve.Kind==LineKind.River) map.RiverSpeed=curve.Speed;
+        else speed=curve.Speed;
+        map.Draft.AddRange(curve.Nodes);
     }
     void Finish()
     {
         if (Plan.Lines.Count>=64) { hint.Text="每张草图最多 64 条路径。";return; }
         if(map.Draft.Count<2 || WorldPlan.PathSamples([..map.Draft]).Length<2)
         {hint.Text="至少放置两个不同的点。";return;}
-        Remember();Plan.Lines.Add(new((LineKind)line,[..map.Draft],width,speed));map.Draft.Clear();
+        Remember();Plan.Lines.Add(DraftLine());map.Draft.Clear();
         SelectPage(Page.Spline);Refresh();
     }
     void Dab(Vector2 p,bool erase=false)
@@ -365,6 +384,15 @@ sealed class WorldDesigner : UserControl
         if(Plan.Lines.Count!=count || map.Draft.Count!=3) throw new InvalidOperationException("草图撤销失败。");
         History(true);
         if(Plan.Lines.Count!=count+1) throw new InvalidOperationException("草图重做失败。");
+        EditLast();line=(int)LineKind.River;SelectPage(Page.Spline);
+        tools.Children.OfType<Slider>().Last().Value=-2.5;
+        Finish();
+        if (Plan.Lines[^1] is not {Kind:LineKind.River, Speed:-2.5f} || speed<=0)
+            throw new InvalidOperationException("河流速度或巡游速度错误。");
+        map.RiverSpeed=0;
+        EditLast();
+        if (map.RiverSpeed!=-2.5f) throw new InvalidOperationException("重新编辑时未恢复河流速度。");
+        Finish();
         SelectPage(Page.Blocks);Down(default,1);Erase(default);
         SelectPage(Page.Ground);Dab(default);
         var sample=WorldBuilder.CreateScene(Plan,sky);

@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Security.Cryptography;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 
@@ -116,6 +118,69 @@ try
     Check(broken.Issues.Any(i => i.Line == 7 && i.Message.Contains("BadSymbol")), "Roslyn source line changed");
     Console.WriteLine("PASS  invalid network signatures, duplicate names, compiler source locations");
 
+    // These sources are distributed as scripts. Compiling them via MSBuild alone
+    // can hide missing references and imports provided only by the .NET SDK.
+    foreach (string name in new[] { "Entities", "Multiplayer", "Backpack", "Orbit", "Tweening" })
+    {
+        string example = Path.Combine(AppContext.BaseDirectory, "examples", name);
+        var sources = Directory.GetFiles(example, "*.cs", SearchOption.AllDirectories);
+        var exampleBuild = GameCompiler.Compile(sources, forExport: true);
+        Check(exampleBuild.Assembly != null,
+            string.Join("\n", exampleBuild.Issues.Select(i => $"{i.File}:{i.Line}  {i.Message}")));
+        using var exampleLibrary = new ScriptLibrary(exampleBuild.Assembly!);
+        if (name == "Tweening")
+        {
+            var pickup = new GameObject("Pickup") { Position = new(0, 2, 0) };
+            pickup.Add(new ScriptComponent { ClassName = "FloatingPickup" });
+            using var session = new PlaySession(new Scene { Objects = { pickup } });
+            session.Start(exampleLibrary);
+            for (int i = 0; i < 8; i++) session.Step(.1f);
+            Check(Math.Abs(pickup.Position.Y - 2.35f) < .0001f && Math.Abs(pickup.Rotation.Y - 180) < .001f,
+                "Concurrent floating and turning in exported script");
+            pickup.Enabled = false;
+            session.Step(.1f);
+            Check(pickup.Position.Y == 2 && pickup.Rotation.Y == 0 && CuiGuang.DOTween.TotalActiveTweens() == 0,
+                "Disabling the pickup rewinds its animation");
+        }
+        if (name == "Backpack")
+        {
+            using var session = new PlaySession(World.Create(false));
+            session.Start(exampleLibrary, example);
+            GameObject WaitFor(string window)
+            {
+                long deadline = Environment.TickCount64 + 5000;
+                while (session.Find(window) == null)
+                {
+                    if (Environment.TickCount64 >= deadline) throw new TimeoutException(window);
+                    session.Step(.01f);
+                    Thread.Sleep(1);
+                }
+                return session.Find(window)!;
+            }
+            var bag = WaitFor("BackpackWindow");
+            var button = bag.Get<HudComponent>()!;
+            Check(button.Text.Contains("回春丹") && session.ClickHud(bag, button), "Open backpack item details");
+            var details = WaitFor("ItemDetails");
+            var back = session.Find("Back")!;
+            Check(session.Find("Item")!.Get<HudComponent>()!.Text.Contains("回春丹") && !session.ClickHud(bag, button)
+                && session.ClickHud(back, back.Get<HudComponent>()!), "Backpack modal and CloseUi");
+            session.Step(.16f);
+            Check(!details.ActiveInHierarchy && bag.ActiveInHierarchy, "CloseUi returns to the backpack");
+            void Toggle()
+            {
+                CuiGuang.Input.Sample(["B"], default, []);
+                session.Step(.01f);
+                CuiGuang.Input.Sample([], default, []);
+                session.Step(.01f);
+            }
+            Toggle();
+            Check(!bag.ActiveInHierarchy, "Hide backpack");
+            Toggle();
+            Check(bag.ActiveInHierarchy && session.Find("BackpackWindow") == bag, "Reopen cached backpack");
+        }
+        Console.WriteLine($"PASS  {name} sample compiled and loaded from {sources.Length} script(s)");
+    }
+
     // Export a fixture without loading a native library or starting Steam.
     const string dll = "steam_api64.dll";
     const string devId = "steam_appid.txt";
@@ -143,6 +208,74 @@ try
     File.WriteAllText(Path.Combine(sdk.FullName, dll), "project");
     Export("project", project.FullName);
     Console.WriteLine("PASS  Steam export optional, template fallback, SDK preference, development App ID exclusion");
+
+    var plugins = dir.CreateSubdirectory("PluginProject/Assets/Plugins/Modules");
+    var plugin = Compile("""
+        public abstract class ProjectBase : Behaviour
+        {
+            protected static int ReadValue() => 41;
+        }
+        """);
+    Check(plugin.Assembly != null, "Plugin fixture failed to compile");
+    string pluginPath = Path.Combine(plugins.FullName, "renamed.dll");
+    File.WriteAllBytes(pluginPath, plugin.Assembly!);
+    File.WriteAllText(Path.Combine(plugins.FullName, "native.dll"), "not a managed assembly");
+    var scripts = dir.CreateSubdirectory("PluginProject/Assets/Scripts");
+    string gameScript = Path.Combine(scripts.FullName, "Probe.cs");
+    File.WriteAllText(gameScript, """
+        public sealed class Probe : ProjectBase
+        {
+            public int Answer = ReadValue() + 1;
+            public void Start() => System.IO.File.WriteAllText("probe.txt", Answer.ToString());
+        }
+        """);
+    var preview = GameCompiler.Compile([gameScript]);
+    var release = GameCompiler.Compile([gameScript], forExport: true);
+    Check(preview.Assembly != null && preview.Symbols is { Length: > 0 } && release.Assembly != null,
+        string.Join("\n", preview.Issues.Concat(release.Issues).Select(i => i.Message)));
+    using (var provider = MetadataReaderProvider.FromPortablePdbStream(new MemoryStream(preview.Symbols!)))
+    {
+        var reader = provider.GetMetadataReader();
+        var document = reader.Documents.Select(reader.GetDocument).Single(d => reader.GetString(d.Name) == gameScript);
+        Check(reader.GetBlobBytes(document.Hash).SequenceEqual(SHA256.HashData(File.ReadAllBytes(gameScript))),
+            "Debug symbols must match the script bytes on disk");
+    }
+    var repeat = GameCompiler.Compile([gameScript], forExport: true);
+    Check(repeat.Assembly != null && repeat.Assembly.SequenceEqual(release.Assembly!), "Plugin export must be deterministic");
+    File.Delete(pluginPath); // No assembly resolution can use the source tree after this point.
+    var probe = new ScriptComponent { ClassName = "Probe" };
+    foreach (var build in new[] { preview, release })
+    {
+        using var scriptsDll = new ScriptLibrary(build.Assembly!, build.Symbols);
+        Check(scriptsDll.Inspect(probe).Single(f => f.Name == "Answer").Value is 42,
+            "A script must resolve its embedded plugin base class by assembly identity");
+    }
+    Console.WriteLine("PASS  managed plugin embedded in preview, deterministic release and independent script load");
+
+    if (args is ["--player", var playerTemplate])
+    {
+        var scene = World.Create(false);
+        scene.Objects.Add(new GameObject("Plugin probe") { Components = { probe } });
+        var folder = GameBuilder.WriteGame(Path.Combine(dir.FullName, "PlayerCheck"), scene,
+            Path.GetFullPath(playerTemplate), release.Assembly, Path.Combine(dir.FullName, "PluginProject"));
+        using var check = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(folder, "Game.exe"), "--check --warp")
+            { WorkingDirectory = folder, CreateNoWindow = true, UseShellExecute = false })!;
+        if (!check.WaitForExit(90_000))
+        {
+            check.Kill();
+            check.WaitForExit();
+            throw new TimeoutException("Exported Player did not complete its check.");
+        }
+        var report = Path.Combine(folder, "player-check.txt");
+        var error = Path.Combine(folder, "player-error.log");
+        Check(check.ExitCode == 0 && File.Exists(report),
+            File.Exists(error) ? File.ReadAllText(error) : $"Player exit {check.ExitCode}");
+        Check(File.ReadAllText(Path.Combine(folder, "probe.txt")) == "42" &&
+            File.ReadAllText(report).Contains("DXGI") && new FileInfo(Path.Combine(folder, "player.png")).Length > 500,
+            "Published Player must execute the embedded dependency and capture the swap chain");
+        Console.WriteLine("PASS  " + File.ReadAllText(report));
+    }
 
     var linked = dir.CreateSubdirectory("Linked");
     string link = Path.Combine(linked.FullName, "Steamworks");

@@ -4,9 +4,7 @@ Rust Studio 使用 GPUI、gpui_platform 和 Windows 系统接口。解析后的�
 
 以下声明适用于列出的第三方组件。依赖版本来自 `CuiGuang.Editor` 的 Release 运行时清单。通用 MIT 许可正文见本页末尾。
 
-编辑器的物理场景使用 BepuPhysics 和 BepuUtilities 2.4.0，发布包附带 `AssetEditors/Licenses/Apache-2.0.txt` 和 `README.md`。音频编辑和 Rust Studio 游戏预览使用 [NAudio.Core 和 NAudio.WinMM 2.2.1](https://github.com/naudio/NAudio)，Copyright (c) Mark Heath 2023。适用下方的 MIT 许可，发布包另附 `AssetEditors/Licenses/NAudio.txt`。
-
-WebSocket 服务端使用 .NET 8 的 ASP.NET Core Kestrel（Microsoft.AspNetCore.App）。发布包包含 .NET 的 MIT 许可与 ASPNETCORE-THIRD-PARTY-NOTICES.txt。
+编辑器及可选的三维物理运行时使用 BepuPhysics 和 BepuUtilities 2.4.0，编辑器在 `AssetEditors/Licenses/`、导出游戏在 `Licenses/` 附带 `Apache-2.0.txt` 和 `README.md`。音频编辑、游戏预览和播放器使用 [NAudio.Core、NAudio.WinMM 和 NAudio.Wasapi 2.2.1](https://github.com/naudio/NAudio)，Copyright (c) Mark Heath 2023。适用下方的 MIT 许可，同一目录另附 `NAudio.txt`。
 
 ## 音视频播放
 
@@ -16,9 +14,11 @@ VideoLAN 在这两个 NuGet 包中均声明采用 LGPL 2.1 或更高版本。Win
 
 ## 编译器
 
-编辑器包含 .NET 8 SDK 提供的 Microsoft.CodeAnalysis 与 Microsoft.CodeAnalysis.CSharp。Roslyn 编译器的版权声明为 Copyright (c) .NET Foundation and Contributors。许可正文见下方 MIT 文本以及随包附带的 .NET 声明。
+编辑器包含 .NET 10 SDK 提供的 Microsoft.CodeAnalysis 与 Microsoft.CodeAnalysis.CSharp。Roslyn 编译器的版权声明为 Copyright (c) .NET Foundation and Contributors。许可正文见下方 MIT 文本以及随包附带的 .NET 声明。
 
 ## NuGet 依赖
+
+StudioBridge 的 MCP 服务使用 [ModelContextProtocol.Core 2.5.0](https://www.nuget.org/packages/ModelContextProtocol.Core/2.5.0)，© Model Context Protocol a Series of LF Projects, LLC. 许可见 [Apache 2.0](https://licenses.nuget.org/Apache-2.0) 和发布目录的 `bridge/Licenses/Apache-2.0.txt`。间接依赖 Microsoft.Extensions.AI.Abstractions 11.1.0、Microsoft.Extensions.DependencyInjection.Abstractions、Microsoft.Extensions.Logging.Abstractions 和 System.Diagnostics.DiagnosticSource 11.0.1，© Microsoft Corporation 和 .NET Foundation 贡献者，适用下方 MIT 许可。
 
 | 组件 | 版本 | 引用方式 | 对应版本的许可证 |
 | --- | --- | --- | --- |
@@ -72,7 +72,7 @@ Copyright (c) Amer Koleci and Contributors
 
 ### .NET Windows x64 应用程序宿主
 
-[Microsoft.NETCore.App.Host.win-x64](https://www.nuget.org/packages/Microsoft.NETCore.App.Host.win-x64/8.0.28) 8.0.28
+[Microsoft.NETCore.App.Host.win-x64](https://www.nuget.org/packages/Microsoft.NETCore.App.Host.win-x64/10.0.16) 10.0.16
 
 Copyright (c) .NET Foundation and Contributors
 
@@ -100,7 +100,7 @@ SOFTWARE.
 
 ## UnityFrameWork
 
-适用于移植的框架接口及运行时实现。
+为源自早期示例的素材与代码保留以下许可。
 
 MIT License
 

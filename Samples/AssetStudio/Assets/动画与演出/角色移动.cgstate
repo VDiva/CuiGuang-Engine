@@ -1,0 +1,96 @@
+{
+  "$logic": ".cgstate",
+  "MovingClip": 1,
+  "JumpClip": 2,
+  "Nodes": [
+    {
+      "Clip": 0,
+      "X": 32,
+      "Y": 32
+    },
+    {
+      "Clip": 1,
+      "X": 320,
+      "Y": 32
+    },
+    {
+      "Clip": 2,
+      "X": 32,
+      "Y": 176
+    },
+    {
+      "Clip": 3,
+      "X": 320,
+      "Y": 176
+    }
+  ],
+  "Transitions": [
+    {
+      "From": -1,
+      "To": 2,
+      "Parameter": "Jump",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.08
+    },
+    {
+      "From": 0,
+      "To": 1,
+      "Parameter": "Speed",
+      "Condition": 2,
+      "Threshold": 0.1,
+      "Fade": 0.16
+    },
+    {
+      "From": 1,
+      "To": 3,
+      "Parameter": "Dash",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.06
+    },
+    {
+      "From": 1,
+      "To": 0,
+      "Parameter": "Speed",
+      "Condition": 3,
+      "Threshold": 0.1,
+      "Fade": 0.16
+    },
+    {
+      "From": 2,
+      "To": 0,
+      "Parameter": "Grounded",
+      "Condition": 0,
+      "Threshold": 0,
+      "Fade": 0.16
+    },
+    {
+      "From": 3,
+      "To": 2,
+      "Parameter": "Falling",
+      "Condition": 0,
+      "Threshold": 0,
+      "Fade": 0.16
+    },
+    {
+      "From": 3,
+      "To": 1,
+      "Parameter": "DashEnd",
+      "Condition": 6,
+      "Threshold": 0,
+      "Fade": 0.16
+    }
+  ],
+  "Markers": [
+    {
+      "Clip": 1,
+      "Time": 0.25,
+      "Function": "OnFootstep"
+    }
+  ],
+  "Clip": 0,
+  "Speed": 1,
+  "Loop": true,
+  "FadeSeconds": 0.16
+}

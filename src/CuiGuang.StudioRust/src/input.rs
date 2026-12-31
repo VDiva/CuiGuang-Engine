@@ -11,6 +11,7 @@ use std::ops::Range;
 pub enum Field {
     Component,
     Search,
+    Details,
     Rename,
     RenameInTree,
     Asset,
@@ -144,6 +145,13 @@ impl Studio {
             self.session.picker.filter(&text.value);
         }
     }
+    pub fn set_detail_filter(&mut self, query: String) {
+        if self.session.detail_filter != query {
+            self.session.detail_filter = query;
+            self.session.filtered_folds.clear();
+            self.inspector.set_offset(gpui::point(px(0.), px(0.)));
+        }
+    }
     fn text_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = &self.session.text {
             if text.field == Field::Component {
@@ -151,9 +159,10 @@ impl Studio {
             } else if text.field == Field::Search {
                 self.doc.set_filter(text.value.clone());
                 self.tree = UniformListScrollHandle::new();
+            } else if text.field == Field::Details {
+                self.set_detail_filter(text.value.clone());
             } else if text.field == Field::Asset {
-                self.session.assets.filter = text.value.clone();
-                self.session.assets.scroll = UniformListScrollHandle::new();
+                self.set_asset_search(text.value.clone());
             }
         }
         w.notify_text_input_changed(&self.focus);
@@ -238,11 +247,11 @@ impl Studio {
                 }
             }
             (_, "escape") => {
-                if text.field == Field::Search {
-                    self.doc.set_filter(String::new());
-                }
-                if text.field == Field::Asset {
-                    self.session.assets.filter.clear();
+                match text.field {
+                    Field::Search => self.doc.set_filter(String::new()),
+                    Field::Asset => self.set_asset_search(String::new()),
+                    Field::Details => self.set_detail_filter(String::new()),
+                    _ => {}
                 }
                 self.session.text = None;
             }
@@ -305,6 +314,10 @@ impl EntityInputHandler for Studio {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
+        if self.accepts_game_input() {
+            *actual = Some(0..0);
+            return Some(String::new());
+        }
         let t = self.session.text.as_ref()?;
         let range = t.bytes(r);
         *actual = Some(t.utf16(range.clone()));
@@ -316,6 +329,9 @@ impl EntityInputHandler for Studio {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.accepts_game_input() {
+            return Some(UTF16Selection { range: 0..0, reversed: false });
+        }
         let t = self.session.text.as_ref()?;
         Some(UTF16Selection {
             range: t.utf16(t.selection.clone()),
@@ -327,6 +343,7 @@ impl EntityInputHandler for Studio {
         Some(t.utf16(t.marked.clone()?))
     }
     fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.session.composing = false;
         if let Some(t) = &mut self.session.text {
             t.marked = None;
         }
@@ -339,6 +356,13 @@ impl EntityInputHandler for Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.accepts_game_input() {
+            self.session.composing = false;
+            if !text.is_empty() {
+                self.viewport.post(json!({"op":"text","text":text}));
+            }
+            return;
+        }
         if let Some(t) = &mut self.session.text {
             t.replace(r, text, false);
         }
@@ -352,6 +376,11 @@ impl EntityInputHandler for Studio {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.accepts_game_input() {
+            // The game owns the committed string. Keep interim IME candidates local.
+            self.session.composing = !text.is_empty();
+            return;
+        }
         if let Some(t) = &mut self.session.text {
             t.replace(r, text, true);
         }
@@ -361,9 +390,12 @@ impl EntityInputHandler for Studio {
         &mut self,
         _: Range<usize>,
         b: Bounds<Pixels>,
-        _: &mut Window,
+        w: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.accepts_game_input() {
+            return Some(Bounds { origin: w.mouse_position(), size: size(px(1.), px(18.)) });
+        }
         Some(b)
     }
     fn character_index_for_point(

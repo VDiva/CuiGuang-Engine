@@ -64,6 +64,86 @@ static class AudioChecks
                 Assert(data[0] == .375f && data[4] == .125f && data[14] == -.125f, "mixing, looping and one-shot release");
             }
             Assert(session.PlayAudio == null && sink.PlaybackState == PlaybackState.Stopped, "audio callback and sink disposed");
+            using (var mixed = new GameAudio(session, project.FullName, () => sink))
+            {
+                session.SetAudioMix(new AudioMix(.5f,0,1,1));
+                session.PlayAudio!(new AudioSourceComponent { File="Assets/测试.wav", Bus=CuiGuang.Core.Audio.AudioBus.Music, Volume=1, Loop=true });
+                session.PlayAudio!(new AudioSourceComponent { File="Assets/测试.wav", Volume=1 });
+                var samples = new float[8];
+                mixed.Read(samples,0,samples.Length);
+                Assert(samples[0]==.25f && samples[4]==0, "music muted independently of one-shot effects");
+                session.SetAudioMix(new AudioMix(1,.5f,0,1));
+                mixed.Sync(new FlyCamera(),false);
+                mixed.Read(samples,0,samples.Length);
+                Assert(samples[0]==.25f && samples[4]==.25f, "runtime gain applied to playing loop");
+                session.SetAudioMix(new AudioMix(0,0,1,1));
+                session.PlayAudio!(new AudioSourceComponent { File="Assets/测试.wav", Volume=1 });
+                mixed.Read(samples,0,samples.Length);
+                session.SetAudioMix(new AudioMix(.5f,0,1,1));
+                mixed.Sync(new FlyCamera(),false);
+                mixed.Read(samples,0,samples.Length);
+                Assert(samples.All(s=>s==0), "master mute consumes one-shots without delayed playback");
+                session.SetAudioMix(new AudioMix(.5f,0,0,0));
+                session.PlayAudio!(new AudioSourceComponent { File="Assets/测试.wav", Bus=CuiGuang.Core.Audio.AudioBus.Master, Volume=1 });
+                mixed.Read(samples,0,samples.Length);
+                Assert(samples[0]==.25f, "direct master route applies gain once");
+                session.SetAudioMix(new AudioMix());
+            }
+            using (var stormSession = new PlaySession(World.Create(true)))
+            {
+                var weather = stormSession.Scene.Objects[0].Add(ClimateComponent.CreateWeather());
+                weather.Weather=SkyWeather.Thunderstorm;
+                weather.Density=.5f;
+                using (var thunder = new GameAudio(stormSession, project.FullName, () => sink))
+                {
+                    stormSession.Start();
+                    void Step(int count) { for(int i=0;i<count;i++) stormSession.Step(.05f); }
+                    Step(64);
+                    Assert(sink.PlaybackState == PlaybackState.Stopped, "thunder waits after lightning");
+                    Step(2);
+                    var pcm = new float[44100*8];
+                    thunder.Read(pcm,0,pcm.Length);
+                    var peak=pcm.Max(x=>Math.Abs(x));
+                    Assert(sink.PlaybackState == PlaybackState.Playing && peak is >.32f and <.33f &&
+                        pcm.All(float.IsFinite) && pcm.Skip(44100*7+9000).All(x=>x==0),
+                        "thunder uses density gain and drains a finite one-shot without an asset");
+                    Step(140);
+                    weather.Weather=SkyWeather.Clear;
+                    Step(24);
+                    thunder.Read(pcm,0,pcm.Length);
+                    Assert(pcm.All(x=>x==0),"clear weather cancels delayed thunder");
+                }
+                Assert(stormSession.PlayThunder==null,"thunder callback disposed");
+            }
+            using (var spatial = new GameAudio(session, project.FullName, () => sink))
+            {
+                var emitter = new GameObject("Emitter") { Position = new(2, 0, 0) };
+                var sound = new AudioSourceComponent
+                {
+                    File = "Assets/测试.wav", Spatial = true, MinDistance = 2, MaxDistance = 5, Loop = true, Volume = 1
+                };
+                emitter.Add(sound);
+                session.Scene.Objects.Add(emitter);
+                session.PlayAudio!(sound);
+                var listener = new FlyCamera { Position = new(0, 0, 0) };
+                var data = new float[4];
+                spatial.Sync(listener, false);
+                spatial.Read(data, 0, data.Length);
+                Assert(data[0] == 0 && data[1] == .5f, "3D source right of listener");
+                emitter.Position = new(-2, 0, 0);
+                spatial.Sync(listener, false);
+                spatial.Read(data, 0, data.Length);
+                Assert(data[0] == .5f && data[1] == 0, "3D emitter follows its object");
+                listener.Position = new(10, 0, 0);
+                spatial.Sync(listener, false);
+                spatial.Read(data, 0, data.Length);
+                Assert(data.All(x => x == 0), "3D sound attenuates beyond range");
+                session.Scene.Objects.Remove(emitter);
+                listener.Position = new(0, 0, 0);
+                spatial.Sync(listener, false);
+                spatial.Read(data, 0, data.Length);
+                Assert(data.All(x => x == 0), "detached looping emitter stops");
+            }
             File.Delete(wave);
             using (var writer = new WaveFileWriter(wave, new WaveFormat(22050, 16, 1)))
                 writer.WriteSamples(Enumerable.Repeat((short)8192, 400).ToArray(), 0, 400);

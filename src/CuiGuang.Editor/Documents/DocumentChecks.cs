@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using CuiGuang.Core;
 using static CuiGuang.Editor.Kit;
 
@@ -10,6 +11,54 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
+    static StartupAsset CreateMaterialCheck()
+    {
+        var db = ProjectDatabase.Create(Path.GetFullPath($"work/check/Material-{Guid.NewGuid():N}"));
+        string path = Path.Combine(db.AssetRoot, "金属 & 涂层.cgmat");
+        var surface = MaterialAsset.Create();
+        surface.Save(path);
+        db.Refresh();
+        var id = db.At(path)!.Id;
+        new MaterialInstanceAsset { ParentId = id }.Save(Path.Combine(db.AssetRoot, "涂层实例.cgmi"));
+        var world = World.CreateEditorScene();
+        var block = World.Primitive("立方体");
+        surface.Apply(block, id);
+        world.Objects.Add(block);
+        SceneFile.Save(world, Path.Combine(db.AssetRoot, "测试场景.cgs"));
+        string[] launch = [db.ProjectFile, "--edit-asset", path];
+        if (TryForwardMaterial(launch)) throw new InvalidOperationException("测试项目重复。");
+        return RequestedAsset(launch)!;
+    }
+
+    async Task CheckMaterialStartup()
+    {
+        var db = project!;
+        var material = activePage!;
+        var instance = db.Items.Single(a => a.Extension == ".cgmi");
+        var file = material.Asset!;
+        if (material.Page.Content is not GraphPanel graph || !material.Frame.IsVisible)
+            throw new InvalidOperationException("材质页未显示。");
+        graph.ReplaceGraph(GraphPanel.Patina());
+        Task<bool> Forward(ProjectAsset item) =>
+            Task.Run(() => TryForwardMaterial([db.ProjectFile, "--edit-asset", item.Path]));
+        if (!await Forward(instance) || activePage?.Asset != instance || !await Forward(file)
+            || activePage != material || documents.Count != 2 || !material.Page.Dirty())
+            throw new InvalidOperationException("复用窗口时未保留材质草稿。");
+        if (loadedScene != null || sceneRenderer != null || tiles.Children.Count != 0)
+            throw new InvalidOperationException("材质启动时提前创建了场景或浏览器。");
+        if (!SaveDocument(material) || !dirty || activePage != material || sceneRenderer != null ||
+            loadedScene?.Objects.Single(o => o.MaterialId == file.Id).MaterialSlots[0].Orm == null)
+            throw new InvalidOperationException("保存材质没有更新原场景的关联对象。");
+        ToggleDrawer();
+        if (!tiles.Children.OfType<Button>().Any(b => b.Tag is ProjectAsset a && a.Id == file.Id))
+            throw new InvalidOperationException("首次展开内容浏览器没有显示材质。");
+        ActivatePage(null);
+        UpdateLayout();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (!desktop.IsVisible || sceneRenderer == null || !scene.Objects.Contains(selected) || !dirty)
+            throw new InvalidOperationException("切回场景后丢失关联修改或未恢复视口。");
+    }
+
     async Task CheckDocuments(string dir)
     {
         void Require(bool ok, string reason)
@@ -32,7 +81,7 @@ partial class Studio
         var popup = projectBody.ContextMenu;
         var menu = (MenuItem)popup.Items[0];
         var options = menu.Items.OfType<MenuItem>().SelectMany(m => m.HasItems ? m.Items.OfType<MenuItem>() : new[] { m }).ToList();
-        Require(options.Select(m => m.InputGestureText).Order().SequenceEqual(assetKinds.Select(k => k.Extension).Order()), "Missing creation menu entries");
+        Require(options.Select(m => m.InputGestureText).Order().SequenceEqual(assetKinds.Append(uiPrefab).Select(k => k.Extension).Order()), "Missing creation menu entries");
         popup.PlacementTarget = projectBody;
         popup.Placement = System.Windows.Controls.Primitives.PlacementMode.Top;
         popup.IsOpen = true; popup.UpdateLayout();
@@ -47,12 +96,30 @@ partial class Studio
         await Task.Delay(100);
         Require(((MenuItem)group.Items[0]).IsVisible, "Nested category did not render");
         popup.IsOpen = false;
+        Trace("create and sync UI prefab");
+        var panel = CreateFromTemplate(folder, "NewPanel", uiPrefab);
+        var ui = PrefabAsset.Load(panel);
+        var (bindings, logic) = UiPrefabScripts.Output(db.Root, "NewPanel");
+        Require(CurrentFolder == folder && currentTile?.Tag is ProjectAsset tileAsset && tileAsset.Id == panel.Id,
+            "New UI prefab was not selected");
+        Require(ui.Root.UiClass == "NewPanel" && scriptIndex.Any(a => a.Path == bindings) && scriptIndex.Any(a => a.Path == logic),
+            "Missing UI prefab scripts");
+        File.AppendAllText(logic, "// preserve manual edits");
+        ui.Tree.Objects.Single(o => o.Name == "Title").Name = "InventoryTitle";
+        PrefabAsset.Save(ui.Tree, ui.Root, panel.Path);
+        SyncProject(false);
+        Require(File.ReadAllText(bindings).Contains("GameObjectInventoryTitle") && File.ReadAllText(logic).EndsWith("manual edits"),
+            "External UI prefab edit did not update bindings or overwrote game code");
+        UseResource(db.Find(panel.Id)!);
+        Require(activePage?.Asset?.Id == panel.Id && SaveDocument(activePage) && PrefabAsset.Load(panel).Root.UiClass == "NewPanel",
+            "UI prefab editing lost its class");
+        ClosePage(activePage!, false);
         var files = new Dictionary<string,ProjectAsset>();
         foreach (var kind in assetKinds)
         {
             Trace("create " + kind.Extension);
-            files[kind.Extension] = CreateResourceFile(folder, kind.Extension == ".cs" ? "PlayerController" : kind.Label,
-                kind.Extension, p => CreateAsset(kind, p, kind.Extension == ".cgmi" ? files[".cgmat"] : null));
+            files[kind.Extension] = CreateFromTemplate(folder, kind.Extension == ".cs" ? "PlayerController" : kind.Label,
+                kind, kind.Extension == ".cgmi" ? files[".cgmat"] : null);
         }
         UseResource(files[".cgs"]);
         CreateShape("立方体");
@@ -78,10 +145,26 @@ partial class Studio
             UseResource(file);
             Require(doc == activePage && documents.Count == 1 && before == scene.Objects.Count && actor == selected, "Open mutated scene or duplicated " + file.Name);
             UpdateLayout();
-            if (file.Extension is ".cgmat" or ".cgbp" or ".cgui" or ".cgfx" or ".cgplay" or ".prefab" or ".cs" or ".cgworld" or ".xlsx" or ".cg2d")
+            if (file.Extension is ".cgmat" or ".cgmi" or ".cgbp" or ".cgstate" or ".cgui" or ".cgfx" or ".cgplay" or ".prefab" or ".cs" or ".cgworld" or ".xlsx" or ".cg2d")
                 await Capture("asset-" + file.Extension[1..]);
             Require(doc.Writable, "Read-only new resource " + file.Name);
             Require(!doc.Page.Dirty(), "Opened dirty " + file.Name);
+            if (doc.Page.Content is GraphPanel material)
+            {
+                material.ReplaceGraph(GraphPanel.Patina());
+                Require(doc.Page.Dirty(), "Apply multi-channel preset");
+                await Capture("patina");
+                doc.Page.Undo!();
+                Require(!doc.Page.Dirty(), "Undo multi-channel preset");
+            }
+            if (doc.Page.Content is PlayViewport { Child: ContentControl { Content: PlayKit.Effects.EffectsPanel effect } })
+            {
+                effect.ShowPreset(6);
+                Require(doc.Page.Dirty(), "Apply motion module preset");
+                await Capture("helix");
+                doc.Page.Undo!();
+                Require(!doc.Page.Dirty(), "Undo motion module preset");
+            }
             Trace("save " + file.Name);
             Require(SaveDocument(doc) && !doc.Page.Dirty(), "Save " + file.Name);
             ClosePage(doc, false);

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using CuiGuang.Core;
 
 namespace CuiGuang.Rendering;
@@ -30,7 +31,36 @@ public sealed class UiTextLayout
     readonly record struct Metric(float Scale,float Offset,float Before,float Width);
     readonly record struct Line(int Start,int End,float Width,float Ascent,float Height,bool Paragraph);
 
-    public UiTextLayout(SdfFontCache fonts,UiTextKey key)
+    // Layout groups query the natural size first and the wrapped height once
+    // they have allocated a width. Keep both results, but no glyph bitmaps.
+    sealed class Measurements
+    {
+        public (UiTextKey Key, Vector2 Size) Natural, Wrapped;
+    }
+    [ThreadStatic] static ConditionalWeakTable<HudComponent,Measurements>? measurements;
+
+    internal static Vector2 MeasurePreferred(HudComponent spec,float width)
+    {
+        if (!(width > 0)) return default;
+        var text = spec.DisplayText(PlaySession.Current);
+        if (text.Length == 0) return default;
+        var style = spec.TextStyle();
+        if (!style.WordWrap && !style.AutoSize) width = float.PositiveInfinity;
+        var key = new UiTextKey(text,style,"",spec.FontSize,width,float.PositiveInfinity);
+        var sizes = (measurements ??= new()).GetOrCreateValue(spec);
+        ref var cached = ref (float.IsPositiveInfinity(width) ? ref sizes.Natural : ref sizes.Wrapped);
+        if (cached.Key != key)
+        {
+            var shared = SdfFontCache.Current;
+            using var temporary = shared == null ? new SdfFontCache() : null;
+            cached = (key,new UiTextLayout(shared ?? temporary!,key,measureOnly:true).PreferredSize);
+        }
+        return cached.Size;
+    }
+
+    public UiTextLayout(SdfFontCache fonts,UiTextKey key) : this(fonts,key,false) { }
+
+    UiTextLayout(SdfFontCache fonts,UiTextKey key,bool measureOnly)
     {
         Key = key;
         var style = key.Style;
@@ -52,7 +82,7 @@ public sealed class UiTextLayout
                 string c = elements.GetTextElement();
                 bool newline = c == "\n", space = c is " " or "\t" or "\u3000";
                 bool breakAfter = !s.NoBreak && (space || c is "-" or "/" || c[0] >= 0x2e80);
-                var glyph = font.GetGlyph(newline ? "" : c == "\t" ? "    " : c);
+                var glyph = font.GetGlyph(newline ? "" : c == "\t" ? "    " : c,measureOnly);
                 float kern = font == previousFont && !newline ? font.Kerning(previous,c) : 0;
                 letters.Add(new(s,glyph,font.EmSize,font.Ascent,font.LineHeight-font.Ascent,kern,space,breakAfter,newline));
                 previousFont = newline ? null : font;
@@ -79,6 +109,7 @@ public sealed class UiTextLayout
         }
         FontSize = size;
         Overflowed = !Measure(size) || key.Text.Length > limit;
+        if (measureOnly) return;
 
         bool Measure(float pointSize)
         {
@@ -100,7 +131,8 @@ public sealed class UiTextLayout
                 while (end < letters.Count && !letters[end].Newline)
                 {
                     var m = metrics[end];
-                    float next = x + m.Width + (end == start ? 0 : m.Before);
+                    // Keep the addition order identical to the preferred width calculation.
+                    float next = x + (m.Width + (end == start ? 0 : m.Before));
                     if (style.WordWrap && end > start && next > key.Width && !letters[end].Space &&
                         !(letters[end].Style.NoBreak && letters[end-1].Style.NoBreak))
                     {

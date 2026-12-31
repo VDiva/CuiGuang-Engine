@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName="Capture")]
 param(
     [Parameter(ParameterSetName="Files",Mandatory=$true)][string[]]$Frames,
-    [Parameter(ParameterSetName="Capture")][string]$Studio = "$PSScriptRoot\..\build\CuiGuang-Rust-Studio-win-x64\cuiguang-studio.exe",
+    [Parameter(ParameterSetName="Capture")][string]$Studio = "$PSScriptRoot\..\build\CuiGuang-Studio-win-x64\cuiguang-studio.exe",
     [Parameter(ParameterSetName="Capture")][string]$Scene,
     [ValidateRange(0.01,10000)][double]$BudgetMs = 25,
     [switch]$FailOnBudget

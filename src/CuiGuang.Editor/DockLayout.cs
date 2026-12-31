@@ -34,13 +34,30 @@ sealed class DockLayout
 
     public static DockLayout Default(double width = 1580, double height = 960)
     {
+        double inspector = Math.Clamp(width * .245, 312, 420);
+        double available = height - 110;
+        double browser = Math.Clamp(available * .27, 183, 250);
+        var left = DockNode.Split(true, 1 - browser / available,
+            DockNode.Group(Pane.Scene, Pane.Game), DockNode.Group(Pane.Project, Pane.Console));
+        var right = DockNode.Split(true, .39, DockNode.Group(Pane.Hierarchy), DockNode.Group(Pane.Inspector));
+        return new() { Root = DockNode.Split(false, 1 - inspector / width, left, right) };
+    }
+
+    // A workspace is saved even if the user never touched the splitters. Match
+    // the previous factory layout to one device-independent pixel, including tab order.
+    public bool IsPreviousDefault(double width, double height)
+    {
         double inspector = Math.Clamp(width * .19, 270, 330);
         double side = Math.Clamp(width * .159, 195, 288);
         double project = Math.Clamp((height - 108) * .245, 182, 245);
-        var top = DockNode.Split(false, side / (width - inspector),
-            DockNode.Group(Pane.Hierarchy), DockNode.Group(Pane.Scene, Pane.Game));
-        var left = DockNode.Split(true, 1 - project / (height - 108), top, DockNode.Group(Pane.Project, Pane.Console));
-        return new() { Root = DockNode.Split(false, 1 - inspector / width, left, DockNode.Group(Pane.Inspector)) };
+        return Windows.Count == 0 && Root is { Vertical: false,
+                A: { Vertical: true, A: { Vertical: false, A.Tabs: [Pane.Hierarchy],
+                    B: { Tabs: [Pane.Scene, Pane.Game], Active: Pane.Scene } } top,
+                    B: { Tabs: [Pane.Project, Pane.Console], Active: Pane.Project } } left,
+                B.Tabs: [Pane.Inspector] }
+            && Math.Abs((1 - Root.Ratio) * width - inspector) < 1
+            && Math.Abs((1 - left.Ratio) * (height - 108) - project) < 1
+            && Math.Abs(top.Ratio * (width - inspector) - side) < 1;
     }
 
     public DockNode? Find(Pane pane) => Root.Leaves().FirstOrDefault(n => n.Tabs.Contains(pane));
@@ -131,6 +148,16 @@ sealed class DockLayout
             Pane.Console => Pane.Project, Pane.Project => Pane.Console, _ => pane
         };
         var group = Find(companion);
+        if (group == null && pane == Pane.Hierarchy && Find(Pane.Inspector) is { } inspector)
+        {
+            Move(pane, inspector, DropSide.Top);
+            return;
+        }
+        if (group == null && pane == Pane.Inspector && Find(Pane.Hierarchy) is { } hierarchy)
+        {
+            Move(pane, hierarchy, DropSide.Bottom);
+            return;
+        }
         var side = pane switch
         {
             Pane.Hierarchy => DropSide.Left,

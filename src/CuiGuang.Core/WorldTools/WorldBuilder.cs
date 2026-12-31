@@ -18,7 +18,7 @@ public static class WorldBuilder
         village.Lines.Add(new(LineKind.Fence,[new(2,9),new(4,8),new(7,8)],1.1f));
         village.Lines.Add(new(LineKind.Patrol,[new(-1,9),new(.3f,5),new(0,1),new(-.4f,-6)],1,2));
         var demo=CreateScene(village,new(){Weather=SkyWeather.Clear,Hour=8.5f,DaySeconds=300});
-        var camera=demo.Objects.First(o=>o.Source==World.Camera);
+        var camera=World.FindMainCamera(demo)!;
         camera.Position=new(2.5f,6,16);
         camera.Rotation=new(-14,-8,0);
         return demo;
@@ -45,7 +45,7 @@ public static class WorldBuilder
         plan.Validate();
         if (target!=null && (!scene.Objects.Contains(target) || !target.Components.OfType<WorldKitComponent>().Any()))
             throw new ArgumentException("请选择含世界草图的根对象。");
-        var light = scene.Objects.Single(o => o.Source == World.Light);
+        var light = World.FindPrimaryLight(scene);
         var root = target ?? new GameObject("世界草图");
         var old = new HashSet<GameObject>();
         if (target!=null)
@@ -63,11 +63,11 @@ public static class WorldBuilder
         }
         if (sky!=null && scene.Objects.Any(o=>!old.Contains(o) && o.Get<ClimateComponent>()!=null))
             throw new InvalidOperationException("场景已有天气控制器，请关闭草图里的昼夜天气或编辑原有草图。");
-        var parts = new List<GameObject>();
+        var parts = new List<(GameObject Node, GameObject Parent)>();
         GameObject Child(string name,GameObject parent,string tag=Part)
         {
-            var o=new GameObject(name) {Parent=parent,Source=tag};
-            parts.Add(o);
+            var o=new GameObject(name) {Source=tag};
+            parts.Add((o,parent));
             return o;
         }
         if (plan.IncludeTerrain) Child("地表",root).Meshes.Add(Terrain(plan));
@@ -99,6 +99,8 @@ public static class WorldBuilder
                 o.Add(new RouteComponent { Samples=path.Select(p=>plan.Point(p,1)).ToArray(),Speed=line.Speed });
             }
             else o.Meshes.Add(line.Kind==LineKind.Fence ? Fence(plan,path,line.Width) : Ribbon(plan,path,line));
+            if (line.Kind == LineKind.River)
+                o.Add(new WaterFlowComponent { FollowRiver = true, Speed = line.Speed });
         }
         foreach (var block in plan.Blocks)
         {
@@ -124,17 +126,29 @@ public static class WorldBuilder
             Child("流云",o,Cloud);
             Child("闪电",o,Bolt);
         }
-        if (scene.Objects.Count-old.Count+parts.Count+(target==null?1:0)>10000)
+        bool addSun = sky != null && light == null;
+        if (scene.Objects.Count-old.Count+parts.Count+(target==null?1:0)+(addSun?1:0)>10000)
             throw new InvalidOperationException("生成后对象数量将超过 10000。请减少建筑或楼梯数量。");
         var authored = plan.Copy();
         return () =>
         {
             if (target==null) scene.Objects.Add(root);
-            else scene.Objects.RemoveAll(old.Contains);
+            else
+            {
+                foreach (var obj in old)
+                    if (obj.Parent == target) obj.Parent = null;
+                scene.Objects.RemoveAll(old.Contains);
+            }
             var data=root.Components.OfType<WorldKitComponent>().FirstOrDefault() ?? root.Add(new WorldKitComponent());
             data.Plan=authored;
-            scene.Objects.AddRange(parts);
-            if (sky!=null && !light.Components.OfType<EnvironmentComponent>().Any()) light.Add(new EnvironmentComponent());
+            foreach (var (node, parent) in parts)
+            {
+                node.Parent = parent;
+                scene.Objects.Add(node);
+            }
+            if (addSun) light = SceneObjectFactory.Create(scene, "sun");
+            if (sky!=null && light != null && !light.Components.OfType<EnvironmentComponent>().Any()) light.Add(new EnvironmentComponent());
+            scene.NotifyStructureChanged();
             return root;
         };
     }

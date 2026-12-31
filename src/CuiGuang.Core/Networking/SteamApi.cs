@@ -14,7 +14,7 @@ internal interface ISteamApi : IDisposable
     void JoinLobby(ulong id);
     void Invite();
     void Poll();
-    bool Send(ulong remote, byte[] packet);
+    bool Send(ulong remote, byte[] packet, DeliveryMode mode);
     void Close(ulong remote);
 }
 
@@ -235,13 +235,14 @@ internal sealed class SteamApi : ISteamApi
         }
     }
 
-    public unsafe bool Send(ulong remote, byte[] packet)
+    public unsafe bool Send(ulong remote, byte[] packet, DeliveryMode mode)
     {
         SteamNetworkingIdentity peer = default;
         peer.SetSteamID64(remote);
         fixed (byte* data = packet)
             return SteamNetworkingMessages.SendMessageToUser(ref peer, (IntPtr)data, (uint)packet.Length,
-                Constants.k_nSteamNetworkingSend_ReliableNoNagle, Channel) == EResult.k_EResultOK;
+                mode == DeliveryMode.Unreliable ? Constants.k_nSteamNetworkingSend_UnreliableNoNagle
+                    : Constants.k_nSteamNetworkingSend_ReliableNoNagle, Channel) == EResult.k_EResultOK;
     }
 
     public void Close(ulong remote)

@@ -11,7 +11,7 @@ using static CuiGuang.Editor.Kit;
 
 namespace CuiGuang.Editor;
 
-internal enum SettingsPage { Project, Preferences, Build, Run }
+internal enum SettingsPage { Project, Preferences, Build, Run, Layers }
 
 // A single set of dialogs is used by the WPF editor and the GPUI viewport host.
 internal sealed partial class StudioSettingsWindow : Window
@@ -20,7 +20,8 @@ internal sealed partial class StudioSettingsWindow : Window
     readonly string sceneName;
     readonly string? scenePath;
     readonly SettingsPage page;
-    readonly Func<string,string,Task<string>>? build;
+    readonly int[] usedLayers;
+    readonly Func<string,string,string,Task<string>>? build;
     readonly Func<string,string,string,Task<PublishedUpdate>>? exportDelta;
     readonly DockPanel surface = new();
     readonly TextBlock status = Text("", Soft, 12);
@@ -31,22 +32,26 @@ internal sealed partial class StudioSettingsWindow : Window
     bool building;
     readonly bool includeScripts;
     public string ResultMessage { get; private set; } = "";
+    readonly Scene? currentScene;
+    internal Scene? PendingLighting { get; private set; }
 
     public StudioSettingsWindow(string? root, string sceneName, string? scenePath, SettingsPage page,
-        Func<string,string,Task<string>>? build = null, bool includeScripts = true,
-        Func<string,string,string,Task<PublishedUpdate>>? exportDelta = null)
+        Func<string,string,string,Task<string>>? build = null, bool includeScripts = true,
+        Func<string,string,string,Task<PublishedUpdate>>? exportDelta = null, int[]? usedLayers = null, Scene? currentScene = null)
     {
         this.root = root;
+        this.currentScene = currentScene;
         this.sceneName = sceneName;
         this.scenePath = scenePath;
         this.page = page;
+        this.usedLayers = usedLayers ?? [];
         this.build = build;
         this.exportDelta = exportDelta;
         this.includeScripts = root != null && includeScripts;
         bool exporting = page is SettingsPage.Build or SettingsPage.Run;
         Title = page switch
         {
-            SettingsPage.Preferences => "首选项", SettingsPage.Project => "项目设置",
+            SettingsPage.Preferences => "首选项", SettingsPage.Project or SettingsPage.Layers => "项目设置",
             SettingsPage.Run => "构建并运行", _ => "构建设置"
         };
         var assembly = GetType().Assembly.GetName().Name;
@@ -55,8 +60,9 @@ internal sealed partial class StudioSettingsWindow : Window
             {
                 Source = new Uri($"/{assembly};component/{resource}", UriKind.Relative)
             });
-        Width = exporting ? 840 : 800;
-        Height = Math.Min(exporting ? 584 : 536, SystemParameters.WorkArea.Height * .94);
+        bool project = page is SettingsPage.Project or SettingsPage.Layers;
+        Width = project ? Math.Min(892, SystemParameters.WorkArea.Width * .96) : exporting ? 840 : 800;
+        Height = Math.Min(project ? 654 : exporting ? 584 : 536, SystemParameters.WorkArea.Height * .94);
         MinWidth = 690;
         MinHeight = 410;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -73,7 +79,7 @@ internal sealed partial class StudioSettingsWindow : Window
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        var titleIcon = page == SettingsPage.Project ? "cube" : exporting ? "game" : "sliders";
+        var titleIcon = project ? "cube" : exporting ? "game" : "sliders";
         var title = Row(Kit.Icon(titleIcon, Accent, 18), Text(Title, Fg, 14, true).Margin(9,0,12), Line());
         string scope = page == SettingsPage.Preferences ? "本机用户" :
             root == null ? "独立场景" : Path.GetFileName(Path.TrimEndingDirectorySeparator(root));

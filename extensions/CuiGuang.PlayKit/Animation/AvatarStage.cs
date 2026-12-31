@@ -14,21 +14,24 @@ internal sealed class AvatarStage
     readonly Dictionary<float, MeshGeometry3D> forms = [];
     readonly MeshGeometry3D box = Hull(1, true);
     int count;
-    public readonly Viewport3D View = new() { ClipToBounds = true, IsHitTestVisible = false };
+    // Baking also samples this stage on the bridge's non-UI thread.
+    Viewport3D? view;
+    public Viewport3D View => view ??= CreateView();
     public double Orbit = 54;
     public bool Bones;
     internal Action<MeshGeometry3D, Matrix4x4, int>? SamplePart { get; init; }
 
-    public AvatarStage()
+    Viewport3D CreateView()
     {
-        View.Camera = camera;
+        var viewport = new Viewport3D { ClipToBounds = true, IsHitTestVisible = false, Camera = camera };
         var lighting = new Model3DGroup();
         lighting.Children.Add(new AmbientLight(Color.FromRgb(86, 92, 111)));
         lighting.Children.Add(new DirectionalLight(Color.FromRgb(204, 210, 217), new Vector3D(-.68, -1, -.7)));
         lighting.Children.Add(new DirectionalLight(Color.FromRgb(75, 152, 157), new Vector3D(.45, -.2, 1)));
         lighting.Freeze();
-        View.Children.Add(new ModelVisual3D { Content = lighting });
-        View.Children.Add(new ModelVisual3D { Content = pieces });
+        viewport.Children.Add(new ModelVisual3D { Content = lighting });
+        viewport.Children.Add(new ModelVisual3D { Content = pieces });
+        return viewport;
     }
 
     // Unit height along Y. Faceted rings give each hard surface a light-catching bevel.
@@ -119,7 +122,7 @@ internal sealed class AvatarStage
         double x = range * Math.Sin(angle), z = range * Math.Cos(angle);
         camera.Position = new Point3D(x, focus + 1.07, z);
         camera.LookDirection = new Vector3D(-x, -1.07, -z);
-        double aspect = View.ActualHeight > 0 ? View.ActualWidth / View.ActualHeight : 1.3;
+        double aspect = view is { ActualHeight: > 0 } ? view.ActualWidth / view.ActualHeight : 1.3;
         camera.FieldOfView = Math.Clamp(2 * Math.Atan(Math.Max(1.39, aspect * 1.34) / 4.1) * 180 / Math.PI, 20, 115);
 
         if (imported is { Retarget: false })

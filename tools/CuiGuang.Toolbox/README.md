@@ -40,7 +40,7 @@
 
 ## 构建和验证
 
-源码构建需 .NET 8 SDK。项目根目录执行下列命令即可生成独立运行包。发布脚本从 VisualSVN 下载固定版本的 Windows x64 压缩包并核对 SHA-256，完整保留其 Licenses 目录。本机有命令行工具时可选择 -SkipSvn 跳过下载。自检需要 Git、svn 和 svnadmin。
+源码构建需 .NET 10 SDK。项目根目录执行下列命令即可生成独立运行包。发布脚本从 VisualSVN 下载固定版本的 Windows x64 压缩包并核对 SHA-256，完整保留其 Licenses 目录。本机有命令行工具时可选择 -SkipSvn 跳过下载。自检需要 Git、svn 和 svnadmin。
 
 ```powershell
 .\tools\CuiGuang.Toolbox\Publish.ps1 -Check -Zip

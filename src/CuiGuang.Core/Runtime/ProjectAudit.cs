@@ -13,6 +13,13 @@ public static class ProjectAudit
     public const string Active = "当前场景";
     public static IReadOnlyList<AuditRow> Scan(Scene current, string? scenePath, string? root,
         ProjectAsset[] assets, CancellationToken token = default)
+        => Scan(current, scenePath, root, assets, token, false);
+
+    public static IReadOnlyList<AuditRow> References(Scene current, string? scenePath, string root, CancellationToken token)
+        => Scan(current, scenePath, root, ProjectDatabase.ReadAssetIndex(root, token), token, true);
+
+    static IReadOnlyList<AuditRow> Scan(Scene current, string? scenePath, string? root,
+        ProjectAsset[] assets, CancellationToken token, bool referencesOnly)
     {
         var rows = new List<AuditRow>();
         var files = assets.Where(x=>!x.IsFolder).ToArray();
@@ -20,6 +27,25 @@ public static class ProjectAudit
         var byPath = files.ToDictionary(a=>a.Path,StringComparer.OrdinalIgnoreCase);
         var resourceNames = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         string Short(string path) => root == null ? path : Path.GetRelativePath(root,path);
+        void Motions(RigDynamics rig,string doc,string label,int index)
+        {
+            foreach(var source in rig.Library)
+            {
+                byId.TryGetValue(source.Asset,out var motion);
+                if(motion==null && root!=null)
+                {
+                    string path=source.Asset.Replace('\\','/');
+                    if(!path.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase)) path="Assets/"+path;
+                    if(!path.Contains(':') && !path.Contains('\0'))
+                        byPath.TryGetValue(Path.GetFullPath(path,Path.GetFullPath(root)),out motion);
+                }
+                bool found=motion?.Extension==".glb";
+                rows.Add(new(found ? Finding.Link : Finding.Warning,doc,label,"共享动作",
+                    found ? Short(motion!.Path) : source.Asset,
+                    found ? $"状态 {source.State} 使用动作 {source.Clip}" : "未找到共享 GLB，请确认资源标识或 Assets/ 路径",
+                    index,found ? motion!.Path : null));
+            }
+        }
         void Inspect(Scene scene, string doc)
         {
             var names = scene.Objects.GroupBy(o=>o.Name).ToDictionary(g=>g.Key,g=>g.Count());
@@ -53,6 +79,7 @@ public static class ProjectAudit
                 foreach (var (extension, id) in item.AssetLinks)
                     Reference(id,extension,a=>a.Extension==extension);
                 Reference(item.PrefabId,"预制体",a=>a.Extension==".prefab");
+                HashSet<string>? inspectedFlows=null;
                 foreach (var c in item.Components)
                 {
                     switch (c)
@@ -74,7 +101,40 @@ public static class ProjectAudit
                             break;
                         case CameraFollowComponent f: Target(f.Target,"跟随"); break;
                         case NavAgentComponent n: Target(n.Target,"导航"); break;
+                        case AnimatorComponent {Tracks.Dynamics:{} rig}:
+                            Motions(rig,doc,label,doc==Active ? index : -1);
+                            foreach (var effector in rig.Goals) Target(effector.Target,"全身 IK");
+                            break;
+                        case LogicAssetsComponent {Behavior:{} behavior}:
+                            var pending=new Stack<BehaviorStep>();
+                            pending.Push(behavior.Root);
+                            var visited=new HashSet<BehaviorStep>();
+                            while (pending.TryPop(out var node))
+                            {
+                                if (!visited.Add(node)) continue;
+                                if(node.Op==BehaviorOp.Patrol)
+                                    foreach (var point in node.Target.Split([',','，'],StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries))
+                                        Target(point,"巡逻点");
+                                else if (node.Op is BehaviorOp.See or BehaviorOp.Hear or BehaviorOp.Chase or BehaviorOp.InRange ||
+                                    node.Op==BehaviorOp.Act && node.Action.UsesTarget()) Target(node.Target,"行为树");
+                                foreach(var child in node.Children) pending.Push(child);
+                            }
+                            break;
                         case TimelineComponent t when t.Rig!=CameraRig.Keyframes: Target(t.Target,"运镜"); break;
+                        case VisualLogicComponent { FlowRoot:not null } rule:
+                            if ((inspectedFlows??=[]).Add(rule.GraphLayout))
+                            {
+                                try
+                                {
+                                    foreach(var name in BlueprintAsset.DecodeFlow(rule.GraphLayout).FlowTargets())
+                                        Target(name,"蓝图");
+                                }
+                                catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException or ArgumentException)
+                                {
+                                    Add(Finding.Error,"蓝图","—",error.Message);
+                                }
+                            }
+                            break;
                         case VisualLogicComponent rule when rule.Action.UsesTarget(): Target(rule.Target,"事件"); break;
                         case HudComponent h when h.Kind==HudKind.Button && h.Click.UsesTarget(): Target(h.Target,"按钮"); break;
                         case PickupComponent pickup: Target(pickup.Collector,"收集者"); break;
@@ -83,11 +143,12 @@ public static class ProjectAudit
             }
         }
         Inspect(current,Active);
+        var cache=referencesOnly && root!=null ? ReferenceCache.For(files) : null;
         foreach (var file in files)
         {
             token.ThrowIfCancellationRequested();
             if (root != null && RuntimeAssets.ResourceName(Short(file.Path).Replace('\\','/')) is { } key &&
-                FrameWork.AssetIndex.KindOf(file.Extension) is { } kind)
+                AssetIndex.KindOf(file.Extension) is { } kind)
             {
                 string address = kind.FullName + "/" + Path.ChangeExtension(key,null);
                 if (!resourceNames.TryAdd(address,file.Path))
@@ -95,6 +156,9 @@ public static class ProjectAudit
                         $"运行时加载地址重名，另一个文件为 {Short(resourceNames[address])}", AssetPath:file.Path));
             }
             if (StringComparer.OrdinalIgnoreCase.Equals(scenePath,file.Path)) continue;
+            if(referencesOnly && file.Extension is not (".prefab" or ".cgs" or ".gltf" or ".cgmi" or ".cgstate")) continue;
+            if(cache?.TryRead(file,rows)==true) continue;
+            int first=rows.Count;
             try
             {
                 if (file.Extension is ".cgs" or ".prefab") Inspect(SceneFile.Load(file.Path),Short(file.Path));
@@ -105,6 +169,12 @@ public static class ProjectAudit
                             ? new(Finding.Link,Short(file.Path),"—","glTF",Short(reference),"图像或缓冲区",AssetPath:reference)
                             : new(Finding.Error,Short(file.Path),"—","glTF",Short(reference),"找不到项目内的图像或缓冲区",AssetPath:file.Path));
                 }
+                else if (file.Extension==".cgstate")
+                {
+                    if(LogicAsset.Load(file.Path) is StateMachineAsset { Tracks.Dynamics:{} rig })
+                        Motions(rig,Short(file.Path),"动画控制器",-1);
+                }
+                else if (referencesOnly && file.Extension != ".cgmi") continue;
                 else if (file.Extension==".cgmat") _=MaterialAsset.Load(file.Path);
                 else if (file.Extension == ".cgmi")
                 {
@@ -117,12 +187,17 @@ public static class ProjectAudit
                 else if (file.Extension == ".cgworld") _ = WorldAsset.Load(file.Path);
                 else if (file.Extension == ".cgtimeline") _ = TimelineAsset.Load(file.Path);
                 else if (file.Extension == ".cgui") _ = HudAsset.Load(file.Path);
-                else if (file.Extension is ".cgbp" or ".cgclip" or ".cgstate" or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable")
+                else if (file.Extension is ".cgbp" or ".cgclip" or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable")
                     _ = LogicAsset.Load(file.Path);
             }
             catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
             { rows.Add(new(Finding.Error,Short(file.Path),"—","文件",file.Name,e.Message,AssetPath:file.Path)); }
+            finally
+            {
+                if(!token.IsCancellationRequested) cache?.Remember(file,rows,first);
+            }
         }
+        if (referencesOnly) return rows;
         foreach (var group in files.Where(f=>f.Size>0).GroupBy(a=>a.Size).Where(g=>g.Count()>1))
         {
             Dictionary<string,string> first = [];

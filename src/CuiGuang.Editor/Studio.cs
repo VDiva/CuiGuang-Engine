@@ -25,15 +25,15 @@ partial class Studio : Window
     {
         try
         {
-            if (args is ["--convert-unity", var source, var destination])
-                return UnityProject.RunConversion(source, destination);
+            if (TryForwardMaterial(args)) return 0;
+            CuiGuang.Gameplay.AdventureDemo.Register();
             if (args is ["--create-asset-file", ..])
             {
                 if (args.Length != 2) throw new ArgumentException("请指定一个资源文件的绝对路径。");
                 CreateAssetFile(args[1]);
                 return 0;
             }
-            var requested = RequestedAsset(args);
+            var requested = args is ["--check", "--material-startup"] ? CreateMaterialCheck() : RequestedAsset(args);
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/CuiGuang.Editor;component/Styles.xaml", UriKind.Relative) });
             return app.Run(new Studio(args, requested));
@@ -64,21 +64,44 @@ partial class Studio : Window
     readonly Button[] tools = new Button[5];
     Button play = null!, pause = null!, step = null!, shadow = null!, grid = null!, mode = null!, undo = null!, redo = null!, perf = null!;
     Border statsBox = null!;
-    readonly Renderer renderer;
+    // The material preview runs on the CPU. Keep the D3D device on the UI
+    // thread, but wait for the first viewport or GPU-backed preview to need it.
+    Renderer? sceneRenderer;
+    Renderer renderer => sceneRenderer ?? InitializeRenderer();
+
+    Renderer InitializeRenderer()
+    {
+        ObjectDisposedException.ThrowIf(closingWorkspace, this);
+        var device = sceneRenderer = new Renderer(args.Contains("--warp"));
+        gpu.Text = "Direct3D 11    /    " + device.DeviceName.Replace("AMD Radeon", "Radeon");
+        Log("渲染器已就绪  ·  " + device.DeviceName + "  /  " + device.Samples + "× MSAA  /  " + NativeEngine.Backend);
+        return device;
+    }
+
     readonly FlyCamera camera = new(), gameCamera = new();
     readonly Stopwatch timer = new();
     readonly Stack<(Scene scene, int index)> past = new(), future = new();
-    Scene scene = World.Create();
-    GameObject selected = null!;
-    GameObject Light => scene.Objects.Single(o => o.Source == World.Light);
-    GameObject MainCamera => scene.Objects.Single(o => o.Source == World.Camera);
+    // A material document doesn't need a scene. Scene commands and linked saves
+    // still see the real project scene, even before the scene tab is first shown.
+    Scene? loadedScene;
+    GameObject selectedObject = null!;
+    Scene scene { get => loadedScene ?? LoadDeferredScene(); set => loadedScene = value; }
+    GameObject selected
+    {
+        get { if (loadedScene == null) LoadDeferredScene(); return selectedObject; }
+        set => selectedObject = value;
+    }
+    bool deferredDesktop;
+    readonly GameObject fallbackLight = new("默认平行光") { Source = World.Light };
+    GameObject Light => World.FindPrimaryLight(scene) ?? fallbackLight;
+    GameObject MainCamera => World.FindMainCamera(scene) ?? throw new InvalidDataException("场景缺少摄像机。");
     bool showGrid, wireframe, playing, paused, gameView, dirty, folded;
     string? filePath;
     float sceneTime;
     int tool = 0;
     const string SceneFilter = "淬光场景 (*.cgs)|*.cgs";
     const string ModelFilter = "3D 模型|*.glb;*.gltf;*.obj|glTF 2.0|*.glb;*.gltf|Wavefront OBJ|*.obj";
-    string SceneLabel => scene.Name + (dirty ? " *" : "");
+    string SceneLabel => (loadedScene?.Name ?? Path.GetFileNameWithoutExtension(filePath) ?? "场景") + (dirty ? " *" : "");
 
     Studio(string[] args, StartupAsset? requested)
     {
@@ -108,15 +131,19 @@ partial class Studio : Window
         Background = B(Edge); Foreground = B(Fg); FontFamily = new("Microsoft YaHei UI"); FontSize = 12.5;
         UseLayoutRounding = true; SnapsToDevicePixels = true;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        selected = scene.Objects.FirstOrDefault(o => o.Name == "朱漆山门") ?? Light;
-        renderer = new Renderer(args.Contains("--warp"));
-        gpu.Text = "Direct3D 11    /    " + renderer.DeviceName.Replace("AMD Radeon", "Radeon");
+        if (requested?.IsMaterial != true)
+        {
+            scene = Garden.Create();
+            selected = scene.Objects.FirstOrDefault(o => o.Name == "朱漆山门") ?? Light;
+            InitializeRenderer();
+        }
         var all = new DockPanel { Margin = new(1) };
         var title = TitleBar(); var toolbar = Toolbar(); var bottom = StatusBar();
         DockPanel.SetDock(title, Dock.Top); DockPanel.SetDock(toolbar, Dock.Top); DockPanel.SetDock(bottom, Dock.Bottom);
         all.Children.Add(title); all.Children.Add(toolbar); all.Children.Add(bottom);
         SetupDesktop();
         InstallDocuments(all, toolbar); Content = all;
+        if (requested?.IsMaterial == true) desktop.Visibility = toolbar.Visibility = Collapsed;
         PreviewKeyDown += Shortcuts;
         Closing += (_, e) =>
         {
@@ -127,30 +154,42 @@ partial class Studio : Window
             foreach (var d in documents) d.Page.Dispose();
             SaveLayout();
         };
-        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); sceneUI.Dispose(); gameUI.Dispose(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); renderer.Dispose(); };
+        Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); sceneUI.Dispose(); gameUI.Dispose(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); sceneRenderer?.Dispose(); };
+        BlueprintWatch.LocalScene=()=>scene;
+        Closed+=(_,_)=>{ BlueprintWatch.Local.Stop(); BlueprintWatch.LocalScene=null; };
         Loaded += (_, _) =>
         {
             try
             {
                 Debug.Sink = text => { if (Dispatcher.CheckAccess()) Log(text); else Dispatcher.BeginInvoke(() => Log(text)); };
                 ProjectStartup(requested);
-                Log("渲染器已就绪  ·  " + renderer.DeviceName + "  /  " + renderer.Samples + "× MSAA  /  " + NativeEngine.Backend);
-                Log("已打开示例场景  ·  " + scene.Name);
-                RefreshAll();
-                if (requested == null && args.FirstOrDefault(x => x.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase)) is { } path) OpenScene(path);
-                RestoreFloating();
-                if (screen.IsVisible) screen.Focus();
+                if (!deferredDesktop)
+                {
+                    Log("已打开场景  ·  " + scene.Name);
+                    RefreshAll();
+                    if (requested == null && args.FirstOrDefault(x => x.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase)) is { } path) OpenScene(path);
+                    RestoreFloating();
+                    if (screen.IsVisible) screen.Focus();
+                }
                 // Scene loading and workspace restoration both activate the scene tab.
                 if (requested != null)
                 {
-                    UseResource(requested.Item);
+                    StartMaterialSession(requested);
+                    animationSource = requested.AnimationSource;
+                    try { UseResource(requested.Item); }
+                    finally { animationSource = null; }
                     requested = null;
                 }
                 timer.Start();
                 CompositionTarget.Rendering += Draw;
                 if (args.Contains("--check")) Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, SelfCheck);
             }
-            catch (Exception ex) { Report(ex); }
+            catch (Exception ex)
+            {
+                StopMaterialSession();
+                if (deferredDesktop && activePage == null) LayoutPages();
+                Report(ex);
+            }
         };
         AllowDrop = true;
         DragOver += (_, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effects = DragDropEffects.Copy; e.Handled = true; } };
@@ -163,14 +202,14 @@ partial class Studio : Window
 
     UIElement TitleBar()
     {
-        var title = new Grid { Height = 37, Background = B("#191B1F") };
+        var title = new DockPanel { Height = 33, Background = B(Dark) };
         title.MouseLeftButtonDown += (_, e) => { if (e.ClickCount == 2) Maximize(); else DragMove(); };
         var mark = new Canvas { Width = 24, Height = 24 };
         foreach (var (path, color) in new[] {
             ("M12,0 L22,6 L16,9 L6,3Z","#FFB456"), ("M2,6 L6,3 L12,7 L7,10 L7,16 L2,19Z","#EF7633"),
             ("M2,19 L7,16 L12,19 L22,13 L22,18 L12,24Z","#FF9843"), ("M14,8 L20,12 L14,16 L9,12Z","#FFD197") })
             mark.Children.Add(new System.Windows.Shapes.Path { Data = Geometry.Parse(path), Fill = B(color) });
-        var left = Row(mark.Margin(10, 0, 7), Text("淬光引擎", "#F0F1F3", 14, true), Text("v1.0 预览", Muted, 11.5).Margin(6), Line());
+        var left = Row(mark.Margin(9, 0, 7), Text("淬光引擎", Fg, 13, true), Line());
         Button TopMenu(string label, params (string, string, Action)[] commands)
         {
             var b = Btn(label, "", () => { });
@@ -205,10 +244,10 @@ partial class Studio : Window
         AddMenu("组件", ShowComponentMenu);
         left.Children.Add(TopMenu("视图", ("聚焦所选对象", "F", FocusObject), ("重置视角", "Home", Home),
             ("切换网格", "G", ToggleGrid), ("线框模式", "", ToggleWire), ("最大化视口", "Shift+空格", Expand), ("全屏窗口", "F11", Maximize)));
-        left.Children.Add(TopMenu("布局", ("恢复默认布局", "", ResetLayout), ("场景", "", () => ShowPane(Pane.Scene)),
-            ("游戏", "", () => ShowPane(Pane.Game)), ("层级", "", () => ShowPane(Pane.Hierarchy)),
-            ("属性检查器", "", () => ShowPane(Pane.Inspector)), ("项目", "", () => ShowPane(Pane.Project)),
-            ("控制台", "", () => ShowPane(Pane.Console))));
+        left.Children.Add(TopMenu("布局", ("恢复默认布局", "", ResetLayout), ("视口", "", () => ShowPane(Pane.Scene)),
+            ("游戏", "", () => ShowPane(Pane.Game)), ("世界大纲", "", () => ShowPane(Pane.Hierarchy)),
+            ("细节", "", () => ShowPane(Pane.Inspector)), ("内容浏览器", "", () => ShowPane(Pane.Project)),
+            ("切换内容抽屉", "Ctrl+空格", ToggleDrawer), ("输出日志", "", () => ShowPane(Pane.Console))));
         AddMenu("图形", GraphicsMenu);
         left.Children.Add(TopMenu("开发", ("打开拾光试炼示例", "", LoadDemo), ("新建 C# 脚本…", "", NewScript),
             ("编译脚本", "F6", () => _ = CompileScripts()), ("打开 C# 工程", "", OpenCodeProject), ("事件逻辑图…", "", () => OpenLogicGraph(selected)),
@@ -216,48 +255,58 @@ partial class Studio : Window
         AddMenu("扩展", ExtensionsMenu);
         left.Children.Add(TopMenu("构建", build, run, separator, settings));
         left.Children.Add(TopMenu("帮助", ("操作指南", "F1", Help), ("关于淬光引擎", "", () => MessageBox.Show(this,
-            $"淬光引擎  CuiGuang Engine  1.0.0 Preview\n\nWindows · 计算后端 {NativeEngine.Backend} · Direct3D 11\n" + renderer.DeviceName + "\n\n示例场景  云霞渡", "关于淬光引擎"))));
+            $"淬光引擎  CuiGuang Engine  1.0.0 Preview\n\nWindows · 计算后端 {NativeEngine.Backend} · Direct3D 11\n" + (sceneRenderer?.DeviceName ?? "尚未初始化视口") + "\n\n示例场景  云霞渡", "关于淬光引擎"))));
         left.HorizontalAlignment = HorizontalAlignment.Left;
         var right = Row(Tool("minimize", "最小化", () => WindowState = WindowState.Minimized, 40),
             Tool("maximize", "最大化 / 还原", Maximize, 40), Tool("close", "关闭", Close, 40)); right.HorizontalAlignment = HorizontalAlignment.Right;
-        sceneTitle.HorizontalAlignment = HorizontalAlignment.Center; sceneTitle.IsHitTestVisible = false;
-        title.Children.Add(sceneTitle); title.Children.Add(left); title.Children.Add(right);
-        title.SizeChanged += (_, _) => sceneTitle.Visibility = title.ActualWidth > 2 * left.ActualWidth + sceneTitle.DesiredSize.Width + 40 ? Visible : Collapsed;
+        sceneTitle.TextAlignment = TextAlignment.Right;
+        sceneTitle.IsHitTestVisible = false;
+        DockPanel.SetDock(right, Dock.Right);
+        title.Children.Add(right); title.Children.Add(left); title.Children.Add(sceneTitle.Margin(18));
         return title;
     }
 
     UIElement Toolbar()
     {
-        var bar = new Grid { Height = 44, Background = B(Header) };
-        var left = Row().Margin(9); left.HorizontalAlignment = HorizontalAlignment.Left;
+        var bar = new Grid { Height = 43, Background = B(Bg) };
+        var create = Btn(Row(Icon("plus", "#79DE86", 17), Text("添加").Margin(4), Icon("down", Soft, 12)),
+            "在场景中添加对象", () => { });
+        create.Click += (_, _) => ShowCreateMenu(create);
+        var left = Row(Tool("save", "保存场景  Ctrl+S", () => Save(), 36), Line(), create,
+            Btn(Caption("import", "导入"), "导入模型  Ctrl+I", () => Import()), Line(),
+            undo = Tool("undo", "撤销  Ctrl+Z", () => History(false)),
+            redo = Tool("redo", "重做  Ctrl+Y", () => History(true)), Line()).Margin(8);
+        left.HorizontalAlignment = HorizontalAlignment.Left;
+        var transforms = Row();
         string[] icons = ["pointer", "hand", "move", "rotate", "scale"];
         string[] tips = ["选择  (V)", "平移视角  (Q)", "移动  (W)", "旋转  (E)", "缩放  (R)"];
         for (int i = 0; i < 5; i++)
         {
             int index = i;
-            tools[i] = Tool(icons[i], tips[i], () => SetTool(index), 34);
-            left.Children.Add(tools[i].Margin(1));
+            tools[i] = Tool(icons[i], tips[i], () => SetTool(index), 30);
+            transforms.Children.Add(tools[i]);
         }
-        left.Children.Add(Line());
-        left.Children.Add(undo = Tool("undo", "撤销  Ctrl+Z", () => History(false)));
-        left.Children.Add(redo = Tool("redo", "重做  Ctrl+Y", () => History(true)));
-        var center = Row(play = Tool("play", "运行 / 停止  Ctrl+P", PlayWithScripts, 42),
-            pause = Tool("pause", "暂停 / 继续  Ctrl+Shift+P", PausePreview, 38),
-            step = Tool("step", "单帧步进  Ctrl+Alt+P", StepPreview, 38));
+        left.Children.Add(Box(transforms.Margin(2), Dark, 31, 4));
+        var center = Box(Row(play = Tool("play", "运行 / 停止  Ctrl+P", PlayWithScripts, 40),
+            pause = Tool("pause", "暂停 / 继续  Ctrl+Shift+P", PausePreview, 33),
+            step = Tool("step", "单帧步进  Ctrl+Alt+P", StepPreview, 33)).Margin(2), Dark, 31, 4);
         center.HorizontalAlignment = HorizontalAlignment.Center;
-        foreach (Button b in center.Children) { b.Background = B("#353940"); b.Margin = new(1, 0, 1, 0); }
-        var save = Btn(Caption("save", "保存"), "保存场景  Ctrl+S", () => Save());
-        var import = Btn(Caption("import", "导入模型", Accent), "选择 OBJ、GLB 或 glTF 文件", () => Import());
-        import.Background = B(Active); import.BorderBrush = B("#446889"); import.BorderThickness = new(1); import.Padding = new(11, 3, 11, 3);
-        var right = Row(save, Line(), import).Margin(12); right.HorizontalAlignment = HorizontalAlignment.Right;
+        var right = Row(Btn(Row(Icon("states", "#CAA3FB", 18), Text("动画控制器").Margin(6, 0, 0)),
+                "打开动画控制器，编辑状态和过渡条件", OpenAnimationController), Line(),
+            Btn(Caption("cube", "构建"), "构建设置与导出  Ctrl+Shift+B", ExportGame),
+            Btn(Caption("sliders", "设置"), "项目设置", () => OpenSettings(SettingsPage.Project))).Margin(8);
+        right.HorizontalAlignment = HorizontalAlignment.Right;
         bar.Children.Add(left); bar.Children.Add(center); bar.Children.Add(right);
         return bar;
     }
 
     UIElement StatusBar()
     {
-        var hint = Text("右键创建    ·    右键 + WASD 漫游    ·    滚轮缩放    ·    F 聚焦", Soft, 11);
-        return Box(Docked(Row(Icon("check", "#73D5AA", 15), status.Margin(6)).Margin(8, 0, 0), Row(hint, Line(), gpu).Margin(8), new Grid()), "#191B20", 25);
+        drawerButton = Btn(Caption("folder", "内容抽屉"), "显示或收起内容浏览器  Ctrl+空格", ToggleDrawer);
+        var log = Btn(Caption("console", "输出日志", Soft), "显示输出日志", () => ShowPane(Pane.Console));
+        var left = Row(drawerButton, log, Line(), Icon("info", Muted, 14)).Margin(4, 0, 0);
+        gpu.MaxWidth = 320;
+        return Box(Docked(left, Row(Line(), gpu).Margin(10), status.Margin(7)), Dark, 31);
     }
 
     void Maximize() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;

@@ -1,192 +1,264 @@
-# 迁移 UnityFrameWork 业务代码
+# 资源、数据资产与 Excel 配表
 
-把 [背包示例](../examples/FrameWork/Assets) 的内容复制到淬光项目的 `Assets` 下，保留 `Scripts` 和 `FrameWork/Asset` 两个子目录。按 F6 编译，再按 Ctrl+P 运行。背包会显示从 `StartingItem.txt` 读取的物品。点击游戏视口后按 B 收起或重新打开，隐藏十秒后自动销毁。脚本实现了 `IGamePlugin`，无需手动挂载。
+游戏启动时，`PlaySession` 为项目的 `Assets` 建立资源索引。预览和导出游戏使用相同的资源地址。脚本里引入 `CuiGuang.Runtime` 即可调用 `Resources`。
 
-## 启动与退出
+## 从背包示例开始
 
-编辑器、播放器在 `PlaySession.Start` 时创建当前项目的资源索引。脚本可在 `OnLoad` 中发起加载。自定义宿主调用 `session.Start(library, projectRoot)`，其中 `projectRoot` 是包含 `Assets` 的目录。运行时只维护一个活动会话。退出时，框架销毁实例、窗口并清理事件、计时器、配置及资源引用。
+在 Studio 打开 [Backpack.cgproject](../examples/Backpack/Backpack.cgproject)，按 Ctrl+P 运行。点击「查看详情」打开弹窗，点「返回背包」或按 B 返回，再按 B 收起或展开背包。示例使用 `IGamePlugin`，不用在场景里挂启动脚本。
 
-- `await Config.InitializeAsync()` 优先读取旧项目的 `Assets/FrameWork/Asset/Base/ConfigData.json`。没有该文件时，会查找 `Assets` 下唯一的 `ConfigData.json`。支持 `versions`、`serverVersion`、`serverIp`、`debugServerIp`、`tcpPort`、`kcpPort` 等原有字段。读取地址不会建立网络连接。
-- `FrameworkLauncher.ReportStartupProgress(0.5f, "加载配置表")` 在 `ProgressChanged` 上发布 0 至 1 的进度。`MarkHotUpdateStarted()` 将 `HotUpdateStarted` 标记为真，仅表示业务入口已经启动。
-- 独立播放器可在加载场景和 `Scripts.dll` 前检查签名更新。在构建设置中启用后，随资源发布转换好的配置表和编译后的 C# 代码。详见[游戏热更新与本机自测](hot-update.md)。
-- 有 UI 根预制体的项目可以先 `await UiManager.InitAsync(new UiRoot())`。为 `UiRoot : UiActor` 添加 `[ActorInfo("Ui", "UiRoot")]` 并提供对应的淬光预制体。`UiManager.GetCamera()` 优先返回根节点或后代中的相机。迁移后的 UI 预制体在名为 `Camera` 的直属子节点提供相机与 RectTransform，不会额外渲染一遍场景。两者都不存在时返回 null。
+| 示例文件 | 用法 |
+| --- | --- |
+| `Assets/Backpack.cgui` | `BackpackWindow` 使用的按钮，点击时把物品名传给详情窗口 |
+| `Assets/ItemDetails.prefab` | `ItemDetails` 使用的模态弹窗，带 `Bg` 和 `View` 动画，隐藏 10 秒后回收 |
+| `Assets/StartingItem.txt` | `Resources.Load<string>("Assets/StartingItem.txt")` 读取物品名称 |
+| [`Assets/Scripts/BackpackDemo.cs`](../examples/Backpack/Assets/Scripts/BackpackDemo.cs) | 在 `OnLoad` 打开界面，在 `OnFrame` 处理按键，在 `OnUnload` 移除界面 |
 
-## Excel 自动转换
+## 从预制体生成 UI 窗口
 
-新建或打开 `.cgproject` 后，在 `Assets/Xlsx` 右键选择「表格 → Excel 工作簿」创建 `Test.xlsx`。也可直接复制已有的 .xlsx 到该目录或子目录。完整编辑器中的创建命令在「新建资源 → 表格」下。模板的前四行如下。
+1. 打开 `.cgproject`，在项目面板右键目标文件夹，选择「UI 预制体」，输入窗口类名，例如 `InventoryPanel`。支持中文，类名在项目内应当唯一。
+2. Studio 会在该目录创建 `InventoryPanel.prefab`，带有画布、背景 `Bg`、内容区 `View`、标题 `Title` 和关闭按钮 `Close`。双击创建实例，编辑子节点后选中实例根节点，点击检查器里的「应用」。只保存场景会保留实例修改，预制体仍沿用上次应用的内容。经典编辑器也可以直接打开预制体并保存。
+3. 在游戏脚本中调用 `_ = UiManager.OpenUi<InventoryPanel>(["背包"]);`。如果场景里的实例仅用于编辑，应用修改后可以把它从场景移除，避免运行时显示两份窗口。
+
+| 文件 | 维护方式 |
+| --- | --- |
+| `Assets/Auto/AutoScript/UI/InventoryPanel.g.cs` | 编辑器维护资源路径和控件绑定。新增、改名、移动或删除控件后自动更新，内容相同时跳过写入。 |
+| `Assets/Scripts/UI/InventoryPanel.Fun.cs` | 首次创建后由你编辑。可调整 `UiMode` 层级和模态设置，在 `Start` 里注册事件，在 `Open` 里刷新数据。 |
+
+例如，把业务文件中的 `Open` 改成下面的写法。
+
+```csharp
+public override void Open(object[] objects)
+{
+    TextTitle.Text = objects.Length > 0 ? objects[0]?.ToString() ?? "背包" : "背包";
+}
+```
+
+窗口在 `Awake` 前绑定各节点和 UI 组件，按「类型 + 节点名」生成属性，如 `GameObjectView`、`TextTitle` 和 `ButtonClose`。重名时追加 `_2`、`_3`。模板中的 `View/Close` 按钮会调用 `CloseUi()`，无需重复注册。改名或删除控件后，手写代码中对旧属性的引用需要随之调整。
+
+项目打开期间会监听外部预制体修改。移动或重命名预制体文件会更新资源路径，保留窗口类名和业务代码。重新打开项目、检查脚本、运行和导出前也会同步。自动生成只处理通过「UI 预制体」创建的窗口，已有普通预制体和手写 `UiActor` 保持原样。
+
+## UI 管理器
+
+给每个窗口写一个 `UiActor` 子类。下面的例子复用背包示例的单按钮布局。把 `ShowNotice` 挂到场景对象，按 E 打开窗口，点击按钮关闭。
+
+```csharp
+using CuiGuang;
+using CuiGuang.Core;
+
+[UiMode(UiLayer.Popup, "Assets/Backpack.cgui", Modal = true)]
+public sealed class Notice : UiActor
+{
+    HudComponent button;
+
+    public override void Start()
+    {
+        button = gameObject.Get<HudComponent>();
+        button.Clicked += CloseUi;
+    }
+
+    public override void Open(object[] objects) =>
+        button.Text = objects.Length > 0 ? $"获得 {objects[0]}    确定" : "确定";
+}
+
+public sealed class ShowNotice : Behaviour
+{
+    void Update()
+    {
+        if (Input.GetKeyDown("E")) _ = UiManager.OpenUi<Notice>(["回春丹"]);
+    }
+}
+```
+
+**资源和根节点**　`UiMode` 的第二个参数可填 `.prefab`、`.cgui` 的地址或 GUID。省略地址时按窗口类名查找，优先加载预制体。同名资源请指定完整路径。预制体上的脚本和控件引用会一起实例化。可在 `Start` 里用 `gameObject.GetComponent<你的绑定脚本>()` 取根对象上挂载的 UI 绑定脚本。
+
+第一次打开时管理器自动创建常驻的 `UiRoot`。如需复用设计好的根画布，准备 `Assets/UiRoot.prefab`，声明 `public sealed class UiRoot : UiActor { }`，在游戏入口调用 `await UiManager.InitAsync(new UiRoot());`。初始化期间提交的打开请求会等待根节点就绪。替换根节点会移除旧窗口。可用 `UiManager.GetTransform(UiLayer.Popup).Owner` 取得层节点，用 `UiManager.GetCamera()` 查找根节点下的相机对象。
+
+**加载和复用**　在游戏线程调用管理器。需要返回值时用 `var window = await UiManager.OpenUi<Notice>(["回春丹"]);`。首次读取在后台进行，`PlaySession.Step` 在游戏线程创建实例，避免在游戏线程调用 `.Wait()` 或 `.Result`。同一类型只保留一个窗口。加载中的重复请求共用第一次的参数。加载失败或请求失效时返回 `null`。
+
+| 调用 | 效果 |
+| --- | --- |
+| `OpenUi<T>()` | 首次创建时调用 `Awake`、`OnEnable`、`Start`。每次打开调用 `Open`、`OpenAnim` 并在同层置顶 |
+| `GetUi<T>()`、`IsOpenUi<T>()` | 查询已创建的实例，包括已隐藏的窗口 |
+| `IsShowUi<T>()` | 判断窗口当前是否可见 |
+| `HideUi<T>()`、`HideAllUi()` | 立即隐藏并保留实例，取消未完成的打开请求。隐藏时调用 `OnClose` 和 `OnDisable` |
+| `window.CloseUi()`、`UiManager.Back()` | 前者播放关闭动画后隐藏，后者立即隐藏最近打开的可见窗口 |
+| `RemoveUi<T>()`、`RemoveAllUi()` | 移除窗口及子树并调用 `OnDestroy`。已隐藏的窗口不会重复触发 `OnClose` |
+
+打开、隐藏和移除也可以传入 `typeof(Notice)` 或已创建窗口的 `window.GetIndex()`。切换主场景前自动隐藏全部窗口并取消未完成的请求。叠加加载保留当前窗口。脚本热重载或结束运行时会清理实例和事件订阅。
+
+**层级和输入**　同一画布渲染模式下，窗口从下到上按 `Background`、`Normal`、`Popup`、`Control`、`Fx` 排列。设置 `Modal = true` 后，下方 UI 无法接收点击、键盘导航和文本输入。游戏脚本仍可读取按键。带 `View` 直接子节点的预制体默认播放缩放动画，给 `Bg` 和 `View` 添加 CanvasGroup 可同时淡入淡出。关闭中重开会取消旧动画的隐藏回调。
+
+**缓存**　隐藏后默认保留 60 秒，暂停期间仍计时，重开会取消回收。将 `UiManager.DefaultAutoDestroyDelaySeconds` 设为负数可关闭全局回收。单个窗口可在 `UiMode` 中指定 `Permanent = true` 常驻，或指定 `AutoDestroyDelaySeconds = 0` 立即销毁。自动回收默认也移除没有其他窗口使用的模板缓存，可用 `AutoUnloadMemoryOnAutoDestroy = false` 关闭。主动清空窗口及其模板可用 `UiManager.RemoveAllUi(unloadMemory: true)`。
+
+**业务事件**　`OnUiOpened` 接收窗口类名。第一个普通窗口显示时，`OnGameplayPauseChanged` 发出 `true`，最后一个隐藏时发出 `false`。项目自行决定是否暂停游戏。沿用主界面占用一个普通窗口的约定，`IsCanPlay()` 在最多一个普通窗口可见时返回 `true`，`IsCanPlay(window)` 则检查排除该窗口后是否还剩普通窗口。提示与特效样式由项目提供，分别注册返回 `Task` 的 `TipsHandler`、`UiFxHandler` 后调用 `ShowTips(text)`、`ShowUiFx(name, seconds)`。
+
+## 地址与缓存
+
+以 `Assets/Characters/Hero.prefab` 为例，最明确的地址是完整项目路径。也可以传入项目数据库里的 GUID、`Characters/Hero.prefab`、`Characters/Hero`，或在同类型中唯一的短名 `Hero`。
+
+索引会先按请求类型筛选，再依次匹配完整项目路径、相对路径、`Resources/` 子目录下的相对地址和短名。同一级别下，带扩展名的精确匹配优先。地址不区分大小写。两个文件在同一优先级匹配时，`Load<T>` 返回 `null`，请改用完整路径或 GUID。普通资源可以直接按游戏功能分目录。
+
+| 文件 | `Resources.Load<T>` 的类型 |
+| --- | --- |
+| `.txt`、`.json`、`.csv`、`.xml` | `string` |
+| `.png`、`.wav`、`.glb`、`.bytes` 等二进制资源 | `byte[]` |
+| `.asset` | 项目中声明的 `DataAsset` 子类 |
+| `.prefab`、`.cgs` | `PrefabAsset`、`Scene` |
+| `.cgmat`、`.cgmi` | `MaterialAsset`、`MaterialInstanceAsset` |
+| `.cgui`、`.cgtimeline` | `HudAsset`、`TimelineAsset` |
+| `.cgtable`、`.cgquest`、`.cgdialogue` | `TableAsset`、`QuestAsset`、`DialogueAsset` |
+
+同一资源通过不同地址读取时共用缓存。请把模板和配置当作共享数据，给每个角色单独保存当前生命值、库存等可变状态。项目脚本热重载时，会清理旧脚本类型的数据资产缓存。
+
+- 批量读取可用 `Resources.LoadAll<PrefabAsset>("Assets/Characters")`。传入空字符串可获取索引中该类型的全部资源。
+- 音频、视频和大文件可用 `using var stream = Resources.OpenStream("Assets/Movies/Intro.mp4");`。每次打开都有独立的读取位置。缺失文件会抛出 `FileNotFoundException`，地址重名会抛出 `InvalidDataException`。
+- 加载场景对象模板时读取 `Scene`。需要在当前游戏中切换场景时，用 `SceneManager.LoadSceneAsync` 管理生命周期。
+
+## 异步加载和卸载
+
+同一资源的短名、GUID 和项目路径共用正在进行的读取。后台最多并行解码四个资源。用 `LoadAllAsync<T>(folder, token)` 批量读取或用 `LoadAsync<T>(path, token)` 读取单项。取消令牌仅取消当前等待，其他请求仍然可用。缺失或重名的地址返回 `null`，读取和解析错误会让任务失败。
+
+需要操作场景时，使用带回调的重载。以下代码把结果交给下一次可用的游戏逻辑帧，在游戏线程执行生成操作。
+
+```csharp
+using CuiGuang.Runtime;
+using CuiGuang.Core;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class Spawner
+{
+    public static Task<PrefabAsset?> Spawn(Scene scene, CancellationToken token) =>
+        Resources.LoadAsync<PrefabAsset>("Assets/Characters/Hero.prefab", prefab =>
+        {
+            prefab?.Instantiate(scene);
+        }, token);
+}
+```
+
+脚本配置的文件读取和 JSON 解析在后台进行。对象初始化、引用解析和 `OnEnable` 由 `PlaySession.Step` 在游戏线程完成，依赖的其他配置会按需同步解析。请勿在游戏线程用 `.Result` 或 `.Wait()` 阻塞这些任务。普通 `await` 的延续线程取决于宿主，涉及场景操作时请使用上面的回调。停止运行、重新绑定脚本或调用 `ClearCache()` 会取消未完成的读取及排队的回调。
+
+- `Resources.CacheBudgetBytes = 128L * 1024 * 1024;` 为当前会话设置 128 MiB 缓存预算。默认不限，设置为 0 时停止保留缓存。超过预算时先移除最久未使用的项，单个资源大于预算时仍可读取。
+- `Resources.CachedCount` 和 `Resources.CachedBytes` 返回缓存项数及估计字节数。二进制数据按字节、字符串按 UTF-16 字节数计算，其他对象按源文件大小估算。实际内存还包括解码结果、显存及外部引用持有的对象。
+- `Resources.Unload<PrefabAsset>("Hero")` 按地址移除单项，也会取消该项正在进行的读取。`Resources.UnloadAsset(template)` 按实例移除。已经生成的对象和其他代码持有的引用继续有效。
+
+## 生成一个预制体实例
+
+准备 `Assets/Characters/Hero.prefab`，把脚本挂到出生点。每次按 E 生成一个角色，五秒后自动清理。行为的 `Instantiate` 会接入新对象树里的脚本。
+
+```csharp
+using CuiGuang;
+using CuiGuang.Core;
+using CuiGuang.Runtime;
+
+public sealed class SpawnHero : Behaviour
+{
+    PrefabAsset template;
+
+    void Awake()
+    {
+        template = Resources.Load<PrefabAsset>("Assets/Characters/Hero.prefab");
+        if (template == null) Debug.Log("未找到角色预制体");
+    }
+
+    void Update()
+    {
+        if (template == null || !Input.GetKeyDown(KeyCode.E)) return;
+        var hero = Instantiate(template);
+        hero.WorldPosition = gameObject.WorldPosition;
+        Destroy(hero, 5f);
+    }
+}
+```
+
+脚本里还可以传入父对象，例如 `Instantiate(template, gameObject)`。在编辑器工具中直接构造场景数据时可调用 `template.Instantiate(scene, parent)`。
+
+## 创建类型化数据资产
+
+在项目中定义一类物品配置。编译后，用资源菜单中的“道具/武器”创建 `Assets/Items/Sword.asset`，填写伤害和各等级消耗。
+
+```csharp
+using CuiGuang;
+using CuiGuang.Runtime;
+
+[AssetMenu(MenuName = "道具/武器", FileName = "Sword", Order = 1)]
+public sealed class WeaponDef : DataAsset
+{
+    public int damage = 42;
+    public int[] costs = { 2, 9 };
+}
+
+public sealed class ShowWeapon : Behaviour
+{
+    [Serialize] WeaponDef weapon;
+
+    void Start()
+    {
+        weapon ??= Resources.Load<WeaponDef>("Assets/Items/Sword.asset");
+        if (weapon != null) Debug.Log($"{weapon.name} 伤害 {weapon.damage}");
+    }
+}
+```
+
+可在检查器中直接给 `weapon` 赋值。需要从文件准备测试数据时，同一份资产的最小内容如下。
+
+```json
+{
+  "type": "WeaponDef",
+  "fields": { "damage": 42, "costs": [2, 9] }
+}
+```
+
+如果类在命名空间下，`type` 使用完整类型名。资源字段读入后会调用无参数的 `OnEnable()`。只想创建一份临时数据可用 `DataAsset.CreateInstance<WeaponDef>()`。普通可序列化数据可以通过 `JsonUtility.ToJson` 和 `JsonUtility.FromJson<T>` 转换。
+
+## 从 Excel 生成查询代码
+
+把单工作表文件 `Test.xlsx` 保存到 `Assets/Xlsx`。第一行写说明，第二行写类型，第三行写字段名，第四行起填写数据。
 
 | 行 | A | B | C | D | E |
 | --- | --- | --- | --- | --- | --- |
-| 1 说明 | 主键 | 名称 | 数量 | 倍率 | 是否启用 |
-| 2 类型 | string | string | int | float | bool |
-| 3 字段名 | Key | Name | Count | Rate | Enabled |
-| 4 数据 | Test | 示例物品 | 10 | 1.5 | true |
+| 1 | 物品键 | 名称 | 数量 | 倍率 | 启用 |
+| 2 | string | string | int | float | bool |
+| 3 | Key | Name | Count | Rate | Enabled |
+| 4 | Test | 示例物品 | 10 | 1.5 | true |
+| 5 | Test | 示例奖励 | 2 | 1 | false |
 
-还支持 `long`、`double`、`Vector2`、`Vector3`、`string[]`、`int[]`、`float[]`，向量和数组分量用英文逗号分隔。原工具的单行 `字段名:类型` 表头也能读取。工作簿名请用字母、中文、数字或下划线，字段名不能以数字开头。单个非空工作表沿用文件名，有多个非空工作表时使用 `文件名_工作表名`。不同目录的表名也要避免重复。
+也支持 `long`、`double`、`Vector2`、`Vector3`、`string[]`、`int[]`、`float[]`。数组和向量分量用英文逗号分隔。字段名以字母或下划线开头。工作簿名称可使用字母、中文、数字和下划线。含多个有效工作表时，生成名称采用 `工作簿名_工作表名`。不同目录下的生成名称也应保持唯一。
 
-保存后，编辑器会将行类型、资源类、枚举和查询类写入 `Assets/FrameWork/Scripts/Xlsx/Xlsx_Test_Query.cs`，将数据写入 `Assets/FrameWork/Asset/Xlsx/XlsxAsset_Test.cgtable`。游戏导出会收集后者。脚本可在游戏会话启动后读取。
+编辑器转换完成后，请核对两个输出文件。
+
+- `Assets/Auto/autoXlsx/Xlsx_Test_Query.cs` 包含行类型、枚举、资源类与查询类。
+- `Assets/Auto/autoXlsx/XlsxAsset_Test.cgtable` 保存运行时数据，随游戏导出。
+
+编译后可在行为里使用生成的查询类。
 
 ```csharp
+using CuiGuang;
 using Xlsx;
 
-// 在 Start 等游戏方法中调用
-var item = Xlsx_Test_Query.XlsxDataAsOneKey.ByKeyGetValue(nameof(Xlsx_Test_Key.Test));
-CuiGuang.Debug.Log(item.Name + " × " + item.Count);
-```
-
-首列为查询键。重复键可用 `ByKeyGetValues` 读取整组。前两列组合唯一时，也可使用原接口 `XlsxDataAsTowKey.ByKeyGetValue(key1, key2)`。组合重复时，访问双键索引会报错，单键查询不受影响。
-
-请修改源工作簿。转换失败时，控制台会显示错误，保留该表上次成功生成的文件。修正并保存即可重试。删除或改名工作簿时，编辑器只清理未被手动修改的生成文件。请将生成目录中的 `.cuiguang-xlsx.json` 与生成文件一起纳入版本管理。已运行的游戏需重新运行以读取更新后的数据。
-
-## 资源、表格和预制体
-
-`FrameWork.ABMrg` 和 `UnityEngine.Resources.Load/LoadAll` 共用整个 `Assets/` 下的运行时资源索引。可以按业务组织目录，无需把文件集中到 `Resources` 或 `FrameWork/Asset`。在游戏会话中查看 `ABMrg.Addresses` 可获取资源路径、类型和 GUID。
-
-以 `Assets/Characters/Hero.prefab` 为例，查找时优先匹配显式的完整项目路径。也可使用相对路径 `Characters/Hero.prefab`、省略扩展名的 `Characters/Hero`、淬光 GUID 或同类型内唯一的短名 `Hero`。若不同目录里有同名预制体，请写出以 `Assets/` 开头并包含扩展名的完整路径。旧的框架相对地址和 `Resources/` 之后的路径仍然可用，例如 `Assets/FrameWork/Asset/Ui/Bag.prefab` 可用 `Ui/Bag`，`Assets/Shop/Resources/Icons/Coin.png` 可用 `Icons/Coin`。
-
-在游戏线程调用 `await CharacterSpawner.SpawnAsync()` 可直接创建角色，离场时将它交给 `CharacterSpawner.Despawn`。如果需要复用模板，可用 `CloneHero()` 创建克隆，用 `UnityEngine.Object.Destroy` 销毁克隆。
-
-```csharp
-using System.Threading.Tasks;
-using FrameWork;
-using UnityEngine;
-
-public static class CharacterSpawner
-{
-    public static Task<GameObject> SpawnAsync() =>
-        ABMrg.InstantiateAsync("Assets/Characters/Hero.prefab");
-
-    public static void Despawn(GameObject hero) => ABMrg.ReleaseInstantiate(hero);
-
-    public static GameObject? CloneHero()
-    {
-        var template = Resources.Load<GameObject>("Characters/Hero");
-        return template == null ? null : UnityEngine.Object.Instantiate(template);
-    }
-
-    public static GameObject[] CharacterTemplates() =>
-        Resources.LoadAll<GameObject>("Assets/Characters");
-}
-```
-
-**发布范围**　游戏导出和 `ContentRelease` 资源包都按 [AssetIndex.KindOf](../src/CuiGuang.Core/FrameWork/AssetIndex.cs) 和 [RuntimeAssets.Enumerate](../src/CuiGuang.Core/Runtime/RuntimeAssets.cs) 的规则收集资源。即使没有场景引用，支持的 JSON、文本、音视频等文件也会进入发布清单。导出保留项目相对路径和淬光 GUID。增量包按基线记录变更和删除，只携带新增或修改过的文件。
-
-**请将凭据和敏感配置移出 `Assets`。** 仅供编辑器使用的资源放在 `Editor` 子目录。运行时索引跳过 `Editor` 目录、隐藏项、链接、脚本源码、DLL、`.xlsx` 原表和无效的 `.asset` 文件。Excel 转换后的 `.cgtable` 会随游戏发布。
-
-| 资源 | 加载类型 |
-| --- | --- |
-| txt、json、csv、tsv 等文本 | `string` 或 `UnityEngine.TextAsset` |
-| .asset 脚本配置 | 对应的 `ScriptableObject` 子类 |
-| 图像、音频、glTF 等二进制 | `byte[]` |
-| .prefab、.cgui、.cgtable | `PrefabAsset` 或 `UnityEngine.GameObject`、`HudAsset`、`TableAsset` |
-| .cgs、.cgmat、.cgmi、.cgtimeline | `Scene`、`MaterialAsset`、`MaterialInstanceAsset`、`TimelineAsset` |
-
-`ABMrg` 按类型和文件缓存资源。每次成功调用 `ABMrg.Load<T>` 或 `ABMrg.LoadAsync<T>` 都增加一次引用，`ReleaseAsset<T>` 只在最后一次释放时返回 true。`TryGetLoaded` 不增加引用，批量 `PreloadAsync<T>` 失败或取消会回滚本次已取得的引用。
-
-```csharp
-using FrameWork;
-using CuiGuang.Core;
-
-// 在异步业务方法中执行
-await Tool.LoadAllXlsx();
-var sheet = Tool.LoadXlsxAsset<TableAsset>("Items");
-var rows = new XlsxData<string, (string Id, int Count)>(
-    row => row.Id, new[] { ("potion", 3), ("potion", 5) });
-var first = rows.ByKeyGetValue("potion");
-var group = rows.ByKeyGetValues("potion");
-```
-
-`Tool.LoadAllXlsx()` 预加载 .cgtable 和 Xlsx 子目录的文本表。提前把表名加入 `Tool.DeferredXlsxAssets` 即可延后至 `LoadDeferredXlsxAsync()`。单键索引按原数据顺序保留重复项，双键 `XlsxData<TKey,TSecond,TRow>` 拒绝重复的组合键。查询代码通过字段选择器建立索引。
-
-`InstantiateAsync` 创建独立场景对象，传入第二个参数可指定父节点。通过该方法创建的对象用 `ReleaseInstantiate` 释放整棵子树。也可用 `ABMrg.Load<UnityEngine.GameObject>` 加载模板，通过 `UnityEngine.Object.Instantiate` 和 `Destroy` 管理克隆，并单独释放模板引用。
-
-## 角色、窗口与服务
-
-- `[ActorInfo("Models", "Hero")]` 把 `Actor` 子类绑定到资源名。优先查找指定目录中的模板，同一预制体的角色共享已解码资源和网格。构造时登记请求，下一次游戏更新执行实例化、Awake、OnEnable、Start。使用对象前等待 `actor.Initialization`，在游戏线程访问场景，避免同步阻塞等待。支持 Update、FixedUpdate、LateUpdate、触发与碰撞进入、OnDisable 和 OnDestroy。主动调用 `Dispose()` 可取消待创建请求或销毁实例。
-- `UiActor` 支持 .prefab 与 .cgui。用 `[UiMode(Mode.Popup, AutoDestroyDelaySeconds = 10)]` 设置层级与回收延时。重叠的 `OpenUi<T>` 请求共享同一窗口，`HideUi<T>` 隐藏，`Back()` 隐藏最近打开的窗口，`RemoveUi<T>` 销毁。隐藏期间按实际游戏帧经过的时间计时，重新打开会取消回收。`Permanent = true` 可保留常驻窗口。普通窗口通过 `OnGameplayPauseChanged` 通知业务层决定是否暂停游戏。
-- `EventMrg.Subscribe<int>(1, 2, callback)` 订阅事件，用 `EventMrg.Trigger(1, 2, 3)` 传值。派发过程中增删监听会在下一次生效。事件组和事件编号也可用整数枚举。
-- `UiManager.Init()` 或 `InitAsync(root)` 会订阅旧框架的 UI 消息。初始化后可用 `EventMrg.Trigger(MessageType.UiMessage, UiMessageType.Hide, window.GetIndex())` 操作指定窗口，编号 -1 可隐藏或移除所有窗口。提供根节点时，`GetTransform(Mode.Popup)` 会返回或创建该层的父节点。
-- `FrameWork.Timer.DelayCall(1f, callback)` 默认遵循暂停和时间缩放。可传入 `true` 忽略缩放。还可按键重设、限次循环，或用 `DestroyTimer` 取消。
-- `ObjectPool<T>` 支持异步工厂，`await pool.DeQueue()` 取出，`pool.EnQueue(item)` 归还。达到容量上限时取出返回 null。异步创建中的实例也会占用容量。
-
-## 寻路
-
-`FrameWork.Pathfinding.PathfindingSystem` 支持平面 A*、固定高度飞行和三维飞行。默认 XZ 网格间距 0.5，半径 0.2，搜索上限 4096 个节点。可在游戏线程用 `new PathGrid(scene, cellSize, radius, GridPlane.XY)` 创建二维快照，传给 `FindPathSync`、`FindPathAsync` 或 `FindPathsBatchAsync` 复用。异步与批量调用支持取消。
-
-仅启用的静态或无刚体的非触发碰撞体参与避障。路径按膨胀后的轴对齐包围盒检查，旋转物体附近会较保守。地面搜索固定在起点高度，不会自动贴合斜坡或补充动态避让。障碍物变化后重新创建快照。需要限制搜索量时设置 `PathOptions.MaxExpandedNodes`，开启 `AllowPartialPath` 后还需判断返回的 `Status` 是否为 `PartialPath`。
-
-## 本地视频
-
-Rust Studio、完整编辑器和独立播放器使用 LibVLC 播放项目视频。单击项目面板中的音频或视频即可在右侧预览。在 Rust Studio 中给场景对象添加「视频播放器」，将 File 设为项目路径。完整编辑器也可以通过「添加组件 → 视频播放器 → 选择并导入视频」将文件存入 `Assets/Video`。勾选「启动播放」后按 Ctrl+P，切换到游戏视口。位置、宽高使用游戏视口百分比，画面按原始比例缩放，显示在游戏画面上方、按钮和文字下方。
-
-游戏界面的按钮、事件逻辑图和分支动作都可选择「播放视频」「暂停视频」「继续视频」「停止视频」。目标名称指向挂有视频播放器的对象，留空则操作当前对象。选择「播放视频」会从头播放，「继续视频」从暂停位置开始。
-
-脚本可用 `ABMrg.Load<VideoClip>` 取得视频资源，再交给 `FrameworkVideoPlayer` 或 `CuiGuang.Core.VideoPlayerComponent` 播放。下面的示例使用 `Assets/Video/Opening.mp4`。
-
-```csharp
-using FrameWork;
-using FrameWork.Video;
-using UnityEngine;
-using UnityEngine.Video;
-
-public sealed class Intro : MonoBehaviour
+public sealed class ReadItems : Behaviour
 {
     void Start()
     {
-        var player = GetComponent<FrameworkVideoPlayer>() ?? gameObject.AddComponent<FrameworkVideoPlayer>();
-        player.OnError += message => Debug.Log(message);
-        player.OnCompleted += () => Debug.Log("片头结束");
-        player.SetVolume(.5f);
-        const string key = "Video/Opening";
-        var clip = ABMrg.Load<VideoClip>(key);
-        player.Play(clip, isLoop: false);
-        ABMrg.ReleaseAsset<VideoClip>(key);
+        var group = Xlsx_Test_Query.XlsxDataAsOneKey.ByKeyGetValues("Test");
+        if (group != null)
+            foreach (var row in group)
+                Debug.Log($"{row.Name} × {row.Count}");
+
+        var reward = Xlsx_Test_Query.XlsxDataAsTowKey.ByKeyGetValue("Test", "示例奖励");
+        if (reward != null) Debug.Log($"奖励数量 {reward.Count}");
     }
 }
 ```
 
-`VideoClip` 保存索引解析出的项目路径。播放器按需读取文件，适合较大的视频。也支持 `await ABMrg.LoadAsync<VideoClip>(key)` 和 `Resources.Load<VideoClip>(key)`。
+首列是查询键。单键的 `ByKeyGetValue` 返回表格顺序中的第一行，`ByKeyGetValues` 返回该键的全部行。生成的双键属性实际拼写为 `XlsxDataAsTowKey`，使用前两列建立索引。联合键重复时，首次访问双键索引会报错，单键查询仍可使用。
 
-### 流式播放
+只需要原始表格时可调用 `Resources.Load<TableAsset>("Assets/Auto/autoXlsx/XlsxAsset_Test.cgtable")`。需要类型化的全部行可以读取 `Xlsx_Test_Query.data`。项目自定义索引可用 `XlsxData<TKey, TRow>` 或 `XlsxData<TKey, TSecond, TRow>`，构造函数接收键选择器和行列表。
 
-用 `ABMrg.LoadStream` 打开项目里的大视频，LibVLC 会在播放和拖动进度条时按需读取。每次调用都返回一个独立的只读流，可按完整路径、资源别名或 GUID 寻址。不同类型的资源也可能重名，遇到重名请使用带扩展名的完整路径。
+请在源工作簿中改数据，保留生成目录下的 `.cuiguang-xlsx.json`。它记录已生成文件的内容摘要。旧项目首次同步时，编辑器根据这份清单将未经修改的生成文件及其 `.meta` 移入 `Assets/Auto/autoXlsx`，保留资源 ID。手工修改过的输出不会被自动覆盖。遇到冲突时先备份并移走同名文件，再重新转换、编译和运行。
 
-```csharp
-player.Play(ABMrg.LoadStream("Assets/Video/Opening.mp4"));
-```
+## 检查导出结果
 
-对于「打包项目资源」生成的 `.cgpack`，可用包内完整键直接打开视频，无需先把视频解压到磁盘。下面的 `packFile` 是游戏已取得的本地包路径。
+自定义宿主使用 `session.Start(library, projectRoot)`，传入包含 `Assets` 的项目根目录。工具可用 `RuntimeAssets.InspectAssets(projectRoot)` 列出已识别的路径、类型和 GUID。运行时资源索引按扩展名收集文件，跳过脚本源码、工作簿、隐藏目录和链接目录。项目脚本由编译器单独打包。
 
-```csharp
-var pack = new CuiGuang.Runtime.AssetPack(packFile);
-player.Play(pack.OpenStream("Assets/Video/Opening.mp4"), isLoop: true);
-```
-
-`Play(Stream)` 从流开头播放，要求流可读且可定位。传入后由播放器负责关闭，暂停和循环会继续使用原流，停止、替换、播放结束或失败时自动释放。请勿在播放过程中自行读写、定位或释放同一条流。流不进入 `ABMrg` 的对象缓存，无需调用 `ReleaseAsset`。未交给播放器的流应由调用者用 `using` 释放。
-
-新资源包对视频条目使用直接存储，拖动进度条可直接定位到对应字节。旧包中的压缩视频也能播放，向后拖动时需要从头解压到目标位置，可能较慢。自定义资源包的导出范围和容量限制见[扩展说明](extensions.md)。
-
-### 从内存播放
-
-如果已有完整的视频数据，可以直接调用 `Play(byte[])`。例如在异步方法中从资源系统加载视频并交给 LibVLC。
-
-```csharp
-const string key = "Assets/Video/Opening.mp4";
-var data = await ABMrg.LoadAsync<byte[]>(key);
-try { player.Play(data); }
-finally { ABMrg.ReleaseAsset<byte[]>(key); }
-```
-
-这个用法会将整个文件读入内存。播放器在本次播放期间持有原数组，释放资源缓存引用不会中断播放。播放结束或停止前请勿改写数组。LibVLC 从内存流读取数据，不生成临时视频文件。内存播放时 `CurrentSource` 为空字符串。
-
-- 也可直接调用 `player.Play("Opening.mp4")`，优先查找 `Assets/StreamingAssets/Opening.mp4`，或传入 `Assets/Video/Opening.mp4` 等项目内路径。绝对路径、网络 URL、父目录跳转和链接文件会被拒绝。
-- 导出会收集整个 `Assets/` 中符合运行时规则的视频，包括仅由脚本按路径播放的视频。不同目录有同名文件时，建议传入完整项目路径。项目检查器可以定位失效的场景视频引用。
-- `Pause()` 与 `Resume()` 保留当前帧，`Stop()` 结束播放。支持 `SetLoop`、`SetMute`、`SetVolume`、`SetPlaybackRate`、按进度 `Seek` 和按毫秒 `SetTimeMs`。在 `OnPrepared` 中读取尺寸、时长，通过 `OnTimeChanged`、`OnSeekCompleted`、`OnLoopPointReached` 和 `OnCompleted` 接收通知。宿主暂停或禁用对象时同步暂停播放。
-- 项目视频支持 MP4、M4V、WMV、AVI、MOV、MKV、WebM、MPG、MPEG。可用 `player.BackendName` 查看后端名称 `LibVLC`。Windows x64 发行包及导出游戏随附解码库，请保留 `libvlc/win-x64` 及其中的插件和许可文件。
-- Windows 下执行 `dotnet run --project tests/VideoChecks -c Release`，用本地生成的无声 AVI 和 WAV 验证编辑器预览、游戏视口、内存解码、进度、暂停、跳转、循环与停止。
-
-## 兼容范围与验证
-
-这些运行时接口根据原 UnityFrameWork 的业务工具适配。预制体和表格需先转换为淬光支持的格式。资源从本地目录加载，未集成 Unity 运行时、YooAsset 远端包更新、HybridCLR 或原项目的第三方插件。通用脚本迁移可参考[兼容层说明](compatibility.md)。
-
-在仓库根目录执行 `dotnet run --project tests/FrameWorkChecks -c Release`，验证资源导出、引用与取消、配置、表格、角色生命周期、导航、UI、计时器、会话重置、视频动作以及上述背包示例。
+导出后缺少资源时，先确认完整地址和类型，再检查资源扩展名、工作簿生成结果及对应的 `.meta` 文件。可参考[资源索引与导出测试](../tests/FrameWorkChecks/Program.cs)、[配表生成测试](../tests/ProjectTemplateChecks/WorkbookChecks.cs)和[脚本指南](compatibility.md)。

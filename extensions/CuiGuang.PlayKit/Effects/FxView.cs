@@ -8,6 +8,33 @@ namespace CuiGuang.PlayKit.Effects;
 
 internal sealed class FxView : FrameworkElement
 {
+    static readonly Brush Stage = CreateStage();
+    static readonly Brush Haze = CreateHaze();
+    static readonly Pen Minor = Stroke(0x51647A,80,.8), Major = Stroke(0x627B93,98,1);
+    static readonly Pen AxisX = Stroke(0xF38077,215,1.5), AxisY = Stroke(0x80D595,215,1.5),
+        AxisZ = Stroke(0x69BDFC,215,1.5);
+    static Pen Stroke(uint rgb, byte alpha, double width)
+    {
+        var pen=new Pen(new SolidColorBrush(Color.FromArgb(alpha,(byte)(rgb >> 16),(byte)(rgb >> 8),(byte)rgb)),width);
+        pen.Freeze();
+        return pen;
+    }
+    static Brush CreateStage()
+    {
+        var brush=new RadialGradientBrush(Color.FromRgb(39,47,57),Color.FromRgb(15,18,23))
+        {
+            Center=new(.5,.63), GradientOrigin=new(.5,.63), RadiusX=.68, RadiusY=.69
+        };
+        brush.Freeze();
+        return brush;
+    }
+    static Brush CreateHaze()
+    {
+        var brush=new LinearGradientBrush(Color.FromRgb(15,18,23),Color.FromArgb(0,15,18,23),
+            new Point(0,.05),new Point(0,.6));
+        brush.Freeze();
+        return brush;
+    }
     public FxGraph Graph = null!;
     public float Seconds;
     public bool GridVisible=true;
@@ -46,39 +73,78 @@ internal sealed class FxView : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         double w=ActualWidth,h=ActualHeight;
-        dc.DrawRectangle(new RadialGradientBrush(Color.FromRgb(25,39,53),Color.FromRgb(8,14,23)),null,new Rect(0,0,w,h));
+        dc.DrawRectangle(Stage,null,new Rect(RenderSize));
         if (w<1 || h<1 || Graph==null) return;
         double k=Math.Min(w/8,h/5.8)*zoom;
         double ca=Math.Cos(angle),sa=Math.Sin(angle),ct=Math.Cos(tilt),st=Math.Sin(tilt);
         Point Project(Vector3 p)=>new(w*.5+k*(p.X*ca+p.Z*sa),h*.67+k*((p.Z*ca-p.X*sa)*st-p.Y*ct));
         if (GridVisible)
         {
-            var waves=particles.Where(p=>p.Output.Style==FxStyle.Shockwave).Take(4).ToList();
-            var pen=new Pen(painter.Paint(0x456585,.34f),.75);
-            Vector3 GridPoint(int row,int column,bool reverse)
-            {
-                var v=reverse?new Vector3(column*.2f,0,row):new Vector3(row,0,column*.2f);
-                foreach (var wave in waves)
-                {
-                    var delta=v-wave.Position(); delta.Y=0;
-                    float distance=delta.Length(), offset=(distance-wave.Radius)*4;
-                    v+=delta/(distance+.05f)*(.24f*MathF.Exp(-offset*offset)*wave.Opacity);
-                }
-                return v;
-            }
-            for(int j=-12;j<=12;j++)
-            for(int axis=0;axis<2;axis++)
-            {
-                var start=Project(GridPoint(j,-60,axis==1));
-                int step=waves.Count>0?1:120;
-                for(int i=-60+step;i<=60;i+=step)
-                {
-                    var end=Project(GridPoint(j,i,axis==1));
-                    dc.DrawLine(pen,start,end); start=end;
-                }
-            }
+            DrawFloor(dc,Project,k,st);
+            dc.DrawRectangle(Haze,null,new Rect(RenderSize));
         }
         painter.Render(dc,particles,Seconds,_=>default,p=>Project(p),_=>k);
+        if(GridVisible && w>=200 && h>=140)
+        {
+            // Match the live projection, but keep the widget independent of camera zoom.
+            double length=h<250?15:21;
+            Point origin=new(length+13,h-length-13);
+            void Axis(Vector3 direction,Pen pen)
+            {
+                Point end=origin+(Project(direction)-Project(Vector3.Zero))*(length/k);
+                dc.DrawLine(pen,origin,end);
+                dc.DrawEllipse(pen.Brush,null,end,2.5,2.5);
+            }
+            Axis(Vector3.UnitX,AxisX);
+            Axis(Vector3.UnitY,AxisY);
+            Axis(Vector3.UnitZ,AxisZ);
+            dc.DrawEllipse(painter.Paint(0xD7DCE4,.95f),null,origin,2.5,2.5);
+        }
+    }
+
+    void DrawFloor(DrawingContext dc,Func<Vector3,Point> project,double scale,double sine)
+    {
+        var waves=particles.Where(p=>p.Output.Style==FxStyle.Shockwave).Take(4)
+            .Select(p=>(Center:p.Position(),p.Radius,p.Opacity)).ToArray();
+        // Keep unit spacing near the default view and thin the grid when zoomed out.
+        double extent=(.5*ActualWidth+.67*ActualHeight/sine)/scale;
+        int stride=1;
+        while(stride*scale<25 || extent/stride>52) stride*=2;
+        int lines=(int)Math.Ceiling(extent/stride);
+        for(int j=-lines;j<=lines;j++)
+        for(int axis=0;axis<2;axis++)
+        {
+            var pen=j%4==0?Major:Minor;
+            Vector3 PointAt(float t)=>axis==0?new(j*stride,0,t):new(t,0,j*stride);
+            float bound=lines*stride;
+            var start=project(PointAt(-bound));
+            var end=project(PointAt(bound));
+            if(waves.Length==0)
+            {
+                dc.DrawLine(pen,start,end);
+                continue;
+            }
+            // Only tessellate the central section that carries the shockwave distortion.
+            var line=new StreamGeometry();
+            using(var ctx=line.Open())
+            {
+                ctx.BeginFigure(start,false,false);
+                int steps=(int)Math.Min(60,bound*5);
+                for(int i=-steps;i<=steps;i++)
+                {
+                    var v=PointAt(i*.2f);
+                    foreach(var wave in waves)
+                    {
+                        var delta=v-wave.Center; delta.Y=0;
+                        float distance=delta.Length(), offset=(distance-wave.Radius)*4;
+                        v+=delta/(distance+.05f)*(.24f*MathF.Exp(-offset*offset)*wave.Opacity);
+                    }
+                    ctx.LineTo(project(v),true,true);
+                }
+                ctx.LineTo(end,true,true);
+            }
+            dc.DrawGeometry(null,pen,line);
+        }
     }
 }
 
@@ -193,32 +259,47 @@ internal sealed class FxPainter
     }
 }
 
-internal sealed class FxCurve(float[] values,float max,Action update) : FrameworkElement
+internal sealed class FxCurve(float[] values,float max,Action beforeEdit,Action update) : FrameworkElement
 {
+    readonly Brush background=new SolidColorBrush(Color.FromRgb(23,25,29));
+    readonly Pen grid=new(new SolidColorBrush(Color.FromRgb(52,58,68)),1);
+    readonly Pen curve=new(new SolidColorBrush(Color.FromRgb(105,189,252)),1.7);
     int drag=-1;
     Point Key(int i)=>new(6+(ActualWidth-12)*i/4,6+(ActualHeight-12)*(1-values[i]/max));
     protected override void OnRender(DrawingContext context)
     {
-        context.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(10,20,31)),null,new Rect(RenderSize),5,5);
+        context.DrawRoundedRectangle(background,null,new Rect(RenderSize),3,3);
         for(int i=0;i<values.Length;i++)
         {
-            var k=Key(i);
-            context.DrawLine(new Pen(Brushes.DarkSlateGray,1),new(k.X,6),new(k.X,ActualHeight-6));
-            if(i>0) context.DrawLine(new Pen(Brushes.Turquoise,1.7),Key(i-1),k);
-            context.DrawEllipse(Brushes.MintCream,null,k,3.8,3.8);
+            double x=Key(i).X, y=6+(ActualHeight-12)*i/4;
+            context.DrawLine(grid,new(x,6),new(x,ActualHeight-6));
+            context.DrawLine(grid,new(6,y),new(ActualWidth-6,y));
         }
+        for(int i=1;i<values.Length;i++) context.DrawLine(curve,Key(i-1),Key(i));
+        for(int i=0;i<values.Length;i++)
+            context.DrawEllipse(IsMouseCaptured && i==drag?Brushes.White:background,curve,Key(i),3.5,3.5);
     }
     void Adjust(Point p)
     {
-        values[drag]=max*(float)Math.Clamp(1-(p.Y-6)/Math.Max(1,ActualHeight-12),0,1);
+        float value=max*(float)Math.Clamp(1-(p.Y-6)/Math.Max(1,ActualHeight-12),0,1);
+        if(values[drag]==value)return;
+        if(!edited) { beforeEdit(); edited=true; }
+        values[drag]=value;
         InvalidateVisual(); update();
     }
+    bool edited;
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
+        edited=false;
         var p=e.GetPosition(this);
         drag=(int)Math.Clamp(Math.Round((p.X-6)*4/Math.Max(1,ActualWidth-12)),0,4);
         CaptureMouse(); Adjust(p);
     }
     protected override void OnMouseMove(MouseEventArgs e){ if(IsMouseCaptured) Adjust(e.GetPosition(this)); }
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)=>ReleaseMouseCapture();
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        InvalidateVisual();
+    }
 }

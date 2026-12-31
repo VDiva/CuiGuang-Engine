@@ -1,16 +1,15 @@
 using System.Collections.Generic;
-using UnityEngine;
-using UnityEngine.SceneManagement;
-using UnityEngine.UI;
+using CuiGuang;
+using CuiGuang.Core;
 
 [AddComponentMenu("示例/关卡传送门", 12)]
-[DisallowMultipleComponent, RequireComponent(typeof(Button))]
-public sealed class SceneGate : MonoBehaviour
+[DisallowMultipleComponent, RequireComponent(typeof(HudComponent))]
+public sealed class SceneGate : Behaviour
 {
-    [Header("场景路线"), SerializeField] TravelPlan route;
-    [SerializeField] List<string> tips = new List<string> { "按空格跳跃", "点击伴星开关" };
-    void OnEnable() => GetComponent<Button>().onClick.AddListener(Travel);
-    void OnDisable() => GetComponent<Button>().onClick.RemoveListener(Travel);
+    [Header("场景路线"), Serialize] TravelPlan route;
+    [Serialize] List<string> tips = new List<string> { "按空格跳跃", "点击伴星开关" };
+    void OnEnable() => GetComponent<HudComponent>()!.Clicked += Travel;
+    void OnDisable() => GetComponent<HudComponent>()!.Clicked -= Travel;
     void Start()
     {
         Debug.Log(route == null ? "请指定 Travel 配置。" : "SceneGate ready");
@@ -19,10 +18,10 @@ public sealed class SceneGate : MonoBehaviour
     void Travel()
     {
         if (route == null) return;
-        var button=GetComponent<Button>();
+        var button=GetComponent<HudComponent>()!;
         string destination=SceneManager.GetActiveScene().name==route.second ? route.first : route.second;
         var request=SceneManager.LoadSceneAsync(destination);
-        button.interactable=false;
-        request.completed+=_=>{ if (button) button.interactable=true; };
+        button.Interactable=false;
+        request.completed+=_=>{ button.Interactable=true; };
     }
 }

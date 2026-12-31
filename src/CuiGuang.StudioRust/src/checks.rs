@@ -1,7 +1,70 @@
 use super::*;
 
+#[cfg(any(debug_assertions, feature = "test-probes"))]
+pub fn slider_probe(
+    studio: &Studio,
+    component: &str,
+    property: &str,
+    cx: &Context<Studio>,
+) -> Option<gpui::WeakEntity<Studio>> {
+    (studio.check.as_ref().is_some_and(|t| t.editor && t.stage == 70)
+        && property == "speed"
+        && component == "StudioProbe")
+        .then(|| cx.weak_entity())
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn slider_probe(
+    _studio: &Studio,
+    _component: &str,
+    _property: &str,
+    _cx: &Context<Studio>,
+) -> Option<gpui::WeakEntity<Studio>> {
+    None
+}
+
+#[cfg(any(debug_assertions, feature = "test-probes"))]
+pub fn picker_probe(studio: &Studio, cx: &Context<Studio>) -> Option<gpui::WeakEntity<Studio>> {
+    studio
+        .check
+        .as_ref()
+        .is_some_and(|t| t.editor && t.stage == 86)
+        .then(|| cx.weak_entity())
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn picker_probe(_studio: &Studio, _cx: &Context<Studio>) -> Option<gpui::WeakEntity<Studio>> {
+    None
+}
+
+#[cfg(any(debug_assertions, feature = "test-probes"))]
+pub fn anchor_probe(
+    studio: &Studio,
+    x: usize,
+    y: usize,
+    cx: &Context<Studio>,
+) -> Option<gpui::WeakEntity<Studio>> {
+    (x == 2 && y == 2 && studio.check.as_ref().is_some_and(|t| t.editor && t.stage == 121))
+        .then(|| cx.weak_entity())
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn anchor_probe(
+    _studio: &Studio,
+    _x: usize,
+    _y: usize,
+    _cx: &Context<Studio>,
+) -> Option<gpui::WeakEntity<Studio>> {
+    None
+}
+
 // Exercise normal GPUI hit testing, input dispatch and the document command
-// after the control's measured geometry is available. Confined to --check-editor.
+// after the control's measured geometry is available. Confined to debug or
+// `test-probes` builds running --check-editor.
+#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn drag_slider(entity: gpui::WeakEntity<Studio>, bounds: Bounds<Pixels>, window: &mut Window) {
     use gpui::{MouseDownEvent, MouseUpEvent, PlatformInput};
     window.on_next_frame(move |window, cx| {
@@ -51,6 +114,7 @@ pub fn drag_slider(entity: gpui::WeakEntity<Studio>, bounds: Bounds<Pixels>, win
 }
 
 // Exercise the popup's actual hitboxes before continuing the script attachment check.
+#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn check_picker(entity: gpui::WeakEntity<Studio>, search: Bounds<Pixels>, window: &mut Window) {
     use gpui::{MouseDownEvent, MouseUpEvent, PlatformInput};
     window.on_next_frame(move |window, cx| {
@@ -99,6 +163,7 @@ pub fn check_picker(entity: gpui::WeakEntity<Studio>, search: Bounds<Pixels>, wi
 }
 
 // Run against the actual anchor button after it has been laid out.
+#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn align_top_right(
     entity: gpui::WeakEntity<Studio>,
     cell: Bounds<Pixels>,
@@ -145,6 +210,28 @@ pub fn align_top_right(
     });
 }
 
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn drag_slider(_entity: gpui::WeakEntity<Studio>, _bounds: Bounds<Pixels>, _window: &mut Window) {}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn check_picker(
+    _entity: gpui::WeakEntity<Studio>,
+    _search: Bounds<Pixels>,
+    _window: &mut Window,
+) {
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn align_top_right(
+    _entity: gpui::WeakEntity<Studio>,
+    _cell: Bounds<Pixels>,
+    _window: &mut Window,
+) {
+}
+
 pub struct Check {
     pub folder: PathBuf,
     pub stage: usize,
@@ -159,6 +246,28 @@ pub struct Check {
 impl Studio {
     // Validate the actual protocol in order. Logs and intermediate frames do
     // not count as acknowledgements of structural edits.
+    // Use the measured viewport bounds and normal GPUI pointer handlers. The
+    // following assertions observe the state returned by the real bridge.
+    fn check_world_click(&mut self, offset: f32) {
+        let mut position = self.viewport.bounds.get().center();
+        position.x += px(offset);
+        let button = MouseButton::Left;
+        assert!(self.world_press(&gpui::MouseDownEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }));
+        assert!(self.session.world.drawing());
+        assert!(self.world_release(&gpui::MouseUpEvent {
+            position,
+            button,
+            click_count: 1,
+            ..Default::default()
+        }));
+        assert!(!self.session.world.drawing());
+    }
+
     pub fn verify(&mut self, kind: &str, cx: &mut Context<Self>) {
         let mut test = self.check.take().unwrap();
         if self.failed && !(test.stage == 90 && kind == "diagnostics") {
@@ -195,8 +304,7 @@ impl Studio {
             }
             (4, "saved") => {
                 assert!(!self.doc.dirty);
-                self.loading = true;
-                self.viewport.post(json!({"op":"load","path":file}));
+                self.load_request(json!({"op":"load","path":file}));
             }
             (5, "loaded") => {
                 assert_eq!(Some(self.doc.nodes[id].state), test.expected);
@@ -227,14 +335,53 @@ impl Studio {
                     json!({"op":"property","id":id,"index":index,"name":"Enabled","value":"False"}),
                 );
             }
-            (9, "changed") => {
+            (9, "changed" | "nodeUpdated") => {
                 let fields = &self.doc.nodes[id].properties.last().unwrap().fields;
                 assert!(
                     fields
                         .iter()
                         .any(|p| p.name == "Enabled" && p.value == "False")
                 );
+                test.expected = Some(self.doc.nodes[id].state);
+                self.start_play();
+                stage = 180;
+            }
+            (180, "mode") => {
+                assert!(self.accepts_game_input());
+                self.release_game_input();
+                assert!(!self.accepts_game_input());
+                let index = self.doc.nodes[id].components.len() - 1;
+                self.request(json!({"op":"property","id":id,"index":index,"name":"Enabled","value":true}));
+            }
+            (181, "nodeUpdated") if !self.session.busy => {
+                let fields = &self.doc.nodes[id].properties.last().unwrap().fields;
+                assert!(fields.iter().any(|p| p.name == "Enabled" && p.value == "True"));
+                self.set_visibility("hide", self.doc.ids());
+            }
+            (182, "visibility") if self.session.hidden.contains(&id) => {
+                assert!(self.doc.nodes[id].state.enabled);
+                self.set_visibility("show", self.doc.ids());
+            }
+            (183, "visibility") if !self.session.hidden.contains(&id) => {
+                self.request(json!({"op":"pause"}));
+            }
+            (184, "mode") => {
+                assert!(self.session.paused);
+                self.set_axis_value(0, test.expected.unwrap().values[0] + 3., true);
+                self.request(json!({"op":"enabled","id":id,"ids":self.doc.ids(),"value":false}));
+            }
+            (185, "nodeUpdated") if !self.session.busy => {
+                assert_eq!(self.doc.nodes[id].state.values[0], test.expected.unwrap().values[0] + 3.);
+                assert!(!self.doc.nodes[id].state.enabled);
+                self.request(json!({"op":"stop"}));
+            }
+            (186, "mode") => {
+                assert!(!self.session.playing && self.doc.dirty);
+                assert_eq!(Some(self.doc.nodes[id].state), test.expected);
+                let fields = &self.doc.nodes[id].properties.last().unwrap().fields;
+                assert!(fields.iter().any(|p| p.name == "Enabled" && p.value == "False"));
                 self.request(json!({"op":"duplicate","id":id}));
+                stage = 10;
             }
             (10, "changed") => {
                 assert_eq!(count, test.original_count + 2);
@@ -267,8 +414,7 @@ impl Studio {
                 self.save_copy(file, true);
             }
             (16, "saved") => {
-                self.loading = true;
-                self.viewport.post(json!({"op":"load","path":file}));
+                self.load_request(json!({"op":"load","path":file}));
             }
             (17, "loaded") => {
                 assert_eq!(count, test.original_count);
@@ -293,15 +439,14 @@ impl Studio {
                 self.request(json!({"op":"keepTransforms","ids":[id],"positionOnly":false}));
                 stage = 96;
             }
-            (96, "changed") => {
+            (96, "changed" | "nodeUpdated") if !self.session.busy => {
                 assert!(self.session.paused);
                 self.request(json!({"op":"stop"}));
                 stage = 22;
             }
             (22, "mode") => {
                 assert!(!self.session.playing && !self.session.game);
-                self.viewport
-                    .post(json!({"op":"newProject","path":test.folder.join("StudioCheck")}));
+                self.load_request(json!({"op":"newProject","path":test.folder.join("StudioCheck")}));
             }
             (23, "loaded") => {
                 assert!(
@@ -309,10 +454,191 @@ impl Studio {
                         && self.doc.project_file.is_file()
                         && self.doc.path.is_file()
                 );
-                self.viewport.post(json!({"op":"new"}));
+                self.load_request(json!({"op":"new"}));
             }
             (24, "loaded") => {
                 assert!(self.doc.path.as_os_str().is_empty());
+                self.set_detail_filter("其他组件".into());
+                self.request(json!({"op":"skySettings"}));
+                stage = 200;
+            }
+            (200, "changed") => {
+                assert!(self.session.detail_filter.is_empty() && self.doc.group.is_empty());
+                let node = &self.doc.nodes[id];
+                let index = node.components.iter().position(|c| c == "EnvironmentComponent").unwrap();
+                let fields = &node.properties[index].fields;
+                assert!(fields.iter().any(|p| p.kind == "panorama" && p.primary_light && p.value == ""));
+                assert!(fields.iter().any(|p| p.name == "SkyBrightness" && p.range.is_some()));
+                let hdr = test.folder.join("sky.hdr");
+                std::fs::write(&hdr, b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n\x56\x77\xc0\x81\xaa\xbb\xff\x81").unwrap();
+                self.import_sky(id, index, &[hdr], false);
+            }
+            (201, "nodeUpdated") if !self.session.busy => {
+                let fields = &self.doc.nodes[id].properties;
+                assert!(fields.iter().flat_map(|c| &c.fields).any(|p|
+                    p.kind == "panorama" && p.primary_light && p.value == "sky.hdr"));
+                self.request(json!({"op":"undo"}));
+            }
+            (202, "changed") => {
+                let fields = &self.doc.nodes[id].properties;
+                assert!(fields.iter().flat_map(|c| &c.fields).any(|p| p.kind == "panorama" && p.value == ""));
+                self.load_request(json!({"op":"new"}));
+            }
+            (203, "loaded") => {
+                let camera = self.doc.nodes.iter().position(|n| n.components.iter().any(|c| c == "CameraComponent")).unwrap();
+                self.select(camera);
+                stage = 170;
+            }
+            (170, "auxReady") if self.session.views.ready == 8 => {
+                assert!(self.session.views.info.camera.is_some());
+                self.edit_view(views::Command::Dismiss);
+                assert!(self.session.views.dismissed);
+                stage = 204;
+            }
+            (204, "auxReady") if self.session.views.ready == 0 => {
+                assert!(self.session.views.dismissed && self.session.views.info.preview);
+                self.toggle_plane_view();
+                self.select(id);
+                assert!(!self.session.views.dismissed);
+            }
+            (205, "auxReady") if self.session.views.ready == 8 => {
+                assert!(self.session.before_2d.is_some() && self.session.views.info.camera.is_some());
+                assert_eq!(self.session.views.info.names[0], "前视");
+                self.edit_view(views::Command::Pin);
+                self.toggle_plane_view();
+                self.edit_view(views::Command::Set(7));
+                stage = 171;
+            }
+            (171, "viewState") if self.session.views.info.pinned && self.session.views.info.marks & 128 != 0 => {
+                let other = self.doc.nodes.iter().position(|n| !n.components.iter().any(|c| c == "CameraComponent")).unwrap();
+                self.select(other);
+                self.edit_view(views::Command::Quad);
+            }
+            (172, "auxReady") if self.session.views.ready == 3 => {
+                assert!(self.session.views.info.pinned);
+                assert_eq!(self.session.views.info.names[1], "顶视");
+                self.edit_view(views::Command::Swap(0));
+            }
+            (173, "viewState") if self.session.views.info.names[0] == "顶视" => {
+                assert!(self.session.ortho);
+                self.edit_view(views::Command::Go(7));
+                self.edit_view(views::Command::Quad);
+            }
+            (174, "auxReady") if self.session.views.ready == 8 => {
+                assert!(!self.session.ortho && !self.doc.dirty);
+                self.edit_view(views::Command::Pin);
+                self.edit_view(views::Command::Clear(7));
+            }
+            (175, "viewState") if !self.session.views.info.pinned && self.session.views.info.marks == 0 => {
+                self.view_tool(view_tools::Command::Fov(75));
+                stage = 220;
+            }
+            (220, "viewState") if (self.session.views.info.fov - 75.).abs() < 0.01 => {
+                self.view_tool(view_tools::Command::Direction("top"));
+            }
+            (221..=226, "viewState") => {
+                let names = ["顶视", "底视", "前视", "后视", "左视", "右视"];
+                let next = ["bottom", "front", "back", "left", "right", "perspective"];
+                let index = test.stage - 221;
+                assert!(self.session.ortho);
+                assert_eq!(self.session.views.info.names[0], names[index]);
+                self.view_tool(view_tools::Command::Direction(next[index]));
+            }
+            (227, "viewState") if !self.session.ortho => {
+                let camera = self.doc.nodes.iter().position(|n| n.components.iter().any(|c| c == "CameraComponent")).unwrap();
+                self.view_tool(view_tools::Command::Camera(camera));
+            }
+            (228, "viewState") if self.session.views.info.can_restore => {
+                self.view_tool(view_tools::Command::Back);
+            }
+            (229, "viewState") if !self.session.views.info.can_restore => {
+                assert!(!self.doc.dirty && !self.session.ortho);
+                assert!((self.session.views.info.fov - 75.).abs() < 0.01);
+                self.view_tool(view_tools::Command::Shading(view_tools::Mode::WorldNormal));
+                self.view_tool(view_tools::Command::Grid(1));
+                self.view_tool(view_tools::Command::Toggle(view_tools::Flag::Clean));
+            }
+            (230, "stats") => {
+                self.view_tool(view_tools::Command::ClearGuides);
+                self.view_tool(view_tools::Command::ResetDisplay);
+                self.view_tool(view_tools::Command::Shading(view_tools::Mode::Lit));
+                self.view_tool(view_tools::Command::Fov(60));
+            }
+            (231, "viewState") if (self.session.views.info.fov - 60.).abs() < 0.01 => {
+                assert!(!self.doc.dirty);
+                self.activate_world(world::Mode::Terrain);
+                stage = 140;
+            }
+            (140, "worldState") if self.session.world.snapshot.mode == "terrain" => {
+                assert!(self.session.world.snapshot.roots.is_empty());
+                self.check_world_click(0.);
+            }
+            (141, "changed") => {
+                assert!(self.doc.undo && self.doc.dirty);
+                assert_eq!(self.session.world.snapshot.roots.len(), 1);
+                self.activate_world(world::Mode::Foliage);
+            }
+            (142, "worldState") if self.session.world.snapshot.mode == "foliage" => {
+                self.check_world_click(0.);
+            }
+            (143, "changed") => {
+                assert!(self.session.world.snapshot.plants > 0);
+                self.activate_world(world::Mode::Spline);
+            }
+            (144, "worldState") if self.session.world.snapshot.mode == "spline" => {
+                self.check_world_click(-40.);
+                self.check_world_click(40.);
+                self.world_phase("finish", None);
+            }
+            (145, "changed") => {
+                assert_eq!(self.session.world.snapshot.lines, 1);
+                assert_eq!(self.session.world.snapshot.line_items.len(), 1);
+                self.world_phase("editLine", Some(0));
+                stage = 150;
+            }
+            (150, "worldState") if self.session.world.snapshot.editing() == Some(0) => {
+                assert_eq!(self.session.world.snapshot.points, 2);
+                assert_eq!(self.session.world.brush(world::Mode::Spline).0, "road");
+                self.check_world_click(80.);
+                self.world_phase("finish", None);
+            }
+            (151, "changed") => {
+                assert_eq!(self.session.world.snapshot.lines, 1);
+                assert!(self.session.world.snapshot.editing().is_none());
+                self.world_phase("editLine", Some(0));
+            }
+            (152, "worldState") if self.session.world.snapshot.editing() == Some(0) => {
+                assert_eq!(self.session.world.snapshot.points, 3);
+                self.world_phase("cancel", None);
+            }
+            (153, "worldState") if !self.session.world.draft() => {
+                self.world_phase("deleteLine", Some(0));
+            }
+            (154, "changed") => {
+                assert_eq!(self.session.world.snapshot.lines, 0);
+                self.request(json!({"op":"undo"}));
+            }
+            (155, "changed") => {
+                assert_eq!(self.session.world.snapshot.lines, 1);
+                self.activate_world(world::Mode::Blocks);
+                stage = 146;
+            }
+            (146, "worldState") if self.session.world.snapshot.mode == "blocks" => {
+                self.check_world_click(0.);
+            }
+            (147, "changed") => {
+                assert_eq!(self.session.world.snapshot.blocks, 1);
+                self.request(json!({"op":"undo"}));
+            }
+            (148, "changed") => {
+                assert!(self.doc.redo);
+                assert_eq!(self.session.world.snapshot.blocks, 0);
+                assert_eq!(self.session.world.snapshot.lines, 1);
+                self.exit_world();
+                self.load_request(json!({"op":"new"}));
+            }
+            (149, "loaded") => {
+                assert!(self.session.world.mode.is_none() && !self.doc.undo);
                 self.session.tool = Tool::Move;
                 self.set_tool();
                 self.request(json!({"op":"create","shape":"button"}));
@@ -346,7 +672,7 @@ impl Studio {
                 stage = 121;
                 cx.notify();
             }
-            (122, "changed") => {
+            (122, "changed" | "nodeUpdated") => {
                 let rect = &self.doc.nodes[id].properties[0];
                 for key in ["AnchorMin.X", "AnchorMin.Y", "AnchorMax.X", "AnchorMax.Y"] {
                     assert!(rect.fields.iter().any(|f| f.name == key && f.value == "1"));
@@ -431,6 +757,31 @@ impl Studio {
                         .iter()
                         .any(|s| s.contains("Script"))
                 );
+                let script = self.session.assets.folder.join("StudioProbe.cs");
+                assert!(script.is_file());
+                // Give the inspector its own fixture, then reattach to read the edited source.
+                std::fs::write(script, r#"using CuiGuang;
+                    using System.Numerics;
+                    public class StudioProbe : Behaviour
+                    {
+                        [CuiGuang.Header("旋转设置"), CuiGuang.Tooltip("每秒旋转角度"), CuiGuang.Range(-180f, 180f)]
+                        [Serialize] private float speed = 30f;
+                        [Serialize] private Vector3 axis = new(0f, 1f, 0f);
+                        void Awake()
+                        {
+                            var root = new CuiGuang.Core.GameObject("PersistentProbe") { Persistent = true };
+                            root.Add(new CuiGuang.Core.RotateComponent());
+                            scene.AddObject(root);
+                        }
+                    }"#).unwrap();
+                self.request(json!({"op":"undo"}));
+                stage = 112;
+            }
+            (112, "changed") => {
+                assert!(self.doc.redo);
+                self.request(json!({"op":"redo"}));
+            }
+            (113, "changed") => {
                 let index = self.doc.nodes[id].properties.len() - 1;
                 let info = &self.doc.nodes[id].properties[index];
                 assert!(
@@ -447,7 +798,7 @@ impl Studio {
                 assert!(speed.range.is_some() && speed.header.is_some() && speed.tooltip.is_some());
                 stage = 70;
             }
-            (71, "changed") => {
+            (71, "changed" | "nodeUpdated") => {
                 let info = self.doc.nodes[id].properties.last().unwrap();
                 assert!(
                     info.fields
@@ -469,13 +820,38 @@ impl Studio {
                 );
                 stage = 43;
             }
-            (43, "changed") => {
+            (43, "changed" | "nodeUpdated") => {
                 let info = self.doc.nodes[id].properties.last().unwrap();
                 assert!(
                     info.fields
                         .iter()
                         .any(|f| f.name == "speed" && f.value == "2.75")
                 );
+                self.start_play();
+                stage = 187;
+            }
+            (187, "mode") => {
+                assert_eq!(self.doc.scene_divider(), Some(1));
+                let root = self.doc.rows()[0].0;
+                assert_eq!(self.doc.nodes[root].name, "PersistentProbe");
+                self.select(root);
+            }
+            (188, "nodeUpdated") => {
+                assert!(self.doc.runtime_only_selection());
+                assert_eq!(self.doc.nodes[id].properties[0].name, "RotateComponent");
+                self.request(json!({"op":"persistent","id":id,"value":false}));
+                stage = 190;
+            }
+            (190, "playHierarchy") => {
+                assert!(self.doc.scene_divider().is_none());
+                assert_eq!(self.doc.nodes[id].name, "PersistentProbe");
+                self.request(json!({"op":"stop"}));
+                stage = 189;
+            }
+            (189, "mode") => {
+                assert!(self.doc.scene_divider().is_none());
+                assert!(self.doc.nodes.iter().all(|n| n.name != "PersistentProbe"));
+                assert!(self.doc.nodes[id].properties.iter().any(|c| c.name == "StudioProbe"));
                 self.create_asset(project::NewAsset::Prefab, "旋转方块".into());
                 stage = 51;
             }
@@ -505,11 +881,11 @@ impl Studio {
                 let selected = self.session.selected_asset.unwrap();
                 let script = self.session.assets.files[selected].path.clone();
                 assert!(script.is_file() && script.ends_with("ExtraProbe.cs"));
-                std::fs::write(script, r#"using UnityEngine;
-                    [AddComponentMenu("示例/控制器",10), RequireComponent(typeof(Rigidbody)),DisallowMultipleComponent]
-                    public class ExtraProbe: MonoBehaviour {public CheckConfig item;}
-                    [CreateAssetMenu(menuName="测试/配置", fileName="测试配置")]
-                    public class CheckConfig : ScriptableObject {public int score=3;}"#).unwrap();
+                std::fs::write(script, r#"using CuiGuang;
+                    [AddComponentMenu("示例/控制器",10), RequireComponent(typeof(RigidBodyComponent)),DisallowMultipleComponent]
+                    public class ExtraProbe: Behaviour {public CheckConfig item;}
+                    [AssetMenu(MenuName="测试/配置", FileName="测试配置")]
+                    public class CheckConfig : DataAsset {public int score=3;}"#).unwrap();
                 self.open_component_picker();
                 stage = 85;
             }
@@ -555,7 +931,7 @@ impl Studio {
                     .unwrap();
                 self.request(json!({"op":"property","index":index,"name":"item","value":config}));
             }
-            (102, "changed") => {
+            (102, "changed" | "nodeUpdated") => {
                 let probe = self.doc.nodes[id]
                     .properties
                     .iter()
@@ -571,6 +947,15 @@ impl Studio {
                 self.create_asset(project::NewAsset::Bindings, "CheckView".into());
             }
             (104, "changed") => {
+                let script = self
+                    .doc
+                    .project_root
+                    .join("Assets/Auto/AutoScript/CheckView.cs");
+                assert!(script.is_file());
+                assert_eq!(
+                    self.session.assets.folder.as_path(),
+                    script.parent().unwrap()
+                );
                 let view = self.doc.nodes[id]
                     .properties
                     .iter()
@@ -579,10 +964,23 @@ impl Studio {
                 assert!(view.fields.iter().any(
                     |f| f.name.ends_with("_Button") && f.value.as_str().unwrap().contains('#')
                 ));
+                self.session.assets.go(self.doc.project_root.join("Assets/功能测试"));
+                self.begin_asset(project::NewAsset::UiPrefab);
+                assert!(self.editing(Field::NewAsset(project::NewAsset::UiPrefab)));
+                self.create_asset(project::NewAsset::UiPrefab, "CheckPanel".into());
+            }
+            (105, "changed") => {
+                let assets = self.doc.project_root.join("Assets");
+                let selected = self.session.selected_asset.unwrap();
+                let prefab = &self.session.assets.files[selected].path;
+                assert_eq!(prefab, &assets.join("功能测试/CheckPanel.prefab"));
+                assert!(prefab.is_file());
+                assert!(assets.join("Auto/AutoScript/UI/CheckPanel.g.cs").is_file());
+                assert!(assets.join("Scripts/UI/CheckPanel.Fun.cs").is_file());
                 let error = self.doc.project_root.join("Assets/BadProbe.cs");
                 std::fs::write(
                     error,
-                    "using UnityEngine;\npublic class BadProbe : UnknownBase {}",
+                    "using CuiGuang;\npublic class BadProbe : UnknownBase {}",
                 )
                 .unwrap();
                 self.request(json!({"op":"diagnose"}));
@@ -616,7 +1014,7 @@ impl Studio {
                 self.choose_nodes(other, true, false);
                 self.request(json!({"op":"enabled","ids":self.doc.ids(),"value":false}));
             }
-            (94, "changed") => {
+            (94, "changed" | "nodeUpdated") => {
                 assert_eq!(self.doc.group.len(), 2);
                 assert!(
                     self.doc
@@ -646,15 +1044,18 @@ impl Studio {
                     }
                     assert!(self.apply_asset(&root.join(material)));
                 } else {
-                    self.viewport
-                        .post(json!({"op":"load","path":test.original_path}));
+                    self.load_request(json!({"op":"load","path":test.original_path}));
                     stage = 29;
                 }
             }
             (41, "changed") => {
-                assert!(
-                    self.apply_asset(&self.doc.project_root.join("Assets/07 方块预制体.prefab"))
-                );
+                let prefab = self.doc.project_root.join("Assets/07 方块预制体.prefab");
+                let center = self.viewport.bounds.get().center();
+                self.place_asset(&prefab, center, false, false);
+                assert!(self.session.placing_asset);
+                self.cancel_placement();
+                self.place_asset(&prefab, center, true, true);
+                assert!(!self.session.placing_asset && self.session.busy);
             }
             (42, "changed") => {
                 assert!(count > 3);
@@ -668,9 +1069,21 @@ impl Studio {
                         .iter()
                         .any(|c| c == "ParticlesComponent")
                 );
+                // Touch only the disposable copy created by stage 95. Wait for
+                // a real filesystem notification, then the background patch.
+                let effect = self.doc.project_root.join("Assets/06 粒子发射器.cgfx");
+                std::fs::write(&effect, std::fs::read(&effect).unwrap()).unwrap();
+                stage = 131;
+            }
+            (131, "nodeUpdated") => {
+                assert!(self.status.starts_with("已同步"));
+                self.request(json!({"op":"undo"}));
+                stage = 132;
+            }
+            (132, "changed") => {
+                assert!(self.doc.redo && self.doc.nodes[id].components.iter().any(|c| c == "ParticlesComponent"));
                 test.tested_assets = true;
-                self.viewport
-                    .post(json!({"op":"load","path":test.original_path}));
+                self.load_request(json!({"op":"load","path":test.original_path}));
                 stage = 29;
             }
             (29, "loaded") => {
@@ -685,11 +1098,28 @@ impl Studio {
             }
             (30, "stats") if self.fps > 0 => {
                 if test.editor {
-                    self.inspector.scroll_to_bottom();
+                    // Wait for the first frame at both sizes before inspecting
+                    // the native control cutouts and the re-docked viewport.
+                    if self.viewport.toolbar_visible() {
+                        self.session.layout.tree_left = true;
+                        self.session.layout.full_drawer = true;
+                        self.session.layout.toolbar_docked = true;
+                        stage = 140;
+                        cx.notify();
+                    } else {
+                        stage = 30;
+                    }
                 }
                 std::fs::write(test.folder.join("warmup.txt"), &self.stats).unwrap();
             }
-            (31, "stats") if self.fps > 0 => {
+            (140, "stats") if self.viewport.bounds.get().origin.x >= px(190.)
+                && !self.viewport.toolbar_visible() => {
+                self.session.layout = layout::Layout::default();
+                self.inspector.scroll_to_bottom();
+                stage = 31;
+                cx.notify();
+            }
+            (31, "stats") if self.fps > 0 && (!test.editor || self.viewport.toolbar_visible()) => {
                 let mut report = format!(
                     "{}   {} nodes   {}   {}   peak tree range {}{}",
                     self.doc.name,
@@ -710,7 +1140,24 @@ impl Studio {
                             .as_ref()
                             .is_some_and(|p| !p.samples.is_empty() && p.p95 > 0.0)
                     );
-                    report.push_str("\nF6 compilation diagnostics, source line, prefab apply/revert, batch activation, keep transforms, ScriptableObject asset creation, UI bindings and F8 frame history passed.");
+                    let profile = self.session.profile.as_ref().unwrap();
+                    assert_eq!(profile.samples.len(), profile.timeline.len());
+                    assert!(profile.timeline.windows(2).all(|p| p[0].id < p[1].id));
+                    let csv = profile.save_frames().unwrap();
+                    let capture = std::fs::read_to_string(&csv).unwrap();
+                    assert_eq!(capture.lines().count(), profile.timeline.len() + 1);
+                    assert!(capture.lines().all(|l| l.split(',').count() == 16));
+                    std::fs::write(test.folder.join("frames.csv"), capture).unwrap();
+                    std::fs::remove_file(csv).unwrap();
+                    report.push_str("\nFrame numbers, CPU breakdown and per-frame CSV export passed.");
+                    report.push_str("\nPlay-mode input release, component edit, visibility, paused transform, activation and stop restore passed.");
+                    report.push_str("\nPersistent scene grouping, runtime inspector and document restoration passed.");
+                    report.push_str("\nViewport toolbar, split outliner, full-width drawer and default layout restore passed.");
+                    report.push_str("\nCamera preview, dismiss and reselect in 2D, pin, 3 orthographic companion surfaces, view swap and bookmark restore passed.");
+                    report.push_str("\nSix orthographic directions, perspective, FOV, camera view and return, shading and display commands passed.");
+                    report.push_str("\nSky settings, primary light selection, HDR panorama import and undo passed.");
+                    report.push_str("\nWorld viewport sculpt, foliage, spline creation, re-edit, cancel, delete, block placement, undo and mode exit passed.");
+                    report.push_str("\nF6 compilation diagnostics, source line, prefab apply/revert, batch activation, keep transforms, DataAsset asset creation, UI bindings and F8 frame history passed.");
                     report.push_str("\nCanvas, EventSystem, projected UI handles, button, anchor preset click and composite undo passed.");
                     report.push_str("\nNew folder, material and linked instance, C# template, component popup dismissal and search, RequireComponent, slider drag and undo, field editing, prefab creation and reuse passed.");
                     if self.inspector.max_offset().y > px(1.) {
@@ -721,7 +1168,7 @@ impl Studio {
                         ));
                     }
                     if test.tested_assets {
-                        report.push_str(" Material, prefab and particle effect passed.");
+                        report.push_str(" Material, prefab preview/cancel/drop, particle file notification, linked update and undo passed.");
                     }
                 }
                 std::fs::write(test.folder.join("passed.txt"), report).unwrap();

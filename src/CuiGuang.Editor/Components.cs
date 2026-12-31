@@ -21,9 +21,14 @@ partial class Studio
     static readonly (string Group, string Label, Type Kind)[] components =
     [
         ("物理", "刚体", typeof(RigidBodyComponent)), ("物理", "角色控制器", typeof(CharacterComponent)),
+        ("物理", "水流", typeof(WaterFlowComponent)),
+        ("渲染", "镜头区域", typeof(CameraZoneComponent)),
+        ("物理", "绳索", typeof(RopeComponent)), ("渲染", "第三人称相机", typeof(ThirdPersonCameraComponent)),
+        ("渲染", "网格渲染器", typeof(MeshRendererComponent)), ("渲染", "摄像机", typeof(CameraComponent)),
+        ("渲染/灯光", "平行光", typeof(LightComponent)),
         ("渲染/灯光", "点光源", typeof(PointLightComponent)), ("渲染/灯光", "聚光灯", typeof(SpotLightComponent)),
         ("渲染", "跟随摄像机", typeof(CameraFollowComponent)), ("渲染", "环境与后期", typeof(EnvironmentComponent)),
-        ("渲染", "多级细节", typeof(LodGroupComponent)), ("渲染", "材质节点图", typeof(MaterialGraphComponent)),
+        ("渲染", "多级细节与虚拟几何", typeof(LodGroupComponent)), ("渲染", "材质节点图", typeof(MaterialGraphComponent)),
         ("动画", "动画控制器", typeof(AnimatorComponent)), ("动画", "时间轴与运镜", typeof(TimelineComponent)),
         ("动画", "自动旋转", typeof(RotateComponent)), ("动画", "上下浮动", typeof(BobComponent)),
         ("特效", "粒子系统", typeof(ParticlesComponent)),
@@ -33,6 +38,8 @@ partial class Studio
         ("联机", "联机房间", typeof(Networking.NetworkRoomComponent)),
         ("联机", "网络变换", typeof(Networking.NetworkTransform)),
         ("联机", "网络动画", typeof(Networking.NetworkAnimator)),
+        ("2D", "精灵渲染器", typeof(SpriteRendererComponent)), ("2D", "瓦片地图", typeof(TilemapComponent)),
+        ("2D", "刚体 2D", typeof(Rigidbody2DComponent)), ("玩法", "导航连接", typeof(NavLinkComponent)),
         ("玩法", "导航代理", typeof(NavAgentComponent)), ("玩法", "收集物", typeof(PickupComponent)),
         ("玩法", "事件逻辑", typeof(VisualLogicComponent))
     ];
@@ -40,11 +47,12 @@ partial class Studio
     static readonly (string Group, string Label, string TypeName)[] uiComponents =
     [
         ("UI", "画布组", "CanvasGroup"),
-        ("UI/控件", "文本", "Text"), ("UI/控件", "图像", "Image"), ("UI/控件", "原始图像", "RawImage"),
+        ("UI/控件", "TMP 文字", "Text"), ("UI/控件", "图像", "Image"), ("UI/控件", "原始图像", "RawImage"),
         ("UI/控件", "按钮", "Button"), ("UI/控件", "滑动条", "Slider"), ("UI/控件", "开关", "Toggle"),
-        ("UI/控件", "输入框", "InputField"),
+        ("UI/控件", "滑动框", "ScrollView"), ("UI/控件", "输入框", "InputField"),
         ("UI/布局", "水平布局组", "HorizontalLayoutGroup"), ("UI/布局", "垂直布局组", "VerticalLayoutGroup"),
-        ("UI/布局", "网格布局组", "GridLayoutGroup"), ("UI/事件", "图形射线检测器", "GraphicRaycaster"),
+        ("UI/布局", "网格布局组", "GridLayoutGroup"), ("UI/布局", "内容尺寸适配器", "ContentSizeFitter"),
+        ("UI/布局", "布局元素", "LayoutElement"), ("UI/事件", "图形射线检测器", "GraphicRaycaster"),
         ("UI/事件", "事件系统", "EventSystem"), ("UI/事件", "独立输入模块", "StandaloneInputModule")
     ];
 
@@ -59,9 +67,20 @@ partial class Studio
             _ => TypeName.Replace("Component", "")
         };
         public string MenuPath => Group.Length == 0 ? Label : Group + "/" + Label;
+        string Aliases => TypeName switch
+        {
+            nameof(ClimateComponent) => "Weather Rain Snow Thunderstorm Fog 雨 雪 雷 雾",
+            nameof(LodGroupComponent) => "VirtualGeometry Virtualized Geometry Nanite 高面数 分簇 像素误差",
+            nameof(WaterFlowComponent) => "Waves 海浪 浪花",
+            "Text" => "TMPText 文本",
+            "ScrollView" => "滚动视图 滚动框",
+            "ContentSizeFitter" => "自适应大小",
+            _ => ""
+        };
         public bool Matches(string query) => query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .All(term => MenuPath.Contains(term, StringComparison.OrdinalIgnoreCase)
                 || Detail.Contains(term, StringComparison.OrdinalIgnoreCase)
+                || Aliases.Contains(term, StringComparison.OrdinalIgnoreCase)
                 || TypeName.StartsWith(term, StringComparison.OrdinalIgnoreCase));
     }
 
@@ -70,7 +89,15 @@ partial class Studio
         if (copiedComponent is { } copy) yield return new("粘贴组件", "", () => RegisterComponent(owner, copy.Clone()));
         foreach (var (group, label, type) in components)
             yield return new(label, type.Name, () => RegisterComponent(owner, (Component)Activator.CreateInstance(type)!), group);
+        yield return new("昼夜天气", nameof(ClimateComponent), () => RegisterComponent(owner, ClimateComponent.CreateWeather()), "渲染");
+        yield return new("矩形碰撞体 2D", "BoxCollider2D", () => RegisterComponent(owner, new Collider2DComponent()), "2D");
+        yield return new("圆形碰撞体 2D", "CircleCollider2D", () => RegisterComponent(owner, new Collider2DComponent { Shape = CollisionShape2D.Circle }), "2D");
+        yield return new("圆柱碰撞体", "CylinderCollider", () => RegisterComponent(owner, new ColliderComponent { Shape = CollisionShape.Cylinder }), "物理/碰撞体");
+        yield return new("凸包碰撞体", "ConvexHullCollider", () => RegisterComponent(owner, new ColliderComponent { Shape = CollisionShape.ConvexHull }), "物理/碰撞体");
+        yield return new("静态网格碰撞体", "StaticMeshCollider", () => RegisterComponent(owner, new ColliderComponent { Shape = CollisionShape.StaticMesh, Static = true }), "物理/碰撞体");
         yield return new("盒碰撞体", "BoxCollider", () => RegisterComponent(owner, new ColliderComponent()), "物理/碰撞体");
+        yield return new("胶囊碰撞体", "CapsuleCollider", () => RegisterComponent(owner,
+            new ColliderComponent { Shape = CollisionShape.Capsule, Size = new(1, 2, 1) }), "物理/碰撞体");
         yield return new("球碰撞体", "SphereCollider", () => RegisterComponent(owner, new ColliderComponent { Shape = CollisionShape.Sphere }), "物理/碰撞体");
         foreach (var (group, label, type) in uiComponents)
             yield return new(label, type, () => RegisterComponent(owner, SceneObjectFactory.CreateUIComponent(type), true), group);
@@ -78,7 +105,7 @@ partial class Studio
         if (project != null)
         {
             ComponentCatalog.MenuItem[] menu = [];
-            try { scriptCatalog.Refresh(project.Items); menu = scriptCatalog.Menu; }
+            try { scriptCatalog.Refresh(ProjectScripts(), ProjectSettings.Load(ProjectRoot)); menu = scriptCatalog.Menu; }
             catch (Exception ex) { Log("读取脚本组件失败  ·  " + ex.Message); }
             foreach (var entry in menu)
             {
@@ -262,7 +289,9 @@ partial class Studio
     {
         if (component is EnvironmentComponent) { owner = Light; lockedObject = null; Select(owner); }
         if (component is LodGroupComponent && owner.Meshes.Count == 0) { Log("请选择带网格的对象"); return; }
-        if (component is not (ScriptComponent or HudComponent or UiControllerComponent or VisualLogicComponent or ColliderComponent) &&
+        if (component is ClimateComponent { Enabled:true } climate && SceneComponentField.WeatherConflict(scene, climate) is { } conflict)
+        { Log(conflict); return; }
+        if (component is not (ScriptComponent or HudComponent or UiControllerComponent or VisualLogicComponent or ColliderComponent or Collider2DComponent) &&
             owner.Components.Any(c => c.GetType() == component.GetType()))
         { Log("此对象已挂载同类型组件"); return; }
         Component[] additions=[component];
@@ -275,16 +304,18 @@ partial class Studio
         {
             try
             {
-                scriptCatalog.Refresh(project.Items);
+                scriptCatalog.Refresh(ProjectScripts(), ProjectSettings.Load(ProjectRoot));
                 additions=scriptCatalog.Plan(owner,spec);
             }
             catch(Exception e) { Log(e.GetBaseException().Message); return; }
         }
         Remember();
-        if (component is CharacterComponent)
+        if (component is ThirdPersonCameraComponent && owner.GetComponent<CameraComponent>() == null)
+            owner.Add(new CameraComponent());
+        if (component is CharacterComponent or RopeComponent)
         {
-            if (owner.Get<ColliderComponent>() == null) owner.Add(new ColliderComponent());
-            if (owner.Get<RigidBodyComponent>() == null) owner.Add(new RigidBodyComponent());
+            if (owner.GetComponent<ColliderComponent>() == null) owner.Add(new ColliderComponent());
+            if (owner.GetComponent<RigidBodyComponent>() == null) owner.Add(new RigidBodyComponent());
         }
         if (component is PickupComponent)
         {
@@ -307,6 +338,17 @@ partial class Studio
         "AllowLateJoin"=>"允许中途加入","InviteShortcut"=>"按 I 邀请","ShowStatus"=>"显示联机状态",
         "Interpolation"=>"插值秒数","TeleportDistance"=>"瞬移距离",
         "Velocity"=>"速度向量","Drag"=>"阻力","Mass"=>"质量","Gravity"=>"使用重力","JumpSpeed"=>"跳跃速度","FaceMovement"=>"朝向移动",
+        "UseLocalInput"=>"读取本地输入","CameraRelative"=>"相对镜头移动","AirControl"=>"空中控制","Acceleration"=>"加速度",
+        "Deceleration"=>"减速度","CoyoteTime"=>"离地宽限时间","JumpBufferTime"=>"跳跃缓冲时间","MaxSlopeAngle"=>"最大坡度","StepHeight"=>"跨阶高度",
+        "InheritPlatformVelocity"=>"继承平台速度","Anchor"=>"锚点名称","AnchorOffset"=>"锚点偏移","Length"=>"绳长",
+        "RopeColor"=>"绳索颜色","RopeRadius"=>"绳索半径","KeepAliveOnSceneLoad"=>"切换场景保持联机","SyncPlatformParents"=>"同步平台挂接",
+        "Attached"=>"已连接","LaunchSpeed"=>"弹射速度","ReelSpeed"=>"收绳速度","Elasticity"=>"弹性时间",
+        "LookAhead"=>"运动预判秒数","ReturnBlend"=>"运镜结束过渡秒数","ShakeScale"=>"镜头震动强度",
+        "BlendSeconds"=>"切换过渡秒数","CameraOffset"=>"机位偏移","Priority"=>"优先级",
+        "LockTarget"=>"锁定目标","PivotOffset"=>"镜头支点偏移","Distance"=>"跟随距离","Yaw"=>"水平角","Pitch"=>"俯仰角",
+        "MouseSensitivity"=>"鼠标灵敏度","StickSpeed"=>"摇杆转速","CollisionRadius"=>"避障半径","CollisionMask"=>"避障层掩码",
+        "RecoverySpeed"=>"镜头回弹速度","FieldOfView"=>"视野角","SpeedFov"=>"加速视野增量","AimFov"=>"瞄准视野角",
+        "AimDistance"=>"瞄准距离","Shoulder"=>"肩侧偏移","Aiming"=>"瞄准",
         "Speed"=>"速度","Shape"=>"形状","Size"=>"尺寸","Center"=>"中心","Trigger"=>"触发器","Static"=>"静态","Bounce"=>"弹性",
         "Target"=>"目标名称","Offset"=>"偏移","Smoothing"=>"平滑度","Points"=>"分值","Collector"=>"收集者","Kind"=>"类型",
         "Color"=>"颜色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号","File"=>"音频文件",
@@ -316,7 +358,8 @@ partial class Studio
         "DegreesPerSecond"=>"角速度","Height"=>"振幅","Clip"=>"默认动画","MovingClip"=>"移动动画","JumpClip"=>"跳跃动画",
         "FadeSeconds"=>"过渡秒数","X"=>"横向 %","Y"=>"纵向 %","Intensity"=>"强度","Range"=>"范围","InnerAngle"=>"内锥角",
         "OuterAngle"=>"外锥角","CullDistance"=>"剔除距离","MediumDistance"=>"中距离","FarDistance"=>"远距离",
-        "SkyBrightness"=>"天空亮度","SkyRotation"=>"天空旋转","Ambient"=>"环境光","FogDensity"=>"雾浓度","FogTint"=>"雾色",
+        "SkyBrightness"=>"天空亮度","SkyRotation"=>"天空旋转","Ambient"=>"环境光","GlobalIllumination"=>"全局光照",
+        "FogDensity"=>"雾浓度","FogTint"=>"雾色",
         "Exposure"=>"曝光","Bloom"=>"泛光","AmbientOcclusion"=>"环境遮蔽","Vignette"=>"暗角","Saturation"=>"饱和度",
         "Contrast"=>"对比度","Temperature"=>"色温","Aperture"=>"光圈","FocusDistance"=>"对焦距离","Reflections"=>"反射",
         "Cascades"=>"级联阴影","Instancing"=>"实例化",
@@ -349,7 +392,10 @@ partial class Studio
         if (value is bool enabled) { Property(body,label,Tick(enabled,()=>Apply(!enabled))); return; }
         if (value is Enum option)
         {
-            string Title(object v) => v is UiTextAlignment or UiTextOverflow
+            string Title(object v) => v is CollisionShape or CollisionShape2D or Core.Navigation.NavLinkKind or SkyWeather
+                ? v is CollisionShape.Box ? "盒体" : SceneComponentField.Option(v.ToString()!)
+                : v is UiFitMode or UiGridAxis or UiGridCorner ? SceneComponentField.LayoutOption(v.ToString()!)
+                : v is UiTextAlignment or UiTextOverflow
                 ? UiTextInspector.Option(v.ToString()!) : v.ToString()!;
             var button = Btn(Title(option) + "   ▾",label,()=>{});
             button.Click += (_,_) => Menu(button, Enum.GetValues(option.GetType()).Cast<object>()
@@ -427,10 +473,10 @@ partial class Studio
         {
             Choice("渲染模式",["屏幕空间 - 覆盖","屏幕空间 - 摄像机","世界空间"],(int)canvas.RenderMode,mode =>
             {
-                UiLayout.SetRenderMode(owner,canvas,(UnityEngine.RenderMode)mode);
+                UiLayout.SetRenderMode(owner,canvas,(CuiGuang.Core.RenderMode)mode);
                 if (!playing && screen.IsVisible) FrameNewCanvas(owner);
             });
-            if (canvas.RenderMode == UnityEngine.RenderMode.ScreenSpaceCamera)
+            if (canvas.RenderMode == CuiGuang.Core.RenderMode.ScreenSpaceCamera)
             {
                 var cameras = scene.Objects.Where(UiLayout.HasCamera).ToList();
                 int index = canvas.CameraId == null ? 0 : cameras.FindIndex(o => o.ScriptId == canvas.CameraId) + 1;
@@ -439,7 +485,7 @@ partial class Studio
                     index, i => canvas.CameraId = i == 0 ? null : ScriptLibrary.Reference(cameras[i-1])[3..]);
                 Field(settings,"PlaneDistance",canvas.PlaneDistance,v=>canvas.PlaneDistance=(float)v,true);
             }
-            if (canvas.RenderMode != UnityEngine.RenderMode.WorldSpace)
+            if (canvas.RenderMode != CuiGuang.Core.RenderMode.WorldSpace)
             {
                 Choice("缩放模式",["固定像素大小","随屏幕大小缩放"],canvas.ScaleMode,mode=>canvas.ScaleMode=mode);
                 if (canvas.ScaleMode == 1)
@@ -470,6 +516,7 @@ partial class Studio
         {
             ScriptComponent script => script.ClassName,
             ColliderComponent => "碰撞体",
+            Collider2DComponent => "碰撞体 2D",
             LogicAssetsComponent => "玩法资源",
             CuiGuang.Gameplay.AdventureComponent => "守灯人 · 玩法",
             WorldKitComponent => "世界草图",
@@ -477,7 +524,7 @@ partial class Studio
             ClimateComponent => "昼夜天气",
             _ => components.FirstOrDefault(x=>x.Kind == component.GetType()).Label ?? component.GetType().Name
         };
-        var settings = Section(widgetType != null ? "frame" : "console", name, widgetType ??
+        var settings = Section(component is ClimateComponent ? "sun" : component is WaterFlowComponent ? "water" : widgetType != null ? "frame" : "console", name, widgetType ??
             (component is ScriptComponent ? "C#" : component.GetType().Name.Replace("Component","")), () =>
         {
             Remember();
@@ -485,6 +532,12 @@ partial class Studio
                 : (Component)Activator.CreateInstance(component.GetType())!;
             if (component is ScriptComponent sc) fresh = new ScriptComponent { AssetPath=sc.AssetPath,ClassName=sc.ClassName };
             if (component is AnimatorComponent anim) fresh = new AnimatorComponent { Data=anim.Data };
+            if (component is WaterFlowComponent flow && fresh is WaterFlowComponent water) water.FollowRiver=flow.FollowRiver;
+            if (component is ClimateComponent climate)
+            {
+                if (owner.Source != "world.climate") fresh = ClimateComponent.CreateWeather();
+                fresh.Enabled = climate.Enabled;
+            }
             owner.Components[owner.Components.IndexOf(component)] = fresh;
             RebuildInspector();
         });
@@ -493,7 +546,7 @@ partial class Studio
             {
                 try
                 {
-                    scriptCatalog.Refresh(project?.Items ?? []);
+                    scriptCatalog.Refresh(ProjectScripts(), ProjectSettings.Load(ProjectRoot));
                     scriptCatalog.CheckRemoval(owner,component);
                 }
                 catch(Exception e) { Log(e.GetBaseException().Message); return; }
@@ -506,6 +559,7 @@ partial class Studio
                         LogicAssetsComponent => key is ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable",
                         VisualLogicComponent => key == ".cgbp",
                         TimelineComponent => key == ".cgtimeline",
+                        Stage2DComponent => key == ".cg2d",
                         HudComponent => key == ".cgui",
                         WorldKitComponent => key == ".cgworld",
                         ParticlesComponent => key == ".cgfx",
@@ -515,15 +569,32 @@ partial class Studio
                 }
                 RebuildHierarchy(); RebuildInspector();
             }));
-        Property(settings,"启用",Docked(null, actions, Tick(component.Enabled,()=>{ Remember(); component.Enabled = !component.Enabled; RebuildInspector(); })));
+        Property(settings,"启用",Docked(null, actions, Tick(component.Enabled,()=>
+        {
+            if (component is ClimateComponent { Enabled:false } climate && SceneComponentField.WeatherConflict(scene, climate) is { } conflict)
+            { Log(conflict); RebuildInspector(); return; }
+            Remember(); component.Enabled = !component.Enabled; RebuildInspector();
+        })));
         if (component is ScriptComponent spec)
         {
             if (scripts?.Has(spec.ClassName) == true)
             {
                 try
                 {
-                    foreach (var field in scripts.Inspect(spec))
-                        Field(settings,field.Name,field.Value,v=>spec.Fields[field.Name]=ScriptLibrary.Serialize(v));
+                    var runtime = session?.Scripts;
+                    var fields = runtime?.Lookup(spec) is { } instance
+                        ? ScriptLibrary.Inspect(instance) : scripts.Inspect(spec);
+                    foreach (var field in fields)
+                        Field(settings, field.Name, field.Value, value =>
+                        {
+                            string raw = ScriptLibrary.Serialize(value);
+                            if (runtime == null) spec.Fields[field.Name] = raw;
+                            else
+                            {
+                                try { runtime.ApplyField(spec, field.Name, raw); }
+                                catch (InvalidDataException ex) { Log(ex.Message); }
+                            }
+                        });
                 }
                 catch (Exception ex) { settings.Children.Add(Text(ex.GetBaseException().Message,Accent)); }
             }
@@ -559,7 +630,8 @@ partial class Studio
         }
         if (component is VisualLogicComponent rule)
         {
-            settings.Children.Add(LogicNodes(rule,settings));
+            if (rule.FlowRoot == null) settings.Children.Add(LogicNodes(rule,settings));
+            else settings.Children.Add(Text($"流程图入口  #{rule.FlowRoot + 1}   ·   请在节点图中编辑", Accent, 11));
             settings.Children.Add(Btn("打开事件逻辑图…","编辑节点与连线",()=>OpenLogicGraph(owner)));
         }
         if (component is AnimatorComponent animator)
@@ -600,6 +672,37 @@ partial class Studio
             {
                 if (component is HudComponent text && anchored && text.HasCanvasText() && prop.Name is "Text" or "FontSize" or "Color") continue;
                 if (component is RectTransformComponent && prop.Name == "AnchoredPosition" && UiOnly(owner)) continue;
+                if (component is UiControllerComponent layout && prop.Name == nameof(UiControllerComponent.Padding))
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int side = i;
+                        Field(settings,SceneComponentField.PaddingCaption(side),layout.Padding[side],v =>
+                        {
+                            var padding = layout.Padding;
+                            padding[side] = (float)v;
+                            layout.Padding = padding;
+                        });
+                    }
+                    continue;
+                }
+                if (SceneComponentField.Describe(component, prop.Name) is { } field)
+                {
+                    if (field.Range is { } limits && value is float x)
+                        Range(settings,field.Caption,x,limits.Min,limits.Max,v=>prop.SetValue(component,v));
+                    else Field(settings,field.Caption,value,v=>prop.SetValue(component,v),
+                        prepare:v=>SceneComponentField.Validate(component,prop,v));
+                    if (field.Hint != null) ((FrameworkElement)settings.Children[^1]).ToolTip = field.Hint;
+                    continue;
+                }
+                if (component is WaterFlowComponent && WaterFlowField.Describe(prop.Name) is { } water)
+                {
+                    if (water.Range is { } range && value is float amount)
+                        Range(settings,water.Caption,amount,range.Min,range.Max,v=>prop.SetValue(component,v));
+                    else Field(settings,water.Caption,value,v=>prop.SetValue(component,v));
+                    ((FrameworkElement)settings.Children[^1]).ToolTip = water.Hint;
+                    continue;
+                }
                 bool worldSize = component is RectTransformComponent && prop.Name == "SizeDelta" && UiLayout.IsWorldRoot(owner);
                 string key = worldSize ? "画布尺寸" : component is VideoPlayerComponent && prop.Name == "File" ? "VideoFile" : prop.Name;
                 Field(settings,key,value,v=>prop.SetValue(component,v),worldSize);
@@ -637,8 +740,8 @@ partial class Studio
         {
             if (property == "Direction")
             {
-                Field(body, property, (UnityEngine.UI.Slider.Direction)widget.Direction,
-                    value => widget.Direction = (int)(UnityEngine.UI.Slider.Direction)value);
+                Field(body, property, (SliderDirection)widget.Direction,
+                    value => widget.Direction = (int)(SliderDirection)value);
                 continue;
             }
             var info = typeof(UiWidget).GetProperty(property)!;

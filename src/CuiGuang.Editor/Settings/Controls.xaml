@@ -31,19 +31,28 @@
     </Setter>
   </Style>
   <Style TargetType="CheckBox">
+    <Setter Property="Background" Value="Transparent"/>
     <Setter Property="Foreground" Value="#D9DEE4"/>
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="CheckBox">
-          <StackPanel Orientation="Horizontal" Background="Transparent" Height="27">
-            <Border x:Name="Box" Background="#1B1D20" BorderBrush="#636973" BorderThickness="1"
-                    CornerRadius="3" Height="16" Width="16">
-              <Path x:Name="Tick" StrokeThickness="1.8" Stroke="White" Visibility="Hidden"
-                    Data="M2,7 L6,11 12,3" StrokeLineJoin="Round"/>
-            </Border>
-            <ContentPresenter Margin="9,0,0,0" VerticalAlignment="Center"/>
-          </StackPanel>
+          <Border Background="{TemplateBinding Background}">
+            <StackPanel x:Name="CheckContent" Orientation="Horizontal" Background="Transparent" Height="27">
+              <Border x:Name="Box" Background="#1B1D20" BorderBrush="#636973" BorderThickness="1"
+                      CornerRadius="3" Height="16" Width="16">
+                <Path x:Name="Tick" StrokeThickness="1.8" Stroke="White" Visibility="Hidden"
+                      Data="M2,7 L6,11 12,3" StrokeLineJoin="Round"/>
+              </Border>
+              <ContentPresenter x:Name="Label" Margin="9,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Border>
           <ControlTemplate.Triggers>
+            <Trigger Property="Content" Value="{x:Null}">
+              <Setter TargetName="Label" Property="Visibility" Value="Collapsed"/>
+              <Setter TargetName="CheckContent" Property="HorizontalAlignment" Value="Center"/>
+              <Setter TargetName="Box" Property="BorderBrush" Value="#D5A568"/>
+              <Setter TargetName="Box" Property="Background" Value="#332D25"/>
+            </Trigger>
             <Trigger Property="IsChecked" Value="True">
               <Setter TargetName="Box" Property="Background" Value="#3377B9"/>
               <Setter TargetName="Box" Property="BorderBrush" Value="#5C9FD9"/>

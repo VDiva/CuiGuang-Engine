@@ -25,12 +25,17 @@ public sealed partial class Renderer
         _postDepthView = Own(_device.CreateShaderResourceView(depth), true);
     }
 
-    private void PreparePostDepth()
+    private void PreparePostDepth(ID3D11ShaderResourceView? source = null)
     {
-        if (_depthPS == null) return;
+        source ??= _depthView;
+        if (_depthPS == null)
+        {
+            _postDepthView = source;
+            return;
+        }
         // The sky and post passes share the fullscreen triangle and viewport.
         _context.OMSetRenderTargets(_postDepthTarget!);
-        _context.PSSetShaderResource(9, _depthView);
+        _context.PSSetShaderResource(9, source);
         _context.PSSetShader(_depthPS);
         _context.Draw(3, 0);
         _context.PSSetShaderResource(9, null!);

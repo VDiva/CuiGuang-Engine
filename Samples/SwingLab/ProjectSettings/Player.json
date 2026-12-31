@@ -1,0 +1,24 @@
+{
+  "ProductName": "\u6446\u8361\u5DE5\u574A",
+  "CompanyName": "",
+  "ApplicationIdentifier": "com.cuiguang.swinglab",
+  "Input": {
+    "VirtualStick": true,
+    "Actions": [
+      { "Name": "Attach", "Keys": "E,JoystickButton2", "Touch": "抓绳" },
+      { "Name": "Release", "Keys": "Q,JoystickButton1", "Touch": "松手" },
+      { "Name": "Launch", "Keys": "F,JoystickButton3", "Touch": "弹射" },
+      { "Name": "Reset", "Keys": "R,JoystickButton6", "Touch": "重置" }
+    ]
+  },
+  "Version": "1.0.0",
+  "StartScene": "Assets/Scenes/\u6446\u8361\u5DE5\u574A.cgs",
+  "Width": 1440,
+  "Height": 855,
+  "Fullscreen": false,
+  "Resizable": true,
+  "Shadows": true,
+  "RenderHeight": 1080,
+  "FrameRate": 0,
+  "UseBepu3D": true
+}

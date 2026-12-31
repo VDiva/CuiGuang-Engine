@@ -15,6 +15,12 @@ partial class Studio
     {
         try
         {
+            if (args is ["--check", "--material-startup"])
+            {
+                await CheckMaterialStartup();
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args.Contains("--edit-asset"))
             {
                 var item = project?.At(args[Array.IndexOf(args,"--edit-asset") + 1]);
@@ -40,17 +46,19 @@ partial class Studio
                     : item != null && activePage?.Asset?.Id == item.Id && activePage.Frame.IsVisible;
                 if (!opened)
                     throw new InvalidOperationException("指定的项目资源标签未激活。");
+                if (item?.Extension is ".cgmat" or ".cgmi")
+                {
+                    if (loadedScene != null || sceneRenderer != null || tiles.Children.Count != 0)
+                        throw new InvalidOperationException("打开材质不应预加载场景、视口或内容浏览器。");
+                    var firstPage = activePage;
+                    UseResource(item);
+                    if (activePage != firstPage || documents.Count != 1)
+                        throw new InvalidOperationException("重复打开材质创建了额外的标签。");
+                }
                 Application.Current.Shutdown(0);
                 return;
             }
             var dir = Path.GetFullPath("work/check"); Directory.CreateDirectory(dir);
-            int conversion = Array.IndexOf(args, "--check-conversion");
-            if (conversion >= 0)
-            {
-                await CheckConversion(args[conversion+1], dir);
-                Application.Current.Shutdown(0);
-                return;
-            }
             if (args.Contains("--sample-assets"))
             {
                 CreateResourceSample(dir);
@@ -116,8 +124,57 @@ partial class Studio
             TogglePlay(); Verify(gameView && playing, "Enter preview");
             Advance(.125f);
             Verify(selected.Rotation.Y != angle && selected.Position.Y != height, "Components do not animate");
+            var previewSelection = selected;
+            var keeper = new GameObject("预览常驻根") { Persistent = true };
+            var child = new GameObject("预览常驻子级");
+            scene.AddObject(keeper);
+            scene.AddObject(child);
+            scene.Reparent(child, keeper);
+            Advance(.02f);
+            bool HasPersistentGroup() => hierarchy.Children.OfType<Grid>().Any(g => g.Tag is HierarchyRow { PersistentHeader: true });
+            var rows = VisibleHierarchyObjects();
+            Verify(HasPersistentGroup() && rows.Take(2).SequenceEqual([keeper, child]) &&
+                rows.Count(o => o == keeper || o == child) == 2, "Persistent tree is listed once");
+            persistentFolded = true;
+            RebuildHierarchy();
+            Verify(!VisibleHierarchyObjects().Contains(child), "Fold persistent group independently");
+            filter.Text = child.Name;
+            Verify(VisibleHierarchyObjects().SequenceEqual([keeper, child]), "Find persistent child and parent");
+            Select(child);
+            filter.Clear();
+            Verify(!persistentFolded && selected == child && selectedNameCell != null && persistentToggle == null,
+                "Inspect persistent child without the root-only toggle");
+            SelectSet([keeper, child], keeper);
+            Verify(persistentToggle == null, "Hide persistence toggle for multi-selection");
+            Select(keeper);
+            Verify(persistentToggle is { IsChecked: true, Content: "跨场景常驻" }, "Inspect persistent root");
+            void SetPersistence(bool keep)
+            {
+                var toggle = persistentToggle!;
+                toggle.IsChecked = keep;
+                toggle.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+            }
+            SetPersistence(false);
+            Verify(!keeper.Persistent && !HasPersistentGroup(), "Release tree from runtime inspector");
+            SetPersistence(true);
+            Verify(keeper.Persistent && HasPersistentGroup(), "Keep tree from runtime inspector");
+            keeper.Persistent = false;
+            Advance(.02f);
+            Verify(!HasPersistentGroup() && VisibleHierarchyObjects().Contains(child) && persistentToggle?.IsChecked == false,
+                "Return persistent tree to scene");
+            keeper.Persistent = true;
+            Advance(.02f);
+            Verify(HasPersistentGroup(), "Promote existing tree during play");
+            scene.RemoveTree(keeper);
+            Advance(.02f);
+            Verify(!HasPersistentGroup() && scene.Objects.Contains(selected), "Release removed runtime selection");
+            Select(previewSelection);
             DeleteSelected();
+            scene.AddObject(new GameObject("会话结束时销毁") { Persistent = true });
+            Advance(.02f);
+            Verify(HasPersistentGroup(), "Persistent group exists before exit");
             TogglePlay(); Verify(!gameView && !playing && scene.Objects.Count == n, "Restore after preview");
+            Verify(!HasPersistentGroup() && persistentMembers.Count == 0 && persistentToggle == null, "No persistence controls after preview");
             Verify(selected.Rotation.Y == angle && selected.Position.Y == height, "Preview leaked transforms");
             string sample = Path.Combine(dir, "sample.cgs");
             SceneFile.Save(scene, sample);
@@ -146,7 +203,7 @@ partial class Studio
             await CheckWorkspace(Capture);
             CheckEditing();
             CheckLogicGraph();
-            info += "\nHierarchy, undo, preview, context menus, dock, split, zoom, float and layout round trip passed.";
+            info += "\nHierarchy, persistent scene, undo, preview, context menus, dock, split, zoom, float and layout round trip passed.";
             ShowPane(Pane.Console); ShowPane(Pane.Project); Browse(3);
             Width = 1190; Height = 740;
             await Task.Delay(320); Capture("compact");

@@ -34,6 +34,6 @@ FBX、Blender 工程的读写以及智能 UV 展开会启动本机 Blender 后�
 
 ## 开发与验证
 
-`CuiGuang.Art` 是 .NET 8 Windows WPF 类库。工具箱通过 `new ArtPanel()` 加载面板。批处理可用 `ArtPipeline.Run(inputPath, outputDirectory, ArtTask.Prefab)`，返回摘要和新文件路径。转换时无需启动编辑器。
+`CuiGuang.Art` 是 .NET 10 Windows WPF 类库。工具箱通过 `new ArtPanel()` 加载面板。批处理可用 `ArtPipeline.Run(inputPath, outputDirectory, ArtTask.Prefab)`，返回摘要和新文件路径。转换时无需启动编辑器。
 
 `ArtPanel.SelfTest(tempDir)` 在 STA 线程调用，使用临时场景验证局部变换和层级、GLB 与预制体往返、贴图、同名防覆盖、合并、拆分、UV 检查与多组材质。常规自检无需 Blender。额外的 Blender 集成验证可按“导出 Blender 工程”“导出 FBX”“智能 UV 展开”的顺序分别处理同一源场景，再对三份结果依次执行“分层预制体”，核对网格、层级和三角形。

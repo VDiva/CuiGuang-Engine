@@ -1,5 +1,9 @@
 use serde::Deserialize;
-use std::{cell::OnceCell, collections::HashSet, path::PathBuf};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Debug)]
 pub struct Transform {
@@ -31,12 +35,24 @@ pub struct Property {
     pub tooltip: Option<String>,
     #[serde(default)]
     pub range: Option<crate::slider::Limits>,
+    #[serde(default, rename = "primaryLight")]
+    pub primary_light: bool,
+    #[serde(default, rename = "solidBackground")]
+    pub solid_background: bool,
+    #[serde(default, rename = "driveSun")]
+    pub drive_sun: bool,
 }
 #[derive(Deserialize)]
 pub struct Node {
     pub name: String,
     #[serde(default)]
+    pub layer: u8,
+    #[serde(default)]
     pub prefab: Option<PathBuf>,
+    #[serde(default)]
+    pub controller: Option<PathBuf>,
+    #[serde(default, rename = "animationSource")]
+    pub animation_source: Option<String>,
     pub parent: i32,
     #[serde(default, rename = "canEditAnchors")]
     pub can_edit_anchors: bool,
@@ -48,6 +64,39 @@ pub struct Node {
     pub properties: Vec<ComponentInfo>,
     #[serde(flatten)]
     pub state: Transform,
+}
+
+impl Node {
+    pub fn same_field(&self, next: &Self, component: usize, field: usize) -> bool {
+        let Some((a, b)) = self.properties.get(component).zip(next.properties.get(component)) else {
+            return false;
+        };
+        self.components == next.components && a.name == b.name &&
+            a.fields.get(field).zip(b.fields.get(field))
+                .is_some_and(|(a, b)| a.name == b.name && a.kind == b.kind)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlayHierarchy {
+    pub revision: u64,
+    pub id: i32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parents: Vec<i32>,
+    #[serde(default)]
+    persistent: HashSet<usize>,
+    extra: Option<Vec<Node>>,
+}
+
+struct PlayTree {
+    original: Vec<i32>,
+    name: String,
+    revision: u64,
+    persistent: HashSet<usize>,
+    folded: [bool; 2],
+    count: usize,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,6 +111,8 @@ pub struct Document {
     pub path: PathBuf,
     #[serde(default, rename = "projectRoot")]
     pub project_root: PathBuf,
+    #[serde(default, rename = "layerLabels")]
+    pub layer_labels: Vec<String>,
     #[serde(default, rename = "projectExplicit")]
     pub project_explicit: bool,
     #[serde(default, rename = "projectFile")]
@@ -75,6 +126,8 @@ pub struct Document {
     collapsed: HashSet<usize>,
     #[serde(skip)]
     visible: OnceCell<Vec<(usize, usize, bool)>>,
+    #[serde(skip)]
+    play: Option<PlayTree>,
     #[serde(default)]
     pub dirty: bool,
     #[serde(default, rename = "canUndo")]
@@ -86,6 +139,108 @@ pub struct Document {
 }
 
 impl Document {
+    pub fn layer_name(&self, layer: u8) -> Option<&str> {
+        self.layer_labels.get(usize::from(layer))
+            .and_then(|label| label.split_once(" · ").map(|(_, name)| name))
+            .or((layer == 0).then_some("Default"))
+    }
+
+    pub fn selected_layer(&self) -> Option<u8> {
+        let layer = self.nodes.get(self.id)?.layer;
+        self.group.iter().all(|&id| self.nodes[id].layer == layer).then_some(layer)
+    }
+
+    // Keep document indices stable, including slots removed by a script.
+    // Only the live hierarchy can append nodes after the document's last ID.
+    pub fn play_hierarchy(&mut self, data: PlayHierarchy) {
+        let mut play = self.play.take().unwrap_or_else(|| PlayTree {
+            original: self.nodes.iter().map(|n| n.parent).collect(),
+            name: String::new(), revision: 0, persistent: HashSet::new(), folded: [false; 2], count: 0,
+        });
+        self.visible.take();
+        let base = play.original.len();
+        let remapped = play.revision != data.revision;
+        if remapped {
+            self.collapsed.retain(|&i| i < base);
+            self.group.retain(|&i| i < base);
+        }
+        if data.revision == 0 {
+            self.nodes.truncate(base);
+            for (node, parent) in self.nodes.iter_mut().zip(play.original) {
+                node.parent = parent;
+            }
+        } else {
+            if let Some(nodes) = data.extra {
+                self.nodes.truncate(base);
+                self.nodes.extend(nodes);
+            }
+            play.count = data.parents.iter().filter(|&&p| p != -2).count();
+            for (node, parent) in self.nodes.iter_mut().zip(data.parents) {
+                node.parent = parent;
+            }
+            play.name = data.name;
+            play.revision = data.revision;
+            play.persistent = data.persistent;
+            if play.persistent.is_empty() {
+                play.folded = [false; 2];
+            }
+            self.play = Some(play);
+        }
+        self.group.retain(|&i| self.nodes[i].parent != -2);
+        if (data.id as usize) < self.nodes.len() && (self.id != data.id as usize || remapped && self.id >= base) {
+            self.select(data.id as usize);
+        } else if self.id >= self.nodes.len() {
+            self.select(0);
+        }
+    }
+
+    pub fn scene_name(&self) -> &str {
+        self.play.as_ref().map_or(&self.name, |p| &p.name)
+    }
+    pub fn object_count(&self) -> usize {
+        self.play.as_ref().map_or(self.nodes.len(), |p| p.count)
+    }
+    pub fn runtime_only_selection(&self) -> bool {
+        self.play.as_ref().is_some_and(|p| self.id >= p.original.len()
+            || self.group.iter().any(|&i| i >= p.original.len()))
+    }
+    pub fn play_revision(&self) -> Option<u64> {
+        self.play.as_ref().map(|p| p.revision)
+    }
+    pub fn persistent_root(&self, id: usize) -> bool {
+        self.play.as_ref().is_some_and(|p| p.persistent.contains(&id))
+    }
+    pub fn scene_folded(&self, group: usize) -> bool {
+        self.play.as_ref().is_some_and(|p| p.folded[group])
+    }
+    pub fn toggle_scene(&mut self, group: usize) {
+        if let Some(play) = &mut self.play {
+            play.folded[group] = !play.folded[group];
+            self.visible.take();
+        }
+    }
+    // The two group headings are display rows only. They must never become
+    // object IDs for keyboard navigation, range selection or drag and drop.
+    pub fn scene_divider(&self) -> Option<usize> {
+        let play = self.play.as_ref()?;
+        if play.persistent.is_empty() || !self.filter.trim().is_empty() {
+            return None;
+        }
+        Some(self.rows().iter().take_while(|(id, depth, _)| *depth > 0 || play.persistent.contains(id)).count())
+    }
+    pub fn reveal_scene(&mut self) {
+        if let Some(play) = &mut self.play {
+            let mut root = self.id;
+            while self.nodes[root].parent >= 0 {
+                root = self.nodes[root].parent as usize;
+            }
+            let group = usize::from(!play.persistent.contains(&root));
+            if std::mem::take(&mut play.folded[group]) {
+                self.visible.take();
+            }
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         self.dirty
     }
@@ -95,9 +250,43 @@ impl Document {
             self.visible.take();
         }
     }
+    pub fn update_node(&mut self, index: usize, node: Node) {
+        if let Some(slot) = self.nodes.get_mut(index) {
+            let structure_changed = slot.parent != node.parent
+                || (!self.filter.is_empty()
+                    && (slot.name != node.name || slot.components != node.components));
+            *slot = node;
+            if structure_changed {
+                self.visible.take();
+            }
+        }
+    }
+
     pub fn replace_nodes(&mut self, nodes: Vec<Node>, selection: usize) {
-        if self.nodes.len() != nodes.len() {
-            self.collapsed.clear();
+        if !self.collapsed.is_empty() {
+            let old_keys = node_keys(&self.nodes);
+            let new_keys = node_keys(&nodes);
+            let new_index: HashMap<_, usize> = new_keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, key)| (key, i))
+                .collect();
+            let same_len = self.nodes.len() == nodes.len();
+            let mut preserved = HashSet::new();
+            for &old_idx in &self.collapsed {
+                if let Some(key) = old_keys.get(old_idx) {
+                    if let Some(&mapped) = new_index.get(key) {
+                        preserved.insert(mapped);
+                    } else if same_len
+                        && old_idx < nodes.len()
+                        && nodes[old_idx].parent == self.nodes[old_idx].parent
+                        && nodes[old_idx].source == self.nodes[old_idx].source
+                    {
+                        preserved.insert(old_idx);
+                    }
+                }
+            }
+            self.collapsed = preserved;
         }
         self.nodes = nodes;
         self.visible.take();
@@ -188,6 +377,7 @@ impl Document {
                 .nodes
                 .iter()
                 .enumerate()
+                .filter(|(_, n)| n.parent != -2)
                 .filter(|(_, n)| {
                     n.name.to_lowercase().contains(&term)
                         || n.components
@@ -198,15 +388,24 @@ impl Document {
                 .collect();
         }
         let root = self.nodes.len();
-        let mut children = vec![Vec::new(); root + 1];
+        let mut children = vec![Vec::new(); root + 2];
         for (index, node) in self.nodes.iter().enumerate() {
-            let parent = usize::try_from(node.parent).unwrap_or(root);
+            if node.parent == -2 { continue; }
+            let parent = if node.parent >= 0 {
+                node.parent as usize
+            } else if self.persistent_root(index) {
+                root + 1
+            } else {
+                root
+            };
             children[parent].push(index);
         }
-        let mut stack = vec![(root, 0)];
+        let mut stack = Vec::new();
+        if !self.scene_folded(1) { stack.push((root, 0)); }
+        if !self.scene_folded(0) { stack.push((root + 1, 0)); }
         let mut rows = vec![];
         while let Some((index, depth)) = stack.pop() {
-            if index != root {
+            if index < root {
                 rows.push((index, depth - 1, !children[index].is_empty()));
                 if self.collapsed.contains(&index) {
                     continue;
@@ -218,6 +417,38 @@ impl Document {
     }
 }
 
+// Compute stable hierarchical keys (ancestor chain of (name, sibling_ordinal))
+// so collapsed branches survive object insertions, deletions, and index shifts.
+fn node_keys(nodes: &[Node]) -> Vec<Vec<(String, usize)>> {
+    let mut sibling_counts: HashMap<(i32, &str), usize> = HashMap::new();
+    let mut ordinals = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let entry = sibling_counts
+            .entry((node.parent, node.name.as_str()))
+            .or_insert(0);
+        ordinals.push(*entry);
+        *entry += 1;
+    }
+    let mut keys = Vec::with_capacity(nodes.len());
+    for i in 0..nodes.len() {
+        let mut path = Vec::new();
+        let mut cursor = i;
+        let mut steps = 0;
+        while steps <= nodes.len() {
+            let node = &nodes[cursor];
+            path.push((node.name.clone(), ordinals[cursor]));
+            if node.parent < 0 || (node.parent as usize) >= nodes.len() {
+                break;
+            }
+            cursor = node.parent as usize;
+            steps += 1;
+        }
+        path.reverse();
+        keys.push(path);
+    }
+    keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,7 +457,10 @@ mod tests {
         for parent in [2, -1, 1] {
             doc.nodes.push(Node {
                 name: String::new(),
+                layer: 0,
                 prefab: None,
+                controller: None,
+                animation_source: None,
                 source: String::new(),
                 parent,
                 can_edit_anchors: false,
@@ -242,6 +476,18 @@ mod tests {
         }
 
         doc
+    }
+    #[test]
+    fn project_layer_labels_keep_numeric_slots_and_fallback_for_standalone_scenes() {
+        let mut doc: Document = serde_json::from_value(serde_json::json!({
+            "nodes": [], "name": "", "device": "", "path": "", "id": 0,
+            "layerLabels": ["0 · Default", "1 · 玩家"]
+        })).unwrap();
+        assert_eq!(doc.layer_name(1), Some("玩家"));
+        assert_eq!(doc.layer_name(31), None);
+        doc.layer_labels.clear();
+        assert_eq!(doc.layer_name(0), Some("Default"));
+        assert_eq!(doc.layer_name(1), None);
     }
     #[test]
     fn selection_follows_visible_order_and_ctrl_toggles() {
@@ -292,5 +538,137 @@ mod tests {
         assert_eq!(doc.rows(), [(1, 0, false)]);
         doc.set_filter("".into());
         assert_eq!(doc.rows(), [(1, 0, true)]);
+    }
+
+    fn named_node(name: &str, parent: i32) -> Node {
+        Node {
+            name: name.to_string(),
+            layer: 0,
+            prefab: None,
+            controller: None,
+            animation_source: None,
+            source: String::new(),
+            parent,
+            can_edit_anchors: false,
+            components: vec![],
+            properties: vec![],
+            meshes: 0,
+            triangles: 0,
+            state: Transform {
+                values: [0.; 9],
+                enabled: true,
+            },
+        }
+    }
+
+    #[test]
+    fn persistent_scene_groups_live_trees_and_restores_document_ids() {
+        let mut doc = Document::default();
+        doc.nodes = vec![
+            named_node("Camera", -1),
+            named_node("Old", -1),
+            named_node("Child", 1),
+            named_node("Keep", -1),
+        ];
+        let update = serde_json::from_value(serde_json::json!({
+            "name":"Next", "revision":42, "id":4,
+            "parents":[-1,-2,3,-1,-1], "persistent":[3,4],
+            "extra":[{"name":"Hud","source":"","parent":-1,"meshes":0,"triangles":0,"components":[],
+                "enabled":true,"values":[0,0,0,0,0,0,1,1,1]}]
+        })).unwrap();
+        doc.play_hierarchy(update);
+        assert_eq!(doc.object_count(), 4);
+        assert_eq!(doc.scene_name(), "Next");
+        assert!(doc.runtime_only_selection());
+        assert_eq!(doc.rows(), [(3,0,true),(2,1,false),(4,0,false),(0,0,false)]);
+        assert_eq!(doc.scene_divider(), Some(3));
+        doc.toggle_scene(0);
+        assert_eq!(doc.rows(), [(0,0,false)]);
+        assert_eq!(doc.scene_divider(), Some(0));
+        doc.toggle_scene(1);
+        assert!(doc.rows().is_empty());
+        doc.set_filter("old".into());
+        assert!(doc.rows().is_empty());
+        doc.set_filter("child".into());
+        assert_eq!(doc.rows(), [(2,0,false)]);
+        assert_eq!(doc.scene_divider(), None);
+        doc.set_filter(String::new());
+        doc.select(2);
+        doc.reveal_scene();
+        assert_eq!(doc.rows(), [(3,0,true),(2,1,false),(4,0,false)]);
+        doc.play_hierarchy(serde_json::from_value(serde_json::json!({"revision":0,"id":1})).unwrap());
+        assert_eq!(doc.id, 1);
+        assert_eq!(doc.nodes.len(), 4);
+        assert_eq!(doc.scene_divider(), None);
+        assert_eq!(doc.rows(), [(0,0,false),(1,0,true),(2,1,false),(3,0,false)]);
+    }
+
+    #[test]
+    fn refreshed_values_preserve_edits_but_replaced_script_fields_do_not() {
+        let probe = |value: i32| {
+            let mut node = named_node("probe", -1);
+            node.components.push("ScriptComponent".into());
+            node.properties.push(serde_json::from_value(serde_json::json!({
+                "name":"Probe", "fields":[{"name":"speed","type":"float","value":value}]
+            })).unwrap());
+            node
+        };
+        let before = probe(1);
+        let mut after = probe(2);
+        assert!(before.same_field(&after, 0, 0));
+        after.properties[0].fields[0].name = "radius".into();
+        assert!(!before.same_field(&after, 0, 0));
+        after.properties.clear();
+        assert!(!before.same_field(&after, 0, 0));
+    }
+
+    #[test]
+    fn collapsed_branches_survive_insertions_deletions_and_renames() {
+        let mut doc = Document::default();
+        doc.nodes = vec![
+            named_node("Camera", -1),
+            named_node("Temp", -1),
+            named_node("Env", -1),
+            named_node("Tree", 2),
+            named_node("Props", -1),
+            named_node("Crate", 4),
+        ];
+        doc.toggle_branch(2); // collapse Env
+        doc.toggle_branch(4); // collapse Props
+        assert!(doc.is_collapsed(2) && doc.is_collapsed(4));
+
+        // Delete Temp (index 1) and insert NewObj at end -> Env shifts 2->1, Props shifts 4->3
+        let next = vec![
+            named_node("Camera", -1),
+            named_node("Env", -1),
+            named_node("Tree", 1),
+            named_node("Props", -1),
+            named_node("Crate", 3),
+            named_node("NewObj", -1),
+        ];
+        doc.replace_nodes(next, 5);
+        assert!(doc.is_collapsed(1));
+        assert!(doc.is_collapsed(3));
+
+        // Rename collapsed Env -> World (same length and parent)
+        let renamed = vec![
+            named_node("Camera", -1),
+            named_node("World", -1),
+            named_node("Tree", 1),
+            named_node("Props", -1),
+            named_node("Crate", 3),
+            named_node("NewObj", -1),
+        ];
+        doc.replace_nodes(renamed, 5);
+        assert!(doc.is_collapsed(1));
+        assert!(doc.is_collapsed(3));
+
+        // Incremental update_node preserves cached rows when structure didn't change
+        let rows_ptr = doc.rows().as_ptr();
+        let mut edited = named_node("NewObj", -1);
+        edited.state.values[0] = 42.;
+        doc.update_node(5, edited);
+        assert_eq!(doc.nodes[5].state.values[0], 42.);
+        assert_eq!(doc.rows().as_ptr(), rows_ptr);
     }
 }

@@ -1,0 +1,45 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Project text is data, never part of the Gradle script.
+def game = new groovy.json.JsonSlurper().parse(rootProject.file('game.json'), 'UTF-8')
+
+android {
+    namespace 'com.cuiguang.game'
+    compileSdk 35
+    defaultConfig {
+        applicationId game.applicationId
+        minSdk 26
+        targetSdk 35
+        versionCode game.versionCode
+        versionName game.versionName
+    }
+    sourceSets {
+        main.assets.srcDirs = [rootProject.file('wwwroot')]
+    }
+    androidResources {
+        // AAPT normally ignores directories beginning with an underscore.
+        // The .NET bootstrapper requires the entire _framework directory.
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:<dir>.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        noCompress += ['wasm', 'zip', 'dat']
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+}
+
+tasks.register('verifyPlayer') {
+    doLast {
+        if (rootProject.fileTree('wwwroot/_framework').matching { include 'dotnet.native*.wasm' }.isEmpty()) {
+            throw new GradleException("Missing WebAssembly runtime.")
+        }
+        ['index.html', 'game.zip', '_framework/dotnet.js'].each { path ->
+            if (!rootProject.file("wwwroot/$path").isFile()) {
+                throw new GradleException("Missing wwwroot/$path. Export the whole game folder.")
+            }
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyPlayer' }

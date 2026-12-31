@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
 using System.Collections.Concurrent;
 using Vortice.D3DCompiler;
 #else
@@ -21,8 +21,12 @@ namespace CuiGuang.Rendering
         internal static string Source(string asset, string mode, uint samples, Func<string,string> read)
         {
             string source = read(asset);
+            if (asset == "ClusterDepth") return "#define SAMPLES " + samples + "\n" + source;
             if (asset != "Scene") return source;
-            source = "#define SAMPLES " + samples + "\n" + source;
+            source = "#define SAMPLES " + samples + "\n" +
+                source.Replace("// CG_WEATHER_FUNCTIONS", read("Weather"))
+                      .Replace("// CG_SURFACE_FUNCTIONS", read("Surface"))
+                      .Replace("// CG_DEFERRED_FUNCTIONS", read("Deferred"));
             if (mode == "Standard") return source;
             return (mode == "Studio" ? "#define CG_STUDIO 1\n" : "#define CG_STILL 1\n") +
                 (mode == "Moonlight" ? "#define CG_MOON 1\n" : "") +
@@ -31,10 +35,11 @@ namespace CuiGuang.Rendering
 
         internal static string Key(string asset, string mode, uint samples, string entry) =>
             asset + "." + mode + "." + samples + "." + entry;
-        internal static string Target(string entry) => entry.StartsWith("VS",StringComparison.Ordinal) ? "vs_5_0" : "ps_5_0";
+        internal static string Target(string entry) => entry.StartsWith("VS",StringComparison.Ordinal) ? "vs_5_0" :
+            entry.StartsWith("CS",StringComparison.Ordinal) ? "cs_5_0" : "ps_5_0";
         internal static string Resource(string asset) => "CuiGuang.Rendering.Shaders." + asset + ".hlsl";
 
-#if NET8_0_OR_GREATER
+#if NET10_0_OR_GREATER
         static readonly Dictionary<string,byte[]> Built = Load();
         static readonly ConcurrentDictionary<string, Lazy<ReadOnlyMemory<byte>>> Dynamic = new();
 
@@ -74,7 +79,7 @@ namespace CuiGuang.Rendering
 #endif
     }
 
-#if !NET8_0_OR_GREATER
+#if !NET10_0_OR_GREATER
     // Build-time only. D3DCompiler_47 ships with Windows, no FXC or SDK installation needed.
     public sealed class CompileCuiGuangShaders : Microsoft.Build.Utilities.Task
     {
@@ -131,11 +136,14 @@ namespace CuiGuang.Rendering
             foreach (string mode in new[]{"Standard","GoldenHour","Moonlight","Studio"})
             foreach (uint samples in new[]{1u,4u})
                 add("Scene",mode,samples,
-                    "VSMain VSBatch PSMain VSShadow VSFarShadow VSShadowBatch VSFarShadowBatch VSSky PSSky PSPost" +
-                    (samples>1 ? " PSDepth" : ""));
+                    "VSMain VSBatch PSMain VSShadow VSFarShadow VSShadowBatch VSFarShadowBatch PSShadowMask PSReflector VSSkin VSSkinShadow VSSkinFarShadow VSSky PSSky PSPost VSWeather PSWeather" +
+                    " VSSpray PSSpray VSImpact PSImpact PSGBuffer PSDeferred" + (samples>1 ? " PSDepth" : ""));
             add("Hud","Standard",1,"VSHud PSHud VSText PSText");
             add("ViewHandles","Standard",1,"VS PS");
             add("Particles","Standard",1,"VS PS");
+            add("ClusterDepth","Standard",1,"CSDepthTiles CSDepthReduce");
+            add("ClusterDepth","Standard",4,"CSDepthTiles");
+            add("ClusterCull","Standard",1,"CSCompact");
 
             var keys = jobs.Keys.ToArray();
             var compiled = new byte[keys.Length][];

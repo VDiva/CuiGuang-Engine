@@ -2,13 +2,13 @@ param([switch]$Publish, [switch]$Test, [string]$Distribution)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $bridge = Join-Path $root 'src\CuiGuang.StudioBridge'
-if (!$Distribution) { $Distribution = Join-Path $root 'build\CuiGuang-Rust-Studio-win-x64' }
+if (!$Distribution) { $Distribution = Join-Path $root 'build\CuiGuang-Studio-win-x64' }
 $distribution = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Distribution)
 $originalEnv = @{}
 foreach ($variable in 'PATH','DOTNET_ROOT','CARGO_BUILD_JOBS','RUSTUP_TOOLCHAIN','RUSTFLAGS','GPUI_SHADERS_DIR') {
     $originalEnv[$variable] = [Environment]::GetEnvironmentVariable($variable)
 }
-if (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe") {
+if (!(Get-Command dotnet.exe -ErrorAction SilentlyContinue) -and (Test-Path "$env:USERPROFILE\.dotnet\dotnet.exe")) {
     $env:DOTNET_ROOT = "$env:USERPROFILE\.dotnet"
     $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 }
@@ -47,7 +47,7 @@ try {
             $source = (Get-ChildItem "$homeDir\registry\src\*\gpui_renderer_d3d11-0.3.0\src\shaders.hlsl" |
                 Select-Object -First 1).FullName
             if (!$source) { throw 'GPUI shader source not found.' }
-            $builder = if ($Publish) { "$distribution\bridge" } else { "$bridge\bin\Release\net8.0-windows" }
+            $builder = if ($Publish) { "$distribution\bridge" } else { "$bridge\bin\Release\net10.0-windows" }
             dotnet "$builder\CuiGuang.StudioBridge.dll" --gpui-shaders $source $env:GPUI_SHADERS_DIR
             Assert-CommandResult
         }
@@ -94,8 +94,6 @@ try {
         }
         $desktopVersion = ($config.runtimeOptions.includedFrameworks | Where-Object name -EQ 'Microsoft.WindowsDesktop.App').version
         Copy-Item -LiteralPath "$nuget\microsoft.windowsdesktop.app.runtime.win-x64\$desktopVersion\LICENSE" -Destination "$notices\WINDOWSDESKTOP-LICENSE.txt"
-        $aspnetVersion = ($config.runtimeOptions.includedFrameworks | Where-Object name -EQ 'Microsoft.AspNetCore.App').version
-        Copy-Item -LiteralPath "$nuget\microsoft.aspnetcore.app.runtime.win-x64\$aspnetVersion\THIRD-PARTY-NOTICES.TXT" -Destination "$notices\ASPNETCORE-THIRD-PARTY-NOTICES.txt"
         Write-Host "Studio published to $distribution"
     }
 } finally {

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using CuiGuang.Core;
@@ -18,7 +19,11 @@ partial class Studio
             WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
             Background = B(Bg), Foreground = B(Fg), ShowInTaskbar = false, FontFamily = FontFamily, UseLayoutRounding = true
         };
-        dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) dialog.DialogResult = false; };
+        dialog.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && Keyboard.FocusedElement is not ComboBox { IsDropDownOpen: true })
+                dialog.DialogResult = false;
+        };
         return dialog;
     }
 
@@ -56,6 +61,10 @@ partial class Studio
     void ProjectHub(bool creating = false)
     {
         var hub = ProjectDialog("项目管理器", 730);
+        hub.Resources.MergedDictionaries.Add(new ResourceDictionary
+        {
+            Source = new Uri("/CuiGuang.Editor;component/Settings/Controls.xaml", UriKind.Relative)
+        });
         var shell = new StackPanel().Margin(24, 21);
         var open = Btn(Caption("folder", "打开已有项目"), "选择 .cgproject 文件", () =>
         {
@@ -127,6 +136,10 @@ partial class Studio
         blank.Height = gardenChoice.Height = 36;
         SetTemplate(false);
         form.Children.Add(Row(blank, gardenChoice.Margin(6)));
+        var pipeline = ProjectRendering.PresetPicker(RenderPipelinePreset.BuiltIn);
+        AutomationProperties.SetName(pipeline, "渲染管线");
+        form.Children.Add(Text("渲染管线", Soft, 12).Margin(0, 13, 0, 4));
+        form.Children.Add(pipeline);
         var tip = Text("", Muted, 11);
         void PathTip() => tip.Text = "将创建    " + Path.Combine(folder.Text, name.Text.Trim());
         name.TextChanged += (_, _) => PathTip(); folder.TextChanged += (_, _) => PathTip();
@@ -151,6 +164,7 @@ partial class Studio
         shell.Children.Add(Docked(left, null, form.Margin(26, 0, 0)));
         hub.Content = shell;
         if (creating) hub.Loaded += (_, _) => { name.Focus(); name.SelectAll(); };
-        if (hub.ShowDialog() == true && path != null) ProjectAction(() => SwitchProject(path, true, garden));
+        if (hub.ShowDialog() == true && path != null)
+            ProjectAction(() => SwitchProject(path, true, garden, (RenderPipelinePreset)pipeline.SelectedIndex));
     }
 }

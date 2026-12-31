@@ -8,17 +8,35 @@ public sealed partial class Renderer
 {
     /// <summary>Screen-space editor handles, drawn after post processing. The input
     /// layer picks the exact projected segments, including foreshortened rings.</summary>
-    public sealed class ViewHandles
+    public sealed partial class ViewHandles
     {
         readonly Renderer renderer;
         readonly ID3D11VertexShader vs;
         readonly ID3D11PixelShader ps;
         readonly ID3D11Buffer buffer;
-        readonly Vector4[] vertices = new Vector4[2048];
+        // Keep the transform/outline budget independent of the orientation overlay.
+        const int HandlePoints = 2048;
+        readonly Vector4[] vertices = new Vector4[HandlePoints + 2048];
         readonly float[][] hits = Enumerable.Range(0,144).Select(_=>new float[5]).ToArray();
         int count, segments;
         Vector2 scale;
         public ArraySegment<float[]> Segments => new(hits,0,segments);
+        public Vector3? PivotOverride { get; set; }
+        public Matrix4x4? BasisOverride { get; set; }
+
+        public void Marquee(Vector4 edges, int width, int height, float dpi)
+        {
+            if (count + 48 > vertices.Length) return;
+            scale = new(2f / width, -2f / height);
+            var a = new Vector2(edges.X * width, edges.Y * height);
+            var b = new Vector2(edges.Z * width, edges.W * height);
+            var c = new Vector2(b.X, a.Y);
+            var d = new Vector2(a.X, b.Y);
+            var ink = b.X >= a.X ? new Vector4(.18f,.62f,1,1) : new Vector4(.43f,.95f,.65f,1);
+            float stroke = 1.5f * dpi;
+            Line(a,c,stroke,ink,-1); Line(c,b,stroke,ink,-1);
+            Line(b,d,stroke,ink,-1); Line(d,a,stroke,ink,-1);
+        }
 
         public ViewHandles(Renderer owner)
         {
@@ -27,7 +45,7 @@ public sealed partial class Renderer
 
             vs = owner.Own(device.CreateVertexShader(ShaderLibrary.Get("ViewHandles","VS").Span));
             ps = owner.Own(device.CreatePixelShader(ShaderLibrary.Get("ViewHandles","PS").Span));
-            buffer = owner.Own(device.CreateBuffer(2048*16,BindFlags.ConstantBuffer,ResourceUsage.Dynamic,CpuAccessFlags.Write));
+            buffer = owner.Own(device.CreateBuffer((uint)vertices.Length*16,BindFlags.ConstantBuffer,ResourceUsage.Dynamic,CpuAccessFlags.Write));
         }
 
         void Point(Vector2 p,Vector4 color)
@@ -56,6 +74,8 @@ public sealed partial class Renderer
 
         public void Prepare(RenderFrame data,string tool,int locked,UiView? ui = null,Scene? scene = null)
         {
+            sceneMarkers.Clear();
+            orientationCount=0;
             count=segments=0;
             if (data.Selected is not { } obj) return;
             scale=new(2f/data.Width,-2f/data.Height);
@@ -64,14 +84,14 @@ public sealed partial class Renderer
                 foreach (var root in scene.Objects)
                 {
                     // Reserve space for the selection outline and all three rotation rings.
-                    if (count + (8 + hits.Length) * 12 > vertices.Length) break;
+                    if (count + (8 + hits.Length) * 12 > HandlePoints) break;
                     if (root != obj && root.Get<CanvasComponent>() != null && root.Parent?.Get<RectTransformComponent>() == null &&
                         sceneView.TryProject(root,out var canvas) && canvas.Visible)
                         Outline(canvas,1,new(.56f,.65f,.74f,1));
                 }
             }
-            var position = obj.WorldPosition;
-            var parent=obj.Parent?.World ?? Matrix4x4.Identity;
+            var position = PivotOverride ?? obj.WorldPosition;
+            var parent=BasisOverride ?? obj.Parent?.World ?? Matrix4x4.Identity;
             if (obj.Get<RectTransformComponent>() != null)
             {
                 if (ui is not {} view || !view.TryProject(obj,out var quad)) return;
@@ -140,7 +160,8 @@ public sealed partial class Renderer
             var mapped=context.Map(buffer,0,MapMode.WriteDiscard);
             try { vertices.AsSpan(0,count).CopyTo(new Span<Vector4>(mapped.DataPointer.ToPointer(),count)); }
             finally { context.Unmap(buffer,0); }
-            using var target=renderer._device.CreateRenderTargetView(image);
+            var target=renderer.AcquireRenderTargetView(image, out var owned);
+            using var temporary = owned ? target : null;
             context.OMSetRenderTargets(target);
             try
             {
@@ -149,7 +170,11 @@ public sealed partial class Renderer
                 context.PSSetShader(ps);
                 context.Draw((uint)count/2,0);
             }
-            finally { context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>()); }
+            finally
+            {
+                context.VSSetConstantBuffer(4,null!);
+                context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
+            }
         }
     }
 }

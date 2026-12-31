@@ -120,6 +120,7 @@ static void MaterialGraphs()
         Check(a.Valid && a.Bgra.SequenceEqual(copy.Bake(32).Bgra), "deterministic " + kind);
     }
     Check(graph.Nodes[2].Kind == SurfaceNodeKind.Checker, "graph copy");
+    copy.Nodes[2].Kind = SurfaceNodeKind.Checker;
     copy.Nodes[2].A = 3;
     Reject<InvalidDataException>(() => copy.Bake(), "cycle not detected");
     copy.Nodes[2].A = 1; copy.Remove(1);
@@ -130,6 +131,122 @@ static void MaterialGraphs()
     Check(slot.Tint == Vector4.One && prior.Tint == Vector4.Zero && slot.Normal == map && slot.Albedo?.Width == 256,
         "preserve normal and old slot");
     Console.WriteLine("PASS  Material graph, BGRA bake, topology, safety");
+}
+
+static void MaterialChannels(ProjectDatabase project)
+{
+    // Both patterns share their scalar inputs. Only the checker varies down the image.
+    var graph = new SurfaceGraph
+    {
+        Nodes =
+        [
+            new() { Id = 1, Kind = SurfaceNodeKind.Color, Rgb = 0x123456 },
+            new() { Id = 2, Kind = SurfaceNodeKind.Scalar, Value = .2f },
+            new() { Id = 3, Kind = SurfaceNodeKind.Scalar, Value = .8f },
+            new() { Id = 4, Kind = SurfaceNodeKind.Checker, A = 2, B = 3, Frequency = 2 },
+            new() { Id = 5, Kind = SurfaceNodeKind.Stripe, A = 3, B = 2, Frequency = 1 },
+            new() { Id = 6, Kind = SurfaceNodeKind.Scalar, Value = 3.25f }
+        ],
+        Output = 1, MetallicInput = 4, RoughnessInput = 5, EmissionInput = 6,
+        Metallic = .37f, Roughness = .69f, Emission = .5f
+    };
+    var original = new TextureMap("ORM", 1, 1, [7, 13, 127, 163]);
+    var slot = graph.BuildSlot(new() { Orm = original });
+    Check(slot.Metallic == 1 && slot.Roughness == 1, "procedural channels use unit factors");
+    Near(slot.Emission, 3.25f, "HDR scalar emission");
+    Check(slot.Albedo!.Bgra.AsSpan(0, 4).SequenceEqual(new byte[] { 0x56, 0x34, 0x12, 255 }),
+        "base color uses its own graph root");
+    static void CheckOrm(TextureMap map, int x, int y, byte metal, byte rough)
+    {
+        int offset = (y * map.Width + x) * 4;
+        Check(map.Bgra.AsSpan(offset, 4).SequenceEqual(new byte[] { metal, rough, 127, 163 }),
+            $"ORM metallic, roughness, original AO and alpha at ({x}, {y})");
+    }
+    var orm = slot.Orm!;
+    Check(orm.Valid && orm.Width >= 256 && orm.Height >= 256, "baked pattern resolution");
+    CheckOrm(orm, 0, 0, 51, 204);
+    CheckOrm(orm, orm.Width - 1, 0, 204, 51);
+    CheckOrm(orm, 0, orm.Height - 1, 204, 204);
+    CheckOrm(original, 0, 0, 7, 13);
+    var partial = graph.Copy();
+    partial.MetallicInput = 0;
+    var roughOnly = partial.BuildSlot(slot);
+    Near(roughOnly.Metallic, .37f, "restore scalar after disconnecting one mask");
+    CheckOrm(roughOnly.Orm!, 0, 0, 7, 204);
+
+    var constant = graph.Copy();
+    constant.MetallicInput = 2;
+    constant.RoughnessInput = 6;
+    constant.Nodes.Add(new() { Id = 7, Kind = SurfaceNodeKind.Multiply, A = 6, B = 3 });
+    constant.EmissionInput = 7;
+    var uniform = constant.BuildSlot(slot);
+    Near(uniform.Metallic, .2f, "scalar metallic");
+    Near(uniform.Roughness, 1, "clamped scalar roughness");
+    Near(uniform.Emission, 2.6f, "constant expression preserves HDR emission");
+    CheckOrm(uniform.Orm!, 0, 0, 255, 255);
+    Check(constant.CanDriveEmission(7), "constant expression is a valid emission source");
+    constant.Nodes.Single(n => n.Id == 7).B = 5;
+    Check(!constant.CanDriveEmission(7), "emission rejects a pattern nested in an expression");
+
+    var invalid = graph.Copy();
+    invalid.Nodes.Single(n => n.Id == 4).A = 4;
+    Reject<InvalidDataException>(invalid.Validate, "cycle reachable only from metallic");
+    invalid = graph.Copy();
+    invalid.RoughnessInput = 99;
+    Reject<InvalidDataException>(invalid.Validate, "missing roughness root");
+    invalid = graph.Copy();
+    invalid.EmissionInput = 4;
+    Reject<InvalidDataException>(() => invalid.BuildSlot(null), "spatially varying emission");
+    invalid = graph.Copy();
+    invalid.Nodes.Single(n => n.Id == 6).Value = float.NaN;
+    Reject<InvalidDataException>(invalid.Validate, "non-finite scalar");
+
+    string path = Path.Combine(project.AssetRoot, "多通道.cgmat");
+    var material = new MaterialAsset(Vector4.One, 0, 1, new() { [0] = slot }) { Graphs = new() { [0] = graph } };
+    material.Save(path);
+    project.Refresh();
+    var loaded = MaterialAsset.Load(path);
+    var saved = loaded.Graphs[0];
+    Check(saved.MetallicInput == 4 && saved.RoughnessInput == 5 && saved.EmissionInput == 6 &&
+        saved.Nodes.Single(n => n.Id == 6).Value == 3.25f, "material channel links and scalar round trip");
+    Check(loaded.Slots[0].Orm!.Bgra.SequenceEqual(orm.Bgra), "material ORM round trip");
+    saved.Remove(4); saved.Remove(5); saved.Remove(6);
+    Check(saved.MetallicInput == 0 && saved.RoughnessInput == 0 && saved.EmissionInput == 0, "remove clears channel links");
+    var restored = saved.BuildSlot(loaded.Slots[0]);
+    Check(restored.Metallic == .37f && restored.Roughness == .69f && restored.Emission == .5f &&
+        restored.Orm!.Bgra.SequenceEqual(original.Bgra), "disconnect after reload restores imported ORM and defaults");
+    // Unlinked scene copies must restore their own source maps without reloading the parent asset.
+    var scene = World.Create(false);
+    var imported = World.Primitive("球体");
+    var generated = World.Primitive("立方体");
+    scene.Objects.AddRange([imported, generated]);
+    material.Apply(imported, "");
+    (material with { Slots = new() { [0] = graph.BuildSlot(null) } }).Apply(generated, "");
+    string scenePath = Path.ChangeExtension(path, ".cgs");
+    SceneFile.Save(scene, scenePath);
+    var opened = SceneFile.Load(scenePath);
+    static TextureMap? Disconnect(GameObject owner)
+    {
+        var channels = owner.Get<MaterialGraphComponent>()!.Graphs[0];
+        Check(channels.MetallicInput == 4 && channels.RoughnessInput == 5, "scene retains mask links");
+        channels.MetallicInput = channels.RoughnessInput = 0;
+        return channels.BuildSlot(owner.MaterialSlots[0]).Orm;
+    }
+    Check(Disconnect(opened.Objects[^2]) is { Width: 1, Height: 1 } source && source.Bgra.SequenceEqual(original.Bgra),
+        "scene disconnect restores imported ORM");
+    Check(Disconnect(opened.Objects[^1]) == null, "scene disconnect removes generated-only ORM");
+
+    string instancePath = Path.ChangeExtension(path, ".cgmi");
+    new MaterialInstanceAsset { ParentId = project.At(path)!.Id, Metallic = .73f, Emission = 0 }.Save(instancePath);
+    var resolved = MaterialInstanceAsset.Load(instancePath).Resolve(project);
+    Check(resolved.Graphs[0].MetallicInput == 0 && resolved.Graphs[0].RoughnessInput == 5 &&
+        resolved.Graphs[0].EmissionInput == 0, "instance disconnects overridden channels only");
+    var variant = resolved.Slots[0];
+    Check(variant.Metallic == .73f && variant.Emission == 0, "instance overrides scalar and pattern");
+    CheckOrm(variant.Orm!, 0, 0, 255, 204);
+    CheckOrm(variant.Orm!, variant.Orm!.Width - 1, 0, 255, 51);
+    CheckOrm(MaterialAsset.Load(path).Slots[0].Orm!, 0, 0, 51, 204);
+    Console.WriteLine("PASS  Material channel graphs, masks, disconnects, validation and instance overrides");
 }
 
 static void RoundTrip()
@@ -177,13 +294,20 @@ static void Assets()
         clip.Track(TrackChannel.PositionY).Put(new(0, 4));
         var rig = new TimelineComponent { Rig = CameraRig.Orbit, Target = target.Name, Offset = new(0, 2, 4) };
         string seq = PathFor("跳跃.cgtimeline");
-        new TimelineAsset(clip, rig).Save(seq);
+        var orbit = World.Primitive("球体");
+        orbit.Name = "伴飞物体";
+        scene.Objects.Add(orbit);
+        new TimelineAsset(clip, rig) { Bindings=[new(orbit.Name,clip)] }.Save(seq);
         var timeline = TimelineAsset.Load(seq);
+        orbit.Name = "不匹配";
+        Reject<InvalidOperationException>(()=>timeline.Prepare(scene,target),"reject missing extra track");
+        orbit.Name = "伴飞物体";
         var attach = timeline.Prepare(scene, target);
         Check(follow.Enabled && target.Get<TimelineComponent>() == null, "prepare leaves scene intact");
         attach();
         Check(!follow.Enabled && camera.Get<TimelineComponent>()?.Offset == rig.Offset, "bind camera track");
         var applied = target.Get<TimelineComponent>()!;
+        Check(orbit.Get<TimelineComponent>() is { Duration: 3 } extra && extra!=applied, "independent named track");
         Check(applied.Duration == 3 && !applied.Loop && applied.Track(TrackChannel.PositionY).At(2) == 4, "timeline asset");
         timeline.Subject!.Tracks.Clear();
         Check(applied.Tracks.Count == 1, "detached transform curves");
@@ -239,6 +363,7 @@ static void Assets()
         legacy.Apply(target, "plain");
         Check(target.Get<MaterialGraphComponent>() == null, "remove stale graph when switching materials");
         Console.WriteLine("PASS  Timeline, HUD, material source and material instance resources");
+        MaterialChannels(project);
     }
     finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
 }

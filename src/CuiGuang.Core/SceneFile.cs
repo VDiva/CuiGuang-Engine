@@ -1,16 +1,70 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace CuiGuang.Core;
 
-// CGS1 embeds mesh buffers and textures. A scene remains usable if the source files move.
-public static class SceneFile
+// CGS1 embeds mesh buffers and textures (GZip binary).
+// CGS2 is a Git-friendly plain-text JSON scene referencing external assets by path/GUID.
+// CGP1 is a clean plain-text JSON prefab format with no synthetic camera/light wrappers.
+public static partial class SceneFile
 {
-    static readonly JsonSerializerOptions Options = new() { IncludeFields = true, IgnoreReadOnlyProperties = true };
+    static readonly object optionsGate = new();
+    static JsonSerializerOptions? cachedOptions;
+    static JsonSerializerOptions? cachedPrettyOptions;
+    static int cachedRegistryVersion = -1;
+
+    internal static JsonSerializerOptions JsonOptions => GetOptions(indented: false);
+    static JsonSerializerOptions PrettyOptions => GetOptions(indented: true);
+
+    static JsonSerializerOptions GetOptions(bool indented)
+    {
+        int version = ComponentRegistry.Version;
+        if (cachedRegistryVersion == version && cachedOptions != null && cachedPrettyOptions != null)
+            return indented ? cachedPrettyOptions : cachedOptions;
+        lock (optionsGate)
+        {
+            version = ComponentRegistry.Version;
+            if (cachedRegistryVersion != version || cachedOptions == null || cachedPrettyOptions == null)
+            {
+                var resolver = ComponentRegistry.CreateResolver();
+                cachedOptions = new JsonSerializerOptions
+                {
+                    IncludeFields = true,
+                    IgnoreReadOnlyProperties = true,
+                    TypeInfoResolver = resolver
+                };
+                cachedPrettyOptions = new JsonSerializerOptions
+                {
+                    IncludeFields = true,
+                    IgnoreReadOnlyProperties = true,
+                    WriteIndented = true,
+                    TypeInfoResolver = resolver
+                };
+                cachedRegistryVersion = version;
+            }
+            return indented ? cachedPrettyOptions : cachedOptions;
+        }
+    }
+
     const int Magic = 0x31534743;
+    const string FormatCgs2 = "CGS2";
+    const string FormatCgp1 = "CGP1";
     const long MaxBytes = 512L * 1024 * 1024;
-    public static void Save(Scene scene, string path)
+    const int MaxInlineMeshes = 10_000;
+
+    static bool IsPrimitiveShape(string? source) =>
+        source is "立方体" or "球体" or "平面" or "四边形" or "圆柱体" or "胶囊体" or "水流";
+
+    static bool HasSceneCamera(Scene scene) =>
+        scene.Objects.Any(o => o.Source == World.Camera || o.Components.Any(c => c is CameraComponent));
+
+    // Documents are diffable by default. Archives, recovery snapshots and the
+    // standalone player also need a self-contained stream independent of Assets.
+    public static void Save(Scene scene, string path) => SaveText(scene, path);
+
+    public static void SaveBinary(Scene scene, string path)
     {
         string temp = path + "." + Guid.NewGuid() + ".tmp";
         try
@@ -21,13 +75,58 @@ public static class SceneFile
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
+    public static void SaveText(Scene scene, string path, string? projectRoot = null)
+    {
+        string temp = path + "." + Guid.NewGuid() + ".tmp";
+        string? root = projectRoot ?? InferProjectRoot(path);
+        try
+        {
+            using (var file = File.Create(temp)) WriteJsonDocument(scene, file, FormatCgs2, 2, root, embedUnlinkedMeshes: root == null);
+            File.Move(temp, path, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    internal static void SavePrefab(Scene prefabTree, string path, string? projectRoot = null)
+    {
+        string temp = path + "." + Guid.NewGuid() + ".tmp";
+        string? root = projectRoot ?? InferProjectRoot(path);
+        try
+        {
+            using (var file = File.Create(temp)) WriteJsonDocument(prefabTree, file, FormatCgp1, version: 1, root, embedUnlinkedMeshes: root == null);
+            File.Move(temp, path, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    // The simulation shares one object list across scenes. Filter before assigning
+    // parent indices and mesh IDs, without touching the live hierarchy or prefabs.
+    static Scene SceneDocument(Scene scene)
+    {
+        // Scene handles are already invalid during OnApplicationQuit and OnDestroy.
+        if (PlaySession.Current?.Scene != scene ||
+            !scene.Objects.Exists(o => o.Parent == null && o.Persistent)) return scene;
+        var result = new Scene { Name = scene.Name, SunIntensity = scene.SunIntensity, Shadows = scene.Shadows };
+        foreach (var node in scene.Objects)
+        {
+            var root = node;
+            while (root.Parent != null) root = root.Parent;
+            if (!root.Persistent) result.Objects.Add(node);
+        }
+        if (!HasSceneCamera(result))
+            throw new InvalidDataException("常驻对象不会保存到场景中，请给普通场景添加摄像机。");
+        return result;
+    }
+
     public static void Write(Scene scene, Stream file)
     {
+        scene = SceneDocument(scene);
         if (scene.Objects.Count > 10000 || scene.Objects.Any(o => o.Meshes.Count > 10000))
             throw new InvalidDataException("场景中的对象或网格数量超过 10000。");
         var indices = new Dictionary<GameObject, int>();
         foreach (var item in scene.Objects)
             if (!indices.TryAdd(item, indices.Count)) throw new InvalidDataException("场景中有重复的对象引用。");
+        var options = JsonOptions;
         var unique = new Dictionary<Mesh, int>();
         long budget = MaxBytes;
         using (var packed = new GZipStream(file, CompressionLevel.Fastest, leaveOpen: true))
@@ -40,12 +139,12 @@ public static class SceneFile
             writer.Write(scene.Objects.Count);
             foreach (var o in scene.Objects)
             {
-                if (o.Parent == null) writer.Write(JsonSerializer.Serialize(o, Options));
+                if (o.Parent == null) writer.Write(JsonSerializer.Serialize(o, options));
                 else
                 {
-                    if (!indices.TryGetValue(o.Parent, out int parent) || o.Source is World.Camera or World.Light)
+                    if (!indices.TryGetValue(o.Parent, out int parent))
                         throw new InvalidDataException("场景包含无效的父级。");
-                    var data = JsonSerializer.SerializeToNode(o, Options)!.AsObject();
+                    var data = JsonSerializer.SerializeToNode(o, options)!.AsObject();
                     data["ParentIndex"] = parent;
                     writer.Write(data.ToJsonString());
                 }
@@ -59,7 +158,7 @@ public static class SceneFile
                     if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB，未覆盖原文件。");
                     if (m.Vertices.Length > 8_000_000 || m.Indices.Length > 24_000_000 || m.TextureWidth > 8192 || m.TextureHeight > 8192)
                         throw new InvalidDataException("单个模型或贴图过大，未覆盖原文件。");
-                    writer.Write(JsonSerializer.Serialize(m.Material, Options));
+                    writer.Write(JsonSerializer.Serialize(m.Material, options));
                     writer.Write(m.Vertices.Length);
                     writer.Write(MemoryMarshal.AsBytes(m.Vertices.AsSpan()));
                     writer.Write(m.Indices.Length);
@@ -72,17 +171,218 @@ public static class SceneFile
         }
     }
 
-    public static Scene Load(string path)
+    /// <summary>Write a Git-friendly plain-text JSON CGS2 scene referencing external assets by path/GUID.</summary>
+    public static void WriteText(Scene scene, Stream file, string? projectRoot = null) =>
+        WriteJsonDocument(scene, file, FormatCgs2, version: 2, projectRoot ?? InferProjectRoot(scene.SourcePath), embedUnlinkedMeshes: false);
+
+    static void WriteJsonDocument(Scene scene, Stream file, string format, int version, string? projectRoot, bool embedUnlinkedMeshes)
+    {
+        if (format == FormatCgs2) scene = SceneDocument(scene);
+        if (scene.Objects.Count > 10000 || scene.Objects.Any(o => o.Meshes.Count > 10000))
+            throw new InvalidDataException("场景中的对象或网格数量超过 10000。");
+        var indices = new Dictionary<GameObject, int>();
+        foreach (var item in scene.Objects)
+            if (!indices.TryAdd(item, indices.Count)) throw new InvalidDataException("场景中有重复的对象引用。");
+
+        var options = JsonOptions;
+        var guidToRelative = scene.Objects.Any(o => o.AssetId.Length != 0 || o.MaterialId.Length != 0 ||
+            o.PrefabId.Length != 0 || o.AssetLinks.Count != 0)
+            ? BuildGuidToPathMap(projectRoot) : new Dictionary<string,string>();
+        var models = new Dictionary<string,GameObject?>(StringComparer.OrdinalIgnoreCase);
+        // Diff once per revision. A changed disk template must not turn new
+        // defaults into spurious local overrides on an older scene instance.
+        foreach (var group in scene.Objects.Where(o => o.PrefabRevision != null && !string.IsNullOrEmpty(o.PrefabId))
+                     .GroupBy(o => o.PrefabId))
+        {
+            if (!guidToRelative.TryGetValue(group.Key, out var relative) ||
+                !relative.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+            var template = PrefabAsset.Load(new ProjectAsset(group.Key, Path.Combine(projectRoot!,relative),false,0,0));
+            foreach (var instance in group)
+                template.CaptureKnownRevision(scene,instance);
+        }
+        var materials = new Dictionary<string,MaterialAsset>(StringComparer.OrdinalIgnoreCase);
+        var uniqueMeshes = new Dictionary<Mesh, int>();
+        var primitives = new Dictionary<string,Mesh>();
+        var primitiveIds = new Dictionary<Mesh,int>();
+        bool IsUnmodifiedPrimitive(GameObject item)
+        {
+            if (!IsPrimitiveShape(item.Source) || item.Meshes.Count != 1 || item.Meshes[0].BaseColorBgra != null) return false;
+            if (!primitives.TryGetValue(item.Source, out var original))
+                primitives[item.Source] = original = World.Primitive(item.Source).Meshes[0];
+            var mesh = item.Meshes[0];
+            return mesh.Material == original.Material && mesh.Vertices.AsSpan().SequenceEqual(original.Vertices) &&
+                mesh.Indices.AsSpan().SequenceEqual(original.Indices);
+        }
+        var inlineMeshes = new JsonArray();
+        var objectNodes = new JsonArray();
+        long budget = MaxBytes;
+
+        foreach (var o in scene.Objects)
+        {
+            bool builtInPrimitive = IsUnmodifiedPrimitive(o);
+            GameObject? source = null;
+            bool referencedExternalModel = false;
+            if (!builtInPrimitive && !embedUnlinkedMeshes && o.Meshes.Count > 0 && !string.IsNullOrEmpty(o.AssetId) &&
+                guidToRelative.TryGetValue(o.AssetId, out var modelPath) &&
+                Path.GetExtension(modelPath).ToLowerInvariant() is ".obj" or ".glb" or ".gltf")
+            {
+                if (!models.TryGetValue(modelPath,out source))
+                {
+                    // A stale or partially reimported source must not prevent saving the
+                    // last working in-memory mesh. Only verified matches can be elided.
+                    try { source = LoadModel(Path.Combine(projectRoot!,modelPath)); }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException or JsonException or NotSupportedException or SharpGLTF.Validation.ModelException)
+                    { source = null; }
+                    models[modelPath] = source;
+                }
+                referencedExternalModel = source != null && o.Meshes.Count == source.Meshes.Count &&
+                    o.Meshes.Zip(source.Meshes).All(pair => SameMesh(pair.First,pair.Second));
+            }
+            var node = referencedExternalModel
+                ? SerializeLinkedModel(o, source!, options)
+                : JsonSerializer.SerializeToNode(o, options)!.AsObject();
+            if (o.Parent != null)
+            {
+                if (!indices.TryGetValue(o.Parent, out int parent))
+                    throw new InvalidDataException("场景包含无效的父级。");
+                node["ParentIndex"] = parent;
+            }
+
+            // Record human-readable project paths alongside GUIDs for Git readability.
+            if (!string.IsNullOrEmpty(o.AssetId) && guidToRelative.TryGetValue(o.AssetId, out var assetPath))
+                node["AssetPath"] = assetPath;
+            if (!string.IsNullOrEmpty(o.MaterialId))
+            {
+                if (guidToRelative.TryGetValue(o.MaterialId, out var matPath))
+                    node["MaterialPath"] = matPath;
+                // Only elide the exact asset contents. Preserve edited slots and .cgmi overrides.
+                if (!embedUnlinkedMeshes && matPath != null && matPath.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase)
+                    && o.MaterialSlots.Count != 0)
+                {
+                    if (!materials.TryGetValue(matPath,out var linked))
+                        materials[matPath] = linked = MaterialAsset.Load(Path.Combine(projectRoot!,matPath));
+                    if (JsonNode.DeepEquals(node["MaterialSlots"],JsonSerializer.SerializeToNode(linked.Slots,options)))
+                    {
+                        node.Remove("MaterialSlots");
+                        node["ExternalSlots"] = true;
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(o.PrefabId) && guidToRelative.TryGetValue(o.PrefabId, out var prefabPath))
+                node["PrefabPath"] = prefabPath;
+            if (o.AssetLinks.Count > 0 && guidToRelative.Count > 0)
+            {
+                var linkPaths = new JsonObject();
+                foreach (var (ext, id) in o.AssetLinks)
+                    if (guidToRelative.TryGetValue(id, out var rel)) linkPaths[ext] = rel;
+                if (linkPaths.Count > 0) node["AssetLinkPaths"] = linkPaths;
+            }
+
+            if (builtInPrimitive)
+            {
+                // Preserve shared buffers for instancing and for CGS1 replay fingerprints.
+                primitiveIds.TryAdd(o.Meshes[0],primitiveIds.Count);
+                node["PrimitiveId"] = primitiveIds[o.Meshes[0]];
+                node["PrimitiveShape"] = o.Source;
+            }
+            else if (referencedExternalModel) node["ExternalMesh"] = true;
+            else if (o.Meshes.Count > 0)
+            {
+                var meshIndices = new JsonArray();
+                foreach (var m in o.Meshes)
+                {
+                    if (!uniqueMeshes.TryGetValue(m, out int id))
+                    {
+                        if (uniqueMeshes.Count >= MaxInlineMeshes)
+                            throw new InvalidDataException($"独立内嵌网格超过 {MaxInlineMeshes} 个，未覆盖原文件。请拆分场景或复用模型资源。");
+                        id = uniqueMeshes.Count;
+                        uniqueMeshes.Add(m, id);
+                        budget -= (long)m.Vertices.Length * Marshal.SizeOf<Vertex>() + m.Indices.Length * 4L + (m.BaseColorBgra?.LongLength ?? 0);
+                        if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB，未覆盖原文件。");
+                        if (m.Vertices.Length > 8_000_000 || m.Indices.Length > 24_000_000 || m.TextureWidth > 8192 || m.TextureHeight > 8192)
+                            throw new InvalidDataException("单个模型或贴图过大，未覆盖原文件。");
+                        var meshObj = new JsonObject
+                        {
+                            ["material"] = JsonSerializer.SerializeToNode(m.Material, options),
+                            ["vertexCount"] = m.Vertices.Length,
+                            ["verticesBase64"] = Convert.ToBase64String(MemoryMarshal.AsBytes(m.Vertices.AsSpan())),
+                            ["indexCount"] = m.Indices.Length,
+                            ["indicesBase64"] = Convert.ToBase64String(MemoryMarshal.AsBytes(m.Indices.AsSpan())),
+                            ["textureWidth"] = m.TextureWidth,
+                            ["textureHeight"] = m.TextureHeight
+                        };
+                        if (m.BaseColorBgra != null)
+                            meshObj["baseColorBgraBase64"] = Convert.ToBase64String(m.BaseColorBgra);
+                        inlineMeshes.Add(meshObj);
+                    }
+                    meshIndices.Add(id);
+                }
+                node["MeshIndices"] = meshIndices;
+            }
+
+            else if (IsPrimitiveShape(o.Source) || !string.IsNullOrEmpty(o.AssetId))
+                node["MeshIndices"] = new JsonArray(); // an intentionally empty renderer
+
+            objectNodes.Add(node);
+        }
+
+        var root = new JsonObject
+        {
+            ["format"] = format,
+            ["version"] = version,
+            ["name"] = scene.Name,
+            ["sunIntensity"] = scene.SunIntensity,
+            ["shadows"] = scene.Shadows,
+            ["objects"] = objectNodes
+        };
+        if (inlineMeshes.Count > 0) root["meshes"] = inlineMeshes;
+
+        using var writer = new Utf8JsonWriter(file, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+        root.WriteTo(writer, PrettyOptions);
+        writer.Flush();
+    }
+
+    public static Scene Load(string path) => Load(path, null);
+
+    public static Scene Load(string path, string? projectRoot)
     {
         using var file = File.OpenRead(path);
-        var result = Read(file);
-        result.SourcePath = Path.GetFullPath(path);
+        var full = Path.GetFullPath(path);
+        var result = ReadCore(file, null, projectRoot ?? InferProjectRoot(full), out _);
+        result.SourcePath = full;
         return result;
     }
 
-    public static Scene Read(Stream file) => Read(file, null);
-    internal static Scene Read(Stream file, Action<float>? progress)
+    internal static Scene LoadPrefabScene(string path, out bool isLegacyCgs1)
     {
+        using var file = File.OpenRead(path);
+        var full = Path.GetFullPath(path);
+        var result = ReadCore(file, null, InferProjectRoot(full), out isLegacyCgs1);
+        result.SourcePath = full;
+        return result;
+    }
+
+    public static Scene Read(Stream file) => ReadCore(file, null, null, out _);
+    internal static Scene Read(Stream file, Action<float>? progress, string? projectRoot = null) => ReadCore(file, progress, projectRoot, out _);
+
+    static Scene ReadCore(Stream file, Action<float>? progress, string? projectRoot, out bool isLegacyCgs1)
+    {
+        byte[] header = new byte[4];
+        int read = file.ReadAtLeast(header, 2, throwOnEndOfStream: false);
+        if (read < 2) throw new InvalidDataException("无法识别的场景版本。");
+        using var stream = new PrefixedReadStream(header, read, file);
+        if (header[0] == 0x1F && header[1] == 0x8B)
+        {
+            isLegacyCgs1 = true;
+            return ReadBinaryCgs1(stream, progress);
+        }
+        isLegacyCgs1 = false;
+        return ReadTextJson(stream, progress, projectRoot);
+    }
+
+    static Scene ReadBinaryCgs1(Stream file, Action<float>? progress)
+    {
+        var options = JsonOptions;
         using var packed = new GZipStream(file, CompressionMode.Decompress, leaveOpen: true);
         using var reader = new BinaryReader(packed);
         if (reader.ReadInt32() != Magic) throw new InvalidDataException("无法识别的场景版本。");
@@ -108,13 +408,14 @@ public static class SceneFile
         for (int i = 0; i < objects; i++)
         {
             using var data = JsonDocument.Parse(reader.ReadString());
-            var o = data.RootElement.Deserialize<GameObject>(Options) ?? throw new InvalidDataException();
-            if (o.Name == null || o.Components == null || o.Components.Any(c => c == null))
+            var o = data.RootElement.Deserialize<GameObject>(options) ?? throw new InvalidDataException();
+            if (o.Name == null || o.Source == null || o.AssetId == null || o.MaterialId == null || o.PrefabId == null ||
+                o.Components == null || o.Components.Any(c => c == null))
                 throw new InvalidDataException("场景包含无效组件。");
             if (data.RootElement.TryGetProperty("ParentIndex", out var parent))
             {
                 if (parent.ValueKind != JsonValueKind.Number || !parent.TryGetInt32(out int index)
-                    || (uint)index >= objects || o.Source is World.Camera or World.Light)
+                    || (uint)index >= objects)
                     throw new InvalidDataException("场景包含无效的父级。");
                 parents[i] = index;
             }
@@ -127,7 +428,7 @@ public static class SceneFile
                     if (!int.TryParse(entry.AsSpan(1), out int index) || (uint)index >= unique.Count) throw new InvalidDataException();
                     o.Meshes.Add(unique[index]); continue;
                 }
-                var mat = JsonSerializer.Deserialize<Material>(entry, Options) ?? throw new InvalidDataException();
+                var mat = JsonSerializer.Deserialize<Material>(entry, options) ?? throw new InvalidDataException();
                 var v = Buffer<Vertex>(Count(8_000_000));
                 var t = Buffer<int>(Count(24_000_000));
                 if (t.Length == 0 || t.Length % 3 != 0 || t.Any(k => (uint)k >= v.Length)) throw new InvalidDataException();
@@ -137,12 +438,280 @@ public static class SceneFile
                 unique.Add(o.Meshes[^1]);
             }
             scene.Objects.Add(o);
-            progress?.Invoke((i + 1f) / objects);
+            progress?.Invoke((i + 1f) / Math.Max(1, objects));
         }
-        if (new[] { World.Camera, World.Light }.Any(id => scene.Objects.Count(o => o.Source == id) != 1))
-            throw new InvalidDataException("场景缺少唯一的主摄像机或光源。");
+        if (!HasSceneCamera(scene))
+            throw new InvalidDataException("场景至少需要一个摄像机。");
         LinkParents(scene.Objects, parents);
         return scene;
+    }
+
+    static bool SameMesh(Mesh a, Mesh b) => a.Material == b.Material &&
+        a.TextureWidth == b.TextureWidth && a.TextureHeight == b.TextureHeight &&
+        a.BaseColorBgra.AsSpan().SequenceEqual(b.BaseColorBgra) &&
+        a.Vertices.AsSpan().SequenceEqual(b.Vertices) && a.Indices.AsSpan().SequenceEqual(b.Indices);
+
+    static GameObject LoadModel(string path) => ModelLoader.Load(path);
+
+    static Scene ReadTextJson(Stream file, Action<float>? progress, string? projectRoot)
+    {
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(file); }
+        catch (JsonException ex) { throw new InvalidDataException("无法解析文本场景文件。", ex); }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out var fmtProp) ||
+                fmtProp.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("无法识别的场景版本。");
+            string format = fmtProp.GetString()!;
+            bool isPrefab = format == FormatCgp1;
+            if ((!isPrefab && format != FormatCgs2) || !root.TryGetProperty("version",out var version) ||
+                version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out int number) || number != (isPrefab ? 1 : 2))
+                throw new InvalidDataException("无法识别的场景版本。");
+
+            var options = JsonOptions;
+            var scene = new Scene
+            {
+                Name = root.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String
+                    ? nameProp.GetString()! : "新场景",
+                SunIntensity = root.TryGetProperty("sunIntensity", out var sunProp) && sunProp.TryGetSingle(out float sun) && float.IsFinite(sun)
+                    ? sun : 1f,
+                Shadows = !root.TryGetProperty("shadows", out var shProp) || shProp.ValueKind != JsonValueKind.False
+            };
+
+            long budget = MaxBytes;
+            var meshTable = new List<Mesh>();
+            if (root.TryGetProperty("meshes", out var meshesProp) && meshesProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var mElem in meshesProp.EnumerateArray())
+                {
+                    if (meshTable.Count >= MaxInlineMeshes) throw new InvalidDataException($"场景中的网格数量超过 {MaxInlineMeshes}。");
+                    meshTable.Add(ReadJsonMesh(mElem, options, ref budget));
+                }
+            }
+
+            if (!root.TryGetProperty("objects", out var objectsProp) || objectsProp.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("场景缺少对象列表。");
+            int count = objectsProp.GetArrayLength();
+            if (count > 10000) throw new InvalidDataException("场景中的对象数量超过 10000。");
+            var parents = new int[count];
+            Array.Fill(parents, -1);
+
+            var primitiveMeshes = new Dictionary<(string Shape,int Id),Mesh>();
+            Dictionary<string, string>? guidToFull = null;
+            var models = new Dictionary<string,GameObject>(StringComparer.OrdinalIgnoreCase);
+            string? ResolveAssetFile(string? relative, string? guid)
+            {
+                if (string.IsNullOrWhiteSpace(projectRoot)) return null;
+                // The old path may have been reused after a rename. Resolve identity first.
+                if (!string.IsNullOrWhiteSpace(guid))
+                {
+                    guidToFull ??= BuildGuidToFullPathMap(projectRoot);
+                    if (guidToFull.TryGetValue(guid, out var found)) return found;
+                    return null;
+                }
+                if (!string.IsNullOrWhiteSpace(relative))
+                {
+                    string path = ProjectDatabase.Inside(Path.Combine(projectRoot,"Assets"),Path.Combine(projectRoot,relative));
+                    if (File.Exists(path)) return path;
+                }
+                return null;
+            }
+
+            int i = 0;
+            foreach (var elem in objectsProp.EnumerateArray())
+            {
+                var o = elem.Deserialize<GameObject>(options) ?? throw new InvalidDataException("场景对象无效。");
+                if (o.Name == null || o.Source == null || o.AssetId == null || o.MaterialId == null || o.PrefabId == null ||
+                o.Components == null || o.Components.Any(c => c == null))
+                    throw new InvalidDataException("场景包含无效组件。");
+                if (elem.TryGetProperty("ParentIndex", out var parent))
+                {
+                    if (parent.ValueKind != JsonValueKind.Number || !parent.TryGetInt32(out int index)
+                        || (uint)index >= count)
+                        throw new InvalidDataException("场景包含无效的父级。");
+                    parents[i] = index;
+                }
+
+                if (elem.TryGetProperty("MeshIndices", out var idxProp) && idxProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var idxElem in idxProp.EnumerateArray())
+                    {
+                        if (!idxElem.TryGetInt32(out int meshIdx) || (uint)meshIdx >= meshTable.Count)
+                            throw new InvalidDataException("场景包含无效的网格索引。");
+                        o.Meshes.Add(meshTable[meshIdx]);
+                    }
+                }
+                else if (elem.TryGetProperty("PrimitiveShape", out var primProp) && primProp.ValueKind == JsonValueKind.String
+                    && IsPrimitiveShape(primProp.GetString()))
+                {
+                    string shape = primProp.GetString()!;
+                    int id = elem.TryGetProperty("PrimitiveId",out var identifier) && identifier.TryGetInt32(out int numberId)
+                        ? numberId : -1;
+                    if (!primitiveMeshes.TryGetValue((shape,id),out var primitive))
+                        primitiveMeshes[(shape,id)] = primitive = World.Primitive(shape).Meshes[0];
+                    o.Meshes.Add(primitive);
+                }
+                else if (!string.IsNullOrEmpty(o.AssetId) || (elem.TryGetProperty("AssetPath", out var ap) && ap.ValueKind == JsonValueKind.String))
+                {
+                    string? relPath = elem.TryGetProperty("AssetPath", out var ap2) && ap2.ValueKind == JsonValueKind.String ? ap2.GetString() : null;
+                    if (ResolveAssetFile(relPath, o.AssetId) is { } modelFile &&
+                        Path.GetExtension(modelFile).ToLowerInvariant() is ".obj" or ".glb" or ".gltf")
+                    {
+                        if (!models.TryGetValue(modelFile,out var model))
+                            models[modelFile] = model = LoadModel(modelFile);
+                        o.Meshes.AddRange(model.Meshes);
+                        o.ImportedModel = model.ImportedModel;
+                        RestoreModelSlots(elem, o, model);
+                        for (int c=0; c<o.Components.Count; c++)
+                            if (o.Components[c] is AnimatorComponent animator &&
+                                elem.GetProperty("Components")[c].TryGetProperty("ExternalAnimation",out var flag) &&
+                                flag.ValueKind == JsonValueKind.True)
+                                animator.Data = model.GetComponent<AnimatorComponent>()?.Data ??
+                                    throw new InvalidDataException($"模型缺少动画 · {modelFile}");
+                    }
+                    else if (elem.TryGetProperty("ExternalMesh",out var external) && external.ValueKind == JsonValueKind.True)
+                        throw new InvalidDataException($"找不到外链模型 · {relPath ?? o.AssetId}");
+                }
+                else if (IsPrimitiveShape(o.Source) && o.Meshes.Count == 0)
+                {
+                    o.Meshes.AddRange(World.Primitive(o.Source).Meshes);
+                }
+
+                if (elem.TryGetProperty("ExternalSlots", out var slots) && slots.ValueKind == JsonValueKind.True)
+                {
+                    if (ResolveAssetFile(null, o.MaterialId) is not { } surface || !surface.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"找不到外链材质 · {o.MaterialId}");
+                    o.MaterialSlots = MaterialAsset.Load(surface).Slots;
+                }
+                else if (!elem.TryGetProperty("MaterialSlots",out _) && !string.IsNullOrEmpty(o.MaterialId) && o.Meshes.Count > 0)
+                {
+                    string? matRel = elem.TryGetProperty("MaterialPath", out var mp) && mp.ValueKind == JsonValueKind.String ? mp.GetString() : null;
+                    if (ResolveAssetFile(matRel, o.MaterialId) is { } matFile &&
+                        Path.GetExtension(matFile).Equals(".cgmat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { MaterialAsset.Load(matFile).Apply(o, o.MaterialId); }
+                        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException) { }
+                    }
+                }
+
+                scene.Objects.Add(o);
+                i++;
+                progress?.Invoke((float)i / Math.Max(1, count));
+            }
+
+            if (!isPrefab && !HasSceneCamera(scene))
+                throw new InvalidDataException("场景至少需要一个摄像机。");
+            LinkParents(scene.Objects, parents);
+            return scene;
+        }
+    }
+
+    static Mesh ReadJsonMesh(JsonElement elem, JsonSerializerOptions options, ref long budget)
+    {
+        try
+        {
+            var mat = elem.TryGetProperty("material", out var matProp)
+                ? matProp.Deserialize<Material>(options) ?? new Material("标准材质")
+                : new Material("标准材质");
+            int vertexCount = elem.GetProperty("vertexCount").GetInt32();
+            int indexCount = elem.GetProperty("indexCount").GetInt32();
+            int w = elem.TryGetProperty("textureWidth", out var wp) ? wp.GetInt32() : 0;
+            int h = elem.TryGetProperty("textureHeight", out var hp) ? hp.GetInt32() : 0;
+            if (vertexCount < 0 || vertexCount > 8_000_000 || indexCount <= 0 || indexCount > 24_000_000 ||
+                indexCount % 3 != 0 || w < 0 || w > 8192 || h < 0 || h > 8192 || (w == 0) != (h == 0))
+                throw new InvalidDataException("场景网格数据超出范围。");
+            long vertexBytes = (long)vertexCount * Marshal.SizeOf<Vertex>();
+            long indexBytes = (long)indexCount * 4L;
+            long texBytes = (long)w * h * 4L;
+            budget -= vertexBytes + indexBytes + texBytes;
+            if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB。");
+
+            byte[] rawVertices = Convert.FromBase64String(elem.GetProperty("verticesBase64").GetString() ?? "");
+            byte[] rawIndices = Convert.FromBase64String(elem.GetProperty("indicesBase64").GetString() ?? "");
+            if (rawVertices.Length != vertexBytes || rawIndices.Length != indexBytes)
+                throw new InvalidDataException("场景网格缓冲区长度无效。");
+            var vertices = new Vertex[vertexCount];
+            rawVertices.AsSpan().CopyTo(MemoryMarshal.AsBytes(vertices.AsSpan()));
+            var indices = new int[indexCount];
+            rawIndices.AsSpan().CopyTo(MemoryMarshal.AsBytes(indices.AsSpan()));
+            if (indices.Any(k => (uint)k >= vertexCount))
+                throw new InvalidDataException("场景网格索引越界。");
+            byte[]? bgra = null;
+            if (w > 0)
+            {
+                bgra = Convert.FromBase64String(elem.GetProperty("baseColorBgraBase64").GetString() ?? "");
+                if (bgra.Length != texBytes) throw new InvalidDataException("场景贴图缓冲区长度无效。");
+            }
+            return new Mesh(vertices, indices, mat) { TextureWidth = w, TextureHeight = h, BaseColorBgra = bgra };
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+        {
+            throw new InvalidDataException("场景网格数据无效。", ex);
+        }
+    }
+
+    static string? InferProjectRoot(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try
+        {
+            var dir = new DirectoryInfo(Path.GetDirectoryName(Path.GetFullPath(path)) ?? "");
+            for (; dir != null; dir = dir.Parent)
+            {
+                if (dir.Exists && Directory.Exists(Path.Combine(dir.FullName, "Assets")) &&
+                    dir.EnumerateFiles("*.cgproject").Any())
+                    return dir.FullName;
+                if (string.Equals(dir.Name, "Assets", StringComparison.OrdinalIgnoreCase) && dir.Parent?.Exists == true)
+                    return dir.Parent.FullName;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+        return null;
+    }
+
+    static Dictionary<string, string> BuildGuidToPathMap(string? projectRoot)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(projectRoot)) return map;
+        foreach (var (guid, fullPath) in BuildGuidToFullPathMap(projectRoot))
+            map[guid] = Path.GetRelativePath(projectRoot, fullPath).Replace('\\', '/');
+        return map;
+    }
+
+    static Dictionary<string, string> BuildGuidToFullPathMap(string? projectRoot)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(projectRoot)) return map;
+        string assets = Path.Combine(projectRoot, "Assets");
+        if (!Directory.Exists(assets)) return map;
+        var opts = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
+        };
+        try
+        {
+            foreach (var meta in Directory.EnumerateFiles(assets, "*.meta", opts))
+            {
+                string target = meta[..^5];
+                if (!File.Exists(target) || File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint) || new FileInfo(meta).Length > 4096) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllBytes(meta));
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                        doc.RootElement.TryGetProperty("Guid", out var id) && id.ValueKind == JsonValueKind.String &&
+                        Guid.TryParse(id.GetString(), out var parsed) && parsed != Guid.Empty)
+                        if (!map.TryAdd(parsed.ToString("N"), target))
+                            throw new InvalidDataException($"资源 GUID 重复 · {target}");
+                }
+                catch (Exception ex) when (ex is JsonException or IOException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return map;
     }
 
     // Validate even forward references in linear time, without recursing into untrusted input.
@@ -156,6 +725,32 @@ public static class SceneFile
             if (p >= 0 && state[p] == 1) throw new InvalidDataException("场景中的父子关系存在循环。");
             for (p = i; p >= 0 && state[p] == 1; p = parents[p]) state[p] = 2;
             if (parents[i] >= 0) objects[i].Parent = objects[parents[i]];
+        }
+    }
+
+    sealed class PrefixedReadStream(byte[] prefix, int count, Stream inner) : Stream
+    {
+        int offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            if (this.offset < count)
+            {
+                int take = Math.Min(buffer.Length, count - this.offset);
+                prefix.AsSpan(this.offset, take).CopyTo(buffer);
+                this.offset += take;
+                return take;
+            }
+            return inner.Read(buffer);
         }
     }
 }

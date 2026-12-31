@@ -19,11 +19,15 @@ partial class Studio
     TextBox? hierarchyRenameBox;
     Border? activeDropCue;
     long lastTreeScroll;
-    bool scrollToSelected;
+    bool scrollToSelected, persistentFolded;
+    readonly HashSet<GameObject> persistentMembers = [];
+    (int structure, int count, long persistent) hierarchyVersion;
+    (int structure, int count, long persistent) LiveHierarchyVersion =>
+        (scene.StructureVersion, scene.Objects.Count, GameObject.PersistentVersion);
 
     UIElement BuildHierarchyBody()
     {
-        var search = Search(filter, "搜索对象", clearable: true).Margin(8, 8);
+        var search = Search(filter, "搜索场景对象", clearable: true).Margin(7, 6);
         var tree = Scroll(hierarchy);
         tree.Background = B("Transparent");
         tree.AllowDrop = true;
@@ -71,6 +75,7 @@ partial class Studio
             int edge = 0, indent = 0;
             if (target is Grid { Tag: HierarchyRow row } hit)
             {
+                if (row.PersistentHeader) { ClearDropCue(); e.Effects = DragDropEffects.None; return; }
                 cue = row.Cue; parent = row.Object;
                 double y = e.GetPosition(hit).Y;
                 if (!asset && parent != null && (y < 6 || y > hit.ActualHeight - 6))
@@ -94,12 +99,12 @@ partial class Studio
             activeDropCue = cue;
             cue.Visibility = Visibility.Visible;
             cue.Margin = new Thickness(indent + 4, 0, 4, 0);
-            cue.Background = B(edge == 0 ? "#28FFAA63" : "Transparent");
+            cue.Background = B(edge == 0 ? "#382F80D7" : "Transparent");
             cue.BorderThickness = edge switch { -1 => new(0, 2, 0, 0), 1 => new(0, 0, 0, 2), _ => new(1) };
         }
     }
 
-    sealed record HierarchyRow(GameObject? Object, Border Cue, int Indent);
+    sealed record HierarchyRow(GameObject? Object, Border Cue, int Indent, bool PersistentHeader);
     static Border DropCue() => new()
     {
         IsHitTestVisible = false, BorderBrush = B(Accent), CornerRadius = new(3), Visibility = Visibility.Hidden
@@ -125,10 +130,7 @@ partial class Studio
         }
         Remember();
         if (!scene.Reparent(child, parent, keepWorld)) return false;
-        // The flat scene list defines sibling order. Descendants remain attached by reference.
-        scene.Objects.Remove(child);
-        int index = sibling == null ? scene.Objects.Count : scene.Objects.IndexOf(sibling) + (after ? 1 : 0);
-        scene.Objects.Insert(index, child);
+        scene.ReorderSiblings([child], sibling, after);
         selected = child;
         EditorSelectionChanged(child);
         RevealSelected();
@@ -142,19 +144,21 @@ partial class Studio
         if (roots.Any(obj => obj == sibling || !scene.CanReparent(obj, parent, UiLayout.KeepWorldOnDrop(obj, parent)))) return;
         Remember();
         foreach (var obj in roots) scene.Reparent(obj, parent, UiLayout.KeepWorldOnDrop(obj, parent));
-        var moved = roots.ToHashSet();
-        scene.Objects.RemoveAll(moved.Contains);
-        int index = sibling == null ? scene.Objects.Count : scene.Objects.IndexOf(sibling) + (after ? 1 : 0);
-        scene.Objects.InsertRange(index, roots);
+        scene.ReorderSiblings(roots, sibling, after);
         SelectSet(roots, selected);
         RebuildAssets();
     }
 
     void RevealSelected()
     {
-        folded = false;
+        var root = selected;
         for (var ancestor = selected.Parent; ancestor != null; ancestor = ancestor.Parent)
+        {
+            root = ancestor;
             collapsedBranches.Remove(ancestor);
+        }
+        if (playing && root.Persistent) persistentFolded = false;
+        else folded = false;
         scrollToSelected = true;
     }
 
@@ -189,7 +193,7 @@ partial class Studio
         if (filter.Text.Length != 0) filter.Clear();
         if (root == null)
         {
-            folded = false;
+            folded = persistentFolded = false;
             collapsedBranches.Clear();
             if (!open)
                 foreach (var obj in scene.Objects)
@@ -203,6 +207,18 @@ partial class Studio
         RebuildHierarchy();
     }
 
+    void RefreshPlayHierarchy()
+    {
+        if (LiveHierarchyVersion == hierarchyVersion) return;
+        bool selectionLost = !scene.Objects.Contains(selected);
+        if (selectionLost) selected = MainCamera;
+        int previousCount = SelectedObjects.Count;
+        bool lockLost = lockedObject != null && !scene.Objects.Contains(lockedObject);
+        RebuildHierarchy();
+        if (selectionLost || lockLost || previousCount != SelectedObjects.Count ||
+            persistentToggle?.IsChecked != InspectedPersistence) RebuildInspector();
+    }
+
     void RebuildHierarchy()
     {
         selectionGeometry = null;
@@ -212,10 +228,23 @@ partial class Studio
         hierarchy.Children.Clear();
         var members = scene.Objects.ToHashSet();
         collapsedBranches.IntersectWith(members);
+        hierarchyVersion = LiveHierarchyVersion;
+        persistentMembers.Clear();
+        if (playing)
+        {
+            if (selectionScene == scene) selection.IntersectWith(members);
+            if (rangeAnchor != null && !members.Contains(rangeAnchor)) rangeAnchor = selected;
+            foreach (var root in SceneManager.GetPersistentScene().GetRootGameObjects())
+            {
+                persistentMembers.Add(root);
+                persistentMembers.UnionWith(scene.DescendantsOf(root));
+            }
+        }
+        if (persistentMembers.Count == 0) persistentFolded = false;
         string query = filter.Text.Trim();
         bool searching = query.Length > 0;
         var visible = new HashSet<GameObject>();
-        int matches = 0;
+        int matches = 0, persistentMatches = 0;
         if (searching)
         {
             // Include the ancestor chain without losing the user's original collapse state.
@@ -223,29 +252,42 @@ partial class Studio
             {
                 if (!obj.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase)) continue;
                 matches++;
+                if (persistentMembers.Contains(obj)) persistentMatches++;
                 for (GameObject? node = obj; node != null && visible.Add(node); node = node.Parent) { }
             }
         }
         var children = scene.Objects.ToLookup(o => o.Parent);
-        string countLabel = searching ? matches.ToString() : SelectedObjects.Count > 1
-            ? $"{SelectedObjects.Count} / {scene.Objects.Count}" : scene.Objects.Count.ToString();
-        var root = Btn(Docked(Row(Icon(folded && !searching ? "right" : "down", Soft, 14),
-            Icon("scene", Accent, 16).Margin(5, 0, 7)), Text(countLabel, Muted, 11).Margin(6),
-            Text(scene.Name, Fg, 12.5, true)), "展开或收起场景，右键创建对象", () =>
+        if (persistentMembers.Count > 0)
+            AddGroup(true, "常驻场景 (Persistent)", persistentMembers.Count, persistentMatches);
+        AddGroup(false, scene.Name, scene.Objects.Count - persistentMembers.Count, matches - persistentMatches);
+        if (searching && matches == 0) hierarchy.Children.Add(Text("没有匹配的对象", Muted).Margin(25, 12));
+        if (scrollToSelected && selectedNameCell is { } cell)
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => { if (cell.IsLoaded) cell.BringIntoView(); });
+        scrollToSelected = false;
+
+        void AddGroup(bool persistent, string title, int count, int hits)
         {
-            if (searching) filter.Clear();
-            folded = searching || !folded; RebuildHierarchy();
-        });
-        root.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        root.Padding = new(5, 0, 4, 0);
-        AddRow(null, root);
-        if (!folded || searching)
-        {
+            bool collapsed = persistent ? persistentFolded : folded;
+            string countLabel = searching ? hits.ToString() : SelectedObjects.Count > 1
+                ? $"{SelectedObjects.Count(o => persistentMembers.Contains(o) == persistent)} / {count}" : count.ToString();
+            var root = Btn(Docked(Row(Icon(collapsed && !searching ? "right" : "down", Soft, 14),
+                Icon("scene", persistent ? SelectedGold : Accent, 16).Margin(5, 0, 7)), Text(countLabel, Muted, 11).Margin(6),
+                Text(title, Fg, 12.5, true)), persistent ? "切换场景时保留这些对象及其子级" : "展开或收起场景，右键创建对象", () =>
+            {
+                if (persistent) persistentFolded = searching || !collapsed;
+                else folded = searching || !collapsed;
+                if (searching) filter.Clear(); else RebuildHierarchy();
+            });
+            root.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            root.Padding = new(5, 0, 4, 0);
+            AddRow(null, root, persistentHeader: persistent);
+            if (collapsed && !searching) return;
             var stack = new Stack<(GameObject obj, int depth)>();
             void PushChildren(GameObject? parent, int depth)
             {
                 foreach (var item in children[parent].Reverse())
-                    if (!searching || visible.Contains(item)) stack.Push((item, depth));
+                    if ((parent != null || persistentMembers.Contains(item) == persistent) &&
+                        (!searching || visible.Contains(item))) stack.Push((item, depth));
             }
             PushChildren(null, 0);
             while (stack.TryPop(out var entry))
@@ -257,26 +299,23 @@ partial class Studio
                 AddRow(obj, ObjectRow(obj, indent, expandable, open, query), indent);
                 if (open && expandable) PushChildren(obj, depth + 1);
             }
-            if (searching && matches == 0) hierarchy.Children.Add(Text("没有匹配的对象", Muted).Margin(25, 12));
         }
-        if (scrollToSelected && selectedNameCell is { } cell)
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => { if (cell.IsLoaded) cell.BringIntoView(); });
-        scrollToSelected = false;
     }
 
-    void AddRow(GameObject? obj, UIElement content, int indent = 0)
+    void AddRow(GameObject? obj, UIElement content, int indent = 0, bool persistentHeader = false)
     {
         bool active = obj != null && SelectedObjects.Contains(obj);
-        var row = new Grid { Background = B("Transparent"), Height = obj == null ? 29 : 26 };
-        var background = Box(content, active ? obj == selected ? Active : "#42352B" : "Transparent", corner: 3).Margin(5);
-        if (active) { background.BorderBrush = B(obj == selected ? Accent : "#986E44"); background.BorderThickness = new(2, 0, 0, 0); }
+        var row = new Grid { Background = B("Transparent"), Height = obj == null ? 27 : 24 };
+        var background = Box(content, active ? obj == selected ? Active : "#243F57" :
+            hierarchy.Children.Count % 2 == 0 ? "#292929" : Bg);
+        if (active) { background.BorderBrush = B(obj == selected ? SelectedGold : Accent); background.BorderThickness = new(2, 0, 0, 0); }
         var cue = DropCue().Margin(4);
-        row.Tag = new HierarchyRow(obj, cue, indent);
+        row.Tag = new HierarchyRow(obj, cue, indent, persistentHeader);
         row.Children.Add(background);
         if (indent > 0)
             row.Children.Add(new Border
             {
-                Width = 1, Background = B(active ? "#956745" : "#41464E"), IsHitTestVisible = false,
+                Width = 1, Background = B(active ? "#4D7598" : "#414141"), IsHitTestVisible = false,
                 HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(9 + indent, 0, 0, 0)
             });
         row.Children.Add(cue);
@@ -284,7 +323,7 @@ partial class Studio
         {
             e.Handled = true;
             hierarchy.Focus();
-            SceneContextMenu(obj);
+            if (!persistentHeader) SceneContextMenu(obj);
         };
         hierarchy.Children.Add(row);
     }
@@ -297,11 +336,11 @@ partial class Studio
         var (key, color) = ObjectIcon(obj);
         if (obj.Meshes.Count == 0 && key == "cube")
             (key, color) = expandable ? ("folder", "#DAB58D") : ("cube", Soft);
-        var label = Text(obj.Name, chosen ? "#FFD4A9" : !direct ? Muted : query.Length == 0 ? Fg : Accent);
-        var name = Btn(Docked(Icon(key, chosen ? Accent : color, 15).Margin(2, 0, 7), null, label),
+        var label = Text(obj.Name, chosen ? "#FFFFFF" : !direct ? Muted : query.Length == 0 ? Fg : Accent, 12);
+        var name = Btn(Docked(Icon(key, chosen ? SelectedGold : color, 15).Margin(2, 0, 7), null, label),
             obj.Name + (ancestorHidden ? "  ·  父级已禁用" : "  ·  双击聚焦，拖动调整层级"),
             () => { hierarchy.Focus(); ChooseObject(obj, Keyboard.Modifiers, true); });
-        name.Height = 25; name.Padding = new(0, 0, 2, 0); name.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        name.Height = 24; name.Padding = new(0, 0, 2, 0); name.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         if (!obj.ActiveInHierarchy) name.Opacity = .48;
         name.PreviewMouseDoubleClick += (_, e) =>
         {

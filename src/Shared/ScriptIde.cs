@@ -6,6 +6,15 @@ namespace CuiGuang.Editor;
 /// <summary>Both editor shells use the same workspace, runtime and source location.</summary>
 internal static class ScriptIde
 {
+    // Settings alone must not create an IDE workspace or replace a hand-edited project.
+    internal static void RefreshProject(string root)
+    {
+        if (!File.Exists(Path.Combine(root,"CuiGuang.Game.csproj"))) return;
+        try { GameCompiler.CreateIdeProject(root); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        { CuiGuang.Debug.Log("已保存项目设置，C# 工程同步失败。 " + error.Message); }
+    }
+
     public static string? Open(string? projectRoot, string scriptFile, int line = 0)
     {
         string file = Path.GetFullPath(scriptFile);
@@ -37,46 +46,30 @@ internal static class ScriptIde
     static string? Start(string? root, string? file, int line)
     {
         string? project = root == null ? null : GameCompiler.CreateIdeProject(root);
-        string editor = ResolveEditor();
+        var (editor,notice) = ResolveEditor(EditorPreferences.Load().ScriptEditor,ScriptEditor.EnvironmentPath,ScriptEditor.Detect());
         var info = Command(editor,project,file,line);
         using var child = Process.Start(info) ?? throw new InvalidOperationException("无法启动脚本编辑器。");
         if (Path.GetFileName(editor).Equals("notepad.exe",StringComparison.OrdinalIgnoreCase))
-            return "已用记事本打开脚本。代码补全需要安装 VS Code 和 C# 扩展，或指定 C# IDE。";
+            return "已用记事本打开脚本。可在「编辑 → 首选项 → 脚本编辑器」选择 C# IDE。";
+        if (notice != null) return notice;
         if (project == null) return "此脚本不在游戏项目的 Assets 中，已单独打开。";
         return null;
     }
 
-    static string ResolveEditor()
+    internal static (string Editor, string? Notice) ResolveEditor(string? preferred, string? configured,
+        IEnumerable<ScriptEditor> installed)
     {
-        if (Environment.GetEnvironmentVariable("CUIGUANG_SCRIPT_EDITOR") is { Length: >0 } configured)
+        if (!string.IsNullOrEmpty(configured))
         {
-            if (!Path.IsPathFullyQualified(configured) || !File.Exists(configured) ||
-                !Path.GetExtension(configured).Equals(".exe",StringComparison.OrdinalIgnoreCase))
+            if (!ScriptEditor.IsExecutable(configured))
                 throw new FileNotFoundException("请将 CUIGUANG_SCRIPT_EDITOR 设为编辑器 .exe 的绝对路径。");
-            return configured;
+            return (configured,null);
         }
-        string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        foreach (string dir in new[] {Path.Combine(local,"Programs"),programs,
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)})
-        {
-            string code = Path.Combine(dir,"Microsoft VS Code","Code.exe");
-            if (Path.IsPathFullyQualified(code) && File.Exists(code)) return code;
-        }
-        string jetbrains = Path.Combine(programs,"JetBrains");
-        if (Directory.Exists(jetbrains))
-            foreach (string dir in Directory.EnumerateDirectories(jetbrains,"*Rider*").OrderDescending())
-            {
-                string rider=Path.Combine(dir,"bin","rider64.exe");
-                if (File.Exists(rider)) return rider;
-            }
-        foreach (string year in new[] {"18","2022"})
-        foreach (string edition in new[] {"Enterprise","Professional","Community"})
-        {
-            string vs=Path.Combine(programs,"Microsoft Visual Studio",year,edition,"Common7","IDE","devenv.exe");
-            if (File.Exists(vs)) return vs;
-        }
-        return Path.Combine(Environment.SystemDirectory,"notepad.exe");
+        if (ScriptEditor.IsExecutable(preferred)) return (preferred!,null);
+        if (installed.FirstOrDefault() is { } automatic)
+            return (automatic.Executable,string.IsNullOrEmpty(preferred) ? null :
+                $"找不到首选的脚本编辑器，已改用 {automatic.Name}。请在首选项中重新选择。");
+        return (Path.Combine(Environment.SystemDirectory,"notepad.exe"),null);
     }
 
     // Keep paths as literal argv entries, including spaces and shell metacharacters.
@@ -93,7 +86,7 @@ internal static class ScriptIde
         }
         switch (name)
         {
-            case "code.exe": case "code - insiders.exe": case "codium.exe": case "cursor.exe":
+            case "code.exe": case "code - insiders.exe": case "codium.exe": case "vscodium.exe": case "cursor.exe":
                 // Supplying the folder also lets Code reuse a window for that folder.
                 // --reuse-window could replace an unrelated workspace.
                 if (project != null) args.Add(start.WorkingDirectory);
@@ -122,7 +115,7 @@ internal static class ScriptIde
                 break;
             default:
                 if (file == null && name=="notepad.exe")
-                    throw new InvalidOperationException("已生成 C# 工程，请安装 VS Code 或指定 C# IDE 后再打开。");
+                    throw new InvalidOperationException("已生成 C# 工程，请在「编辑 → 首选项 → 脚本编辑器」选择 C# IDE 后再打开。");
                 args.Add(file ?? project!);
                 break;
         }
@@ -134,15 +127,11 @@ internal static class ScriptIde
         // A self-contained Studio runtime cannot substitute for a developer SDK.
         // Only adjust the IDE's environment, leaving the user's PATH untouched.
         string path = start.Environment["PATH"] ?? "";
-        string[] defaults = [Environment.GetEnvironmentVariable("DOTNET_ROOT") ?? "",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".dotnet"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"dotnet")];
-        static bool IsSdk(string dir) => Path.IsPathFullyQualified(dir) && File.Exists(Path.Combine(dir,"dotnet.exe")) &&
-            Directory.Exists(Path.Combine(dir,"sdk"));
-        var current = path.Split(Path.PathSeparator).FirstOrDefault(IsSdk);
-        string? sdk = current ?? defaults.FirstOrDefault(IsSdk);
-        if (sdk==null) return;
+        var current = path.Split(Path.PathSeparator).FirstOrDefault(dir =>
+            Path.IsPathFullyQualified(dir) && File.Exists(Path.Combine(dir,"dotnet.exe")));
+        string? sdk = GameBuilder.HasSdk(current) ? current : Path.GetDirectoryName(GameBuilder.DotnetHost());
+        if (string.IsNullOrEmpty(sdk)) return;
         start.Environment["DOTNET_ROOT"] = sdk;
-        if (current==null) start.Environment["PATH"] = sdk + Path.PathSeparator + path;
+        if (current!=sdk) start.Environment["PATH"] = sdk + Path.PathSeparator + path;
     }
 }

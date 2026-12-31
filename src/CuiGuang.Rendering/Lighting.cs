@@ -9,14 +9,14 @@ namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
-    public const int MaxLocalLights = 16;
+    public const int MaxLocalLights = 64;
     public int ActiveLightCount { get; private set; }
     public int ShadowMapUpdates { get; private set; }
 
     // Keep in sync with LocalLight and the Frame cbuffer in Scene.hlsl.
     private struct LocalLight
     {
-        public Vector4 PositionRange, RadianceInner, AxisOuter;
+        public Vector4 PositionRange, RadianceInner, AxisOuter, Shadow;
     }
 
     [InlineArray(MaxLocalLights)]
@@ -27,6 +27,10 @@ public sealed partial class Renderer
 
     private readonly HashSet<GameObject> _selection = new();
     private readonly EnvironmentComponent _defaults = new();
+    private readonly EnvironmentComponent _universal = EnvironmentComponent.ForPreset(RenderPipelinePreset.URP);
+    private readonly EnvironmentComponent _highDefinition = EnvironmentComponent.ForPreset(RenderPipelinePreset.HDRP);
+    private readonly EnvironmentComponent _toon = EnvironmentComponent.ForPreset(RenderPipelinePreset.Toon);
+    private readonly List<(float DistanceSq, int Order, LocalLight Light, bool Cast)> _pendingLights = new();
     private ID3D11ShaderResourceView? _panorama;
     private sealed class UploadedMap(ID3D11ShaderResourceView view)
     {
@@ -34,20 +38,58 @@ public sealed partial class Renderer
         public int LastUsed;
     }
 
-    private readonly Dictionary<TextureMap, UploadedMap> _maps = new(ReferenceEqualityComparer.Instance);
-    private readonly List<TextureMap> _unusedMaps = new();
+    private sealed class MapKeyComparer : IEqualityComparer<(TextureMap Texture, bool Srgb)>
+    {
+        public static readonly MapKeyComparer Instance = new();
+        public bool Equals((TextureMap Texture, bool Srgb) x, (TextureMap Texture, bool Srgb) y) =>
+            ReferenceEquals(x.Texture, y.Texture) && x.Srgb == y.Srgb;
+        public int GetHashCode((TextureMap Texture, bool Srgb) obj) =>
+            HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Texture), obj.Srgb);
+    }
 
-    private ID3D11ShaderResourceView? MapTexture(TextureMap? texture)
+    private readonly Dictionary<(TextureMap Texture, bool Srgb), UploadedMap> _maps = new(MapKeyComparer.Instance);
+    private readonly List<(TextureMap Texture, bool Srgb)> _unusedMaps = new();
+
+    private ID3D11ShaderResourceView? MapTexture(TextureMap? texture, bool srgb = false)
     {
         if (texture is not { Valid: true }) return null;
-        if (!_maps.TryGetValue(texture, out var gpu))
+        bool useSrgb = srgb && !texture.Radiance;
+        var key = (texture, useSrgb);
+        if (!_maps.TryGetValue(key, out var gpu))
         {
-            gpu = new(texture.Radiance ? UploadRadiance(texture) :
-                UploadTexture(_device, _context, texture.Bgra, texture.Width, texture.Height));
-            _maps.Add(texture, gpu);
+            gpu = new(texture.Compression != TextureCompression.None ? UploadBlocks(texture, useSrgb) :
+                texture.Radiance ? UploadRadiance(texture) :
+                UploadTexture(_device, _context, texture.Bgra, texture.Width, texture.Height, useSrgb));
+            _maps.Add(key, gpu);
         }
         gpu.LastUsed = _frameNumber;
         return gpu.View;
+    }
+
+    // D3D11 cannot generate mips into BC textures. The authored chain includes
+    // every level through 1×1, with full 4×4 blocks even for the smallest levels.
+    private unsafe ID3D11ShaderResourceView UploadBlocks(TextureMap map, bool srgb)
+    {
+        Format format = map.Compression == TextureCompression.BC1
+            ? srgb ? Format.BC1_UNorm_SRgb : Format.BC1_UNorm
+            : srgb ? Format.BC3_UNorm_SRgb : Format.BC3_UNorm;
+        int width = map.Width, height = map.Height;
+        uint levels = 1 + (uint)BitOperations.Log2((uint)Math.Max(width, height));
+        using var texture = _device.CreateTexture2D(new Texture2DDescription(format, (uint)width, (uint)height,
+            mipLevels: levels, bindFlags: BindFlags.ShaderResource));
+        fixed (byte* start = map.Blocks)
+        {
+            int offset = 0;
+            for (uint mip = 0; mip < levels; mip++)
+            {
+                int pitch = BlockTexture.Pitch(width, map.Compression);
+                _context.UpdateSubresource(texture, mip, null, (nint)(start + offset), (uint)pitch, 0);
+                offset += pitch * ((height + 3) / 4);
+                width = Math.Max(1, width / 2);
+                height = Math.Max(1, height / 2);
+            }
+        }
+        return _device.CreateShaderResourceView(texture);
     }
 
     // Decode RGBE before linear filtering and GPU mip generation. The scene file retains 4 bytes per pixel.
@@ -74,14 +116,14 @@ public sealed partial class Renderer
 
     private void EvictMaps()
     {
-        foreach (var (texture, gpu) in _maps)
+        foreach (var (key, gpu) in _maps)
         {
             // Keep recently culled maps warm briefly to avoid reupload at the viewport edge.
-            if (_frameNumber - gpu.LastUsed <= 90) continue;
+            if (_frameNumber - gpu.LastUsed <= ResourceEvictionFrames) continue;
             gpu.View.Dispose();
-            _unusedMaps.Add(texture);
+            _unusedMaps.Add(key);
         }
-        foreach (var texture in _unusedMaps) _maps.Remove(texture);
+        foreach (var key in _unusedMaps) _maps.Remove(key);
         _unusedMaps.Clear();
     }
 
@@ -93,77 +135,291 @@ public sealed partial class Renderer
         return false;
     }
 
-    private void BeginLighting(Scene scene, RenderFrame input, ref FrameData frame)
+    private static Vector3 FromSrgb(Vector3 c)
+    {
+        c = Vector3.Clamp(c, Vector3.Zero, Vector3.One);
+        return c * (c * (c * 0.305306f + new Vector3(0.682171f)) + new Vector3(0.012523f));
+    }
+
+    private Vector3 ComputeSunColor(Vector3 sunDir, EnvironmentComponent env, GameObject? lightObject, bool preview)
+    {
+        if ((SunColor ?? env.SunRadiance) is { } explicitColor) return Vector3.Max(explicitColor, Vector3.Zero);
+        if (preview) return new Vector3(2.87f, 2.74f, 2.57f);
+        Vector3 color;
+        if (profile == RenderProfile.Moonlight)
+            color = new Vector3(1.11f, 2.14f, 4.77f);
+        else if (profile == RenderProfile.Studio)
+            color = new Vector3(6.4f, 4.8f, 3.2f);
+        else if (profile == RenderProfile.GoldenHour)
+            color = new Vector3(5.79f * 1.29f, 3.34f * 0.986f, 1.47f * 0.713f);
+        else if (env.Panorama != null)
+            color = new Vector3(3.8f, 3.7f, 3.55f);
+        else
+        {
+            float t = Math.Clamp((Math.Clamp(sunDir.Y, 0f, 1f) - 0.12f) / 0.45f, 0f, 1f);
+            t = t * t * (3f - 2f * t);
+            color = Vector3.Lerp(new Vector3(5.79f, 3.34f, 1.47f), new Vector3(4.3f, 4.15f, 3.95f), t);
+        }
+        if (lightObject != null &&
+            (lightObject.Tint.X != 1f || lightObject.Tint.Y != 1f || lightObject.Tint.Z != 1f))
+        {
+            color *= FromSrgb(new Vector3(lightObject.Tint.X, lightObject.Tint.Y, lightObject.Tint.Z));
+        }
+        return color;
+    }
+
+    private void BeginLighting(Scene scene, RenderFrame input, RenderPipelinePreset preset, ref FrameData frame)
     {
         ActiveLightCount = ShadowMapUpdates = 0;
+        if ((input.CameraOverride ?? World.FindMainCamera(scene))?.Get<CameraComponent>() is { SolidBackground: true } camera)
+        {
+            var c = camera.ClearColor;
+            frame.Background = new(FromSrgb(new(c.X, c.Y, c.Z)), 1);
+        }
+        _pendingLights.Clear();
         _selection.Clear();
         if (input.Selected != null) _selection.Add(input.Selected);
         if (input.Selection != null) _selection.UnionWith(input.Selection);
 
-        var env = _defaults;
-        foreach (var item in scene.Objects)
+        // An explicit scene environment takes priority, including deliberately zero effects.
+        // Keep the shader style independent of these defaults and of the selected draw path.
+        var (env, style) = preset switch
         {
-            if (item.Source != World.Light) continue;
-            foreach (var component in item.Components)
+            RenderPipelinePreset.URP => (_universal, Vector4.UnitX),
+            RenderPipelinePreset.HDRP => (_highDefinition, Vector4.UnitY),
+            RenderPipelinePreset.Toon => (_toon, Vector4.UnitZ),
+            _ => (_defaults, Vector4.Zero)
+        };
+        frame.PipelineStyle = style;
+        var lightObject = World.FindPrimaryLight(scene);
+        if (lightObject != null)
+        {
+            foreach (var component in lightObject.Components)
                 if (component is EnvironmentComponent { Enabled: true } settings) env = settings;
-            break;
         }
-        _panorama = MapTexture(env.Panorama);
+        _panorama = MapTexture(env.Panorama, srgb: true);
         float level = _panorama == null ? 0 : 1 + MathF.Floor(MathF.Log2(Math.Max(env.Panorama!.Width, env.Panorama.Height)));
-        bool cascades = input.Shadows && env.Cascades;
+        var sunDir = new Vector3(frame.SunIntensity.X, frame.SunIntensity.Y, frame.SunIntensity.Z);
+        var directional = lightObject?.GetComponent<LightComponent>();
+        if (directional != null)
+        {
+            // Scene intensity also controls procedural sky, fog and ambient
+            // lighting. A local sun multiplier only scales its direct radiance.
+            if (!directional.Enabled || directional.Kind != LightKind.Directional ||
+                !lightObject!.ActiveInHierarchy || directional.Intensity <= 0) frame.SunIntensity.W = 0;
+            if (!directional.CastShadows || frame.SunIntensity.W <= 0) frame.Flags.Y = 0;
+        }
+        bool cascades = frame.Flags.Y != 0 && env.Cascades;
+        float bounce = frame.Flags.Y != 0 && !input.Wireframe && input.Time >= -5 && frame.SunIntensity.W > 0
+            ? env.GlobalIllumination : 0;
+        // At the original 16 cm per texel the distant cascade loses narrow
+        // ledges entirely. Only allocate the finer cascade when it is used.
+        var far = cascades && bounce > 0 && FarShadowSize < 2048
+            ? _farReflective ??= new ShadowCascade(this, 2048) : _farDepth;
+        if (_far != far) _far.Begin(false);
+        _far = far;
         if (cascades)
-            frame.FarLightViewProjection = SunViewProjection(new(frame.SunIntensity.X, frame.SunIntensity.Y, frame.SunIntensity.Z), input, true);
+            frame.FarLightViewProjection = SunViewProjection(sunDir, input, true);
         _instancing = env.Instancing;
         frame.EyeAxis = new(input.View.M13, input.View.M23, input.View.M33, input.Projection.M44 == 1 ? 1 : 0);
-        frame.SceneFlags = new(level, 0, 0, cascades ? 1f / FarShadowSize : 0);
+        frame.SceneFlags = new(level, 0, 0, cascades ? 1f / _far.Size : 0);
         float rotation = env.SkyRotation * GameObject.Rad;
         frame.Sky = new(MathF.Sin(rotation), MathF.Cos(rotation), env.SkyBrightness, env.Ambient);
         frame.Fog = new(env.FogTint, env.FogDensity);
         frame.Effects = new(MathF.Pow(2, Math.Clamp(env.Exposure, -10, 10)), env.Bloom, env.AmbientOcclusion, env.Vignette);
         frame.Grade = new(env.Saturation, env.Contrast, env.Temperature, env.Reflections);
         frame.Lens = new(env.FocusDistance, env.Aperture, input.Wireframe ? 1 : 0, env.Panorama?.Radiance == true ? 1 : 0);
+        frame.SunColor = new Vector4(ComputeSunColor(sunDir, env, lightObject, input.Time < -5) *
+            Vector3.Max(directional?.Color ?? Vector3.One, Vector3.Zero) * (directional?.Intensity ?? 1), bounce);
     }
 
-    private void AddLight(in Matrix4x4 world, LocalLightComponent source, ref FrameData frame)
+    private void AddLight(in Matrix4x4 world, Vector3 cameraPosition, Vector3 color,
+        float intensity, float range, float innerAngle, float outerAngle, bool cast)
     {
-        if (ActiveLightCount >= MaxLocalLights || source.Range <= 0 || source.Intensity <= 0) return;
+        if (!(range > 0 && intensity > 0) || !float.IsFinite(range + intensity + innerAngle + outerAngle)) return;
         Vector3 forward = default;
         float inner = 0, outer = -2;
-        if (source is SpotLightComponent spot)
+        if (outerAngle > 0)
         {
             forward = Vector3.TransformNormal(-Vector3.UnitZ, world);
             if (forward.LengthSquared() < 1e-12f) return;
             forward = Vector3.Normalize(forward);
-            float angle = Math.Clamp(spot.OuterAngle, 1, 179);
+            float angle = Math.Clamp(outerAngle, 1, 179);
             outer = MathF.Cos(angle * .5f * GameObject.Rad);
-            inner = MathF.Cos(Math.Clamp(spot.InnerAngle, 0, angle - .1f) * .5f * GameObject.Rad);
+            inner = MathF.Cos(Math.Clamp(innerAngle, 0, angle - .1f) * .5f * GameObject.Rad);
         }
-        frame.LocalLights[ActiveLightCount++] = new()
+        float distanceSq = Vector3.DistanceSquared(world.Translation, cameraPosition);
+        _pendingLights.Add((distanceSq, _pendingLights.Count, new LocalLight
         {
-            PositionRange = new(world.Translation, source.Range),
-            RadianceInner = new(source.Color * source.Intensity, inner),
+            PositionRange = new(world.Translation, range),
+            RadianceInner = new(color * intensity, inner),
             AxisOuter = new(forward, outer)
-        };
-        frame.SceneFlags.Y = ActiveLightCount;
+        }, cast));
     }
 
-    private DrawCommand MakeDraw(GameObject obj, int index, GpuMesh gpu, IndexSet geometry, ObjectData data)
+    private void FinalizeLights(ref FrameData frame, bool shadows)
     {
-        var material = obj.Meshes[index].Material;
-        var slot = obj.MaterialSlots.GetValueOrDefault(index);
-        var albedo = MapTexture(slot?.Albedo) ?? gpu.BaseColor;
-        var normal = MapTexture(slot?.Normal);
-        var orm = MapTexture(slot?.Orm);
+        if (_pendingLights.Count > 1)
+            _pendingLights.Sort(static (a, b) => a.DistanceSq == b.DistanceSq
+                ? a.Order.CompareTo(b.Order) : a.DistanceSq.CompareTo(b.DistanceSq));
+        int count = Math.Min(_pendingLights.Count, MaxLocalLights);
+        LocalShadowFaces = ShadowedLightCount = LocalShadowUpdates = 0;
+        for (int i = 0; i < count; i++)
+        {
+            frame.LocalLights[i] = _pendingLights[i].Light;
+            if (shadows && _pendingLights[i].Cast)
+                ReserveLocalShadows(ref frame, i);
+        }
+        for (int i = LocalShadowFaces; i < _localFaces.Length; i++) _localFaces[i]?.Begin(false);
+        ActiveLightCount = count;
+        frame.SceneFlags.Y = count;
+    }
+
+    private static SurfaceModel ResolveSurface(Material material, MaterialSlot? slot) =>
+        slot?.Surface is { Model: not SurfaceModel.Inherit } surface ? surface.Model : (SurfaceModel)material.Kind;
+
+    private static bool Blended(MaterialSlot? slot, float alpha, SurfaceModel model) => slot?.AlphaMode switch
+    {
+        MaterialAlphaMode.Blend => true,
+        MaterialAlphaMode.Opaque or MaterialAlphaMode.Mask => false,
+        _ => alpha < .999f || model == SurfaceModel.Water
+    };
+
+    // WorldBuilder stores each cross section left to right with U in [0,1].
+    // Measure one interval in XZ so a sloping bank does not stretch the waves.
+    private static float RiverWidth(Mesh mesh)
+    {
+        var vertices = mesh.FrameVertices;
+        if (vertices.Length < 2) return 1;
+        var d = vertices[1].Position - vertices[0].Position;
+        float u = vertices[1].UV.X - vertices[0].UV.X;
+        return u > 0 ? Math.Max(.001f, new Vector2(d.X, d.Z).Length() / u) : 1;
+    }
+
+    private BakedProbesComponent? _probes;
+    private Vector3 _bakedSun;
+    private DrawCommand MakeDraw(in Item item, IndexSet geometry, ObjectData data, float depth)
+    {
+        var obj = item.Owner;
+        var material = obj.Meshes[item.Index].Material;
+        var slot = item.Slot;
+        var gpu = item.Mesh;
+        var model = item.Model;
+        var albedo = MapTexture(slot?.Albedo, srgb: true) ?? gpu.BaseColor;
+        var normal = MapTexture(slot?.Normal, srgb: false);
+        var orm = MapTexture(slot?.Orm, srgb: false);
         data.Tint = slot?.Tint ?? obj.Tint;
+        bool transparent = Blended(slot, data.Tint.W, model);
         data.ObjectFlags.Y = albedo != null ? 1 : 0;
         data.ObjectFlags.Z = normal != null ? slot!.NormalStrength : 0;
         data.ObjectFlags.W = orm != null ? 1 : 0;
         data.Uv = slot == null ? new(1, 1, 0, 0) : new(slot.Tiling.X, slot.Tiling.Y, slot.Offset.X, slot.Offset.Y);
         data.Material = new Vector4(
             slot is { Roughness: >= 0 } ? slot.Roughness : obj.Roughness < 0 ? material.Roughness : obj.Roughness,
-            slot is { Metallic: >= 0 } ? slot.Metallic : obj.Metallic < 0 ? material.Metallic : obj.Metallic,
-            slot is { Emission: >= 0 } ? slot.Emission : material.Emission, material.Kind);
-        return new DrawCommand(gpu, geometry, data, albedo, normal, orm);
+            MetalFactor(obj, item.Index, slot),
+            slot is { Emission: >= 0 } ? slot.Emission : material.Emission, (float)model);
+        var surface = slot?.Surface;
+        // Water bypasses surfaceDetail. Its flow parameters share the same
+        // constant and batch key, so different currents never instance together.
+        float breaking = 0;
+        if (model == SurfaceModel.Water)
+        {
+            if (obj.Get<WaterFlowComponent>() is { } flow)
+            {
+                data.Grain = new(flow.Speed, flow.Ripples, flow.Foam,
+                    flow.FollowRiver ? RiverWidth(obj.Meshes[item.Index]) : -1);
+                if (item.Swell > 0)
+                {
+                    data.Swell = new(WaterFlow.WaveDirection(data.World,flow.WaveDirection),
+                        item.Swell,flow.WaveLength);
+                    breaking = flow.Breaking;
+                }
+            }
+        }
+        else
+        {
+            float strength = surface?.GrainStrength ?? SurfaceSettings.DefaultGrain(model);
+            var scale = surface?.GrainScale ?? SurfaceSettings.DefaultScale(model);
+            data.Grain = new Vector4(scale, strength, Math.Min(.148f, strength * .4f));
+            if (surface?.WetLine is float height && float.IsFinite(height))
+                data.Swell = new(height, 1, 0, 0);
+        }
+        var transmission = surface?.Transmission ?? SurfaceSettings.DefaultTransmission(model);
+        data.Transmission = new Vector4(transmission, surface?.Reflection ?? (model == SurfaceModel.Water ? .83f : -1));
+        // Water has a dedicated absorption model and only needs transmission.w.
+        // Include its mean height in the key so distinct sea levels can batch safely.
+        if (item.Swell > 0)
+        {
+            data.Transmission.X = data.World.M42;
+            data.Transmission.Y = 2f / MathF.Sqrt(geometry.Count / 6f);
+            data.Transmission.Z = 0;
+        }
+        float cutoff = transparent || slot?.AlphaMode == MaterialAlphaMode.Opaque ? 0 : slot?.AlphaCutoff ?? .5f;
+        data.RenderFlags = new Vector4(transparent ? 1f : 0f, cutoff, 0f, breaking);
+        if (item.Graphic != null)
+        {
+            data.RenderFlags.Z = 1;
+            if (item.Graphic is TilemapComponent map && slot?.Albedo is { } atlas)
+            {
+                data.RenderFlags.Z = 2;
+                data.Grain = new(1f / map.Columns, 1f / map.Rows, .5f / atlas.Width, .5f / atlas.Height);
+            }
+        }
+        bool doubleSided = data.World.GetDeterminant() < 0f || (slot?.DoubleSided ??
+            (model is SurfaceModel.Water or SurfaceModel.Foliage || (int)model == 17 ||
+                gpu.Extents.X < 1e-4f || gpu.Extents.Y < 1e-4f || gpu.Extents.Z < 1e-4f));
+        ID3D11ShaderResourceView? lightmap = null, probe = null;
+        if (model != SurfaceModel.Water && item.Graphic == null)
+        {
+            if (!transparent && obj.Get<BakedSurfaceComponent>() is { Lightmap: { Valid: true } map } bake &&
+                bake.Transform == data.World && bake.Span.X > 0 && bake.Span.Y > 0 && bake.Span.Z > 0)
+            {
+                lightmap = MapTexture(map);
+                data.BakeOrigin = new(bake.Minimum, map.Width / 3f);
+                data.BakeScale = new(Vector3.One/bake.Span, Vector3.Dot(bake.Direction, _bakedSun) > .9999f ? 1 : 0);
+            }
+            if (_probes is { Strength: > 0, Probes.Length: > 0 } set)
+            {
+                float best = float.MaxValue;
+                BakedProbe? closest = null;
+                var center = Vector3.Transform(gpu.Center, data.World);
+                foreach (var sample in set.Probes)
+                {
+                    if (sample?.Reflection is not {Valid:true}) continue;
+                    float distance = Vector3.DistanceSquared(center, sample.Position);
+                    if (distance < best) { best = distance; closest = sample; }
+                }
+                if (closest != null)
+                {
+                    probe = MapTexture(closest.Reflection);
+                    data.ProbeAmbient = new(closest.Ambient, Math.Min(1,set.Strength));
+                }
+            }
+        }
+        return new DrawCommand(gpu, geometry, data, albedo, normal, orm, Depth: depth, DoubleSided: doubleSided,
+            SortingOrder: item.Graphic?.SortingOrder ?? 0, Lightmap:lightmap, Probe:probe);
+    }
+
+    private static float MetalFactor(GameObject obj, int index, MaterialSlot? slot) =>
+        slot is { Metallic: >= 0 } ? slot.Metallic :
+        obj.Metallic < 0 ? obj.Meshes[index].Material.Metallic : obj.Metallic;
+
+    private readonly record struct ShadowMask(float Cutoff, Vector4 Tint, Vector4 UV,
+        ID3D11ShaderResourceView? Texture, float Metal, ID3D11ShaderResourceView? Orm);
+
+    private ShadowMask CasterMask(GameObject obj, int index, GpuMesh mesh, bool reflective = false)
+    {
+        var slot = obj.MaterialSlots.GetValueOrDefault(index);
+        bool opaque = slot?.AlphaMode == MaterialAlphaMode.Opaque || slot?.AlphaCutoff == 0;
+        if (!reflective && opaque) return default;
+        var tint = slot?.Tint ?? obj.Tint;
+        var map = MapTexture(slot?.Albedo, srgb:true) ?? mesh.BaseColor;
+        if (!reflective && map == null && !mesh.HasVertexAlpha && tint.W >= 1) return default;
+        Vector4 uv = slot == null ? new(1, 1, 0, 0) : new(slot.Tiling.X, slot.Tiling.Y, slot.Offset.X, slot.Offset.Y);
+        if (!reflective) return new(slot?.AlphaCutoff ?? .5f, new(0,0,0,tint.W), uv, map, 0, null);
+        float metal = MetalFactor(obj, index, slot);
+        var orm = metal > 0 ? MapTexture(slot?.Orm, srgb:false) : null;
+        return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, tint, uv, map, metal, orm);
     }
 
     // Each cascade caches its own depth map and caster list. Camera-only movement often reuses both.
@@ -172,6 +428,10 @@ public sealed partial class Renderer
         public readonly uint Size;
         public readonly ID3D11DepthStencilView Depth;
         public readonly ID3D11ShaderResourceView Resource;
+        public bool Reflective { get; private set; }
+        public ID3D11RenderTargetView? ReflectorTarget { get; private set; }
+        public ID3D11ShaderResourceView? Reflectors { get; private set; }
+        public long TargetBytes => (Reflectors == null ? 4L : 8L) * Size * Size;
         public readonly List<DrawCommand> Draws = new();
         private int _count;
         private bool _dirty;
@@ -188,22 +448,50 @@ public sealed partial class Renderer
                 new ShaderResourceViewDescription(ShaderResourceViewDimension.Texture2D, Format.R32_Float, mipLevels: 1)));
         }
 
-        public void Begin() => _count = 0;
+        // A local shadow uses one slice of a shared D3D11 depth texture array.
+        public ShadowCascade(uint size, ID3D11DepthStencilView depth, ID3D11ShaderResourceView array)
+            => (Size, Depth, Resource) = (size, depth, array);
 
-        // Retain depth-only commands. Avoid copying every caster twice when a single
-        // object moves. A mesh's material kind is immutable, but its pose may change.
-        public void Add(GpuMesh mesh, IndexSet geometry, in Matrix4x4 world, int kind)
+        public void PrepareReflectors(Renderer owner)
+        {
+            if (ReflectorTarget != null) return;
+            using var texture = owner._device.CreateTexture2D(new Texture2DDescription(Format.R8G8B8A8_UNorm,
+                Size, Size, mipLevels: 1, bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource));
+            ReflectorTarget = owner.Own(owner._device.CreateRenderTargetView(texture));
+            Reflectors = owner.Own(owner._device.CreateShaderResourceView(texture));
+        }
+
+        public void Begin(bool enabled = true, bool reflective = false)
+        {
+            _count = 0;
+            if (Reflective != reflective) _dirty = true;
+            Reflective = reflective;
+            if (enabled || Draws.Count == 0) return;
+            Draws.Clear();
+            _dirty = true;
+        }
+
+        // A slot override can change the vertex program without changing the mesh.
+        public void Add(GpuMesh mesh, IndexSet geometry, in Matrix4x4 world, int kind, in ShadowMask mask)
         {
             int i = _count++;
             if (i < Draws.Count)
             {
                 ref readonly var old = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Draws)[i];
-                if (old.Mesh == mesh && old.Geometry == geometry && old.Data.World == world &&
-                    old.Revision == mesh.Revision) return;
+                if (old.Mesh == mesh && old.Geometry == geometry && old.Data.World == world && old.Data.Material.W == kind &&
+                    old.Revision == mesh.Revision && old.Data.RenderFlags.Y == mask.Cutoff &&
+                    old.Data.Tint == mask.Tint && old.Data.Material.Y == mask.Metal && old.Orm == mask.Orm &&
+                    old.Data.Uv == mask.UV && old.Albedo == mask.Texture) return;
             }
             var data = new ObjectData { World = world };
             data.Material.W = kind;
-            var command = new DrawCommand(mesh, geometry, data, null, null, null, mesh.Revision);
+            data.RenderFlags.Y = mask.Cutoff;
+            data.Tint = mask.Tint;
+            data.Material.Y = mask.Metal;
+            data.Uv = mask.UV;
+            data.ObjectFlags.Y = mask.Texture == null ? 0 : 1;
+            data.ObjectFlags.W = mask.Orm == null ? 0 : 1;
+            var command = new DrawCommand(mesh, geometry, data, mask.Texture, null, mask.Orm, mesh.Revision);
             if (i < Draws.Count) Draws[i] = command;
             else Draws.Add(command);
             _dirty = true;

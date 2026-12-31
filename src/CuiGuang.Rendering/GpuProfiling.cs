@@ -1,0 +1,198 @@
+using System.Runtime.CompilerServices;
+using CuiGuang.Core;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+
+namespace CuiGuang.Rendering;
+
+public sealed partial class Renderer
+{
+    /// <summary>GPU timestamps in milliseconds for one completed frame. Presentation waits are CPU time.</summary>
+    public readonly record struct GpuTiming(int Frame, double Shadows, double Opaque, double Transparent,
+        double Post, double Overlay)
+    {
+        public double Total => Shadows + Opaque + Transparent + Post + Overlay;
+    }
+
+    public readonly record struct ResourceStats(int Meshes, int Textures, long GeometryBytes,
+        long TextureBytes, long TargetBytes, ulong? LocalUsage, ulong? LocalBudget)
+    {
+        public long EstimatedBytes => GeometryBytes + TextureBytes + TargetBytes;
+    }
+
+    public bool EnableGpuProfiling { get; set; }
+    public GpuTiming? LastGpuTiming { get; private set; }
+    public int FrameNumber => _frameNumber;
+    private readonly GpuTiming[] _completedTimings = new GpuTiming[256];
+    public GpuTiming? TimingFor(int frame)
+    {
+        var value=_completedTimings[frame & 255];
+        return frame>0 && value.Frame==frame ? value : null;
+    }
+
+    private sealed class TimestampSet
+    {
+        public readonly ID3D11Query Frequency;
+        public readonly ID3D11Query[] Marks = new ID3D11Query[6];
+        public int Frame;
+        public TimestampSet(Renderer owner)
+        {
+            Frequency = owner.Own(owner._device.CreateQuery(QueryType.TimestampDisjoint, QueryFlags.None));
+            for (int i = 0; i < Marks.Length; i++)
+                Marks[i] = owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
+        }
+    }
+
+    private readonly TimestampSet?[] _querySlots = new TimestampSet?[5];
+    private TimestampSet? _recording;
+    private int _queryHead, _queryCount;
+    private bool _gpuUnavailable;
+
+    // S_FALSE means the result is not ready. Never spin, flush or wait on the submission thread.
+    private unsafe bool TryReadQuery<T>(ID3D11Query query, out T value) where T : unmanaged
+    {
+        T data = default;
+        var result = _context.GetData(query, (nint)(&data), (uint)sizeof(T), AsyncGetDataFlags.DoNotFlush);
+        value = data;
+        return result.Code == 0;
+    }
+
+    private void PollGpuTimings()
+    {
+        Span<ulong> ticks = stackalloc ulong[6];
+        while (_queryCount > 0)
+        {
+            var q = _querySlots[_queryHead]!;
+            if (!TryReadQuery(q.Frequency, out QueryDataTimestampDisjoint clock)) return;
+            if (!clock.Disjoint && clock.Frequency != 0)
+            {
+                bool ordered = true;
+                for (int i = 0; i < ticks.Length; i++)
+                {
+                    if (!TryReadQuery(q.Marks[i], out ticks[i])) return;
+                    if (i > 0 && ticks[i] < ticks[i - 1]) ordered = false;
+                }
+                double scale = 1000d / clock.Frequency;
+                if (ordered && q.Frame > 0)
+                {
+                    LastGpuTiming = new GpuTiming(q.Frame, (ticks[1] - ticks[0]) * scale,
+                        (ticks[2] - ticks[1]) * scale, (ticks[3] - ticks[2]) * scale,
+                        (ticks[4] - ticks[3]) * scale, (ticks[5] - ticks[4]) * scale);
+                    _completedTimings[q.Frame & 255]=LastGpuTiming.Value;
+                }
+            }
+            _queryHead = (_queryHead + 1) % _querySlots.Length;
+            _queryCount--;
+        }
+    }
+
+    private void BeginGpuFrame()
+    {
+        // A failed draw may have skipped the final timestamp. Close that interval and drop it.
+        if (_recording != null)
+        {
+            _context.End(_recording.Frequency);
+            _recording = null;
+        }
+        if (!EnableGpuProfiling || _gpuUnavailable)
+        {
+            LastGpuTiming = null;
+            _queryCount = 0;
+            return;
+        }
+        PollGpuTimings();
+        if (_queryCount == _querySlots.Length) return;
+        int slot = (_queryHead + _queryCount) % _querySlots.Length;
+        try { _recording = _querySlots[slot] ??= new TimestampSet(this); }
+        catch (SharpGen.Runtime.SharpGenException e) when (!CheckDeviceLost(e.ResultCode))
+        {
+            // Some adapters do not expose timestamp queries. Preserve CPU timing and resource stats.
+            _gpuUnavailable = true;
+            return;
+        }
+        _recording.Frame = _frameNumber;
+        _context.Begin(_recording.Frequency);
+        MarkGpu(0);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void MarkGpu(int index)
+    {
+        if (_recording is { } q) _context.End(q.Marks[index]);
+    }
+
+    private void EndGpuFrame()
+    {
+        if (_recording == null) return;
+        MarkGpu(5);
+        _context.End(_recording.Frequency);
+        _recording = null;
+        _queryCount++;
+    }
+
+    private static long MipBytes(int width, int height, int texelSize)
+    {
+        long bytes = 0;
+        while (true)
+        {
+            bytes += (long)width * height * texelSize;
+            if (width == 1 && height == 1) return bytes;
+            width = Math.Max(1, width / 2);
+            height = Math.Max(1, height / 2);
+        }
+    }
+
+    private static long LodBytes(ID3D11Buffer source, IndexSet? set) =>
+        set is { } lod && lod.Buffer != source ? lod.Count * 4L : 0;
+
+    private sealed partial class GpuMesh
+    {
+        public long BufferBytes => Skin is { } skin
+            ? (skin.Binding.Key.Bones + 1L) * 64
+            : Indices == null ? 0 : Vertices.Description.ByteWidth + (long)Indices.Description.ByteWidth +
+                LodBytes(Indices, _medium) + LodBytes(Indices, _distant);
+    }
+
+    /// <summary>Call on the render thread. DXGI reports process-local usage and budget where
+    /// available. The estimate covers this renderer's geometry, material maps and scene targets,
+    /// excluding driver overhead, swap chains and external UI/video resources.</summary>
+    public ResourceStats GetResourceStats()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ulong? usage = null, budget = null;
+        if (!IsSoftware)
+        {
+            try
+            {
+                using var device = _device.QueryInterface<IDXGIDevice>();
+                using var adapter = device.GetAdapter();
+                using var adapter3 = adapter.QueryInterfaceOrNull<IDXGIAdapter3>();
+                if (adapter3?.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local) is { Budget: > 0 } info)
+                    (usage, budget) = (info.CurrentUsage, info.Budget);
+            }
+            catch (SharpGen.Runtime.SharpGenException e) when (!CheckDeviceLost(e.ResultCode)) { }
+        }
+        long geometry = (long)BatchSize * Unsafe.SizeOf<Pose>();
+        geometry += _residentBytes + (_clusterCompute?.Bytes ?? 0);
+        foreach (var gpu in _uploaded.Values) geometry += gpu.BufferBytes;
+        foreach (var gpu in _streams.Values) geometry += gpu.BufferBytes;
+        foreach (var shared in _bindings.Values)
+            geometry += shared.Key.Source.VertexCount * (Unsafe.SizeOf<Vertex>() + 32L) +
+                shared.Key.Source.Indices.Length * 4L + LodBytes(shared.Indices, shared.Medium) +
+                LodBytes(shared.Indices, shared.Distant);
+        long textures = 0;
+        foreach (var map in _allBaseColors) textures += MipBytes(map.Width, map.Height, 4);
+        foreach (var (map, _) in _maps.Keys)
+            textures += map.Compression == TextureCompression.None
+                ? MipBytes(map.Width, map.Height, map.Radiance ? 8 : 4) : map.StoredByteCount;
+        // HDR + selection/SSR + depth, their optional resolves, BGRA output, and shadow arrays.
+        long targets = (long)_width * _height * (14 * Samples + (Samples > 1 ? 14 : 0) + 4);
+        targets += _clusterDepthBytes + DeferredTargetBytes;
+        targets += _near.TargetBytes + _farDepth.TargetBytes + (_farReflective?.TargetBytes ?? 0);
+        if (_localShadowView != null) targets += 4L * MaxLocalShadowFaces * LocalShadowSize * LocalShadowSize;
+        if (_mirrorTarget != null) targets += 12L * ((_width + 1) / 2) * ((_height + 1) / 2);
+        if (_waterCopy != null) targets += 8L * _width * _height;
+        return new(_uploaded.Count + _streams.Count, _allBaseColors.Count + _maps.Count,
+            geometry, textures, targets, usage, budget);
+    }
+}

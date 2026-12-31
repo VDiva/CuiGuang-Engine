@@ -21,6 +21,8 @@ public sealed class NetworkRoomComponent : GameComponent
     public string WebSocketOrigin { get; set; } = "";
     public int Capacity { get; set; } = 16;
     public bool AllowLateJoin { get; set; } = true;
+    public bool KeepAliveOnSceneLoad { get; set; }
+    public bool SyncPlatformParents { get; set; }
     public string SteamAppId { get; set; } = "";
     public string LobbyId { get; set; } = "";
     public bool InviteShortcut { get; set; } = true;
@@ -52,15 +54,47 @@ public sealed partial class NetworkManager
         var rooms = session.Scene.Objects.Where(o => o.ActiveInHierarchy)
             .SelectMany(o => o.Components.OfType<NetworkRoomComponent>().Where(c => c.Enabled && c.Mode != NetworkMode.Offline)
                 .Select(c => (o, c))).Take(2).ToArray();
-        if (rooms.Length == 0 || Active) return;
+        if (rooms.Length == 0) return;
+        if (Active)
+        {
+            // A new chapter can supply its own HUD without reopening the transport.
+            if (KeepAliveOnSceneLoad && config == null && rooms.Length == 1) (roomOwner, config) = rooms[0];
+            return;
+        }
         if (rooms.Length > 1) { Fail("一个场景只能启用一个联机房间。"); return; }
         (roomOwner, config) = rooms[0];
+        if (config.KeepAliveOnSceneLoad) KeepAliveOnSceneLoad = true;
+        if (config.SyncPlatformParents) SyncPlatformParents = true;
         var mode = config.Mode;
         if (mode is NetworkMode.Menu or NetworkMode.SteamHost or NetworkMode.SteamClient &&
             !string.IsNullOrWhiteSpace(config.SteamAppId) && Environment.GetCommandLineArgs().Contains("+connect_lobby"))
             mode = NetworkMode.SteamClient;
         if (mode != NetworkMode.Menu) Open(mode);
         Status();
+    }
+
+    internal HashSet<GameObject> RetainedSceneRoots(Func<GameObject, bool> unloading)
+    {
+        var keep = templates.Values.ToHashSet();
+        foreach (var id in objects.Values)
+            if (id.Spawned) keep.Add(id.Actor);
+        foreach (var actor in keep)
+        {
+            // Unload an old scene's platform, but preserve an entire network platform/rider hierarchy.
+            var parent = actor.Parent;
+            if (parent == null || !unloading(actor)) continue;
+            while (parent != null && !keep.Contains(parent) && !(parent.Parent == null && parent.Persistent))
+                parent = parent.Parent;
+            if (parent == null) DetachActor(actor);
+        }
+        return keep;
+    }
+
+    internal void ForgetSceneRoom(HashSet<GameObject> removed)
+    {
+        if (roomOwner == null || !removed.Contains(roomOwner)) return;
+        roomOwner = null;
+        config = null;
     }
 
     void Open(NetworkMode mode)

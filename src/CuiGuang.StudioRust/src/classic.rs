@@ -41,7 +41,7 @@ impl Editor {
                 let mut command = Command::new(sdk);
                 let dll = project
                     .with_file_name("bin")
-                    .join("Release/net8.0-windows/CuiGuang.Editor.dll");
+                    .join("Release/net10.0-windows/CuiGuang.Editor.dll");
                 if dll.is_file() {
                     command.arg(dll);
                 } else {
@@ -98,8 +98,12 @@ impl Editor {
         Ok(cmd)
     }
 
-    pub fn edit_asset(&self, project: &Path, asset: &Path) -> io::Result<()> {
-        self.for_asset(project, asset)?.spawn()?;
+    pub fn edit_asset(&self, project: &Path, asset: &Path, animation_source: Option<&str>) -> io::Result<()> {
+        let mut cmd = self.for_asset(project, asset)?;
+        if let Some(id) = animation_source {
+            cmd.arg("--animation-source").arg(id);
+        }
+        cmd.spawn()?;
         Ok(())
     }
 }

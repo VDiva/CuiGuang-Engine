@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $dotnet=(Get-Command dotnet.exe -ErrorAction SilentlyContinue).Source
 if (!$dotnet) { $dotnet=Join-Path $env:USERPROFILE '.dotnet\dotnet.exe' }
-if (!(Test-Path -LiteralPath $dotnet)) { throw 'Install .NET SDK 8 or later.' }
+if (!(Test-Path -LiteralPath $dotnet)) { throw 'Install the .NET 10 SDK.' }
 $target=Join-Path $root 'build\CuiGuang-Toolbox-win-x64'
 $work=Join-Path $root 'work\toolbox-publish'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -24,7 +24,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Toolbox publish failed.' }
     Copy-Item -LiteralPath 'LICENSE','THIRD-PARTY-NOTICES.md' -Destination $target
     $cache=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $env:USERPROFILE '.nuget\packages'}
-    $runtime=Get-ChildItem -Directory -Path "$cache\microsoft.netcore.app.runtime.win-x64\8.0.*" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    $runtime=Get-ChildItem -Directory -Path "$cache\microsoft.netcore.app.runtime.win-x64\10.0.*" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
     if (!$runtime) { throw 'Could not find .NET runtime notices.' }
     Copy-Item -LiteralPath "$($runtime.FullName)\LICENSE.TXT" -Destination "$target\DOTNET-LICENSE.txt"
     Copy-Item -LiteralPath "$($runtime.FullName)\THIRD-PARTY-NOTICES.TXT" -Destination "$target\DOTNET-THIRD-PARTY-NOTICES.txt"

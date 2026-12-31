@@ -1,7 +1,5 @@
-using System.Text.Json;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
-using FrameWork;
 using static CuiGuang.Updates.UpdateFormat;
 
 namespace CuiGuang.Updates;
@@ -52,25 +50,36 @@ public static class UpdatePublisher
         var url = UpdateSettings.BaseUri(config.Url).AbsoluteUri;
         using var signer = config.OpenSigner();
         var key = Convert.ToBase64String(signer.ExportSubjectPublicKeyInfo());
+        var trustedKeys = new List<string> { key };
+        if (config.TrustedPublicKeys != null)
+            foreach (var extra in config.TrustedPublicKeys)
+            {
+                if (string.IsNullOrWhiteSpace(extra)) continue;
+                var normalized = NormalizePublicKey(extra);
+                if (!trustedKeys.Contains(normalized, StringComparer.Ordinal)) trustedKeys.Add(normalized);
+                if (trustedKeys.Count > MaxTrustedKeys)
+                    throw new InvalidDataException($"含当前签名密钥在内，受信任公钥不能超过 {MaxTrustedKeys} 个。");
+            }
         Release? previous = null;
         if (baselineDirectory != null)
-            previous = Verify(Read<SignedRelease>(Path.GetFullPath(baselineDirectory),ManifestFile),key);
+            previous = Verify(ReadSigned(Path.GetFullPath(baselineDirectory), ManifestFile), trustedKeys);
 
         // Serialize publishers for this project. Display labels are never used to order updates.
-        var library = Local(projectRoot,"Library");
+        var library = Local(projectRoot, "Library");
         Directory.CreateDirectory(library);
-        var clockPath = Local(library,"UpdateRevision");
-        using var clock = new FileStream(clockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+        var clockPath = Local(library, "UpdateRevision");
+        using var clock = new FileStream(clockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         long last = 0;
         if (clock.Length == sizeof(long))
         {
-            using var reader = new BinaryReader(clock,System.Text.Encoding.UTF8,leaveOpen:true);
+            using var reader = new BinaryReader(clock, System.Text.Encoding.UTF8, leaveOpen: true);
             last = reader.ReadInt64();
         }
-        long revision = Math.Max(DateTime.UtcNow.Ticks,checked(Math.Max(last,previous?.Revision ?? 0)+1));
-        var signed = Sign(source.Capture(revision,config.Version,assets),signer);
-        var manifest = JsonSerializer.SerializeToUtf8Bytes(signed);
-        var bootstrap = bootstrapPath == null ? null : JsonSerializer.SerializeToUtf8Bytes(new Bootstrap(url,key,signed));
+        long revision = Math.Max(DateTime.UtcNow.Ticks, checked(Math.Max(last, previous?.Revision ?? 0) + 1));
+        var signed = Sign(source.Capture(revision, config.Version, assets), signer);
+        var manifest = SerializeSigned(signed);
+        string[]? publicKeys = trustedKeys.Count > 1 ? trustedKeys.ToArray() : null;
+        var bootstrap = bootstrapPath == null ? null : SerializeBootstrap(new Bootstrap(url, key, signed, publicKeys));
         if (manifest.Length > MaxManifest || bootstrap?.Length > MaxManifest+8192)
             throw new InvalidDataException("更新清单超过 16 MiB。");
         var existing = previous?.Files.Select(f=>f.Hash).ToHashSet() ?? [];

@@ -21,6 +21,7 @@ partial class Studio
         static bool Near(Vector3 a, Vector3 b) => Vector3.DistanceSquared(a, b) < 1e-7f;
 
         var original = scene;
+        var oldLayers = physicsLayers;
         var oldSelection = SelectedObjects.ToArray();
         var active = selected;
         var previousAnchor = rangeAnchor;
@@ -134,6 +135,18 @@ partial class Studio
             var root = selected;
             Click(CreationMenu(root), "3D 对象", "胶囊体");
             Verify(selected.Parent == root && selected.Get<ColliderComponent>() != null, "create 3D child");
+            Click(CreationMenu(), "3D 对象", "水流");
+            Verify(selected.Parent == null && selected.Position.Y == .55f &&
+                selected.Get<WaterFlowComponent>() != null &&
+                ComponentEntries(selected).Any(entry => entry.Matches("WaterFlow") && entry.MenuPath == "物理/水流"),
+                "water surface placement and component menu");
+            Verify(ComponentEntries(selected).Any(entry => entry.Matches("海浪") && entry.MenuPath == "物理/水流"),
+                "find water by wave keyword");
+            ComponentEntries(selected).Single(entry => entry.MenuPath == "渲染/昼夜天气" && entry.Matches("雾")).Run();
+            Verify(selected.Get<ClimateComponent>() is { DriveSun:false, Weather:SkyWeather.Rain },
+                "standalone weather component menu");
+            History(false);
+            Verify(selected.Get<ClimateComponent>() == null, "undo weather attachment");
             Click(CreationMenu(), "2D 对象", "精灵", "圆形");
             Verify(selected.Parent == null && selected.Meshes.Count == 1, "create 2D sprite");
             int objectsBefore = scene.Objects.Count, editsBefore = past.Count;
@@ -143,7 +156,11 @@ partial class Studio
             History(false);
             Verify(scene.Objects.Count == objectsBefore, "undo implicit canvas");
             Click(CreationMenu(), "选择主摄像机");
-            Verify(selected == MainCamera && future.Count == 1, "camera selection preserves redo");
+            Verify(selected == MainCamera && future.Count == 1 && scene.Objects.Count == objectsBefore,
+                "camera selection preserves redo");
+            Click(CreationMenu(), "光照", "选择平行光");
+            Verify(selected == Light && future.Count == 1 && scene.Objects.Count == objectsBefore,
+                "light selection preserves redo");
             History(true);
             FocusObject();
             DrawCanvasPreview(true, false); UpdateLayout(); DrawCanvasPreview(true, false); UpdateLayout();
@@ -174,7 +191,7 @@ partial class Studio
             Verify(selected.Get<RectTransformComponent>()?.AnchorMin == new Vector2(.5f), "undo anchor presets");
             var canvas = selected.Parent!;
             var view = canvas.Get<CanvasComponent>()!;
-            UiLayout.SetRenderMode(canvas, view, UnityEngine.RenderMode.WorldSpace);
+            UiLayout.SetRenderMode(canvas, view, CuiGuang.Core.RenderMode.WorldSpace);
             canvas.Position = new(50, 50, 0);
             FocusObject();
             canvas.Rotation = new(0, 35, 0);
@@ -230,7 +247,7 @@ partial class Studio
             Verify(new LocalPose(selected) == uiStart, "cancel restores UI coordinates");
             Select(canvas);
             Verify(!EditingCanvas, "world canvas supports regular XYZ handles");
-            UiLayout.SetRenderMode(canvas, view, UnityEngine.RenderMode.ScreenSpaceCamera);
+            UiLayout.SetRenderMode(canvas, view, CuiGuang.Core.RenderMode.ScreenSpaceCamera);
             Verify(UiView.Game(scene, width, height).TryProject(canvas, out var cameraPlane) && !cameraPlane.Overlay &&
                 Vector2.Distance(cameraPlane.C, layoutSize) < .01f, "camera canvas fills game view");
             Click(CreationMenu(canvas), "UI", "面板");
@@ -238,9 +255,60 @@ partial class Studio
             Click(CreationMenu(panel), "UI", "滑动条");
             Verify(selected.Parent == panel && panel.Parent == canvas && scene.Objects.Count == objectsBefore + 5,
                 "preserve nested canvas context");
+            Click(CreationMenu(panel), "UI", "滑动框");
+            var scroll = selected;
+            Verify(scroll.Parent == panel && scroll.Get<UiControllerComponent>()?.Kind == UiControllerKind.ScrollView &&
+                scroll.Get<HudComponent>()?.Widget?.Kind == UiKind.Image, "create scroll view with background");
+            Click(CreationMenu(scroll), "UI", "TMP 文字");
+            Verify(selected.Parent == scroll && selected.Get<HudComponent>()?.Typography?.Alignment == UiTextAlignment.Center,
+                "create TMP text inside scroll view");
+            using (var preview = new GameSurface())
+            {
+                var list = new Scene();
+                var viewport = SceneObjectFactory.Create(list, "scrollView");
+                viewport.Get<RectTransformComponent>()!.SizeDelta = new(100,60);
+                var row = SceneObjectFactory.Create(list, "image", viewport);
+                row.Get<HudComponent>()!.Color = "#00FF00";
+                preview.Measure(new Size(240,160));
+                preview.Arrange(new Rect(0,0,240,160));
+                preview.DrawPreview(list,true);
+                preview.UpdateLayout();
+                var bitmap = new RenderTargetBitmap(240,160,96,96,PixelFormats.Pbgra32);
+                bitmap.Render(preview);
+                byte[] color = new byte[4];
+                bitmap.CopyPixels(new Int32Rect(120,90,1,1),color,4,0);
+                Verify(color[1] == 255 && preview.PickPreview(new(120,90)) == row, "visible scroll content");
+                bitmap.CopyPixels(new Int32Rect(120,130,1,1),color,4,0);
+                Verify(color[3] == 0 && preview.PickPreview(new(120,130)) == null, "scroll content clipped in preview and picking");
+            }
+            foreach (var (title, kind) in new[] { ("水平布局组",UiControllerKind.HorizontalLayoutGroup),
+                         ("垂直布局组",UiControllerKind.VerticalLayoutGroup), ("网格布局组",UiControllerKind.GridLayoutGroup) })
+            {
+                Click(CreationMenu(panel), "UI", "布局", title);
+                Verify(selected.Parent == panel && selected.Get<RectTransformComponent>() != null &&
+                    selected.Get<UiControllerComponent>()?.Kind == kind, "create " + title);
+            }
+            for (int side = 0; side < 4; side++)
+            {
+                var label = "左右上下"[side] + "内边距";
+                var box = Controls(inspector).OfType<DockPanel>()
+                    .Single(p => p.Children.OfType<TextBlock>().Any(t => t.Text == label)).Children.OfType<TextBox>().Single();
+                box.Text = (side+1).ToString();
+                box.RaiseEvent(new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice, 0, box, null)
+                    { RoutedEvent = Keyboard.LostKeyboardFocusEvent });
+            }
+            Verify(selected.Get<UiControllerComponent>()?.Padding == new Vector4(1,2,3,4), "edit all grid padding sides");
+            ComponentEntries(selected).Single(e => e.MenuPath == "UI/布局/内容尺寸适配器" && e.Matches("自适应大小")).Run();
+            ComponentEntries(selected).Single(e => e.MenuPath == "UI/布局/布局元素").Run();
+            Verify(selected.Components.OfType<UiControllerComponent>().Any(c => c.Kind == UiControllerKind.ContentSizeFitter) &&
+                selected.Components.OfType<UiControllerComponent>().Any(c => c.Kind == UiControllerKind.LayoutElement),
+                "attach content size fitter and layout element");
             Click(CreationMenu(), "创建空对象");
             var entries = ComponentEntries(selected).ToArray();
             var controls = ComponentNode.Tree(entries).Children.Single(c => c.Label == "UI").Children.Single(c => c.Label == "控件");
+            Verify(controls.Children.All(c => c.Label != "文本") &&
+                controls.Children.Single(c => c.Label == "TMP 文字").Entry!.Matches("UI 文本") &&
+                controls.Children.Single(c => c.Label == "滑动框").Entry!.Matches("ScrollView"), "TMP and scroll view entries");
             var toggle = controls.Children.Single(c => c.Label == "开关").Entry!;
             Verify(toggle.Matches("UI toggle") && toggle.Matches("控件 开关"), "component path and type search");
             static IEnumerable<DependencyObject> Controls(DependencyObject root)
@@ -265,11 +333,47 @@ partial class Studio
                 "control and layout dependency");
             History(false);
             Verify(selected.Components.Count == 0, "undo component with dependency");
+            physicsLayers = new() { Names = { [3] = "敌人" } };
+            selected.Layer = 2;
+            SelectSet([selected, MainCamera], selected);
+            Verify(InspectedLayer == null, "mixed layer selection");
+            var layers = LayerMenu();
+            var layerNames = layers.Items.OfType<MenuItem>().Select(i => i.Header).ToArray();
+            Verify(layerNames.Contains("Default") && layerNames.Contains("敌人") &&
+                layerNames.Contains("未命名层 2") && !layerNames.Contains("未命名层 31") &&
+                layerNames.Contains("添加层…") == (project != null && !playing), "layer menu groups and settings shortcut");
+            int beforeLayers = past.Count;
+            Click(layers, "其他未命名层", "未命名层 31");
+            layers = LayerMenu();
+            Verify(Equals(layers.Items.OfType<MenuItem>().Single(i => i.InputGestureText == "✓").Header, "未命名层 31"),
+                "active unnamed layer moves to main menu");
+            Click(layers, "未命名层 31");
+            Verify(InspectedLayer == 31 && selected.Layer == 31 && MainCamera.Layer == 31 &&
+                past.Count == beforeLayers + 1, "one undo per layer edit");
+            History(false);
+            Verify(selected.Layer == 2 && MainCamera.Layer == 0, "undo multi-object layer edit");
+            History(true);
+            Verify(selected.Layer == 31 && MainCamera.Layer == 31, "redo multi-object layer edit");
             Select(MainCamera); DrawCanvasPreview(true, false);
+            Verify(UpdateCameraPreview(true, false, 960, 540) == MainCamera &&
+                miniView.Visibility == Visibility.Visible && miniName.Text == MainCamera.Name, "main camera inset");
+            var alternate = new GameObject("副摄像机");
+            alternate.Add(new CameraComponent { IsMain = false });
+            scene.AddObject(alternate);
+            Select(alternate);
+            Verify(alternate != MainCamera && UpdateCameraPreview(true, false, 360, 220) == alternate &&
+                miniName.Text == alternate.Name && miniView.Width < 256 && miniView.Width * 9 == miniView.Height * 16,
+                "selected secondary camera in a compact scene view");
+            Verify(UpdateCameraPreview(true, true, 960, 540) == null && miniView.Visibility == Visibility.Collapsed,
+                "game view uses the main camera");
+            Verify(UpdateCameraPreview(true, false, 180, 100) == null, "hide inset in a tiny pane");
+            Select(Light);
+            Verify(UpdateCameraPreview(true, false, 960, 540) == null, "hide inset for other objects");
         }
         finally
         {
             scene = original;
+            physicsLayers = oldLayers;
             selected = active;
             (tool, localSpace, centerPivot, snapEnabled, dirty, folded, gameView) = previousState;
             (preferences, showGrid, gridStep, angleStep, scaleStep, mouseAction) = previousPrefs;

@@ -162,9 +162,9 @@ partial class Studio
             if (ProjectNamePrompt("保存预制体", selected.Name, ".prefab") is not string name) return;
             string folder = ChosenFolder("Prefabs");
             string path = project.Destination(folder, name + ".prefab", true);
-            PrefabAsset.Save(scene, selected, path);
-            project.Refresh();
-            Remember(); selected.PrefabId = project.At(path)!.Id;
+            PrefabAsset.Save(scene, selected, path, preserveUiClass: false);
+            SyncProject();
+            Remember(); PrefabAsset.Load(project.At(path)!).Link(selected);
             RebuildInspector(); ShowPane(Pane.Project); BrowseFolder(folder);
             Log("已创建并关联预制体  ·  " + Path.GetFileName(path));
         });
@@ -202,7 +202,12 @@ partial class Studio
         }
         if (MessageBox.Show(this, $"将当前选择的修改写入「{item.Name}」？\n更新其他实例时可使用资源右键菜单。",
             "更新资源", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
-        if (prefab) PrefabAsset.Save(scene, selected, item.Path);
+        if (prefab)
+        {
+            PrefabAsset.Load(item).CaptureInstances(scene);
+            PrefabAsset.Save(scene, selected, item.Path);
+            PrefabAsset.Load(item).Link(selected);
+        }
         else MaterialAsset.Capture(selected).Save(item.Path);
         SyncProject();
         if (documents.Find(d => d.Asset?.Id == item.Id) is { } existing) ClosePage(existing, false);
@@ -217,8 +222,9 @@ partial class Studio
         {
             if (selected.PrefabId != item.Id) { Log("请先选择此预制体实例的根对象。"); return; }
             Remember();
+            template.CaptureInstances(scene);
             selected = template.RefreshInstance(scene, selected);
-            RevealSelected(); RefreshAll(); Log("已重载预制体，保留根对象变换。");
+            RevealSelected(); RefreshAll(); Log("已同步预制体，保留属性覆写和根对象变换。");
             return;
         }
         var targets = scene.Objects.Where(o => (data is Swatch ? o.MaterialId : o.AssetId) == item.Id).ToList();
@@ -286,6 +292,15 @@ partial class Studio
         if (item.IsFolder) { BrowseFolder(item.Path); return; }
         if (item.Extension == ".cgs") { OpenScene(item.Path); return; }
         if (item.Extension == ".cgw") { OpenWorldArchive(item.Path); return; }
+        if (IsWorkbenchModel(item) && project != null && !args.Contains("--check"))
+        {
+            if (ModelStudioAvailable)
+            {
+                _ = LaunchModelStudio(project, item);
+                return;
+            }
+            if (item.Extension == ".fbx") Log("当前安装未包含模型工作台。请在完整版 Studio 中打开 FBX。");
+        }
         OpenResourcePage(item);
     }
 
@@ -295,10 +310,10 @@ partial class Studio
         else ProjectAction(() => UseResource(item));
     }
 
-    ContextMenu ResourceMenu(ProjectAsset? item)
+    ContextMenu ResourceMenu(ProjectAsset? item, string? directory = null)
     {
         var entries = new List<(string, string, Action)>();
-        string? folder = item?.IsFolder == true ? item.Path : project == null ? null : CurrentFolder;
+        string? folder = item?.IsFolder == true ? item.Path : project == null ? null : directory ?? CurrentFolder;
         if (folder == null)
         {
             entries.Add(("新建项目…", "", () => ProjectHub(true)));
@@ -314,7 +329,8 @@ partial class Studio
         }
         else
         {
-            entries.Add((item.Extension == ".cs" ? "在外部 IDE 打开" : "打开" + (AssetKindOf(item.Extension)?.Label ?? "资源"),
+            entries.Add((IsWorkbenchModel(item) && ModelStudioAvailable ? "在模型工作台中打开" :
+                item.Extension == ".cs" ? "在外部 IDE 打开" : "打开" + (AssetKindOf(item.Extension)?.Label ?? "资源"),
                 "双击", () => OpenProjectItem(item)));
             if (SupportsPlacement(item))
                 entries.Add((PlacementLabel(item), "", () => ProjectAction(() => ApplyToScene(item, selected))));
@@ -330,6 +346,12 @@ partial class Studio
             else if (SupportsPlacement(item) && item.Extension != ".cs")
                 entries.Add(("更新场景中的关联实例", "", () => ProjectAction(() => RefreshInstances(item, true))));
             entries.Add(("查找场景引用", "", () => LocateReferences(item)));
+            entries.Add(("引用关系图…", "", () => ProjectAction(() =>
+            {
+                if (project == null) return;
+                var snapshot = new ReferenceSnapshot(project.Root, filePath, scene.Clone());
+                new ReferenceExplorer(snapshot, item.Path) { Owner = this }.Show();
+            })));
         }
         if (item != null)
         {
@@ -342,6 +364,20 @@ partial class Studio
         var menu = AssetMenu(entries.ToArray());
         if (item == null || item.IsFolder) menu.Items.Insert(0, NewResourceMenu(folder));
         return menu;
+    }
+
+    void AttachResourceMenu(Button button, ProjectAsset? item)
+    {
+        // WPF needs a menu owner before ContextMenuOpening. Share the tree's menu
+        // until the first mouse or keyboard request for this specific asset.
+        button.ContextMenu = projectTree.ContextMenu;
+        if (item == null) return;
+        button.ContextMenuOpening += Prepare;
+        void Prepare(object sender, ContextMenuEventArgs e)
+        {
+            button.ContextMenu = ResourceMenu(item);
+            button.ContextMenuOpening -= Prepare;
+        }
     }
 
     void BuildProjectFiles()
@@ -357,7 +393,7 @@ partial class Studio
             caption.MaxWidth = Math.Max(50, 108 - depth * 10);
             var b = Btn(Row(Icon("folder", active ? Accent : Soft, 16), caption.Margin(7)).Margin(2 + Math.Min(depth, 6) * 10),
                 path, () => BrowseFolder(path));
-            b.ContextMenu = ResourceMenu(folder);
+            AttachResourceMenu(b, folder);
             Highlight(b, active); b.HorizontalContentAlignment = HorizontalAlignment.Left;
             folders.Children.Add(b.Margin(0, 1));
         }
@@ -372,7 +408,7 @@ partial class Studio
             FolderPage => string.Equals(Path.GetDirectoryName(item.Path), folderPath, StringComparison.OrdinalIgnoreCase),
             0 => !item.IsFolder,
             1 => item.Extension == ".cgs",
-            2 => item.IsModel,
+            2 => IsWorkbenchModel(item),
             3 => item.Extension is ".cgmat" or ".cgmi",
             4 => item.Extension == ".prefab",
             5 => item.Extension == ".cs",
@@ -385,10 +421,10 @@ partial class Studio
             {
                 ".cgs" => "scene", ".cgmat" => "material", ".cs" => "console", ".prefab" => "panels",
                 _ when MediaPreview.Supports(item.Path) => MediaPreview.IsVideo(item.Path) ? "camera" : "bars",
-                _ => item.IsModel ? "cube" : AssetKindOf(item.Extension)?.Icon ?? "frame"
+                _ => IsWorkbenchModel(item) ? "cube" : AssetKindOf(item.Extension)?.Icon ?? "frame"
             };
             AddTile(item.Name, icon, null, item.Path, () => OpenProjectItem(item),
-                ResourceMenu(item), SupportsPlacement(item) ? item : null, item);
+                resource: SupportsPlacement(item) ? item : null, entry: item);
         }
     }
 
@@ -420,8 +456,8 @@ partial class Studio
                 else if (entry.Extension == ".cgs")
                 {
                     var previewScene = SceneFile.Load(entry.Path);
-                    var cam = new FlyCamera(); cam.Match(previewScene.Objects.Single(o => o.Source == World.Camera));
-                    var light = previewScene.Objects.Single(o => o.Source == World.Light);
+                    var cam = new FlyCamera(); cam.Match(World.FindMainCamera(previewScene)!);
+                    var light = World.FindPrimaryLight(previewScene) ?? new GameObject("默认平行光");
                     bitmap = Cache(entry, previewScene, new RenderFrame(192, 144, cam.View, cam.Projection(4f / 3), cam.Position,
                         World.Sun(light), previewScene.SunIntensity, 0, true, false, false, null));
                 }

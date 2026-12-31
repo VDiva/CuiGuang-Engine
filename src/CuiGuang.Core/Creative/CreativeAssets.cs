@@ -30,16 +30,22 @@ static class CreativeFile
     }
 }
 
-/// <summary>The object track is relative to the selected binding. The camera track is optional.</summary>
+public sealed record TimelineBinding(string Name, TimelineComponent Clip);
+
+/// <summary>Subject follows the drop target. Additional tracks bind to unique object names.</summary>
 public sealed record TimelineAsset(TimelineComponent? Subject, TimelineComponent? Camera = null)
 {
+    public List<TimelineBinding> Bindings { get; init; } = [];
     public static TimelineAsset Load(string path) => CreativeFile.Load<TimelineAsset>(path, "cgtimeline").Validate();
     public void Save(string path) => CreativeFile.Save(path, "cgtimeline", Validate());
 
     TimelineAsset Validate()
     {
-        if (Subject == null && Camera == null) throw new InvalidDataException("时间轴中没有轨道。");
-        foreach (var clip in new[] { Subject, Camera })
+        if (Bindings == null || Bindings.Any(b => b == null || string.IsNullOrWhiteSpace(b.Name) || b.Clip == null)
+            || Bindings.Select(b=>b.Name).Distinct().Count() != Bindings.Count)
+            throw new InvalidDataException("附加轨道的绑定名称必须非空且唯一。");
+        if (Subject == null && Camera == null && Bindings.Count == 0) throw new InvalidDataException("时间轴中没有轨道。");
+        foreach (var clip in new[] { Subject, Camera }.Concat(Bindings.Select(b=>b.Clip)))
         {
             if (clip == null) continue;
             if (clip.Duration is < .01f or > 86400 || !float.IsFinite(clip.Duration) || !Enum.IsDefined(clip.Rig)
@@ -63,10 +69,22 @@ public sealed record TimelineAsset(TimelineComponent? Subject, TimelineComponent
     public Action Prepare(Scene scene, GameObject target)
     {
         Validate();
-        var camera = scene.Objects.Single(o => o.Source == World.Camera);
+        var camera = World.FindMainCamera(scene) ?? throw new InvalidOperationException("场景缺少摄像机。");
         if (camera == target && Subject != null && Camera != null)
             throw new InvalidOperationException("时间轴同时包含物体与摄像机轨道，请选择场景中的物体。");
         var rig = Camera ?? (camera == target ? Subject : null);
+        var extra = new List<(GameObject owner, TimelineComponent track)>();
+        if (Bindings.Count > 0)
+        {
+            var byName = scene.Objects.ToLookup(o=>o.Name);
+            foreach (var binding in Bindings)
+            {
+                var matches = byName[binding.Name];
+                if (matches.Count()!=1 || matches.First()==camera || Subject!=null && matches.First()==target)
+                    throw new InvalidOperationException($"请为轨道「{binding.Name}」指定场景中唯一且未占用的对象。");
+                extra.Add((matches.First(), binding.Clip));
+            }
+        }
         if (rig is { Rig: not CameraRig.Keyframes } && scene.Objects.Count(o => o != camera && o.Name == rig.Target) != 1)
             throw new InvalidOperationException("请指定场景中唯一的镜头目标。");
 
@@ -75,13 +93,14 @@ public sealed record TimelineAsset(TimelineComponent? Subject, TimelineComponent
             var next = (TimelineComponent)source.Clone();
             int i = owner.Components.FindIndex(c => c is TimelineComponent);
             if (i >= 0) owner.Components[i] = next; else owner.Add(next);
-            if (owner.Source == World.Camera && next.Enabled && owner.Get<CameraFollowComponent>() is { } follow)
+            if (World.IsCamera(owner) && next.Enabled && owner.Get<CameraFollowComponent>() is { } follow)
                 follow.Enabled = false;
         }
         return () =>
         {
             if (Subject != null) Attach(target, Subject);
             if (Camera != null) Attach(camera, Camera);
+            foreach (var (owner, clip) in extra) Attach(owner,clip);
         };
     }
 }
@@ -131,6 +150,14 @@ public sealed record MaterialInstanceAsset
         var source = ParentId == "" ? new MaterialAsset(Vector4.One, 0, .65f, [])
             : project?.Find(ParentId) is { Extension: ".cgmat" } parent ? MaterialAsset.Load(parent.Path)
             : throw new InvalidDataException("找不到父材质，请重新选择项目中的材质。");
+        return ResolveFrom(source);
+    }
+
+    /// <summary>Apply overrides to a freshly loaded parent without creating a writable project index.
+    /// The caller transfers ownership of the parent's slots and graphs to this instance.</summary>
+    public MaterialAsset ResolveFrom(MaterialAsset source)
+    {
+        Validate();
         if (Emission.HasValue) source.Slots.TryAdd(0, new());
         foreach (var slot in source.Slots.Values)
         {
@@ -139,8 +166,22 @@ public sealed record MaterialInstanceAsset
             slot.Roughness = Roughness ?? slot.Roughness;
             slot.Emission = Emission ?? slot.Emission;
         }
-        foreach (var graph in source.Graphs.Values)
+        foreach (var (index, graph) in source.Graphs)
         {
+            // Instance values replace graph outputs. Neutralize just those baked
+            // masks, including the source used by subsequent graph edits.
+            bool metal = Metallic.HasValue && graph.MetallicInput != 0;
+            bool rough = Roughness.HasValue && graph.RoughnessInput != 0;
+            if ((metal || rough) && source.Slots.TryGetValue(index, out var slot))
+            {
+                var prior = slot.GraphOrmSource;
+                slot.Orm = SurfaceGraph.ReplaceOrmChannels(slot.Orm, metal, rough);
+                if (prior != null)
+                    slot.GraphOrmSource = new(SurfaceGraph.ReplaceOrmChannels(prior.Original, metal, rough));
+            }
+            if (metal) graph.MetallicInput = 0;
+            if (rough) graph.RoughnessInput = 0;
+            if (Emission.HasValue) graph.EmissionInput = 0;
             graph.Metallic = Metallic ?? graph.Metallic;
             graph.Roughness = Roughness ?? graph.Roughness;
             graph.Emission = Emission ?? graph.Emission;

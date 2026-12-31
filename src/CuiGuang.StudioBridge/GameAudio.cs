@@ -1,4 +1,6 @@
+using System.IO;
 using CuiGuang.Core;
+using CuiGuang.Core.Audio;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -8,140 +10,207 @@ namespace CuiGuang.StudioBridge;
 /// samples in memory. The system mixer, device volume and mute state are never changed.</summary>
 internal sealed class GameAudio : ISampleProvider, IDisposable
 {
-    const int Rate = 44100;
+    const int Rate = AudioEngine.SampleRate;
+    static readonly Lazy<float[]> Thunder = new(AudioEngine.CreateThunder);
+    const long MaxCachedWavBytes = 4 * 1024 * 1024;
+    const int MaxCachedSamples = Rate * 2 * 15;
+    const long MaxCacheTotalSamples = 16 * 1024 * 1024;
     readonly PlaySession session;
     readonly string root;
     readonly Func<IWavePlayer> createDevice;
-    readonly List<Voice> voices = [];
+    readonly AudioEngine mixer = new(headless: true);
+    AudioMix? mix;
+    readonly List<(AudioVoiceHandle Handle, GameObject Owner, AudioSourceComponent Sound)> attached = [];
+    readonly Dictionary<string, CachedClip> wavCache = new(StringComparer.OrdinalIgnoreCase);
+    readonly List<string> wavCacheOrder = [];
+    long cachedTotalSamples;
     IWavePlayer? device;
-    float[] scratch = [];
     bool closed;
     volatile bool paused;
     public bool Paused { get => paused; set => paused = value; }
-    public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(Rate, 2);
+    public WaveFormat WaveFormat => mixer.WaveFormat;
+
+    readonly record struct CachedClip(long LastWriteTicks, long Length, float[] Samples);
 
     public GameAudio(PlaySession session, string projectRoot, Func<IWavePlayer>? outputFactory = null)
     {
         this.session = session;
         root = projectRoot;
         createDevice = outputFactory ?? (() => new WaveOutEvent { DesiredLatency = 85, NumberOfBuffers = 3 });
+        if (World.FindMainCamera(session.Scene) is { } main)
+        {
+            var camera = new FlyCamera();
+            camera.Match(main);
+            Sync(camera, false);
+        }
         session.PlayAudio += Play;
+        session.PlayThunder += PlayThunder;
     }
 
     // Never hand an unvalidated URL, command or path to a media application.
     // Only local files below this project's Assets, without junctions or symlinks.
     static string LocalPath(string root, string file)
     {
-        if (CuiGuang.Runtime.RuntimeAssets.AudioPath(root,file) is not { } path ||
-            Path.GetExtension(path).ToLowerInvariant() is not (".wav" or ".mp3"))
-            throw new InvalidDataException("找不到项目内的 WAV 或 MP3 文件。");
+        if (CuiGuang.Runtime.RuntimeAssets.AudioPath(root,file) is not { } path)
+            throw new InvalidDataException("找不到项目内的 WAV、MP3、M4A 或 WMA 文件。");
         return path;
+    }
+
+    float[]? TryGetCachedWav(string file)
+    {
+        if (!Path.GetExtension(file).Equals(".wav", StringComparison.OrdinalIgnoreCase)) return null;
+        var info = new FileInfo(file);
+        if (!info.Exists || info.Length > MaxCachedWavBytes) return null;
+        long ticks = info.LastWriteTimeUtc.Ticks;
+        long length = info.Length;
+        lock (wavCache)
+        {
+            if (wavCache.TryGetValue(file, out var hit) && hit.LastWriteTicks == ticks && hit.Length == length)
+                return hit.Samples;
+        }
+        float[] decoded;
+        using (var reader = new WaveFileReader(file))
+        {
+            var format = reader.WaveFormat;
+            if (format.Channels is not (1 or 2) || format.SampleRate is < 8000 or > 192000)
+                throw new InvalidDataException("请使用 8 至 192 kHz 单声道或双声道音频。");
+            var source = reader.ToSampleProvider();
+            if (format.Channels == 1) source = source.ToStereo();
+            if (format.SampleRate != Rate) source = new WdlResamplingSampleProvider(source, Rate);
+            var chunk = new float[8192];
+            var buffer = new List<float>((int)Math.Min(MaxCachedSamples, Math.Max(4096L, info.Length)));
+            int read;
+            while ((read = source.Read(chunk, 0, chunk.Length)) > 0)
+            {
+                if (buffer.Count + read > MaxCachedSamples) return null;
+                for (int i = 0; i < read; i++) buffer.Add(chunk[i]);
+            }
+            decoded = buffer.ToArray();
+        }
+        lock (wavCache)
+        {
+            if (wavCache.TryGetValue(file, out var existing))
+            {
+                cachedTotalSamples -= existing.Samples.Length;
+                wavCacheOrder.Remove(file);
+            }
+            while (cachedTotalSamples + decoded.Length > MaxCacheTotalSamples && wavCacheOrder.Count > 0)
+            {
+                string oldest = wavCacheOrder[0];
+                wavCacheOrder.RemoveAt(0);
+                if (wavCache.Remove(oldest, out var removed))
+                    cachedTotalSamples -= removed.Samples.Length;
+            }
+            if (decoded.Length <= MaxCacheTotalSamples)
+            {
+                wavCache[file] = new CachedClip(ticks, length, decoded);
+                wavCacheOrder.Add(file);
+                cachedTotalSamples += decoded.Length;
+            }
+        }
+        return decoded;
+    }
+
+    void EnsureOutput()
+    {
+        if (device != null) return;
+        var player = createDevice();
+        try
+        {
+            player.Init(new SampleToWaveProvider16(this));
+            player.Play();
+            device = player;
+        }
+        catch { player.Dispose(); throw; }
+    }
+
+    void PlayThunder(float volume)
+    {
+        if (closed || !float.IsFinite(volume) || volume<=0) return;
+        AudioVoiceHandle handle = default;
+        try
+        {
+            SyncMixer();
+            handle = mixer.PlayPcm(Thunder.Value, new AudioPlayOptions { Volume=Math.Min(1,volume) });
+            if (handle.IsValid) EnsureOutput();
+        }
+        catch (Exception error)
+        {
+            if (handle.IsValid) mixer.Stop(handle);
+            CuiGuang.Debug.Log("雷声播放失败 · " + error.Message);
+        }
     }
 
     void Play(AudioSourceComponent sound)
     {
         if (closed || !float.IsFinite(sound.Volume) || sound.Volume <= 0) return;
-        Voice? pending = null;
+        AudioVoiceHandle handle = default;
         try
         {
-            pending = new Voice(LocalPath(root, sound.File), sound.Loop, Math.Min(sound.Volume, 1));
-            if (device == null)
+            string path = LocalPath(root, sound.File);
+            SyncMixer();
+            var owner = sound.Spatial || sound.Loop
+                ? session.Scene.Objects.FirstOrDefault(o => o.Components.Contains(sound))
+                : null;
+            var options = new AudioPlayOptions
             {
-                var player = createDevice();
-                try
-                {
-                    player.Init(new SampleToWaveProvider16(this));
-                    player.Play();
-                    device = player;
-                }
-                catch { player.Dispose(); throw; }
-            }
-            lock (voices)
-            {
-                if (voices.Count == 32) Remove(0);
-                voices.Add(pending);
-                pending = null;
-            }
+                Bus = sound.Bus,
+                Position = sound.Spatial ? owner?.WorldPosition : null,
+                MinDistance = sound.MinDistance,
+                MaxDistance = sound.MaxDistance,
+                Loop = sound.Loop,
+                Volume = Math.Min(sound.Volume, 1),
+                // The host caches small WAVs by file version. Other files stream directly.
+                Stream = true
+            };
+            handle = TryGetCachedWav(path) is { Length: > 0 } cached
+                ? mixer.PlayStereoPcm(cached, options)
+                : mixer.Play(path, options);
+            if (!handle.IsValid) throw new InvalidDataException("不支持的音频编码或文件损坏。");
+            EnsureOutput();
+            if (owner != null) attached.Add((handle, owner, sound));
         }
         catch (Exception error)
         {
+            if (handle.IsValid) mixer.Stop(handle);
             CuiGuang.Debug.Log($"音频 {sound.File} · {error.Message}");
         }
-        finally { pending?.Dispose(); }
     }
 
-    sealed class Voice : IDisposable
+    // Scene data is read only on the main thread. The device callback receives
+    // PCM and cached listener/emitter positions, never live GameObjects.
+    public void Sync(FlyCamera listener, bool pause)
     {
-        readonly WaveStream stream;
-        readonly ISampleProvider samples;
-        readonly bool loop;
-        public Voice(string file, bool loop, float volume)
+        SyncMixer();
+        Paused = pause;
+        mixer.SetListener(listener.Position, listener.Forward, listener.Up);
+        for (int i = attached.Count - 1; i >= 0; i--)
         {
-            this.loop = loop;
-            stream = Path.GetExtension(file).Equals(".wav", StringComparison.OrdinalIgnoreCase)
-                ? new WaveFileReader(file)
-                : new Mp3FileReaderBase(file, static format => new AcmMp3FrameDecompressor(format));
-            try
+            var (handle, owner, sound) = attached[i];
+            if (!mixer.IsPlaying(handle)) attached.RemoveAt(i);
+            else if (!owner.Components.Contains(sound) || !session.Scene.Objects.Contains(owner))
             {
-                var format = stream.WaveFormat;
-                if (format.Channels is not (1 or 2) || format.SampleRate is < 8000 or > 192000)
-                    throw new InvalidDataException("请使用 8 至 192 kHz 单声道或双声道音频。");
-                var source = stream.ToSampleProvider();
-                if (format.Channels == 1) source = source.ToStereo();
-                if (format.SampleRate != Rate) source = new WdlResamplingSampleProvider(source, Rate);
-                samples = new VolumeSampleProvider(source) { Volume = volume };
+                mixer.Stop(handle);
+                attached.RemoveAt(i);
             }
-            catch { stream.Dispose(); throw; }
+            else if (sound.Spatial) mixer.SetPosition(handle, owner.WorldPosition);
         }
-
-        public int Read(float[] buffer, int count)
-        {
-            int written = 0;
-            while (written < count)
-            {
-                int n = samples.Read(buffer, written, count - written);
-                if (n == 0 && loop)
-                {
-                    stream.Position = 0;
-                    n = samples.Read(buffer, written, count - written);
-                }
-                if (n == 0) break; // avoid spinning if a looping clip is empty
-                written += n;
-            }
-            return written;
-        }
-        public void Dispose() => stream.Dispose();
     }
 
-    void Remove(int index)
+    void SyncMixer()
     {
-        var voice = voices[index];
-        voices.RemoveAt(index);
-        voice.Dispose();
+        if (mix == session.Mixer) return;
+        mix = session.Mixer;
+        mixer.SetBusVolume(AudioBus.Master, mix.Master);
+        mixer.SetBusVolume(AudioBus.Music, mix.Music);
+        mixer.SetBusVolume(AudioBus.Sfx, mix.Effects);
+        mixer.SetBusVolume(AudioBus.Voice, mix.Voice);
     }
 
-    // Runs on the audio callback thread. Stream in bounded chunks, without
-    // loading an entire soundtrack into memory or blocking the graphics thread.
     public int Read(float[] buffer, int offset, int count)
     {
+        if (!paused) return mixer.Read(buffer, offset, count);
         Array.Clear(buffer, offset, count);
-        if (paused) return count;
-        lock (voices)
-        {
-            if (scratch.Length < count) scratch = new float[count];
-            for (int i = voices.Count - 1; i >= 0; --i)
-            {
-                int read;
-                try { read = voices[i].Read(scratch, count); }
-                catch (Exception error)
-                {
-                    CuiGuang.Debug.Log("音频解码失败 · " + error.Message);
-                    read = 0;
-                }
-                for (int j = 0; j < read; j++) buffer[offset + j] += scratch[j];
-                if (read < count) Remove(i);
-            }
-        }
         return count;
     }
 
@@ -150,9 +219,13 @@ internal sealed class GameAudio : ISampleProvider, IDisposable
         if (closed) return;
         closed = true;
         session.PlayAudio -= Play;
+        session.PlayThunder -= PlayThunder;
         try { device?.Dispose(); }
         catch (Exception error) { CuiGuang.Debug.Log("关闭音频失败 · " + error.Message); }
-        lock (voices)
-            while (voices.Count > 0) Remove(voices.Count - 1);
+        mixer.Dispose();
+        attached.Clear();
+        wavCache.Clear();
+        wavCacheOrder.Clear();
+        cachedTotalSamples = 0;
     }
 }

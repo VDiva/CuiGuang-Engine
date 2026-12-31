@@ -1,0 +1,881 @@
+{
+  "format": "CGP1",
+  "version": 1,
+  "name": "ItemDetails",
+  "sunIntensity": 1,
+  "shadows": true,
+  "objects": [
+    {
+      "MaterialSlots": {},
+      "Name": "ItemDetails",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0,
+            "Y": 0
+          },
+          "AnchorMax": {
+            "X": 1,
+            "Y": 1
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 0
+          },
+          "SizeDelta": {
+            "X": 0,
+            "Y": 0
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "uiCanvas",
+          "RenderMode": 0,
+          "CameraId": null,
+          "PlaneDistance": 100,
+          "PixelPerfect": false,
+          "OverrideSorting": false,
+          "SortingOrder": 0,
+          "SortingLayerId": 0,
+          "TargetDisplay": 0,
+          "ScaleFactor": 1,
+          "ReferencePixelsPerUnit": 100,
+          "ScaleMode": 1,
+          "ScreenMatchMode": 0,
+          "ReferenceResolution": {
+            "X": 1280,
+            "Y": 720
+          },
+          "MatchWidthOrHeight": 0.5,
+          "Enabled": true
+        },
+        {
+          "$component": "uiController",
+          "Kind": 0,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Bg",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0,
+            "Y": 0
+          },
+          "AnchorMax": {
+            "X": 1,
+            "Y": 1
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 0
+          },
+          "SizeDelta": {
+            "X": 0,
+            "Y": 0
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 18,
+          "Color": "#B6070F19",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Widget": {
+            "Kind": 1,
+            "RaycastTarget": true,
+            "PreserveAspect": false,
+            "Fill": 1,
+            "Picture": null,
+            "UV": {
+              "X": 0,
+              "Y": 0,
+              "Z": 1,
+              "W": 1
+            },
+            "Min": 0,
+            "Max": 1,
+            "Value": 0,
+            "Direction": 0,
+            "WholeNumbers": false,
+            "Checked": false,
+            "CharacterLimit": 0,
+            "ReadOnly": false,
+            "Calls": [],
+            "EndEdit": []
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "uiController",
+          "Kind": 6,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "Bg",
+      "MaterialId": "",
+      "ParentIndex": 0
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "View",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 0
+          },
+          "SizeDelta": {
+            "X": 504,
+            "Y": 342
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 20,
+          "Color": "#142838",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Widget": {
+            "Kind": 1,
+            "RaycastTarget": true,
+            "PreserveAspect": false,
+            "Fill": 1,
+            "Picture": null,
+            "UV": {
+              "X": 0,
+              "Y": 0,
+              "Z": 1,
+              "W": 1
+            },
+            "Min": 0,
+            "Max": 1,
+            "Value": 0,
+            "Direction": 0,
+            "WholeNumbers": false,
+            "Checked": false,
+            "CharacterLimit": 0,
+            "ReadOnly": false,
+            "Calls": [],
+            "EndEdit": []
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "uiController",
+          "Kind": 6,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View",
+      "MaterialId": "",
+      "ParentIndex": 0
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Line",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 169
+          },
+          "SizeDelta": {
+            "X": 504,
+            "Y": 4
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 20,
+          "Color": "#F2C88E",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Widget": {
+            "Kind": 1,
+            "RaycastTarget": true,
+            "PreserveAspect": false,
+            "Fill": 1,
+            "Picture": null,
+            "UV": {
+              "X": 0,
+              "Y": 0,
+              "Z": 1,
+              "W": 1
+            },
+            "Min": 0,
+            "Max": 1,
+            "Value": 0,
+            "Direction": 0,
+            "WholeNumbers": false,
+            "Checked": false,
+            "CharacterLimit": 0,
+            "ReadOnly": false,
+            "Calls": [],
+            "EndEdit": []
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View/Line",
+      "MaterialId": "",
+      "ParentIndex": 2
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Category",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 111
+          },
+          "SizeDelta": {
+            "X": 468,
+            "Y": 42
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "药 品    /    物 品 详 情",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 17,
+          "Color": "#F2C88E",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": false,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 4,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View/Category",
+      "MaterialId": "",
+      "ParentIndex": 2
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Item",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 42
+          },
+          "SizeDelta": {
+            "X": 464,
+            "Y": 88
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "回春丹",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 42,
+          "Color": "#FFF5E8",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": true,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 4,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View/Item",
+      "MaterialId": "",
+      "ParentIndex": 2
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Description",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": -20
+          },
+          "SizeDelta": {
+            "X": 470,
+            "Y": 40
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "随身携带的丹药，用于恢复生命值。",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 19,
+          "Color": "#BDD5E1",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": false,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 4,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View/Description",
+      "MaterialId": "",
+      "ParentIndex": 2
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "Back",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": -99
+          },
+          "SizeDelta": {
+            "X": 262,
+            "Y": 52
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 1,
+          "Text": "返回背包    [ B ]",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 20,
+          "Color": "#F4D098",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Widget": {
+            "Kind": 0,
+            "RaycastTarget": true,
+            "PreserveAspect": false,
+            "Fill": 1,
+            "Picture": null,
+            "UV": {
+              "X": 0,
+              "Y": 0,
+              "Z": 1,
+              "W": 1
+            },
+            "Min": 0,
+            "Max": 1,
+            "Value": 0,
+            "Direction": 0,
+            "WholeNumbers": false,
+            "Checked": false,
+            "CharacterLimit": 0,
+            "ReadOnly": false,
+            "Calls": [],
+            "EndEdit": []
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "PrefabNodeId": "View/Back",
+      "MaterialId": "",
+      "ParentIndex": 2
+    }
+  ]
+}

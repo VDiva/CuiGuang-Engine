@@ -50,6 +50,7 @@ if (args is ["--export", var template, var folder])
 }
 using var lib = new ScriptLibrary(scripts);
 CuiGuang.Debug.Sink = Console.WriteLine;
+PredictionChecks.Run();
 using (var host = new PlaySession(scene.Clone()))
 using (var client = new PlaySession(scene.Clone()))
 {
@@ -114,10 +115,15 @@ using (var client = new PlaySession(scene.Clone()))
     Wait(() => s.Objects.Count == 1, host);
     Check(t.Objects.Count == 0 && !client.Scene.Objects.Contains(second.Actor) &&
         client.Scene.Objects.Count == scene.Objects.Count, "Client hierarchy removed");
+    s.JoinCheckpoint = new Vector3(2,1,2);
     Key(client,"J");
     Wait(() => t.LocalPlayer != null && t.Objects.Count == 2, host, client);
     Check(t.LocalPlayerId != second.OwnerId && Field<int>(Script(t.Objects[first.NetId]),"Health") == 80,
         "Late join receives full state");
+    Check(t.LocalPlayer!.Actor.WorldPosition == s.JoinCheckpoint && s.Objects[t.LocalPlayer.NetId].Actor.WorldPosition == s.JoinCheckpoint,
+        "Rejoin uses the host checkpoint even when OnStartServer sets an initial formation");
+    try { t.JoinCheckpoint = Vector3.Zero; throw new Exception("Client changed checkpoint"); }
+    catch (InvalidOperationException) { }
     s.Room.SetReady(true);
     t.Room.SetReady(true);
     Wait(() => s.Room.AllReady, host, client);
@@ -206,12 +212,249 @@ using (var client = new PlaySession(World.Create(false)))
     Console.WriteLine("PASS  KCP server / spawn / NetworkTransform / NetworkAnimator / despawn");
 }
 
+foreach (bool relative in new[] { false, true })
+using (var host = new PlaySession(World.Create(false)))
+using (var client = new PlaySession(World.Create(false)))
+{
+    host.Start();
+    client.Start();
+    var s = host.Network;
+    var t = client.Network;
+    foreach (var manager in new[] { s, t })
+    {
+        manager.SyncPlatformParents = relative;
+        manager.RegisterPrefab("unit", () => new GameObject("Unit")
+        {
+            Components = { new NetworkTransform { Interpolation = 0 }, new AnimatorComponent(), new NetworkAnimator() }
+        });
+    }
+    var listener = TcpTransport.Listen(0);
+    var wire = new DelayPose(listener);
+    s.StartServer(wire, "unit");
+    var rider = s.Spawn("unit", position: new(1,2,0));
+    var platform = s.Spawn("unit", position: new(80,0,0));
+    platform.Actor.Rotation = new(0,90,0);
+    platform.Actor.Scale = new(2);
+    Check(host.Scene.Reparent(rider.Actor, platform.Actor, false), "Attach before late join");
+    s.JoinCheckpoint = rider.Actor.WorldPosition;
+    s.InterestRadius = 8;
+    t.StartClient(TcpTransport.Connect("127.0.0.1", listener.Port));
+    Wait(() => t.Objects.Count == 3, host, client);
+    var copy = t.Objects[rider.NetId].Actor;
+    var deck = t.Objects[platform.NetId].Actor;
+    bool Aligned() => Vector3.Distance(copy.WorldPosition, rider.Actor.WorldPosition) < .0001f &&
+        MathF.Abs(Quaternion.Dot(copy.WorldRotation, rider.Actor.WorldRotation)) > .9999f;
+    Check(Aligned() && (relative ? copy.Parent == deck && copy.Position == rider.Actor.Position :
+        copy.Parent == null && Vector3.Distance(copy.Scale, new Vector3(2)) < .0001f),
+        "Late join resolves rider before platform, world-scale transform and world-space AOI");
+    platform.Actor.Position += Vector3.UnitX;
+    platform.Actor.Rotation = new(0,150,0);
+    Wait(Aligned, host, client);
+    s.InterestFilter = (_, id) => id != platform;
+    Wait(() => !t.Objects.ContainsKey(platform.NetId), host, client);
+    Check(copy.Parent == null && Aligned(), "AOI detaches riders in world space");
+    platform.Actor.Position += Vector3.UnitZ;
+    Wait(Aligned, host, client);
+    s.InterestFilter = null;
+    Wait(() => t.Objects.ContainsKey(platform.NetId), host, client);
+    Check(Aligned() && (!relative || copy.Parent == t.Objects[platform.NetId].Actor), "AOI restores local platform pose");
+    s.Destroy(platform);
+    Wait(() => !t.Objects.ContainsKey(platform.NetId), host, client);
+    Check(rider.Actor.Parent == null && copy.Parent == null && s.Objects.ContainsKey(rider.NetId) && t.Objects.ContainsKey(rider.NetId) &&
+        Aligned(), "Destroying platform keeps rider alive");
+    s.InterestRadius = 0;
+    for (int i=0;i<4;i++) {host.Step(.05f); client.Step(.05f);}
+    foreach (float interpolation in new[] { 0f, .1f })
+    {
+        copy.Get<NetworkTransform>()!.Interpolation = interpolation;
+        wire.DelayNext = true;
+        rider.Actor.Position += 10 * Vector3.UnitZ;
+        host.Step(.05f);
+        Check(wire.Held, "Held an unreliable pose");
+        rider.Actor.Position += 10 * Vector3.UnitZ;
+        Wait(Aligned, host, client);
+        // Send a reliable spawn behind the old pose to prove the delayed packet was consumed.
+        wire.Release();
+        var marker = s.Spawn("unit");
+        Wait(() => t.Objects.ContainsKey(marker.NetId), host, client);
+        Check(Aligned(), "Out-of-order snap or teleport cannot rewind newer pose");
+    }
+    Check(s.StateSendRate==20, "Default 20 Hz replication");
+    s.StateSendRate = 40;
+    wire.DelayNext = true;
+    rider.Actor.Position += 10 * Vector3.UnitZ;
+    host.Step(.025f);
+    Check(wire.Held, "Configurable state interval");
+    rider.Actor.Get<AnimatorComponent>()!.Clip = 123;
+    host.Step(.025f);
+    Wait(() => copy.Get<AnimatorComponent>()!.Clip==123,client);
+    Check(Aligned(), "Reliable animator delta confirms lost final pose");
+    wire.Release();
+    Console.WriteLine($"PASS  CGN{(relative ? 3 : 2)} / late join / moving platform / AOI / despawn / stale teleports");
+}
+
+using (var host = new PlaySession(World.Create(false)))
+using (var guest1 = new PlaySession(World.Create(false)))
+using (var guest2 = new PlaySession(World.Create(false)))
+using (var guest3 = new PlaySession(World.Create(false)))
+{
+    var games = new[] { host, guest1, guest2, guest3 };
+    var clock = new SimulationClock();
+    var listener = TcpTransport.Listen(0);
+    var wire = new SimulatedTransport(listener, 50, .02, 123, clock);
+    foreach (var game in games)
+    {
+        game.Start();
+        game.Network.RegisterPrefab("unit", () => new GameObject("Unit") { Components = { new NetworkTransform() } });
+        if (game == host) game.Network.StartHost(wire, "unit", 4);
+        else game.Network.StartClient(new SimulatedTransport(TcpTransport.Connect("127.0.0.1", listener.Port), 50, .02, 123, clock));
+    }
+    void Frame()
+    {
+        clock.Advance(25);
+        foreach (var game in games)
+        {
+            game.Step(.025f);
+            Check(game.Network.Active, game.Network.LastError ?? "Simulation unexpectedly disconnected");
+        }
+        Thread.Sleep(1);
+    }
+    for (int i=0; i<1000 && games.Any(g=>g.Network.Objects.Count!=4); i++) Frame();
+    Check(games.All(g=>g.Network.Objects.Count==4 && g.Network.Room.Players.Count==4), "Four players joined");
+    var mover = host.Network.LocalPlayer!;
+    for (int i=1;i<=160;i++)
+    {
+        mover.Actor.Position = new(i*.1f,1,0);
+        Frame();
+        Frame();
+        if (i==1) Check(guest1.Network.Objects[mover.NetId].Actor.Position==Vector3.Zero, "Simulated motion is delayed");
+    }
+    bool Converged() => games.All(g=>g.Network.Objects[mover.NetId].Actor.Position==mover.Actor.Position);
+    for (int i=0;i<12;i++) Frame(); // two idle ticks plus transit and interpolation of the reliable confirmation
+    for (int i=0;i<1000 && (!Converged() || wire.PendingPackets!=0);i++) Frame();
+    Check(Converged() && wire.DroppedPackets>0 && wire.PendingPackets==0,
+        $"Reliable resting pose after lost movement (converged={Converged()}, dropped={wire.DroppedPackets}, queued={wire.PendingPackets})");
+    Console.WriteLine($"PASS  four TCP players / simulated 100 ms RTT / 2% unreliable loss ({wire.DroppedPackets} dropped) / final convergence");
+}
+
+// Real sockets plus a per-frame send counter: localhost may drain even a 600+
+// packet burst fast enough to mask an unbounded handshake on a slower link.
+using (var host = new PlaySession(World.Create(false)))
+using (var client = new PlaySession(World.Create(false)))
+{
+    host.Start();
+    client.Start();
+    var s = host.Network;
+    var t = client.Network;
+    foreach (var manager in new[] { s, t })
+        manager.RegisterPrefab("unit", () => new GameObject("Unit") { Components = { new NetworkTransform() } });
+    var listener = WebSocketTransport.Listen(0);
+    var counter = new SpawnCounter(listener);
+    s.StartHost(counter, "unit");
+    s.Room.SetReady(true);
+    Check(s.Room.StartGame(), "Start a game before the second player connects");
+    var units = Enumerable.Range(0, 640).Select(i => s.Spawn("unit", position: new Vector3(i, 0, 0))).ToArray();
+    t.StartClient(WebSocketTransport.Connect("127.0.0.1", listener.Port));
+    void StepUntil(Func<bool> condition)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!condition())
+        {
+            host.Step(.05f);
+            client.Step(.05f);
+            Check(s.Active && t.Active, s.LastError ?? t.LastError ?? "Large room disconnected");
+            if (clock.ElapsedMilliseconds > 10000)
+                throw new TimeoutException($"Large room synchronization stalled at {t.Objects.Count}/{s.Objects.Count}");
+            Thread.Sleep(2);
+        }
+    }
+    StepUntil(() => t.LocalPlayer != null);
+    Check(t.Room.Started && t.Objects.Count < units.Length && counter.First == t.LocalPlayer!.NetId,
+        "The local avatar must be available before the initial snapshot finishes");
+    var moved = units[^1];
+    moved.Actor.Position += Vector3.UnitY;
+    var removed = units[^2];
+    s.Destroy(removed);
+    var replacement = s.Spawn("unit");
+    StepUntil(() => t.Objects.Count == s.Objects.Count && t.Objects.ContainsKey(replacement.NetId));
+    Check(t.Objects.Count == 642 && !t.Objects.ContainsKey(removed.NetId) &&
+        t.Objects[moved.NetId].Actor.Position == moved.Actor.Position, "Paced snapshots use current object state");
+    Check(counter.Peak <= 64 && counter.Batches >= 11, $"Unpaced initial snapshot: peak {counter.Peak} spawns");
+    s.InterestFilter = (_, actor) => actor.IsPlayer;
+    StepUntil(() => t.Objects.Count == 2);
+    Check(counter.PeakDestroys <= 64, $"Unpaced AOI removals: peak {counter.PeakDestroys} destroys");
+    s.InterestFilter = null;
+    StepUntil(() => t.Objects.Count == s.Objects.Count);
+    Check(counter.Peak <= 64 && s.Objects.Keys.All(t.Objects.ContainsKey), "AOI re-entry must also be paced");
+    Console.WriteLine("PASS  WebSocket late join with 642 objects / owner first / paced snapshots / AOI re-entry");
+}
+
 using (var game = new PlaySession(scene.Clone()))
 {
     game.Start(lib);
     Key(game, "O");
     Check(!game.Network.Active && game.Network.LastError?.Contains("SteamAppId") == true, "Steam requires an explicit App ID");
     Console.WriteLine("PASS  Steam configuration failure stays offline");
+}
+
+sealed class SimulationClock : TimeProvider
+{
+    long time;
+    public override long TimestampFrequency => 1000;
+    public override long GetTimestamp() => time;
+    public void Advance(int milliseconds) => time += milliseconds;
+}
+
+sealed class DelayPose(INetworkTransport source) : INetworkTransport
+{
+    ulong target;
+    byte[]? delayed;
+    public bool DelayNext;
+    public bool Held => delayed != null;
+    public bool IsServer => source.IsServer;
+    public void Poll(Action<NetworkEvent> dispatch) => source.Poll(dispatch);
+    public void Send(ulong peer, byte[] payload) => source.Send(peer, payload);
+    public void Send(ulong peer, ReadOnlySpan<byte> payload, DeliveryMode mode)
+    {
+        if (DelayNext && mode == DeliveryMode.Unreliable)
+        {
+            DelayNext = false;
+            target = peer;
+            delayed = payload.ToArray();
+        }
+        else source.Send(peer, payload, mode);
+    }
+    public void Release() { source.Send(target, delayed!); delayed = null; }
+    public void Disconnect(ulong peer) => source.Disconnect(peer);
+    public void Dispose() => source.Dispose();
+}
+
+sealed class SpawnCounter(INetworkTransport source) : INetworkTransport
+{
+    int count, destroys;
+    public bool IsServer => source.IsServer;
+    public int Peak { get; private set; }
+    public int PeakDestroys { get; private set; }
+    public int Batches { get; private set; }
+    public uint First { get; private set; }
+    public void Poll(Action<NetworkEvent> dispatch)
+    {
+        count = destroys = 0;
+        source.Poll(dispatch);
+    }
+    public void Send(ulong peer, byte[] payload)
+    {
+        if (payload[0] == 5)
+        {
+            if (First == 0) First = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(1));
+            if (++count == 1) Batches++;
+            Peak = Math.Max(Peak, count);
+        }
+        else if (payload[0] == 7) PeakDestroys = Math.Max(PeakDestroys, ++destroys);
+        source.Send(peer, payload);
+    }
+    public void Disconnect(ulong peer) => source.Disconnect(peer);
+    public void Dispose() => source.Dispose();
 }
 
 sealed class RewriteCommand(INetworkTransport source, uint target) : INetworkTransport

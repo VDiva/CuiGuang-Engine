@@ -38,6 +38,7 @@ partial class Studio
     UIElement sceneTools = null!, tabHeader = null!;
     Grid documentArea = null!;
     RowDefinition drawerSize = null!;
+    Button drawerButton = null!;
     bool drawerOpen;
     double drawerHeight = 210;
 
@@ -47,8 +48,7 @@ partial class Studio
         var scroller = new ScrollViewer { Content = documentTabs, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, Focusable = false };
         scroller.PreviewMouseWheel += (_, e) => { scroller.ScrollToHorizontalOffset(scroller.HorizontalOffset - Math.Sign(e.Delta) * 140); e.Handled = true; };
-        var tools = Row(Btn(Caption("folder", "项目"), "显示项目资源  Ctrl+空格", ToggleDrawer),
-            Tool("plus", "新建资源", AddAssetMenu), Tool("save", "全部保存", () => SaveDocuments(true)),
+        var tools = Row(Tool("plus", "新建资源", AddAssetMenu), Tool("save", "全部保存", () => SaveDocuments(true)),
             Tool("down", "所有标签页", () => Menu(null, documents.Select(d => (d.Label.Text, d.Extension, (Action)(() => ActivatePage(d)))).ToArray())));
         tabHeader = Box(Docked(null, tools, scroller), Dark, 35);
         DockPanel.SetDock(tabHeader, Dock.Top);
@@ -62,7 +62,8 @@ partial class Studio
         documentArea.Children.Add(documentSurface);
         var resize = new GridSplitter { Height = 5, Background = B(Edge), HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Center, ResizeDirection = GridResizeDirection.Rows };
-        var drawer = Below(Box(Docked(Caption("folder", "项目", Accent).Margin(10), drawerActions, new Border()), Header, 32), drawerBody);
+        var drawer = Below(Box(Docked(Caption("folder", "内容浏览器", Accent).Margin(10),
+            Row(drawerActions, Tool("close", "收起内容抽屉  Ctrl+空格", ToggleDrawer)), new Border()), Dark, 32), drawerBody);
         drawer.ClipToBounds = true;
         Grid.SetRow(resize, 1); Grid.SetRow(drawer, 2);
         documentArea.Children.Add(resize); documentArea.Children.Add(drawer);
@@ -73,7 +74,20 @@ partial class Studio
 
     void ToggleDrawer()
     {
-        if (activePage == null || floatingWindows.ContainsKey(Pane.Project)) { ShowPane(Pane.Project); return; }
+        if (activePage == null || floatingWindows.ContainsKey(Pane.Project))
+        {
+            // Never hide unrelated tabs, floating windows or the last group.
+            var browser = layout.Find(Pane.Project);
+            if (zoom == null && browser != null && browser != layout.Root && browser != collapsedBrowser
+                && browser.Active == Pane.Project && browser.Tabs.All(p => p is Pane.Project or Pane.Console))
+            {
+                collapsedBrowser = browser;
+                BuildWorkspace();
+                if (screen.IsVisible) screen.Focus();
+            }
+            else ShowPane(Pane.Project);
+            return;
+        }
         if (drawerOpen) drawerHeight = Math.Max(150, drawerSize.ActualHeight);
         drawerOpen = !drawerOpen;
         UpdateDrawer();
@@ -89,10 +103,15 @@ partial class Studio
     {
         if (documentArea == null) return;
         bool show = activePage != null && drawerOpen && !floatingWindows.ContainsKey(Pane.Project);
+        bool visible = activePage != null ? show :
+            zoom == Pane.Project || zoom == null && collapsedBrowser == null && layout.Find(Pane.Project)?.Active == Pane.Project;
+        Highlight(drawerButton, visible);
         drawerSize.MinHeight = show ? 135 : 0;
         drawerSize.Height = new GridLength(show ? Math.Min(drawerHeight, Math.Max(140, ActualHeight * .42)) : 0);
         documentArea.Children[1].Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        if (!show || drawerBody.Child != null) return;
+        if (!show) return;
+        if (assetsPending) RebuildAssets();
+        if (drawerBody.Child != null) return;
         var spec = panels[Pane.Project];
         foreach (var host in panelHosts)
             if (host.Child == spec.Body || host.Child == spec.Actions) host.Child = null;
@@ -120,6 +139,13 @@ partial class Studio
     void LayoutPages()
     {
         bool editing = activePage != null;
+        bool firstScene = !editing && deferredDesktop;
+        if (firstScene)
+        {
+            if (tablesChanged) ProjectAction(() => SyncProject(false));
+            if (loadedScene == null) LoadDeferredScene();
+            deferredDesktop = false;
+        }
         firstPage.Child = secondPage.Child = null;
         documentSurface.Children.Clear();
         documentSurface.ColumnDefinitions.Clear();
@@ -127,6 +153,11 @@ partial class Studio
         desktop.Visibility = sceneTools.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
         if (!editing && drawerBody.Child != null) { ReleaseDrawer(); BuildWorkspace(); }
         UpdateDrawer();
+        if (firstScene)
+        {
+            RefreshAll();
+            RestoreFloating();
+        }
         if (editing)
         {
             firstPage.Child = activePage!.Frame;
@@ -157,7 +188,7 @@ partial class Studio
             var label = d?.Label ?? homeLabel;
             if (label.Parent is Panel old) old.Children.Remove(label);
             label.MaxWidth = 168;
-            label.Foreground = B(current ? Accent : Fg);
+            label.Foreground = B(current ? Fg : Soft);
             var main = Btn(Row(Icon(d == null ? "scene" : d.Floating != null ? "expand" : AssetKindOf(d.Extension)?.Icon ?? "frame",
                 current ? Accent : Soft), label.Margin(7,0,1)), d == null ? "返回场景" : "", () => ActivatePage(d));
             var row = Row(main);
@@ -192,9 +223,10 @@ partial class Studio
                 };
                 row.MouseDown += (_, e) => { if (e.ChangedButton == MouseButton.Middle) ClosePage(d); };
             }
-            var tab = Box(row, current ? Header : Dark, 34);
-            tab.BorderThickness = new(0, 0, 1, 2);
-            tab.BorderBrush = B(current ? Accent : Edge);
+            var tab = Box(row.Margin(6), current ? Header : Dark, 33).Margin(1, 2, 0, 0);
+            tab.CornerRadius = new(4, 4, 0, 0);
+            tab.BorderThickness = new(0, 2, 0, 0);
+            tab.BorderBrush = B(current ? FocusBlue : Dark);
             documentTabs.Children.Add(tab);
             if (current) Dispatcher.InvokeAsync(() => tab.BringIntoView());
         }

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using CuiGuang.Core;
 using CuiGuang.Rendering;
 
@@ -13,18 +14,81 @@ namespace CuiGuang.StudioBridge;
 // The D3D swap chain targets the native viewport directly, never streaming pixels to Rust.
 static partial class Program
 {
-    static void Reply(object data) => Console.WriteLine(JsonSerializer.Serialize(data));
+    static readonly object replyLock = new();
+
+    static void Reply(object data, ulong? reqId = null)
+    {
+        string line;
+        if (reqId is { } id && JsonSerializer.SerializeToNode(data) is JsonObject obj)
+        {
+            obj["reqId"] = id;
+            line = obj.ToJsonString();
+        }
+        else
+        {
+            line = JsonSerializer.Serialize(data);
+        }
+        lock (replyLock)
+        {
+            Console.Out.WriteLine(line);
+            Console.Out.Flush();
+        }
+    }
 
     static int Main(string[] args)
     {
+        if (args is ["--mcp"]) return McpServer.RunAsync().GetAwaiter().GetResult();
+        if (args is ["--model-studio", ..] or ["--check-model-studio", ..] or ["--create-fbx", ..] or ["--mcp-workbench",_,_,_])
+            return Modeling.ModelStudio.Run(args);
+        CuiGuang.Gameplay.AdventureDemo.Register();
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        if (args is ["--thumbnail-worker"]) return ThumbnailWorker.Run();
+        if (args is ["--review-game", var projectPath, var targetName])
+        {
+            try
+            {
+                var doc = new StudioDocument();
+                doc.Open(projectPath);
+                var root = doc.ProjectRoot.Length==0 ? null : doc.ProjectRoot;
+                var current=doc.ExplicitProject
+                    ? ProjectSettings.ResolveScene(root,ProjectSettings.Load(root).StartScene,doc.Scene) : doc.Scene;
+                var report=Runtime.ReleaseReview.Scan(current,root,targetName);
+                Reply(new {ok=true, report, text=report.Report()});
+                return 0;
+            }
+            catch (Exception ex) { Reply(new {ok=false,message=ex.GetBaseException().Message}); return 1; }
+        }
+        if (args is ["--export-game", var input, var platform, var destination])
+        {
+            try
+            {
+                var document = new StudioDocument();
+                document.Open(input);
+                var root = document.ProjectRoot.Length == 0 ? null : document.ProjectRoot;
+                if (document.ExplicitProject)
+                {
+                    Editor.ProjectTables.Sync(root!);
+                    Editor.UiPrefabScripts.Sync(root!);
+                }
+                var scene = document.ExplicitProject
+                    ? ProjectSettings.ResolveScene(root,ProjectSettings.Load(root).StartScene,document.Scene) : document.Scene;
+                string[] scripts = document.ExplicitProject ? Runtime.RuntimeAssets.GameScripts(root!) : [];
+                var target = Editor.GameExport.BuildAsync(destination,scene,root,scripts,
+                    diagnostics => { foreach (var issue in diagnostics) Console.Error.WriteLine(issue.Message); },platform)
+                    .GetAwaiter().GetResult();
+                Reply(new {ok=true,path=target});
+                return 0;
+            }
+            catch(Exception ex) { Reply(new { ok=false,message=ex.GetBaseException().Message }); return 1; }
+        }
         if (args is ["--create-project", ..])
         {
             try
             {
-                if (args.Length != 3) throw new ArgumentException("请指定项目目录和 2d 或 3d 模板。");
+                if (args.Length is not (3 or 4)) throw new ArgumentException("请指定项目目录、2d 或 3d 模板，还可指定渲染管线。");
+                var preset = args.Length == 4 ? ProjectStarter.ParsePipeline(args[3]) : RenderPipelinePreset.BuiltIn;
                 var document = new StudioDocument();
-                document.CreateProject(args[1],args[2]);
+                document.CreateProject(args[1],args[2],preset);
                 Reply(new { ok=true, path=document.ProjectFile });
                 return 0;
             }
@@ -40,7 +104,12 @@ static partial class Program
             return 0;
         }
         if (args is ["--check-document", var folder]) return CheckDocument(folder);
+        if (args is ["--check-workspaces", var scenes]) return CheckWorkspaces(scenes);
+        if (args is ["--check-blueprints"]) return CheckBlueprintDebug();
+        if (args is ["--check-mcp-tools"]) return CheckMcpTools();
         if (args is ["--check-assets", var scratch]) return CheckResources(scratch,true);
+        if (args is ["--check-links", var linkFolder]) { CheckLinkedAssets(linkFolder); return 0; }
+        if (args is ["--check-organizer", var assetFolder]) return CheckOrganizer(assetFolder);
         bool checkFlight = args is ["--viewport", _, "--check-flight"];
         if ((!checkFlight && args is not ["--viewport", _]) || !nint.TryParse(args[1], CultureInfo.InvariantCulture, out nint hwnd))
             return 2;
@@ -48,10 +117,12 @@ static partial class Program
         try
         {
             using var studio = new Viewport(hwnd,checkFlight);
-            using var commands = new BlockingCollection<(string Text,double Received)>(128);
+            using var commands = new BlockingCollection<(string Text,double Received,McpSession.Request? Mcp)>(128);
+            using var mcp = new McpSession(request => commands.TryAdd(("",studio.Clock,request)));
+            mcp.Refresh();
             _ = Task.Run(() =>
             {
-                try { while (Console.ReadLine() is { } line) commands.Add((line,studio.Clock)); }
+                try { while (Console.ReadLine() is { } line) commands.Add((line,studio.Clock,null)); }
                 finally { commands.CompleteAdding(); }
             });
             while (!commands.IsCompleted)
@@ -62,12 +133,21 @@ static partial class Program
                     int batch = 0;
                     do
                     {
+                        if (line.Mcp is { } request)
+                        {
+                            request.Execute(studio.Mcp, line.Received);
+                            continue;
+                        }
+                        ulong? reqId = null;
                         try
                         {
                             using var message = JsonDocument.Parse(line.Text);
-                            studio.Handle(message.RootElement,line.Received);
+                            if (message.RootElement.TryGetProperty("reqId", out var idNode) && idNode.TryGetUInt64(out var parsedId))
+                                reqId = parsedId;
+                            studio.Handle(message.RootElement, line.Received, reqId);
+                            if (message.RootElement.GetProperty("op").ValueEquals("dialog")) mcp.Refresh();
                         }
-                        catch (Exception e) { Reply(new { kind = "error", message = e.GetBaseException().Message }); }
+                        catch (Exception e) { Reply(new { kind = "error", message = e.GetBaseException().Message }, reqId); }
                     } while (++batch < 64 && commands.TryTake(out line));
                 }
                 studio.Draw();

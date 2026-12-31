@@ -11,6 +11,9 @@ public sealed partial class Renderer
     {
         readonly Renderer owner;
         readonly IDXGISwapChain1 chain;
+        ID3D11Texture2D? backBuffer;
+        ID3D11RenderTargetView? backView;
+        bool disposed;
         IDXGIOutput? screen;
         bool navigating;
         // Scene flight submits the latest pose, then waits for the monitor
@@ -38,8 +41,11 @@ public sealed partial class Renderer
             if (screen == null) return;
             screen.Dispose();
             screen = null;
-            using var device = owner._device.QueryInterface<IDXGIDevice1>();
-            device.SetMaximumFrameLatency(2);
+            if (!owner.DeviceLost)
+            {
+                using var device = owner._device.QueryInterface<IDXGIDevice1>();
+                device.SetMaximumFrameLatency(2);
+            }
         }
         int w,h;
         public WindowOutput(Renderer renderer,nint handle,int width,int height)
@@ -55,24 +61,60 @@ public sealed partial class Renderer
                 BufferCount=2,Scaling=Scaling.Stretch,SwapEffect=SwapEffect.FlipDiscard,AlphaMode=AlphaMode.Ignore
             };
             chain=factory.CreateSwapChainForHwnd(owner._device,handle,desc);
-            device.SetMaximumFrameLatency(2);
+            try
+            {
+                factory.MakeWindowAssociation(handle, WindowAssociationFlags.IgnoreAltEnter);
+                device.SetMaximumFrameLatency(2);
+            }
+            catch { chain.Dispose(); throw; }
         }
 
         public Action<ID3D11Texture2D>? DrawOverlay { get; set; }
+        /// <summary>Read back one composited BGRA8 frame. Pixels are borrowed until the next render.</summary>
+        public Action<byte[]>? CaptureNextFrame { get; set; }
 
+        void ReleaseBackBuffer()
+        {
+            backView?.Dispose();
+            backView = null;
+            backBuffer?.Dispose();
+            backBuffer = null;
+        }
+
+        public double PresentMilliseconds { get; private set; }
+        // Companion orthographic panes share a clock with the main viewport.
+        // Only that viewport should wait for vertical blank.
+        public bool Auxiliary { get; init; }
         public bool Present(Scene scene,RenderFrame data,PlaySession? hud=null,bool previewUi=false,
             SceneParticles? particles=null,UiView? uiView=null)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            try { return PresentCore(scene, data, hud, previewUi, particles, uiView); }
+            catch (SharpGen.Runtime.SharpGenException ex)
+            {
+                owner.CheckDeviceLost(ex.ResultCode);
+                throw;
+            }
+        }
+
+        bool PresentCore(Scene scene,RenderFrame data,PlaySession? hud,bool previewUi,
+            SceneParticles? particles,UiView? uiView)
+        {
             if(data.Width!=w || data.Height!=h)
             {
+                ReleaseBackBuffer();
                 chain.ResizeBuffers(2,(uint)data.Width,(uint)data.Height,ColorFormat,SwapChainFlags.None).CheckError();
                 w=data.Width;h=data.Height;
             }
             bool showUi = previewUi || hud != null;
-            if (videoFrames.Count != 0) PrepareVideos(scene,hud);
+            if (videoFrames.Count != 0 || hud != null) PrepareVideos(scene,hud);
             displayedView = showUi ? uiView ?? new UiView(scene,w,h,data.View,data.Projection,false) : default;
-            var image=owner.DrawScene(scene,data,showUi);
-            using(var target=chain.GetBuffer<ID3D11Texture2D>(0))
+            var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true);
+            // D3D11 flip-model swap chains retain buffer 0 across presents until ResizeBuffers.
+            var target = backBuffer ??= chain.GetBuffer<ID3D11Texture2D>(0);
+            owner._cachedTargetRtv = backView ??= owner._device.CreateRenderTargetView(target);
+            owner._cachedTarget = target;
+            try
             {
                 owner._context.CopyResource(target,image);
                 if (particles is { Items.Count: > 0 }) DrawParticles(target,data,particles);
@@ -85,10 +127,25 @@ public sealed partial class Renderer
                 else
                 {
                     DrawOverlay?.Invoke(target);
-                    DrawHud(target,hud);
+                    // Studio can filter the presented objects without disabling
+                    // gameplay. Use the same set for HUD drawing and picking.
+                    DrawUi(target,hud == null ? null : scene,hud);
+                }
+                owner.EndGpuFrame();
+                if (CaptureNextFrame is { } capture)
+                {
+                    CaptureNextFrame = null;
+                    capture(owner.ReadPixels(target));
                 }
             }
-            var result = chain.Present(screen!=null ? 0u : 1u, PresentFlags.None);
+            finally
+            {
+                owner._cachedTarget = null;
+                owner._cachedTargetRtv = null;
+            }
+            var presentStart = owner.EnableGpuProfiling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            var result = chain.Present(screen!=null || Auxiliary ? 0u : 1u, PresentFlags.None);
+            PresentMilliseconds = presentStart == 0 ? 0 : System.Diagnostics.Stopwatch.GetElapsedTime(presentStart).TotalMilliseconds;
             result.CheckError();
             // Remote or disconnected displays may not expose a vertical
             // blank signal. Fall back to the regular synchronized swap chain.
@@ -101,6 +158,10 @@ public sealed partial class Renderer
         }
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
+            DrawOverlay = null;
+            CaptureNextFrame = null;
             ReleaseScreen();
             ReleaseVideos();
             ReleaseLabels();
@@ -108,10 +169,12 @@ public sealed partial class Renderer
             particlePixels?.Dispose();
             particleBuffer?.Dispose();
             hudBuffer?.Dispose();
+            scrollBuffer?.Dispose();
             ReleaseText();
             hudVertices?.Dispose();
             hudShader?.Dispose();
             hudBlend?.Dispose();
+            ReleaseBackBuffer();
             chain.Dispose();
         }
     }

@@ -16,14 +16,20 @@ sealed partial class LogicForm
     readonly StackPanel sheet = new() { MinWidth = 530, MaxWidth = 1080 };
     readonly TextBlock hint = Text("", Soft, 12);
     readonly Border preview = new() { Background = B("#1F3036") };
-    readonly string[] clips;
+    string[] clips;
     readonly BlackboardAsset? blackboard;
     LogicAsset data;
 
     public LogicForm(LogicAsset asset, GameObject? owner)
     {
         data = asset;
-        clips = asset is ClipAsset ? owner?.Get<AnimatorComponent>()?.Clips ?? [] : [];
+        var animator = asset is ClipAsset ? owner?.Get<AnimatorComponent>() : null;
+        clips = animator?.Clips ?? [];
+        if (asset is StateMachineAsset)
+        {
+            controller = new StateView(this, animator);
+            if (animator is { Data.Length: > 0 }) controller.UseModel(owner!);
+        }
         blackboard = owner?.Get<LogicAssetsComponent>()?.Blackboard;
         Render();
         history.Start(() => data, restored => { data = restored; Render(); });
@@ -31,15 +37,19 @@ sealed partial class LogicForm
 
     public EditorPage Page(Action<LogicAsset>? apply = null)
     {
-        var bar = Box(Docked(null, Btn(Caption("play", "检查与试运行", Green), "在独立样例中检查，不会修改场景", Preview).Margin(10),
-            hint.Margin(16)), Header, 42);
-        var scroll = Scroll(sheet.Margin(12));
-        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
-        return history.Page(Below(bar, Below(preview, scroll)), (asset, path) =>
+        FrameworkElement FormPage()
+        {
+            var bar = Box(Docked(null, Btn(Caption("play", "检查与试运行", Green), "在独立样例中检查，不会修改场景", Preview).Margin(10),
+                hint.Margin(16)), Header, 42);
+            var scroll = Scroll(sheet.Margin(12));
+            scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+            return Below(bar, Below(preview, scroll));
+        }
+        return history.Page(controller?.Build() ?? FormPage(), (asset, path) =>
         {
             if (path.Length == 0) apply!(asset);
             else asset.Save(path);
-        });
+        }, controller == null ? null : controller.Dispose);
     }
 
     static string Unique(string prefix, IEnumerable<string> ids)
@@ -86,6 +96,7 @@ sealed partial class LogicForm
             set(field.Text);
             history.Changed(field);
             preview.Child = null;
+            controller?.FieldChanged();
         };
         return field;
     }
@@ -119,6 +130,7 @@ sealed partial class LogicForm
         sheet.Children.Clear();
         switch (data)
         {
+            case StateMachineAsset: controller!.Refresh(); break;
             case ClipAsset clip: Animation(clip); break;
             case BehaviorAsset tree: Behavior(tree); break;
             case BlackboardAsset board: Blackboard(board); break;
@@ -131,23 +143,15 @@ sealed partial class LogicForm
 
     void Animation(ClipAsset clip)
     {
-        bool states = clip is StateMachineAsset;
-        hint.Text = states ? "状态按腾空、移动、默认的顺序判断。移动和腾空依赖刚体，-1 表示跳过。" : "序号从 0 开始。应用时保留模型和已有的移动、腾空动画。";
-        var panel = Section(states ? "动画状态与切换条件" : "动画序列", "play");
-        void Slot(string name, int index, Action<int> set, string note)
+        hint.Text = "序号从 0 开始。应用时保留模型和已有的移动、腾空动画。";
+        var panel = Section("动画序列", "play");
+        var row = Row(Integer(clip.Clip, i => clip.Clip = i), Text("  →  ", Muted), Text("模型内片段", Soft, 12));
+        if (clips.Length != 0)
         {
-            string display = (uint)index < clips.Length ? clips[index] : index < 0 ? "停用" : "选择动画";
-            var pick = Pick(display, Enumerable.Range(0, clips.Length), i => clips[i], set);
-            var row = Row(Integer(index, set), Text("  →  ", Muted), Text(note, Soft, 12));
-            if (clips.Length != 0) row.Children.Add(pick.Margin(12));
-            panel.Children.Add(Label(name, row));
+            string display = (uint)clip.Clip < clips.Length ? clips[clip.Clip] : "选择动画";
+            row.Children.Add(Pick(display, Enumerable.Range(0, clips.Length), i => clips[i], i => clip.Clip = i).Margin(12));
         }
-        Slot(states ? "默认" : "播放序号", clip.Clip, i => clip.Clip = i, states ? "静止或无刚体" : "模型内片段");
-        if (clip is StateMachineAsset sm)
-        {
-            Slot("移动", sm.MovingClip, i => sm.MovingClip = i, "水平速度 > 0.1");
-            Slot("腾空", sm.JumpClip, i => sm.JumpClip = i, "受重力且离地");
-        }
+        panel.Children.Add(Label("播放序号", row));
         if (clips.Length == 0) panel.Children.Add(Text("选中含动画的模型后打开资源，可从片段列表选择。", Muted).Margin(6, 8));
         var options = Section("播放设置", "clock");
         options.Children.Add(Label("播放倍速", Row(Number(clip.Speed, f => clip.Speed = f), Text("负值倒放，0 停止", Muted).Margin(14))));
@@ -210,6 +214,7 @@ sealed partial class LogicForm
             sample.Preview();
             if (sample.preview.Child == null || editor.Dirty()) throw new InvalidOperationException("试运行失败 " + ext);
         }
+        CheckStateGraph();
         var form = new LogicForm(new SkillAsset(), null);
         using var page = form.Page();
         var original = (SkillAsset)form.data;

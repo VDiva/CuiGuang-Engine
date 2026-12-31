@@ -9,8 +9,9 @@ namespace CuiGuang.Editor;
 // All vector symbols use the same 24-unit grid, including inspector and viewport actions.
 static class Kit
 {
-    public const string Bg = "#292B2F", Dark = "#1E2023", Header = "#323438", Edge = "#141518",
-        Accent = "#76B7FF", Fg = "#E2E4E8", Soft = "#B0B6BD", Muted = "#949CA6", Active = "#264F75";
+    public const string Bg = "#242424", Dark = "#141414", Header = "#303030", Edge = "#0E0E0E",
+        Accent = "#82BEFF", Fg = "#E6E6E6", Soft = "#BDBDBD", Muted = "#999999", Active = "#204E7A",
+        FocusBlue = "#2F80D7", SelectedGold = "#FFC15A";
     static readonly Dictionary<string, Brush> Brushes = new();
     public static Brush B(string color)
     {
@@ -31,6 +32,7 @@ static class Kit
         ["cube"] = "M12,2 L22,7.5 22,17 12,22 2,17 2,7.5 Z M2,7.5 L12,13 22,7.5 M12,13 V22 M7,5 L17,10",
         ["scene"] = "M12,2 L22,7.5 12,13 2,7.5 Z M2,12 L12,17.5 22,12 M2,16.5 L12,22 22,16.5",
         ["tree"] = "M3,3H10V9H3Z M7,9V19H13 M7,13H13 M13,10H21V15H13Z M13,17H21V22H13Z",
+        ["states"] = "M2,3H10V9H2Z M14,15H22V21H14Z M10,6H17Q19,6 19,8V12 M16,10L19,13 22,10 M14,18H7Q5,18 5,16V13",
         ["list"] = "M9,5H21 M9,12H21 M9,19H21 M3,5H5 M3,12H5 M3,19H5",
         ["eye"] = "M1,12Q12,-3 23,12 Q12,27 1,12Z M15,12A3,3 0 1 0 9,12A3,3 0 1 0 15,12",
         ["hide"] = "M2,2L22,22 M3,9L1,12Q8,21 15,19 M9,5Q16,3 23,12L20,15",
@@ -66,6 +68,7 @@ static class Kit
         ["sphere"] = "M22,12A10,10 0 1 0 2,12A10,10 0 1 0 22,12 M12,2A5,10 0 1 0 12,22A5,10 0 1 0 12,2 M2,12H22",
         ["material"] = "M22,12A10,10 0 1 0 2,12A10,10 0 1 0 22,12 M7,11Q8,7 12,7 M5,19Q17,18 19,5",
         ["console"] = "M2,4H22V20H2Z M6,9L9,12 6,15 M12,15H17",
+        ["code"] = "M7,6L1,12L7,18 M17,6L23,12L17,18 M14,3L10,21",
         ["check"] = "M4,12L10,18 21,6",
         ["bars"] = "M4,19V14 M10,19V10 M16,19V6 M22,19V2",
         ["frame"] = "M3,3H21V21H3Z M7,12H17 M12,7V17",
@@ -126,15 +129,19 @@ static class Kit
     }
     public static Border Box(UIElement child, string color = Bg, double height = double.NaN, double corner = 0) =>
         new() { Child = child, Background = B(color), Height = height, CornerRadius = new(corner) };
-    public static Border Line() => new Border { Width = 1, Height = 16, Background = B("#454950"), VerticalAlignment = VerticalAlignment.Center }.Margin(7);
+    public static Border Line() => new Border { Width = 1, Height = 18, Background = B("#414141"), VerticalAlignment = VerticalAlignment.Center }.Margin(7);
     public static Button Btn(object label, string tip, Action action, double width = double.NaN)
     {
         var b = new Button { Content = label, ToolTip = string.IsNullOrEmpty(tip) ? null : tip, Width = width, BorderThickness = new(0) };
         b.Click += (_, _) => action();
         return b;
     }
-    public static Button Tool(string key, string tip, Action action, double width = 31) =>
-        Btn(Icon(key, Fg, 17), tip, action, width);
+    public static Button Tool(string key, string tip, Action action, double width = 31)
+    {
+        var button = Btn(Icon(key, Fg, 17), tip, action, width);
+        button.Padding = new(2);
+        return button;
+    }
     public static void Highlight(Button b, bool on) => b.Background = B(on ? Active : "Transparent");
     public static StackPanel Caption(string key, string label, string color = Fg) =>
         Row(Icon(key, color), Text(label, color, 12.5, true).Margin(6, 0, 0));

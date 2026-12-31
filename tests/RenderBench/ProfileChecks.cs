@@ -12,7 +12,7 @@ internal static class ProfileChecks
             if (!warp && renderer.IsSoftware)
                 throw new InvalidOperationException("Hardware D3D11 required to verify both rendering paths.");
 
-            var scene = World.Create(true);
+            var scene = Garden.Create();
             scene.Objects[1].Components.Add(new EnvironmentComponent
             {
                 Reflections = .8f, Aperture = 5, AmbientOcclusion = 1

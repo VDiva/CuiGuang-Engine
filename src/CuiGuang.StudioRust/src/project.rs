@@ -1,5 +1,11 @@
 use super::*;
+mod tree;
+mod organize;
+pub use organize::{AssetOp, Shortcuts};
 use std::{fs, path::Path};
+pub use tree::{ASSET_TYPES, Tree};
+
+const UI_SCRIPT_FOLDER: &str = "Auto/AutoScript";
 
 // Mirrors AssetCatalog.assetKinds. C# files retain their dedicated template and
 // attach actions. The .prefab template creates an empty asset without a selection.
@@ -10,7 +16,7 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
     (".cgmat", "材质", "基础"),
     (".cgmi", "材质实例", "基础"),
     (".cgclip", "动画序列", "动画与演出"),
-    (".cgstate", "动画状态机", "动画与演出"),
+    (".cgstate", "动画控制器", "动画与演出"),
     (".cganim", "角色动画", "动画与演出"),
     (".cgtimeline", "时间轴", "动画与演出"),
     (".cgui", "UI 界面", "界面与特效"),
@@ -41,7 +47,7 @@ pub fn resource_extension(path: &Path) -> Option<&'static str> {
         .map(|item| item.0)
 }
 
-fn resource_label(extension: &str) -> Option<&'static str> {
+pub(crate) fn resource_label(extension: &str) -> Option<&'static str> {
     RESOURCES
         .iter()
         .find(|item| item.0 == extension)
@@ -50,7 +56,8 @@ fn resource_label(extension: &str) -> Option<&'static str> {
 
 fn resource_icon(extension: &str) -> &'static str {
     match extension {
-        ".cgs" | ".cgworld" | ".cgplay" | ".cgbt" | ".cgstate" => "layers",
+        ".cgs" | ".cgworld" | ".cgplay" | ".cgbt" => "layers",
+        ".cgstate" => "animation",
         ".prefab" | ".cgphys" => "wire",
         ".cgmat" | ".cgmi" => "sphere",
         ".cgclip" => "play",
@@ -70,24 +77,30 @@ fn resource_icon(extension: &str) -> &'static str {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NewAsset {
+    Rename,
     Folder,
+    Fbx,
     Script,
     ScriptAttach,
     Config,
     Bindings,
     Prefab,
+    UiPrefab,
     Resource(&'static str),
 }
 
 impl NewAsset {
     pub fn title(self) -> &'static str {
         match self {
+            Self::Rename => "重命名",
             Self::Folder => "新建文件夹",
+            Self::Fbx => "FBX 模型",
             Self::Script => "新建 C# 脚本",
             Self::ScriptAttach => "新建并挂载脚本",
             Self::Bindings => "UI 绑定脚本",
             Self::Config => "配置",
             Self::Prefab => "保存预制体",
+            Self::UiPrefab => "UI 预制体",
             Self::Resource(".prefab") => "空白预制体",
             Self::Resource(ext) => resource_label(ext).unwrap_or("资源"),
         }
@@ -95,31 +108,38 @@ impl NewAsset {
 
     fn command(self) -> &'static str {
         match self {
+            Self::Rename => "rename",
             Self::Folder => "folder",
+            Self::Fbx => "fbx",
             Self::Script => "script",
             Self::ScriptAttach => "scriptAttach",
             Self::Bindings => "uiBindings",
             Self::Config => "config",
             Self::Prefab => "prefab",
+            Self::UiPrefab => "uiPrefab",
             Self::Resource(_) => "resource",
         }
     }
 
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Folder => "",
+            Self::Folder | Self::Rename => "",
+            Self::Fbx => ".fbx",
             Self::Script | Self::ScriptAttach | Self::Bindings => ".cs",
             Self::Config => ".asset",
-            Self::Prefab => ".prefab",
+            Self::Prefab | Self::UiPrefab => ".prefab",
             Self::Resource(ext) => ext,
         }
     }
 
     fn suggest(self, object: &str) -> String {
         match self {
+            Self::Rename => object.to_owned(),
             Self::Folder => "新建文件夹".into(),
-            Self::Script | Self::ScriptAttach => "SpinController".into(),
+            Self::Fbx => "新建模型".into(),
+            Self::Script | Self::ScriptAttach => "NewBehaviourScript".into(),
             Self::Config => "NewConfig".into(),
+            Self::UiPrefab => "NewPanel".into(),
             Self::Resource(ext) => format!("新建{}", resource_label(ext).unwrap_or("资源")),
             Self::Bindings => format!(
                 "UI{}Bindings",
@@ -163,13 +183,15 @@ impl NewAsset {
         {
             return Err("请输入有效名称，不能包含路径、首尾空格或特殊符号。");
         }
-        if matches!(self, Self::Script | Self::ScriptAttach | Self::Bindings)
-            && (stem.starts_with(|c: char| c.is_ascii_digit())
-                || stem
-                    .chars()
-                    .any(|c| c.is_ascii() && c != '_' && !c.is_ascii_alphanumeric()))
+        if matches!(
+            self,
+            Self::Script | Self::ScriptAttach | Self::Bindings | Self::UiPrefab
+        ) && (stem.starts_with(|c: char| c.is_ascii_digit())
+            || stem
+                .chars()
+                .any(|c| c.is_ascii() && c != '_' && !c.is_ascii_alphanumeric()))
         {
-            return Err("请输入有效的 C# 类名，例如 SpinController。");
+            return Err("请输入有效的 C# 类名，例如 PlayerController。");
         }
         Ok(stem)
     }
@@ -192,7 +214,8 @@ pub struct Browser {
     pub filter: String,
     pub embedded: bool,
     pub files: Vec<Entry>,
-    pub folders: Vec<PathBuf>,
+    pub tree: Tree,
+    pub shortcuts: Shortcuts,
     pub scroll: UniformListScrollHandle,
     pub reveal: std::cell::Cell<Option<usize>>,
     pub pending: Option<(NewAsset, String)>,
@@ -260,8 +283,38 @@ impl Browser {
         Some(kind.suggest(object))
     }
 
+    fn creation_folder(&self, kind: NewAsset) -> PathBuf {
+        if kind == NewAsset::Bindings {
+            self.root.join(UI_SCRIPT_FOLDER)
+        } else {
+            self.folder.clone()
+        }
+    }
+
+    fn suggested_name(&self, kind: NewAsset, object: &str) -> Option<String> {
+        let base = self.suggested_stem(kind, object)?;
+        let mut suggested = base.clone();
+        let mut n = 1;
+        let directory = self.creation_folder(kind);
+        let occupied = |name: &str| {
+            let exists = |folder: &Path, ext: &str| {
+                folder.join(format!("{name}{ext}")).exists()
+                    || folder.join(format!("{name}{ext}.meta")).exists()
+            };
+            exists(&directory, kind.extension())
+                || (kind == NewAsset::UiPrefab
+                    && (exists(&self.root.join(UI_SCRIPT_FOLDER).join("UI"), ".g.cs")
+                        || exists(&self.root.join("Scripts/UI"), ".Fun.cs")))
+        };
+        while occupied(&suggested) {
+            suggested = format!("{base}{n}");
+            n += 1;
+        }
+        Some(suggested)
+    }
+
     fn create_command(&self, id: usize, kind: NewAsset, name: &str) -> Result<Value, &'static str> {
-        let mut command = json!({"op":"createAsset","id":id,"type":kind.command(),"directory":self.folder,"name":name});
+        let mut command = json!({"op":"createAsset","id":id,"type":kind.command(),"directory":self.creation_folder(kind),"name":name});
         match kind {
             NewAsset::Config => {
                 command["config"] = json!(self.configs.get(self.config).map(|c| &c.class));
@@ -297,34 +350,27 @@ impl Browser {
         self.parent_material = None;
         self.form_parent = None;
         self.configs.clear();
-        self.root = root.clone();
-        self.folders = folders(&root);
-        self.go(root);
+        if root != self.root {
+            self.tree.reset_root();
+            self.shortcuts = Shortcuts::load(&root);
+            self.root = root.clone();
+            self.folder = root;
+        }
+        self.go(self.folder.clone());
     }
 
-    pub fn go(&mut self, path: PathBuf) {
-        self.scroll = UniformListScrollHandle::new();
-        self.reveal.set(None);
-        self.folder = path;
-        self.filter.clear();
-        self.refresh();
-    }
-
-    pub fn refresh(&mut self) {
-        self.folders = folders(&self.root);
-        self.files = fs::read_dir(&self.folder)
+    fn read_entries(folder: &Path, folders_only: bool) -> Vec<Entry> {
+        let mut entries: Vec<_> = fs::read_dir(folder)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| {
-                let title = entry.file_name().to_string_lossy().into_owned();
                 let kind = entry.file_type().ok()?;
-                if title.starts_with('.')
-                    || (title.starts_with("~$") && title.to_ascii_lowercase().ends_with(".xlsx"))
-                    || title.ends_with(".meta")
-                    || title.ends_with(".tmp")
-                    || kind.is_symlink()
-                {
+                if folders_only && !kind.is_dir() {
+                    return None;
+                }
+                let title = entry.file_name().to_string_lossy().into_owned();
+                if !tree::visible(&entry, &title) {
                     return None;
                 }
                 let path = entry.path();
@@ -332,7 +378,7 @@ impl Browser {
                     .extension()
                     .unwrap_or_default()
                     .to_string_lossy()
-                    .to_lowercase();
+                    .to_ascii_lowercase();
                 let media = media_icon(&extension).filter(|_| kind.is_file());
                 let (icon, openable) = if kind.is_dir() {
                     ("folder", true)
@@ -340,8 +386,8 @@ impl Browser {
                     (resource_icon(ext), true)
                 } else {
                     match extension.as_str() {
-                        "cgproject" | "unity" => ("layers", true),
-                        "obj" | "glb" | "gltf" => ("cube", true),
+                        "cgproject" => ("layers", true),
+                        "obj" | "glb" | "gltf" | "fbx" => ("cube", true),
                         "png" | "jpg" | "jpeg" | "bmp" | "webp" => ("image", false),
                         "cs" => ("script", true),
                         "asset" => ("props", false),
@@ -359,8 +405,8 @@ impl Browser {
                 })
             })
             .collect();
-        self.files
-            .sort_by_key(|e| (e.icon != "folder", e.title.to_lowercase()));
+        entries.sort_by_cached_key(|e| (e.icon != "folder", e.title.to_lowercase()));
+        entries
     }
 
     pub fn location(&self) -> String {
@@ -405,41 +451,34 @@ impl Studio {
         browser.filter.clear();
         self.session.selected_asset = None;
         browser.begin_form(kind);
-        let Some(base) = browser.suggested_stem(kind, &object.name) else {
+        let Some(suggested) = browser.suggested_name(kind, &object.name) else {
             return;
         };
-        let mut suggested = base.clone();
-        let mut n = 1;
-        let directory = &browser.folder;
-        while directory
-            .join(format!("{suggested}{}", kind.extension()))
-            .exists()
-            || directory
-                .join(format!("{suggested}{}.meta", kind.extension()))
-                .exists()
-        {
-            suggested = format!("{base}{n}");
-            n += 1;
-        }
         self.status = match kind {
+            NewAsset::Rename => "输入资源名称，Enter 确认，Esc 取消。".into(),
             NewAsset::Config => format!(
                 "{}    ·    {}    ·    单击类型可切换配置模板",
                 browser.location(),
                 browser.configs[browser.config].class
             ),
             NewAsset::Bindings => format!(
-                "生成脚本并挂到「{}」，自动绑定本节点和子节点的 UI 组件。",
+                "在 Assets/{UI_SCRIPT_FOLDER} 生成脚本并挂到「{}」，自动绑定本节点和子节点的 UI 组件。",
                 object.name
             ),
             NewAsset::Script => "脚本名即类名。双击脚本可编辑，右键可挂载到选中对象。".into(),
             NewAsset::ScriptAttach => format!(
-                "旋转组件模板    ·    创建后挂载到「{}」，可在检视面板调整转速与轴向。",
+                "创建仅含 Start 和 Update 的脚本，自动挂载到「{}」。",
                 object.name
             ),
             NewAsset::Folder => format!("在 {} 中创建子文件夹。", browser.location()),
+            NewAsset::Fbx => format!("输入名称，按 Enter 在 {} 中创建 FBX 并打开模型工作台。", browser.location()),
             NewAsset::Prefab => {
                 format!("保存「{}」及其子对象，双击预制体可创建实例。", object.name)
             }
+            NewAsset::UiPrefab => format!(
+                "在 {} 中创建 UI 预制体。请使用有效的 C# 类名，保存预制体时自动更新绑定代码。",
+                browser.location()
+            ),
             NewAsset::Resource(".cgmi") => {
                 match browser.form_parent.as_deref().and_then(Path::file_name) {
                     Some(parent) => format!(
@@ -452,8 +491,11 @@ impl Studio {
             NewAsset::Resource(".cgmat") => {
                 "创建材质。双击可编辑，右键可应用到选中对象或创建材质实例。".into()
             }
+            NewAsset::Resource(".cgstate") => {
+                "输入名称，按 Enter 创建并打开动画控制器。保存后拖到对象上应用。".into()
+            }
             NewAsset::Resource(".xlsx") if browser.folder.starts_with(browser.root.join("Xlsx")) => {
-                "使用 Unity 三行表头模板。保存后自动生成 C# 查询代码，文件名请用字母、数字、中文或下划线。".into()
+                "三行表头模板。保存后在 Assets/Auto/autoXlsx 生成查询代码和数据。文件名请用字母、数字、中文或下划线。".into()
             }
             NewAsset::Resource(".prefab") => {
                 "创建空白预制体。如需保存选中对象，请在层级中右键选择「保存为预制体」。".into()
@@ -476,6 +518,10 @@ impl Studio {
                 return;
             }
         };
+        if kind == NewAsset::Rename {
+            self.rename_asset(value);
+            return;
+        }
         let browser = &mut self.session.assets;
         if browser.parent_material.is_some() {
             browser.begin_form(kind);
@@ -494,7 +540,7 @@ impl Studio {
         self.request(command);
     }
 
-    pub fn created_asset(&mut self, path: &Path) {
+    pub fn created_asset(&mut self, path: &Path, cx: &mut Context<Self>) {
         let browser = &mut self.session.assets;
         let kind = browser.pending.take().map(|(k, _)| k);
         browser.form_parent = None;
@@ -506,6 +552,20 @@ impl Studio {
         browser.go(folder.into());
         self.session.selected_asset = browser.files.iter().position(|entry| entry.path == path);
         browser.reveal.set(self.session.selected_asset);
+        if browser.single_tree() {
+            browser.reveal_path(path);
+        }
+        if matches!(kind, Some(NewAsset::ScriptAttach | NewAsset::Bindings)) {
+            self.session.selected_asset = None;
+        }
+        if kind == Some(NewAsset::Fbx) {
+            self.open_model_studio(Some(path), cx);
+            return;
+        }
+        if kind == Some(NewAsset::Resource(".cgstate")) {
+            self.edit_resource(path);
+            return;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.log(match kind {
             Some(NewAsset::Config) => {
@@ -525,6 +585,9 @@ impl Studio {
             }
             Some(NewAsset::Resource(_)) => format!("已创建 {name}。双击可编辑。"),
             Some(NewAsset::Prefab) => format!("已保存 {name}，双击可创建实例。"),
+            Some(NewAsset::UiPrefab) => format!(
+                "已创建 {name}。双击创建实例，修改后点击预制体的「应用」即可自动更新绑定代码。"
+            ),
             _ => format!("已创建文件夹   {name}"),
         });
     }
@@ -586,6 +649,89 @@ mod tests {
             browser.suggested_stem(Resource(".xlsx"), "").unwrap(),
             "新建Excel 工作簿"
         );
+    }
+
+    #[test]
+    fn ui_binding_suggestions_and_commands_use_the_generated_folder() {
+        let root = std::env::temp_dir().join(format!("cuiguang-bindings-{}", std::process::id()));
+        let generated = root.join("Auto/AutoScript");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::write(generated.join("UILoginBindings.cs"), []).unwrap();
+        std::fs::write(generated.join("UILoginBindings1.cs.meta"), []).unwrap();
+        let browser = Browser {
+            folder: root.join("Scripts"),
+            root,
+            ..Browser::default()
+        };
+        let name = browser.suggested_name(Bindings, "Login").unwrap();
+        let command = browser.create_command(7, Bindings, &name).unwrap();
+        std::fs::remove_dir_all(&browser.root).unwrap();
+        assert_eq!(name, "UILoginBindings2");
+        assert_eq!(command["directory"].as_str(), generated.to_str());
+        for kind in [Script, ScriptAttach] {
+            let command = browser.create_command(7, kind, "Spin").unwrap();
+            assert_eq!(command["directory"].as_str(), browser.folder.to_str());
+        }
+    }
+
+    #[test]
+    fn fbx_template_sends_the_current_folder_and_filename_without_extension() {
+        let browser = Browser {
+            root: "项目/Assets".into(),
+            folder: "项目/Assets/角色 模型".into(),
+            ..Browser::default()
+        };
+        assert_eq!(Fbx.extension(), ".fbx");
+        assert_eq!(Fbx.suggest("Camera"), "新建模型");
+        for input in ["小鹿 01", "小鹿 01.fbx", "小鹿 01.FbX"] {
+            let name = Fbx.validate(input).unwrap();
+            assert_eq!(
+                browser.create_command(3, Fbx, name).unwrap(),
+                serde_json::json!({
+                    "op":"createAsset", "id":3, "type":"fbx",
+                    "directory":browser.folder, "name":"小鹿 01"
+                })
+            );
+        }
+        for invalid in ["", ".fbx", "../Model", "dir\\Model", "模型*.fbx"] {
+            assert!(Fbx.validate(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn ui_prefab_uses_the_current_folder_and_a_dedicated_template() {
+        let root = std::env::temp_dir().join(format!("cuiguang-panel-{}", std::process::id()));
+        let folder = root.join("界面");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("NewPanel.prefab"), []).unwrap();
+        std::fs::write(folder.join("NewPanel1.prefab.meta"), []).unwrap();
+        let generated = root.join("Auto/AutoScript/UI");
+        let scripts = root.join("Scripts/UI");
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(generated.join("NewPanel2.g.cs"), []).unwrap();
+        std::fs::write(scripts.join("NewPanel3.Fun.cs.meta"), []).unwrap();
+        let browser = Browser {
+            root,
+            folder,
+            ..Browser::default()
+        };
+        let suggested = browser.suggested_name(UiPrefab, "Camera").unwrap();
+        std::fs::remove_dir_all(&browser.root).unwrap();
+        assert_eq!(suggested, "NewPanel4");
+        let name = UiPrefab.validate("登录界面.PREFAB").unwrap();
+        assert_eq!(
+            browser.create_command(7, UiPrefab, name).unwrap(),
+            serde_json::json!({
+                "op":"createAsset", "id":7, "type":"uiPrefab",
+                "directory":browser.folder, "name":"登录界面"
+            })
+        );
+        assert!(UiPrefab.validate("0Panel").is_err());
+        assert!(UiPrefab.validate("My Panel").is_err());
+        assert!(UiPrefab.validate("../Panel").is_err());
     }
 
     #[test]
@@ -677,19 +823,4 @@ mod tests {
         assert!(Script.validate(".cs").is_err());
         assert!(Folder.validate(&"🚀".repeat(81)).is_err());
     }
-}
-
-fn folders(root: &Path) -> Vec<PathBuf> {
-    let mut children: Vec<_> = fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|item| {
-            item.file_type().is_ok_and(|t| t.is_dir())
-                && !item.file_name().to_string_lossy().starts_with('.')
-        })
-        .map(|item| item.path())
-        .collect();
-    children.sort();
-    children
 }

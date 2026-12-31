@@ -31,6 +31,7 @@ pub(crate) fn open_with_message(cx: &mut App, create: bool, error: String) {
             window_min_size: Some(size(px(884.), px(640.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("淬光 Studio    /    项目中心".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -67,6 +68,38 @@ impl Template {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pipeline {
+    #[default]
+    BuiltIn,
+    Urp,
+    Hdrp,
+    Toon,
+}
+
+impl Pipeline {
+    const ALL: [Self; 4] = [Self::BuiltIn, Self::Urp, Self::Hdrp, Self::Toon];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "BuiltIn",
+            Self::Urp => "URP",
+            Self::Hdrp => "HDRP",
+            Self::Toon => "Toon",
+        }
+    }
+
+    fn step(self, down: bool) -> Self {
+        let i = self as usize;
+        let last = Self::ALL.len() - 1;
+        Self::ALL[if down {
+            (i + 1).min(last)
+        } else {
+            i.saturating_sub(1)
+        }]
+    }
+}
+
 struct Hub {
     focus: FocusHandle,
     library: Library,
@@ -76,6 +109,10 @@ struct Hub {
     art: [Arc<Image>; 2],
     create: bool,
     template: Template,
+    pipeline: Pipeline,
+    pipeline_focus: FocusHandle,
+    // Arrow navigation in the open menu does not commit until confirmed.
+    pipeline_menu: Option<Pipeline>,
     pinned: bool,
     busy: bool,
     error: String,
@@ -130,12 +167,13 @@ fn target(location: &str, name: &str) -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-fn create_project(path: PathBuf, kind: Template) -> Result<PathBuf, String> {
+fn create_project(path: PathBuf, kind: Template, pipeline: Pipeline) -> Result<PathBuf, String> {
     let output = viewport::bridge()
         .and_then(|mut cmd| {
             cmd.arg("--create-project")
                 .arg(&path)
                 .arg(kind.key())
+                .arg(pipeline.key())
                 .output()
         })
         .map_err(|e| format!("启动项目创建工具失败，{e}"))?;
@@ -163,6 +201,8 @@ impl Hub {
         cx.observe_window_activation(w, |s, w, cx| {
             if w.is_window_active() && !s.busy {
                 s.library = Library::load();
+                cx.notify();
+            } else if s.pipeline_menu.take().is_some() {
                 cx.notify();
             }
         })
@@ -196,6 +236,9 @@ impl Hub {
             .map(|data| Arc::new(Image::from_bytes(ImageFormat::Svg, data.to_vec()))),
             create: false,
             template: Template::Three,
+            pipeline: Pipeline::default(),
+            pipeline_focus: cx.focus_handle(),
+            pipeline_menu: None,
             pinned: false,
             busy: false,
             error: String::new(),
@@ -212,7 +255,9 @@ impl Hub {
         }
         self.error.clear();
         self.template = template;
+        self.pipeline_menu = None;
         if !self.create {
+            self.pipeline = Pipeline::default();
             let base = PathBuf::from(self.location.read(cx).text());
             let mut name = "New Project".to_owned();
             for i in 1..=999 {
@@ -236,6 +281,14 @@ impl Hub {
         self.focus.focus(w, cx);
         self.error.clear();
         self.create = false;
+        self.pipeline_menu = None;
+        cx.notify();
+    }
+
+    fn select_pipeline(&mut self, value: Pipeline, w: &mut Window, cx: &mut Context<Self>) {
+        self.pipeline = value;
+        self.pipeline_menu = None;
+        self.focus.focus(w, cx);
         cx.notify();
     }
 
@@ -284,9 +337,10 @@ impl Hub {
         self.busy = true;
         self.error.clear();
         let template = self.template;
+        let pipeline = self.pipeline;
         let job = cx
             .background_executor()
-            .spawn(async move { create_project(path, template) });
+            .spawn(async move { create_project(path, template, pipeline) });
         cx.spawn_in(w, async move |this, cx| {
             let result = job.await;
             let _ = this.update_in(cx, |s, w, cx| {
@@ -372,6 +426,21 @@ impl Hub {
             return;
         }
         let key = &e.keystroke;
+        let picker = self.create && self.pipeline_focus.is_focused(w);
+        if let Some(active) = self.pipeline_menu {
+            match key.key.as_str() {
+                "up" | "down" => self.pipeline_menu = Some(active.step(key.key == "down")),
+                "home" => self.pipeline_menu = Some(Pipeline::BuiltIn),
+                "end" => self.pipeline_menu = Some(Pipeline::Toon),
+                "enter" | "space" => self.select_pipeline(active, w, cx),
+                "escape" | "tab" => self.pipeline_menu = None,
+                _ => return,
+            }
+            cx.notify();
+            if key.key != "tab" {
+                return;
+            }
+        }
         match (key.modifiers.control, key.key.as_str()) {
             (true, "n") if !self.create => self.choose(Template::Three, w, cx),
             (true, "o") if !self.create => self.pick(key.modifiers.shift, w, cx),
@@ -383,12 +452,18 @@ impl Hub {
                 self.error.clear();
             }
             (_, "tab") if self.create => {
-                let next = if self.name.read(cx).focused(w) {
-                    &self.location
-                } else {
-                    &self.name
-                };
-                next.update(cx, |f, cx| f.activate(true, w, cx));
+                let name = self.name.read(cx).focused(w);
+                let location = self.location.read(cx).focused(w);
+                match key.modifiers.shift {
+                    false if name => self.location.update(cx, |f, cx| f.activate(true, w, cx)),
+                    false if location => self.pipeline_focus.focus(w, cx),
+                    true if picker => self.location.update(cx, |f, cx| f.activate(true, w, cx)),
+                    true if !location => self.pipeline_focus.focus(w, cx),
+                    _ => self.name.update(cx, |f, cx| f.activate(true, w, cx)),
+                }
+            }
+            (_, "enter" | "space" | "up" | "down") if picker => {
+                self.pipeline_menu = Some(self.pipeline);
             }
             (_, "enter") if self.create => self.submit(w, cx),
             (_, "enter") if self.search.read(cx).focused(w) => {
@@ -406,6 +481,19 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pipeline_menu_matches_project_creation_tokens() {
+        assert_eq!(Pipeline::default(), Pipeline::BuiltIn);
+        assert_eq!(
+            Pipeline::ALL.map(Pipeline::key),
+            ["BuiltIn", "URP", "HDRP", "Toon"]
+        );
+        for (i, value) in Pipeline::ALL.into_iter().enumerate() {
+            assert_eq!(value.step(true), Pipeline::ALL[(i + 1).min(3)]);
+            assert_eq!(value.step(false), Pipeline::ALL[i.saturating_sub(1)]);
+        }
+    }
+
     #[test]
     fn project_name_cannot_escape_or_overwrite() {
         let base = std::env::temp_dir();

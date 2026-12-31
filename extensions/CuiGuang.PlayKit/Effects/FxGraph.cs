@@ -29,13 +29,28 @@ public sealed class FxEmitter
     public float[]? Triangles { get; set; }
 }
 
+public enum FxUpdateKind { Vortex, Attraction }
+
+/// <summary>One ordered, emitter-local trajectory modifier. Strength is turns/s or an attraction rate in 1/s.</summary>
+public sealed class FxUpdate
+{
+    public FxUpdateKind Kind { get; set; }
+    public bool Enabled { get; set; } = true;
+    public float Strength { get; set; } = 1;
+    public float X { get; set; }
+    public float Y { get; set; }
+    public float Z { get; set; }
+}
+
 public sealed class FxMotion
 {
+    public const int MaxUpdates = 8;
     public int From { get; set; }
     public float Gravity { get; set; } = -.7f;
     public float Drag { get; set; } = .4f;
     public float Wind { get; set; }
     public float Curl { get; set; } = .12f;
+    public List<FxUpdate> Updates { get; set; } = [];
 }
 
 public sealed class FxLife
@@ -164,6 +179,10 @@ public sealed class FxGraph
                 && Range(e.Delay,0,30) && Range(e.Duration,0,30) && Range(e.Lifetime,.05f,10),"发射参数");
             if (e.Shape==FxShape.Mesh || e.Triangles!=null) _=new FxMesh(e.Triangles);
             Require(Range(m.Wind,-10,10) && Range(m.Drag,0,10) && Range(m.Gravity,-30,30) && Range(m.Curl,0,4),"运动");
+            if(m.Updates is not {Count: <=FxMotion.MaxUpdates})throw new InvalidDataException("更新模块数量无效。");
+            foreach(var u in m.Updates)
+                Require(u!=null && Enum.IsDefined(u.Kind) && Range(u.X,-10,10) && Range(u.Y,-10,10) && Range(u.Z,-10,10)
+                    && (u.Kind==FxUpdateKind.Vortex ? Range(u.Strength,-5,5) : Range(u.Strength,0,10)),"粒子更新模块");
             Require(Color(l.Start) && Color(l.End) && l.Opacity is {Length:5} && l.Opacity.All(k=>Range(k,0,1))
                 && l.ColorMix is {Length:5} && l.ColorMix.All(k=>Range(k,0,1))
                 && l.Speed is {Length:5} && l.Speed.All(k=>Range(k,0,2))

@@ -188,6 +188,10 @@ try {
         [Threading.Thread]::Sleep(5)
     }
     if ($Flight) {
+        # The test shows the window without activating it. Prime GPUI's focus
+        # before sending the first right-button chord.
+        [StudioViewportProbe]::Activation($editor,$instance.Id,$true)
+        Start-Sleep -Milliseconds 120
         if ($ExpandScene) {
             [StudioViewportProbe]::Key($editor,$instance.Id,32,$true)
             [StudioViewportProbe]::Key($editor,$instance.Id,32,$false)
@@ -276,10 +280,22 @@ if ($Flight) {
     $turn = $runs[-6]
     $turned = [Numerics.Vector3]::Normalize((Get-CameraPoint $turn[-1]) - (Get-CameraPoint $turn[-4]))
     if ([Numerics.Vector3]::Dot($wa,$turned) -gt .995) { throw 'Camera failed to turn during diagonal motion' }
+    # Older captures can still be used as a frame timing baseline.
+    $checkStats = $null -ne $frames[0].sendStats
+    if ($checkStats) {
+        foreach ($segment in $runs) {
+            if ($segment[0].mask -in 0,12 -and !$segment[0].sendStats) {
+                throw 'Missing hit-test update on initial frame or flight stop'
+            }
+        }
+    }
     foreach ($index in @(1,2,3,($runs.Count-6),($runs.Count-4),($runs.Count-2))) {
         $segment = $runs[$index]
         if ($segment.Count -lt 5) { throw "Too few frames while holding mask $($segment[0].mask)" }
         $elapsed = $segment[-1].time - $segment[0].time
+        if ($checkStats -and @($segment | Where-Object sendStats).Count -gt 1 + [math]::Floor($elapsed)) {
+            throw "Redundant editor updates while flying with mask $($segment[0].mask)"
+        }
         $intervals = for ($i=1;$i -lt $segment.Count;$i++) {
             $dt = $segment[$i].time - $segment[$i-1].time
             $distance = [Numerics.Vector3]::Distance((Get-CameraPoint $segment[$i]),(Get-CameraPoint $segment[$i-1]))
@@ -288,8 +304,11 @@ if ($Flight) {
             }
             $dt*1000
         }
-        $p95 = ($intervals | Sort-Object)[[math]::Ceiling($intervals.Count*.95)-1]
-        Write-Host ('mask {0}   {1} frames   {2:N1} FPS   p95 {3:N2} ms' -f $segment[0].mask,$segment.Count,($intervals.Count/$elapsed),$p95)
+        $sorted = @($intervals | Sort-Object)
+        $p95 = $sorted[[math]::Ceiling($sorted.Count*.95)-1]
+        $slow = @($intervals | Where-Object { $_ -gt 25 }).Count
+        Write-Host ('mask {0}   {1} frames   {2:N1} FPS   p95 {3:N2} ms   peak {4:N2} ms   >25ms {5}/{6}' -f
+            $segment[0].mask,$segment.Count,($intervals.Count/$elapsed),$p95,$sorted[-1],$slow,$intervals.Count)
     }
     if ($runs[4].Count -gt 2 -or $runs[-5].Count -gt 2 -or $runs[-3].Count -gt 2 -or $runs[-1].Count -gt 2) { throw 'Still rendering after release' }
     if ($runs[-2][-1].time - $runs[-2][0].time -gt .6) { throw 'Flight continued while the editor was inactive' }

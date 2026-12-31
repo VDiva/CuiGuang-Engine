@@ -1,6 +1,8 @@
+using System.Numerics;
+using CuiGuang;
 using CuiGuang.Core;
-using U=UnityEngine;
-using UnityEngine.Pool;
+using CuiGuang.Core.PhysicsEngine;
+using CuiGuang.Gameplay;
 
 static class QueryChecks
 {
@@ -8,44 +10,40 @@ static class QueryChecks
     {
         if(!ok) throw new Exception(message);
     }
+
     internal static void Run()
     {
-        using var session=new PlaySession(new Scene());
+        var scene = new Scene();
+        using var session = new PlaySession(scene);
         session.Start();
-        var far=new U.GameObject("far");
-        far.transform.position=new(0,0,8);
-        var box=far.AddComponent<U.BoxCollider>();
-        box.size=new(2,2,2);
-        var near=new U.GameObject("near"){layer=8};
-        near.transform.position=new(0,0,4);
-        var ball=near.AddComponent<U.SphereCollider>();
-        ball.radius=1;
-        var ray=new U.Ray(default,new(0,0,2));
-        Check(U.Physics.Raycast(ray,out var hit) && hit.collider==ball && hit.distance==3 && hit.normal.z==-1,"nearest sphere");
-        Check(U.Physics.Raycast(ray,out hit,8,1) && hit.collider==box && hit.distance==7,"mask");
-        Check(!U.Physics.Linecast(default,new(0,0,2)) && !U.Physics.Raycast(default,U.Vector3.zero),"short ray");
-        ball.isTrigger=true;
-        Check(U.Physics.Raycast(ray,out hit,20,-1,U.QueryTriggerInteraction.Ignore) && hit.collider==box,"ignore trigger");
-        var buffer=new U.Collider[1];
-        Check(U.Physics.OverlapSphereNonAlloc(new(0,0,3),.5f,buffer)==1 && buffer[0]==ball,"sphere nonalloc");
-        Check(U.Physics.OverlapSphere(new(0,0,6),2).Length==2,"overlap sphere");
-        U.Physics.IgnoreLayerCollision(0,8);
-        Check(U.Physics.GetIgnoreLayerCollision(8,0),"layer pair");
-        near.SetActive(false);
-        Check(!U.Physics.CheckSphere(new(0,0,4),1),"inactive query");
-        U.Input.BindButton("Interact",U.KeyCode.E);
-        CuiGuang.Input.Sample(["E"]);
-        Check(U.Input.GetButtonDown("Interact") && U.Input.GetButton("Interact"),"input down");
-        CuiGuang.Input.Sample([]);
-        Check(U.Input.GetButtonUp("Interact"),"input up");
-        using var pool=new ObjectPool<object>(()=>new(),maxSize:1);
-        var first=pool.Get();var second=pool.Get();
-        pool.Release(first);pool.Release(second);
-        Check(pool.CountAll==1 && pool.Get()==first,"pool reuse");
-        pool.Release(first);
-        try{pool.Release(first);throw new Exception("double release");}catch(InvalidOperationException){}
-        using(ListPool<int>.Get(out var items)) items.Add(42);
-        using(ListPool<int>.Get(out var again)) Check(again.Count==0,"pool clear");
-        Console.WriteLine("PASS  raycast, linecast, nonalloc overlaps, layer filtering, input bindings and object pools");
+        var far = new GameObject("far") {Position=new(0,0,8)};
+        var box = far.Add(new ColliderComponent {Size = new(2)});
+        var near = new GameObject("near") {Layer=8,Position=new(0,0,4)};
+        var ball = near.Add(new ColliderComponent {Shape=CollisionShape.Sphere,Size=new(2)});
+        scene.Objects.AddRange([far,near]);
+        Vector3 direction = new(0,0,2);
+        Check(Physics.Raycast(default,direction,out var hit) && hit.Collider==ball && hit.Distance==3 && hit.Normal.Z==-1,"nearest sphere");
+        Check(Physics.Raycast(default,direction,out hit,8,1) && hit.Collider==box && hit.Distance==7,"mask");
+        Check(!Physics.Raycast(default,direction,out _,2) && !Physics.Raycast(default,Vector3.Zero,out _),"short ray");
+        ball.Trigger=true;
+        Check(Physics.Raycast(default,direction,out hit,20,-1,false) && hit.Collider==box,"ignore trigger");
+        var buffer=new PhysicsHit[1];
+        Check(Physics.OverlapSphere(new(0,0,3),.5f,buffer)==1 && buffer[0].Collider==ball,"sphere nonalloc");
+        Check(Physics.OverlapSphere(new(0,0,6),2).Length==2 && Physics.OverlapSphere(new(0,0,6),2,buffer)==1,"bounded overlap sphere");
+        session.Physics.SetLayerCollision(0,8,false);
+        Check(!session.Physics.GetLayerCollision(8,0),"layer pair");
+        near.Enabled=false;
+        Check(Physics.OverlapSphere(new(0,0,4),1).Length==0,"inactive query");
+        Input.BindButton("Interact",KeyCode.E);
+        Input.Sample(["E"]);
+        Check(Input.GetButtonDown("Interact") && Input.GetButton("Interact"),"input down");
+        Input.Sample([]);
+        Check(Input.GetButtonUp("Interact"),"input up");
+        var pool = new ObjectPool<List<int>>(1, ()=>[], items=>items.Clear());
+        if (!pool.TryRent(out var first)) throw new InvalidOperationException();
+        first.Add(42);
+        Check(!pool.TryRent(out _) && pool.Return(first) && !pool.Return(first),"capacity and double release");
+        Check(pool.TryRent(out var second) && second==first && second.Count==0,"pool reuse");
+        Console.WriteLine("PASS  raycast, nonalloc overlaps, layer filtering, input bindings and object pools");
     }
 }

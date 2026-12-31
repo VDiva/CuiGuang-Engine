@@ -14,9 +14,9 @@ internal sealed class GameVideo(PlaySession session, string root, Renderer.Windo
     public void Tick(bool game, bool paused)
     {
         var scene = session.Scene;
-        if (uiVersion != FrameWork.FrameworkLauncher.UiVersion)
+        if (uiVersion != PlaySession.UiVersion)
         {
-            uiVersion = FrameWork.FrameworkLauncher.UiVersion;
+            uiVersion = PlaySession.UiVersion;
             foreach (var owner in scene.Objects)
                 foreach (var component in owner.Components)
                     if (component is VideoPlayerComponent clip && !frames.ContainsKey(clip))

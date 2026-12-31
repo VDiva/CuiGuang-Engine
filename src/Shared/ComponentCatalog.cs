@@ -13,18 +13,20 @@ internal sealed class ComponentCatalog
         string[] Unique, string Menu, int Order);
     readonly Dictionary<string,Script> types = new(StringComparer.Ordinal);
     (string path,string id,long stamp,long size)[]? version;
+    GameCompiler.ScriptOptions? compiledOptions;
     public MenuItem[] Menu { get; private set; } = [];
 
-    public void Refresh(IEnumerable<ProjectAsset> assets)
+    public void Refresh(IEnumerable<ProjectAsset> assets, ProjectSettings? settings = null)
     {
         var files=assets.Where(a=>a.Extension==".cs" && !a.IsFolder)
             .OrderBy(a=>a.Path,StringComparer.OrdinalIgnoreCase).ToArray();
         var current=files.Select(a=>(a.Path,a.Id,a.Modified,a.Size)).ToArray();
-        if (version!=null && version.SequenceEqual(current)) return;
+        var options = GameCompiler.ScriptOptions.From(settings);
+        if (version!=null && version.SequenceEqual(current) && options==compiledOptions) return;
         Dictionary<string,Script> found = new(StringComparer.Ordinal);
         if (files.Length>0)
         {
-            var compilation = GameCompiler.Analyze(files.Select(f=>f.Path));
+            var compilation = GameCompiler.Analyze(files.Select(f=>f.Path),options);
             var byPath = files.ToDictionary(f=>f.Path,StringComparer.OrdinalIgnoreCase);
             foreach (var tree in compilation.SyntaxTrees)
             {
@@ -41,20 +43,20 @@ internal sealed class ComponentCatalog
                     for (var at=type; at!=null && bases.Count<128; at=at.BaseType)
                     {
                         var name=at.ToDisplayString();
-                        if (name is "CuiGuang.Behaviour" or "UnityEngine.MonoBehaviour") {valid=true;break;}
+                        if (name == "CuiGuang.Behaviour") {valid=true;break;}
                         bases.Add(name);
                         foreach (var attr in at.GetAttributes())
                         {
                             switch (attr.AttributeClass?.ToDisplayString())
                             {
-                                case "UnityEngine.RequireComponent":
+                                case "CuiGuang.RequireComponent":
                                     foreach (var arg in attr.ConstructorArguments)
                                         if (arg.Value is ITypeSymbol t) dependencies.Add(t.ToDisplayString());
                                     break;
-                                case "UnityEngine.DisallowMultipleComponent":
+                                case "CuiGuang.DisallowMultipleComponent":
                                     exclusive.Add(name);
                                     break;
-                                case "UnityEngine.AddComponentMenu" when SymbolEqualityComparer.Default.Equals(type,at):
+                                case "CuiGuang.AddComponentMenu" when SymbolEqualityComparer.Default.Equals(type,at):
                                     if (attr.ConstructorArguments.Length>0 && attr.ConstructorArguments[0].Value is string title) menu=title;
                                     if (attr.ConstructorArguments.Length>1 && attr.ConstructorArguments[1].Value is int weight) order=weight;
                                     break;
@@ -72,6 +74,7 @@ internal sealed class ComponentCatalog
         types.Clear();
         foreach (var item in found) types.Add(item.Key,item.Value);
         version=current;
+        compiledOptions=options;
         Menu=found.Values.Where(t=>t.Concrete && !string.IsNullOrWhiteSpace(t.Menu) && !t.Menu.StartsWith('/'))
             .Select(t=>new MenuItem(t.Menu,t.Type,t.Path,t.Order))
             .OrderBy(t=>t.order).ThenBy(t=>t.title,StringComparer.Ordinal).ThenBy(t=>t.className,StringComparer.Ordinal).ToArray();
@@ -92,33 +95,21 @@ internal sealed class ComponentCatalog
                 (choices.Length==1 ? choices[0] : null)
             : choices.FirstOrDefault(t=>t.Type==selected);
         if (item==null) throw new InvalidOperationException(choices.Length>1 ?
-            "文件里有多个组件，请在「添加组件」中按类名选择。" : "脚本中没有可挂载的 MonoBehaviour 或 Behaviour。");
+            "文件里有多个组件，请在「添加组件」中按类名选择。" : "脚本中没有可挂载的 Behaviour。");
         return new ScriptComponent { ClassName=item.Type,AssetPath=item.Id };
     }
 
-    bool Matches(Component c,string type) => c switch
-    {
-        ScriptComponent s => Resolve(s.ClassName)?.Bases.Contains(type)==true,
-        RigidBodyComponent => type=="UnityEngine.Rigidbody",
-        AnimatorComponent => type=="UnityEngine.Animator",
-        RectTransformComponent => type=="UnityEngine.RectTransform",
-        CanvasComponent => type=="UnityEngine.Canvas",
-        UiControllerComponent ui => UiWidgets.FullName(ui.Kind.ToString())==type,
-        HudComponent { Widget:{} widget } => UiWidgets.FullName(widget.Kind.ToString())==type,
-        HudComponent {Kind:HudKind.Button} => type=="UnityEngine.UI.Button",
-        ColliderComponent col => type=="UnityEngine.Collider" || type==(col.Shape==CollisionShape.Sphere?"UnityEngine.SphereCollider":"UnityEngine.BoxCollider"),
-        VideoPlayerComponent => type=="FrameWork.Video.FrameworkVideoPlayer",
-        HudComponent {Kind:HudKind.Label} => type is "UnityEngine.UI.Text" or "TMPro.TMP_Text" or "TMPro.TextMeshProUGUI",
-        _ => false
-    };
+    bool Matches(Component c,string type) => c is ScriptComponent script
+        ? Resolve(script.ClassName)?.Bases.Contains(type)==true
+        : c.GetType().FullName == type;
 
     // First plan the whole change. Undo and cancellation must never leave a half-added dependency tree.
     public Component[] Plan(GameObject owner, ScriptComponent requested)
     {
         List<Component> added = [];
         List<Script> stack = [];
-        bool Satisfies(string required) => required=="UnityEngine.Transform" ||
-            (required=="UnityEngine.Camera" && UiLayout.HasCamera(owner)) ||
+        bool Satisfies(string required) => required=="CuiGuang.Transform" ||
+            (required=="CuiGuang.Core.CameraComponent" && UiLayout.HasCamera(owner)) ||
             owner.Components.Concat(added).Any(c=>Matches(c,required)) ||
             stack.Any(s=>s.Bases.Contains(required));
         void Visit(Script item,ScriptComponent script)
@@ -134,32 +125,14 @@ internal sealed class ComponentCatalog
                     Visit(other,new ScriptComponent { ClassName=other.Type,AssetPath=other.Id });
                     continue;
                 }
-                string shortType = required[(required.LastIndexOf('.')+1)..];
-                if (UiWidgets.FullName(shortType)==required && UiWidgets.Create(shortType) is {} widget)
-                {
-                    if (UiWidgets.NeedsRect(shortType) && !Satisfies("UnityEngine.RectTransform")) added.Add(new RectTransformComponent());
-                    if (shortType=="GraphicRaycaster" && !Satisfies("UnityEngine.Canvas")) added.Add(new CanvasComponent());
-                    if (shortType=="StandaloneInputModule" && !Satisfies("UnityEngine.EventSystems.EventSystem"))
-                        added.Add(new UiControllerComponent {Kind=UiControllerKind.EventSystem});
-                    added.Add(widget);
-                    continue;
-                }
-                if (required == "UnityEngine.Canvas" && !Satisfies("UnityEngine.RectTransform"))
+                if (!ComponentRegistry.TryResolveType(required, out var native) ||
+                    native?.FullName != required || native.Assembly != typeof(Component).Assembly ||
+                    native.GetConstructor(Type.EmptyTypes) == null)
+                    throw new InvalidOperationException($"{item.Type} 需要无法自动添加的组件 {required}。");
+                if ((native == typeof(CanvasComponent) || native == typeof(HudComponent)) &&
+                    !Satisfies(typeof(RectTransformComponent).FullName!))
                     added.Add(new RectTransformComponent());
-                Component native=required switch
-                {
-                    "UnityEngine.RectTransform"=>new RectTransformComponent(),
-                    "UnityEngine.Canvas"=>new CanvasComponent(),
-                    "UnityEngine.UI.Button"=>new HudComponent {Kind=HudKind.Button,Text="Button"},
-                    "UnityEngine.Rigidbody"=>new RigidBodyComponent(),
-                    "UnityEngine.Animator"=>new AnimatorComponent(),
-                    "UnityEngine.BoxCollider"=>new ColliderComponent(),
-                    "UnityEngine.SphereCollider"=>new ColliderComponent{Shape=CollisionShape.Sphere},
-                    "UnityEngine.UI.Text" or "TMPro.TMP_Text" or "TMPro.TextMeshProUGUI"=>new HudComponent{Kind=HudKind.Label},
-                    "FrameWork.Video.FrameworkVideoPlayer"=>new VideoPlayerComponent(),
-                    _=>throw new InvalidOperationException($"{item.Type} 需要组件 {required}，请先添加兼容组件。")
-                };
-                added.Add(native);
+                added.Add((Component)Activator.CreateInstance(native)!);
             }
             stack.RemoveAt(stack.Count-1);
             added.Add(script);

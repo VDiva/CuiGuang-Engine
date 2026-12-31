@@ -1,0 +1,326 @@
+using System.Numerics;
+
+namespace CuiGuang.Core;
+
+public partial class Scene
+{
+    bool uiLayoutRequested;
+    internal bool HasDrivenRects;
+
+    // Batch component updates so a nested tree is arranged once, independent
+    // of the order in which its controllers appear in the scene.
+    internal void RequestUiLayout()
+    {
+        uiLayoutRequested = iterationDepth != 0;
+        if (uiLayoutRequested) return;
+        var viewport = PlaySession.Current?.InputView?.LayoutSize ?? new Vector2(800,600);
+        UiLayout.Rebuild(this, viewport.X, viewport.Y);
+    }
+}
+
+public static partial class UiLayout
+{
+    /// <summary>Text size in canvas units. Positive infinity requests the unwrapped width.</summary>
+    public static Func<HudComponent,float,Vector2>? MeasureText { get; set; }
+
+    internal static bool IsGroup(UiControllerKind kind) => kind is UiControllerKind.HorizontalLayoutGroup
+        or UiControllerKind.VerticalLayoutGroup or UiControllerKind.GridLayoutGroup;
+
+    /// <summary>Measure from the leaves and distribute space from the root.
+    /// Complete the width pass first so wrapping and grid rows use the final width.</summary>
+    public static void Rebuild(Scene scene, float width, float height)
+    {
+        if (!(width > 0 && height > 0) || !float.IsFinite(width + height)) return;
+        bool playing = PlaySession.Current?.Scene == scene;
+        scene.HasDrivenRects = false;
+        foreach (var owner in scene.Objects)
+        {
+            if (owner.Components.Count == 0 || owner.Get<RectTransformComponent>() is not {} rect ||
+                owner.Parent?.Get<RectTransformComponent>() != null || !owner.ActiveInHierarchy) continue;
+            var tree = rect.Layout ??= new Node(rect);
+            if (!tree.Collect(owner, playing, 0)) continue;
+            scene.HasDrivenRects = true;
+            var size = new Vector2(width, height);
+            var canvas = owner.Get<CanvasComponent>();
+            if (canvas != null)
+            {
+                canvas.Viewport = size;
+                size = canvas.RenderMode == RenderMode.WorldSpace
+                    ? rect.Authored.SizeDelta : size / CanvasScale(canvas, width, height);
+            }
+            for (int axis = 0; axis < 2; axis++)
+            {
+                tree.Measure(axis);
+                tree.Arrange(axis, size[axis], canvas != null);
+            }
+        }
+    }
+
+    readonly record struct Demand(float Min, float Preferred, float Flexible);
+
+    // Reused by the next pass. A clone never inherits references into this tree.
+    internal sealed class Node(RectTransformComponent rect)
+    {
+        readonly List<Node> children = [];
+        readonly List<Node> items = [];
+        UiControllerComponent? group, fitter, element, scroll;
+        HudComponent? text;
+        Vector2 size, content;
+        Demand demand;
+        bool managed;
+        public bool Applied, Playing;
+        public RectTransformComponent.Rect Placement;
+
+        public bool Collect(GameObject owner, bool playing, int depth)
+        {
+            Playing = playing;
+            Applied = managed = false;
+            size = content = default;
+            Placement = rect.Authored;
+            group = fitter = element = scroll = null;
+            text = null;
+            children.Clear();
+            items.Clear();
+            foreach (var component in owner.Components)
+            {
+                if (!component.Enabled) continue;
+                if (component is UiControllerComponent ui)
+                {
+                    if (IsGroup(ui.Kind)) group ??= ui;
+                    else if (ui.Kind == UiControllerKind.ContentSizeFitter) fitter = ui;
+                    else if (ui.Kind == UiControllerKind.LayoutElement) element = ui;
+                    else if (ui.Kind == UiControllerKind.ScrollView)
+                    {
+                        scroll = ui;
+                        scroll.FittedContent = null;
+                    }
+                }
+                else if (component is HudComponent h && h.HasCanvasText()) text ??= h;
+            }
+            bool active = group != null || fitter != null;
+            if (depth >= 256) return active;
+            for (int i = 0; i < owner.Children.Count; i++)
+            {
+                var child = owner.Children[i];
+                if (!child.Enabled || child.Get<RectTransformComponent>() is not {} r) continue;
+                var node = r.Layout ??= new Node(r);
+                active |= node.Collect(child, playing, depth+1);
+                children.Add(node);
+                if (group == null || node.element?.IgnoreLayout == true) continue;
+                node.managed = true;
+                items.Add(node);
+            }
+            if (group?.ReverseArrangement == true) items.Reverse();
+            return active;
+        }
+
+        UiFitMode Fit(int axis) => fitter == null ? UiFitMode.Unconstrained :
+            axis == 0 ? fitter.HorizontalFit : fitter.VerticalFit;
+        bool Scrolls(int axis) => scroll != null && (axis == 0 ? scroll.Horizontal : scroll.Vertical);
+        bool Controls(int axis) => axis == 0 ? group!.ChildControlWidth : group!.ChildControlHeight;
+        bool Expands(int axis) => axis == 0 ? group!.ChildForceExpandWidth : group!.ChildForceExpandHeight;
+        bool Main(int axis) => axis == (group!.Kind == UiControllerKind.HorizontalLayoutGroup ? 0 : 1);
+        float Align(int axis) => (axis == 0 ? (int)group!.ChildAlignment % 3 : (int)group!.ChildAlignment / 3) * .5f;
+        float Padding(int axis) => group!.Padding[2*axis] + group.Padding[2*axis+1];
+        float Gaps(int axis) => Math.Max(0,items.Count - 1) * group!.Spacing[axis];
+        float Fitted(int axis) => Fit(axis) == UiFitMode.MinSize ? demand.Min : demand.Preferred;
+
+        public void Measure(int axis)
+        {
+            foreach (var child in children) child.Measure(axis);
+            if (!managed && fitter == null && group == null) return;
+            if (group != null)
+            {
+                if (group.Kind == UiControllerKind.GridLayoutGroup)
+                {
+                    var grid = GridShape(axis == 0);
+                    int n = axis == 0 ? grid.cols : grid.rows;
+                    float preferred = GridSpan(n,axis) + Padding(axis);
+                    float minimum = axis == 0 && group.Columns <= 0 && group.Rows <= 0 && n > 0
+                        ? GridSpan(1,axis) + Padding(axis) : preferred;
+                    demand = new(minimum, preferred, 0);
+                }
+                else demand = LinearDemand(axis);
+            }
+            else if (text != null)
+            {
+                var inset = text.Kind == HudKind.Button ? new Vector2(24,10) : Vector2.Zero;
+                float width = axis == 0 ? float.PositiveInfinity : Math.Max(1,size.X-inset.X);
+                var measured = MeasureText?.Invoke(text,width) ?? EstimateText(text,width);
+                demand = new(inset[axis], measured[axis]+inset[axis], 0);
+            }
+            else demand = new(0, Math.Max(0,rect.Authored.SizeDelta[axis]), 0);
+            float min = demand.Min, pref = demand.Preferred, flex = demand.Flexible;
+            if (element != null)
+            {
+                float m = axis == 0 ? element.MinWidth : element.MinHeight;
+                float p = axis == 0 ? element.PreferredWidth : element.PreferredHeight;
+                float f = axis == 0 ? element.FlexibleWidth : element.FlexibleHeight;
+                if (m >= 0) min = m;
+                if (p >= 0) pref = p;
+                if (f >= 0) flex = f;
+            }
+            min = Math.Max(0,min);
+            demand = new(min, Math.Max(min,pref), flex);
+        }
+
+        Demand ChildDemand(Node child, int axis)
+        {
+            var d = child.demand;
+            if (!Controls(axis) || child.Scrolls(axis))
+            {
+                float length = !child.Scrolls(axis) && child.Fit(axis) != UiFitMode.Unconstrained
+                    ? child.Fitted(axis) : Math.Max(0,child.AuthoredLength(axis));
+                d = new(length,length,0);
+            }
+            return Expands(axis) ? d with { Flexible = Math.Max(1,d.Flexible) } : d;
+        }
+
+        float AuthoredLength(int axis) => rect.Authored.SizeDelta[axis];
+
+        Demand LinearDemand(int axis)
+        {
+            bool main = Main(axis);
+            float min = 0, pref = 0, flex = 0;
+            foreach (var child in items)
+            {
+                var d = ChildDemand(child,axis);
+                min = main ? min + d.Min : Math.Max(min,d.Min);
+                pref = main ? pref + d.Preferred : Math.Max(pref,d.Preferred);
+                flex = main ? flex + d.Flexible : Math.Max(flex,d.Flexible);
+            }
+            float extra = Padding(axis) + (main ? Gaps(axis) : 0);
+            return new(min + extra, pref + extra, flex);
+        }
+
+        public void Arrange(int axis, float parentSize, bool canvas = false)
+        {
+            var authored = rect.Authored;
+            float stretch = parentSize * (authored.AnchorMax[axis] - authored.AnchorMin[axis]);
+            if (canvas) size[axis] = parentSize;
+            else if (!managed)
+            {
+                size[axis] = Math.Max(0,stretch + authored.SizeDelta[axis]);
+                if (!Scrolls(axis) && Fit(axis) != UiFitMode.Unconstrained)
+                {
+                    size[axis] = Fitted(axis);
+                    Placement.SizeDelta[axis] = size[axis] - stretch;
+                    Applied = true;
+                }
+            }
+            content[axis] = size[axis];
+            if (scroll != null && Scrolls(axis))
+            {
+                float extent = Fit(axis) == UiFitMode.Unconstrained ? scroll.ContentSize[axis] : Fitted(axis);
+                content[axis] = Math.Max(size[axis], extent);
+            }
+            if (axis == 1 && scroll != null && fitter != null)
+            {
+                scroll.FittedContent = content;
+                if (Playing) scroll.ScrollOffset = ClampedOffset(scroll.ScrollOffset, content - size);
+            }
+            if (items.Count != 0)
+            {
+                if (group!.Kind == UiControllerKind.GridLayoutGroup) ArrangeGrid(axis);
+                else ArrangeLine(axis);
+            }
+            foreach (var child in children) child.Arrange(axis,content[axis]);
+        }
+
+        void Place(int axis, float offset, float length)
+        {
+            Applied = true;
+            size[axis] = Placement.SizeDelta[axis] = Math.Max(0,length);
+            Placement.AnchorMin = Placement.AnchorMax = new(0,1);
+            Placement.AnchoredPosition[axis] = axis == 0
+                ? offset + length * rect.Pivot.X : -offset - length * (1-rect.Pivot.Y);
+        }
+
+        void ArrangeLine(int axis)
+        {
+            var total = LinearDemand(axis);
+            bool main = Main(axis);
+            float available = Math.Max(0,content[axis] - Padding(axis));
+            float fraction = total.Preferred > total.Min
+                ? Math.Clamp((content[axis]-total.Min)/(total.Preferred-total.Min),0,1) : 1;
+            float spare = Math.Max(0,content[axis]-total.Preferred);
+            float start = group!.Padding[axis*2], align = Align(axis);
+            if (main && total.Flexible <= 0) start += spare * align;
+            foreach (var child in items)
+            {
+                var d = ChildDemand(child,axis);
+                float slot = main
+                    ? d.Min + (d.Preferred-d.Min)*fraction + (total.Flexible > 0 ? spare*d.Flexible/total.Flexible : 0)
+                    : Math.Max(d.Min,d.Flexible > 0 ? available : Math.Min(d.Preferred,available));
+                float length = Controls(axis) ? slot : d.Preferred;
+                child.Place(axis, start + ((main ? slot : available) - length)*align, length);
+                if (main) start += slot + group.Spacing[axis];
+            }
+        }
+
+        (int cols, int rows) GridShape(bool measuringWidth)
+        {
+            int count = items.Count;
+            if (count == 0) return (0,0);
+            int columns = group!.Columns;
+            if (columns <= 0 && group.Rows > 0)
+            {
+                int rows = Math.Min(count,group.Rows);
+                return ((count+rows-1)/rows,rows);
+            }
+            if (columns <= 0)
+            {
+                float step = Math.Max(.001f,group.CellSize.X + group.Spacing.X);
+                columns = measuringWidth ? (int)Math.Ceiling(Math.Sqrt(count)) :
+                    (int)MathF.Floor((content.X - Padding(0) + group.Spacing.X + .0001f) / step);
+            }
+            columns = Math.Clamp(columns,1,count);
+            return (columns, (count+columns-1)/columns);
+        }
+
+        float GridSpan(int count, int axis) => count * group!.CellSize[axis] + Math.Max(0,count-1) * group.Spacing[axis];
+
+        void ArrangeGrid(int axis)
+        {
+            var (cols,rows) = GridShape(false);
+            int count = axis == 0 ? cols : rows;
+            float start = group!.Padding[axis*2] + (content[axis] - Padding(axis) - GridSpan(count,axis))*Align(axis);
+            bool flip = ((int)group.StartCorner & (1 << axis)) != 0;
+            for (int i=0; i<items.Count; i++)
+            {
+                int slot = group.StartAxis == UiGridAxis.Horizontal
+                    ? (axis == 0 ? i%cols : i/cols) : (axis == 0 ? i/rows : i%rows);
+                if (flip) slot = count - 1 - slot;
+                items[i].Place(axis,start + slot*(group.CellSize[axis]+group.Spacing[axis]),group.CellSize[axis]);
+            }
+        }
+    }
+
+    // Headless and web hosts have no native glyph cache. Use the same markup
+    // parser and explicit line breaks, approximating advances in em units.
+    static Vector2 EstimateText(HudComponent text, float width)
+    {
+        var style = text.TextStyle();
+        float em = Math.Max(1,text.FontSize);
+        float x = 0, height = 0, widest = 0, line = em;
+        foreach (var span in UiRichText.Parse(text.DisplayText(PlaySession.Current),style))
+        {
+            float size = Math.Max(1,em * span.Style.SizeFactor + span.Style.SizeOffset);
+            foreach (var ch in span.Text.EnumerateRunes())
+            {
+                if (ch.Value == '\r') continue;
+                float advance = (ch.IsAscii ? .55f : 1) * size + style.CharacterSpacing + span.Style.Spacing;
+                if (ch.Value == '\n' || style.WordWrap && !span.Style.NoBreak && x > 0 && x+advance > width)
+                {
+                    height += line * 1.2f + style.LineSpacing;
+                    line = em;
+                    x = 0;
+                    if (ch.Value == '\n') { height += style.ParagraphSpacing; continue; }
+                }
+                line = Math.Max(line,size);
+                widest = Math.Max(widest,x += advance);
+            }
+        }
+        return new(widest,height + line * 1.2f);
+    }
+}

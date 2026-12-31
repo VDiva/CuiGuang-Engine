@@ -35,6 +35,9 @@ internal sealed record InspectorProperty(string name, string value, string type,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? header { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? tooltip { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public InspectorRange? range { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? primaryLight { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? solidBackground { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? driveSun { get; init; }
 }
 
 // Reads syntax only. Never compile a project, resolve a user assembly, instantiate
@@ -46,6 +49,14 @@ internal sealed partial class ScriptProperties
     readonly Dictionary<string,string> paths = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<(string file, string className),(DateTime date,long length,Field[] fields)> cache = [];
     bool indexed;
+    CSharpParseOptions parseOptions = CSharpParseOptions.Default;
+
+    public void SetParseOptions(CSharpParseOptions options)
+    {
+        if (options.Equals(parseOptions)) return;
+        parseOptions = options;
+        cache.Clear();
+    }
 
     public void Reset()
     {
@@ -68,7 +79,7 @@ internal sealed partial class ScriptProperties
         {
             if (!indexed)
             {
-                foreach (string file in Directory.EnumerateFiles(Path.Combine(root,"Assets"),"*.cs",StudioDocument.ScanOptions))
+                foreach (string file in Runtime.RuntimeAssets.GameScripts(root))
                 {
                     var source = asset(file);
                     Remember(source);
@@ -209,7 +220,7 @@ internal sealed partial class ScriptProperties
 
     IEnumerable<Field> Read(string source,string className)
     {
-        var tree = CSharpSyntaxTree.ParseText(source).GetCompilationUnitRoot();
+        var tree = CSharpSyntaxTree.ParseText(source,parseOptions).GetCompilationUnitRoot();
         foreach (var cls in tree.DescendantNodes().OfType<ClassDeclarationSyntax>().Where(c=>c.Identifier.ValueText==className))
         foreach (var field in cls.Members.OfType<FieldDeclarationSyntax>())
         {
@@ -217,7 +228,7 @@ internal sealed partial class ScriptProperties
             var attrs=field.AttributeLists.SelectMany(a=>a.Attributes).ToArray();
             if (mods.Any(SyntaxKind.StaticKeyword) || mods.Any(SyntaxKind.ReadOnlyKeyword) || mods.Any(SyntaxKind.ConstKeyword)
                 || attrs.Any(a=>AttributeName(a) is "HideInInspector" or "NonSerialized")
-                || !(mods.Any(SyntaxKind.PublicKeyword) || attrs.Any(a=>AttributeName(a)=="SerializeField"))) continue;
+                || !(mods.Any(SyntaxKind.PublicKeyword) || attrs.Any(a=>AttributeName(a)=="Serialize"))) continue;
             var aliases=attrs.Where(a=>AttributeName(a)=="FormerlySerializedAs")
                 .Select(a=>Literal(a.ArgumentList?.Arguments.FirstOrDefault()?.Expression)).OfType<string>().ToArray();
             string typeName=field.Declaration.Type.ToString().TrimEnd('?').Split('.').Last();
@@ -281,11 +292,19 @@ internal sealed partial class ScriptProperties
             && p.GetIndexParameters().Length==0 && p.Name is not ("AssetPath" or "ClassName" or "GraphLayout" or "CameraId" or "ScriptId")
             && (p.PropertyType==typeof(int) || p.PropertyType==typeof(float) || p.PropertyType==typeof(bool)
                 || p.PropertyType==typeof(string) || p.PropertyType==typeof(Vector3) || p.PropertyType==typeof(Vector2)
+                || p.PropertyType == typeof(Vector4) && (c is Graphic2DComponent ||
+                    c is UiControllerComponent && p.Name == nameof(UiControllerComponent.Padding))
                 || p.PropertyType.IsEnum)).ToArray();
     }
 
-    static IEnumerable<InspectorProperty> Rows(string name,Type type,object? value,Dictionary<string,int>? choices=null)
+    static IEnumerable<InspectorProperty> Rows(string name,Type type,object? value,Dictionary<string,int>? choices=null,
+        string axes="RGBA")
     {
+        if (type == typeof(Vector4) && value is Vector4 channels)
+        {
+            for (int i = 0; i < 4; i++) yield return new(name+"."+axes[i],channels[i].ToString(Invariant),"float");
+            yield break;
+        }
         if (type==typeof(Vector2) && value is Vector2 pair)
         {
             yield return new(name+".X",pair.X.ToString(Invariant),"float");
@@ -308,12 +327,44 @@ internal sealed partial class ScriptProperties
     }
 
     public IEnumerable<InspectorProperty> Describe(Component c,string root,Func<string,ProjectAsset> asset,
-        ReferenceChoices references, bool anchored=false, GameObject? owner=null)
+        ReferenceChoices references, bool anchored=false, GameObject? owner=null, ScriptRuntime? runtime=null)
     {
+        if (c is EnvironmentComponent environment)
+            yield return references.Panorama(environment, owner);
+        if (c is CameraComponent cameraView)
+        {
+            var color = cameraView.ClearColor;
+            static int Byte(float channel) => (int)MathF.Round(channel * 255);
+            yield return new("ClearColor",$"#{Byte(color.X):X2}{Byte(color.Y):X2}{Byte(color.Z):X2}","string")
+                { caption="背景色", tooltip="输入 #RRGGBB 设置纯色背景，关闭「纯色背景」可恢复天空。" };
+        }
         var rich = c is HudComponent hud && anchored && hud.HasCanvasText() ? hud : null;
         foreach (var property in Native(c))
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored,owner)) continue;
+            if (SceneComponentField.Describe(c, property.Name) is { } field)
+            {
+                bool padding = c is UiControllerComponent && property.Name == nameof(UiControllerComponent.Padding);
+                foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c),axes:padding ? "XYZW" : "RGBA"))
+                    yield return row with
+                    {
+                        caption = padding ? SceneComponentField.PaddingCaption("XYZW".IndexOf(row.name[^1]))
+                            : field.Caption + (row.name == property.Name ? "" : " " + row.name[^1]),
+                        header = field.Header,
+                        tooltip = field.Hint,
+                        range = field.Range is { } range ? new(range.Min,range.Max) : null,
+                        optionLabels = row.options?.Select(v => c is UiControllerComponent ? SceneComponentField.LayoutOption(v)
+                            : c is ColliderComponent && v == "Box" ? "盒体" : SceneComponentField.Option(v)).ToArray()
+                    };
+                continue;
+            }
+            if (c is WaterFlowComponent && WaterFlowField.Describe(property.Name) is { } water)
+            {
+                foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c)))
+                    yield return row with { caption=water.Caption, tooltip=water.Hint,
+                        range=water.Range is { } limits ? new(limits.Min,limits.Max) : null };
+                continue;
+            }
             if (rich != null && property.Name == "Text")
             {
                 yield return new("Text",rich.Text.Replace("\\","\\\\").ReplaceLineEndings("\n"),"uiText")
@@ -359,8 +410,8 @@ internal sealed partial class ScriptProperties
             {
                 if (name == "Direction")
                 {
-                    var direction = (UnityEngine.UI.Slider.Direction)widget.Direction;
-                    yield return new(name,direction.ToString(),"enum",Enum.GetNames<UnityEngine.UI.Slider.Direction>());
+                    var direction = (SliderDirection)widget.Direction;
+                    yield return new(name,direction.ToString(),"enum",Enum.GetNames<SliderDirection>());
                     continue;
                 }
                 var prop = typeof(UiWidget).GetProperty(name)!;
@@ -373,12 +424,18 @@ internal sealed partial class ScriptProperties
                 foreach (var row in Rows(name,prop.PropertyType,prop.GetValue(widget))) yield return row with {range=range};
             }
         if (c is ScriptComponent script)
+        {
+            // Sampling a running script must not persist its simulation state into
+            // the serialized overrides used by script reload.
+            var snapshot = runtime == null ? script : (ScriptComponent)script.Clone();
             foreach (var f in Fields(script,root,asset))
             {
+                if (runtime != null && runtime.TryReadField(script,f.Name,out var raw))
+                    snapshot.Fields[f.Name] = raw;
                 var name=f.Name=="Enabled" ? "script.Enabled" : f.Name;
                 if (f.Shape is {} shape)
                 {
-                    var initial=Structure(script,f);
+                    var initial=Structure(snapshot,f);
                     bool first=true;
                     foreach(var row in StructureRows(name,shape,initial,references,root))
                     {
@@ -387,7 +444,7 @@ internal sealed partial class ScriptProperties
                     }
                     continue;
                 }
-                var value = Value(script,f);
+                var value = Value(snapshot,f);
                 if (f.Target != null)
                 {
                     yield return references.Describe(name,f.Target,value as string) with { header=f.Header, tooltip=f.Tooltip };
@@ -400,6 +457,7 @@ internal sealed partial class ScriptProperties
                     title=null;
                 }
             }
+        }
     }
 
     static IEnumerable<InspectorProperty> TypographyRows(UiTextStyle style,ReferenceChoices references,string root)
@@ -435,9 +493,16 @@ internal sealed partial class ScriptProperties
         }
     }
 
-    static object Parse(Type type,object? current,string axis,string text)
+    static object Parse(Type type,object? current,string axis,string text,string axes="RGBA")
     {
-        if (type.IsEnum && Enum.GetNames(type).Contains(text)) return Enum.Parse(type,text);
+        if (type == typeof(Vector4) && current is Vector4 channels)
+        {
+            if (axis.Length != 1 || axes.IndexOf(axis[0]) < 0 || !float.TryParse(text,NumberStyles.Float,Invariant,out float n4) ||
+                !float.IsFinite(n4)) throw new InvalidDataException(axes == "RGBA" ? "颜色通道必须为有限数值。" : "请输入有效的内边距。");
+            channels[axes.IndexOf(axis[0])] = n4;
+            return channels;
+        }
+        if (axis == "" && type.IsEnum && Enum.GetNames(type).Contains(text)) return Enum.Parse(type,text);
         if (type==typeof(Vector2))
         {
             if (current is not Vector2 pair || axis is not ("X" or "Y") ||
@@ -459,8 +524,18 @@ internal sealed partial class ScriptProperties
         return value;
     }
 
-    public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene,GameObject? owner=null)
+    public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene,GameObject? owner=null,
+        PlayInspector? play=null)
     {
+        if (c is CameraComponent cameraView && name == "ClearColor")
+        {
+            string rgb = text.Trim().TrimStart('#');
+            if (rgb.Length != 6 || !uint.TryParse(rgb, NumberStyles.AllowHexSpecifier, Invariant, out var encodedColor))
+                throw new InvalidDataException("请输入 #RRGGBB 格式的背景色。");
+            cameraView.ClearColor = new((encodedColor >> 16) / 255f, ((encodedColor >> 8) & 255) / 255f, (encodedColor & 255) / 255f, 1);
+            cameraView.SolidBackground = true;
+            return;
+        }
         var parts=name.Split('.',2);
         string axis=parts.Length==2 ? parts[1] : "";
         if (c is HudComponent hud && hud.HasCanvasText() && owner?.Get<RectTransformComponent>() != null)
@@ -489,12 +564,12 @@ internal sealed partial class ScriptProperties
         {
             if (name == "RenderMode" && owner != null)
             {
-                UiLayout.SetRenderMode(owner,canvas,(UnityEngine.RenderMode)Parse(typeof(UnityEngine.RenderMode),null,"",text));
+                UiLayout.SetRenderMode(owner,canvas,(CuiGuang.Core.RenderMode)Parse(typeof(CuiGuang.Core.RenderMode),null,"",text));
                 return;
             }
             if (name == "RenderCamera")
             {
-                var reference = new ReferenceChoices(scene).Bind("Camera",text);
+                var reference = new ReferenceChoices(scene,play).Bind("Camera",text);
                 canvas.CameraId = reference == "null" ? null : reference[3..];
                 return;
             }
@@ -508,7 +583,7 @@ internal sealed partial class ScriptProperties
         {
             var prop = typeof(UiWidget).GetProperty(name)!;
             object next = name == "Direction"
-                ? (int)(UnityEngine.UI.Slider.Direction)Parse(typeof(UnityEngine.UI.Slider.Direction),null,"",text)
+                ? (int)(SliderDirection)Parse(typeof(SliderDirection),null,"",text)
                 : Parse(prop.PropertyType,null,"",text);
             if (name == "Min" && (float)next > widget.Max || name == "Max" && (float)next < widget.Min)
                 throw new InvalidDataException("滑动条最小值不能大于最大值。");
@@ -524,7 +599,12 @@ internal sealed partial class ScriptProperties
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,false))
                 throw new InvalidDataException("该 UI 组件不支持此属性。");
-            var next = Parse(property.PropertyType,property.GetValue(c),axis,text);
+            bool padding = c is UiControllerComponent && property.Name == nameof(UiControllerComponent.Padding);
+            var next = Parse(property.PropertyType,property.GetValue(c),axis,text,padding ? "XYZW" : "RGBA");
+            if (SceneComponentField.Describe(c, property.Name) != null) next = SceneComponentField.Validate(c,property,next);
+            if (c is ClimateComponent climate && property.Name == nameof(Component.Enabled) && next is true &&
+                SceneComponentField.WeatherConflict(scene,climate) is { } conflict)
+                throw new InvalidOperationException(conflict);
             if (c is RectTransformComponent && owner != null && UiLayout.IsWorldRoot(owner) &&
                 property.Name == "SizeDelta" && ((Vector2)next)[axis[0]-'X'] <= 0)
                 throw new InvalidDataException("世界空间画布的宽高必须为正数。");
@@ -539,29 +619,43 @@ internal sealed partial class ScriptProperties
             return;
         }
         if (c is not ScriptComponent script) throw new InvalidDataException("无效属性。");
+        var runtime = play?.Session.Scripts;
         if (name=="script.Enabled") { parts[0]="Enabled"; axis=""; }
         var field=Fields(script,root,asset).FirstOrDefault(f=>f.Name==parts[0] || f.Shape!=null && name.StartsWith(f.Name+"[",StringComparison.Ordinal))
             ?? throw new InvalidDataException("脚本字段已改变。");
+        void Write(string raw)
+        {
+            if (runtime == null) script.Fields[field.Name] = raw;
+            else runtime.ApplyField(script,field.Name,raw);
+        }
+        // A script may have changed other axes or list elements since selection.
+        var current = script;
+        if (runtime != null && (field.Shape != null || axis != "") &&
+            runtime.TryReadField(script,field.Name,out var live))
+        {
+            current = (ScriptComponent)script.Clone();
+            current.Fields[field.Name] = live;
+        }
         if(field.Shape is {} shape)
         {
-            var data=Structure(script,field);
-            var result=SetNode(shape,data,name.AsSpan(field.Name.Length),text,new ReferenceChoices(scene),root);
-            script.Fields[field.Name]=shape.Kind=="asset" ? result?.GetValue<string>() ?? "null" : result?.ToJsonString() ?? "null";
+            var data=Structure(current,field);
+            var result=SetNode(shape,data,name.AsSpan(field.Name.Length),text,new ReferenceChoices(scene,play),root);
+            Write(shape.Kind=="asset" ? result?.GetValue<string>() ?? "null" : result?.ToJsonString() ?? "null");
             return;
         }
         if (field.Target!=null)
         {
-            script.Fields[field.Name]=new ReferenceChoices(scene).Bind(field.Target,text);
+            Write(new ReferenceChoices(scene,play).Bind(field.Target,text));
             return;
         }
         if (field.Range is {} range)
         {
             if (axis != "") throw new InvalidDataException("属性选项无效。");
-            script.Fields[field.Name]=ScriptLibrary.Serialize(range.ReadValue(text,field.Type));
+            Write(ScriptLibrary.Serialize(range.ReadValue(text,field.Type)));
             return;
         }
         object value=field.Enum is {} choices ? choices.TryGetValue(text,out int n) ? n :
-            throw new InvalidDataException("无效枚举选项。") : Parse(field.Type,Value(script,field),axis,text);
-        script.Fields[field.Name]=ScriptLibrary.Serialize(value);
+            throw new InvalidDataException("无效枚举选项。") : Parse(field.Type,Value(current,field),axis,text);
+        Write(ScriptLibrary.Serialize(value));
     }
 }

@@ -70,7 +70,7 @@ public sealed partial class TablesPanel : UserControl
         side.Margin = new(12,8,0,0);
         Put(body, side, Dock.Right);
         Put(right, Label(template ? "配置表" : "战斗与收益模拟", 15, true), Dock.Top);
-        Put(right, Label(template ? "保留说明、字段类型、字段名三行表头。项目 Assets/Xlsx 中的工作簿保存后会自动生成 C# 代码。" :
+        Put(right, Label(template ? "保留说明、字段类型、字段名三行表头。保存 Assets/Xlsx 中的工作簿后，代码和数据会生成到 Assets/Auto/autoXlsx。" :
             "使用 Enemies 表，可关联 Items 掉落物。", 12), Dock.Top);
         var stats = new System.Windows.Controls.Primitives.UniformGrid { Columns = 3, Margin = new(0,6,0,0) };
         foreach (var (name, box) in new[] { ("玩家生命",health), ("攻击",attack), ("防御",armor), ("战斗次数",times), ("每次支出",fee) })

@@ -19,6 +19,30 @@ public sealed class SdfFontCache : IDisposable
     readonly List<SdfFont> faces = [];
     bool disposed;
 
+    // Layout runs before drawing and can run on another thread. Only borrow
+    // live faces owned by this thread, without keeping an old viewport alive.
+    [ThreadStatic] static List<WeakReference<SdfFontCache>>? caches;
+
+    public SdfFontCache()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        UiLayout.MeasureText ??= UiTextLayout.MeasurePreferred;
+        caches ??= [];
+        caches.RemoveAll(static item => !item.TryGetTarget(out var cache) || cache.disposed);
+        caches.Add(new(this));
+    }
+
+    internal static SdfFontCache? Current
+    {
+        get
+        {
+            if (caches != null)
+                foreach (var item in caches)
+                    if (item.TryGetTarget(out var cache) && !cache.disposed) return cache;
+            return null;
+        }
+    }
+
     public SdfFont GetFont(string? family, byte[]? data, bool bold, bool italic)
     {
         ObjectDisposedException.ThrowIf(disposed,this);
@@ -138,13 +162,16 @@ public sealed class SdfFont
         return pairs.GetValueOrDefault((left[0]<<16) | right[0]);
     }
 
-    public SdfGlyph GetGlyph(string textElement)
+    public SdfGlyph GetGlyph(string textElement) => GetGlyph(textElement,false);
+
+    internal SdfGlyph GetGlyph(string textElement,bool measureOnly)
     {
         ObjectDisposedException.ThrowIf(dc == 0,this);
         if (textElement.Length == 0) return new([],0,0,0,0,0);
         if (textElement.Length > 128) textElement = "\uFFFD";
         if (glyphs.TryGetValue(textElement,out var glyph)) return glyph;
-        glyph = Rasterize(textElement);
+        glyph = Rasterize(textElement,measureOnly);
+        if (measureOnly) return glyph;
         while (order.Count > 0 && (order.Count >= 1024 || maskBytes + glyph.Pixels.Length > MaxMaskBytes))
         {
             glyphs.Remove(order.Dequeue(),out var old);
@@ -167,7 +194,7 @@ public sealed class SdfFont
         (bitmap,pixels,width,height) = (next,ptr,w,h);
     }
 
-    unsafe SdfGlyph Rasterize(string text)
+    unsafe SdfGlyph Rasterize(string text,bool measureOnly)
     {
         // DrawTextW uses Windows font linking for missing characters. Keep a
         // UTF-16 text element intact, including surrogate pairs and combining marks.
@@ -176,7 +203,7 @@ public sealed class SdfFont
         DrawTextW(dc,text,text.Length,ref rect,flags|0x400);
         int advance = Math.Clamp(rect.Right,0,1536);
         float step = (float)advance / Supersample;
-        if (string.IsNullOrWhiteSpace(text)) return new([],0,0,0,0,step);
+        if (measureOnly || string.IsNullOrWhiteSpace(text)) return new([],0,0,0,0,step);
         int margin = EmSize;
         int w = (Math.Max(advance,EmSize*Supersample)+margin*2+1)&~1;
         int h = (Ascent+Descent)*Supersample+margin*2;

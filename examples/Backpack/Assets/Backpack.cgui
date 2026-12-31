@@ -1,0 +1,9 @@
+{
+  "Kind": "cgui",
+  "Version": 1,
+  "Data": {
+    "Elements": [
+      { "Kind": 1, "Text": "背包", "X": 10, "Y": 52, "FontSize": 23, "Color": "#FFCF85" }
+    ]
+  }
+}

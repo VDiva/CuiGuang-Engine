@@ -45,10 +45,10 @@ partial class Studio
                 if (project != source || scene != current)
                     throw new InvalidOperationException("项目或场景已切换，请重新打开构建设置。");
             }
-            Task<string> Build(string folder, string choice)
+            Task<string> Build(string folder, string choice, string platform)
             {
                 CheckProject();
-                return BuildGameAsync(folder, choice);
+                return BuildGameAsync(folder, choice, platform);
             }
             Task<PublishedUpdate> Delta(string folder,string choice,string baseline)
             {
@@ -57,10 +57,20 @@ partial class Studio
                 return ExportSceneAsync(choice,(snapshot,sources) => GameExport.ExportDeltaAsync(folder,snapshot,
                     source.Root,sources,ReportBuildIssues,baseline));
             }
-            var dialog = new StudioSettingsWindow(ProjectRoot, scene.Name, filePath, page, Build,exportDelta:Delta) { Owner = this };
-            dialog.ShowDialog();
+            var dialog = new StudioSettingsWindow(ProjectRoot, scene.Name, filePath, page, Build, exportDelta: Delta,
+                usedLayers: scene.Objects.Select(o => o.Layer).Distinct().ToArray(),currentScene:current) { Owner = this };
+            bool savedSettings=dialog.ShowDialog()==true;
+            if (savedSettings && dialog.PendingLighting is {} baked)
+            {
+                CheckProject();
+                Remember();
+                LightBaker.Apply(scene,baked);
+                RefreshAll();
+            }
+            ApplyProjectSettings(ProjectRendering.LoadSettings(ProjectRoot));
+            SyncNumbers();
             if (page == SettingsPage.Preferences) ApplyPreferences(EditorPreferences.Load());
-            if (page is SettingsPage.Project or SettingsPage.Preferences && dialog.ResultMessage.Length != 0)
+            if (page is SettingsPage.Project or SettingsPage.Layers or SettingsPage.Preferences && dialog.ResultMessage.Length != 0)
                 Log(dialog.ResultMessage);
         });
     }
@@ -68,11 +78,11 @@ partial class Studio
     bool building;
     void ReportBuildIssues(GameCompiler.Issue[] issues) => Dispatcher.Invoke(() => LogScriptIssues(issues));
 
-    Task<string> BuildGameAsync(string folder,string sceneChoice)
+    Task<string> BuildGameAsync(string folder,string sceneChoice,string platform = "Windows")
     {
         var root = ProjectRoot;
         return ExportSceneAsync(sceneChoice,
-            (snapshot,sources) => GameExport.BuildAsync(folder,snapshot,root,sources,ReportBuildIssues));
+            (snapshot,sources) => GameExport.BuildAsync(folder,snapshot,root,sources,ReportBuildIssues,platform));
     }
 
     async Task<T> ExportSceneAsync<T>(string sceneChoice,Func<Scene,string[],Task<T>> export)
@@ -82,12 +92,7 @@ partial class Studio
         try
         {
             // Build in isolation. A one-time build should not authorize automatic script reloads.
-            if (project != null)
-            {
-                ProjectTables.Sync(project.Root);
-                project.Refresh();
-            }
-            var sources = ProjectScripts().Select(item => item.Path).ToArray();
+            string[] sources = project == null ? [] : PrepareScriptSources(project).Select(item => item.Path).ToArray();
             var current = scene.Clone();
             var root = ProjectRoot;
             Log("正在导出  ·  " + (sceneChoice.Length == 0 ? current.Name : sceneChoice));

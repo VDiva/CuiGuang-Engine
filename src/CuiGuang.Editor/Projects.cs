@@ -11,6 +11,8 @@ namespace CuiGuang.Editor;
 partial class Studio
 {
     ProjectDatabase? project;
+    RenderPipelineAsset? renderPipeline;
+    PhysicsLayers physicsLayers = new();
     string? ProjectRoot => project?.Root;
     string ProjectSceneDirectory => project == null ? "" : Path.Combine(project.AssetRoot, "Scenes");
     string RecentFile => Path.Combine(Path.GetDirectoryName(LayoutFile)!, "projects.json");
@@ -20,17 +22,23 @@ partial class Studio
     EditorPreferences preferences = new();
     FileSystemWatcher? projectWatcher;
     bool tablesChanged;
+    HashSet<ProjectAsset>? prefabIndex;
     ProjectAsset[] scriptIndex = [];
     string? activeSceneId;
     Scene? lastBackupEdit;
     bool writingBackup;
 
-    sealed record StartupAsset(ProjectDatabase Project, ProjectAsset Item);
+    sealed record StartupAsset(ProjectDatabase Project, ProjectAsset Item, ProjectAsset? AnimationSource)
+    {
+        public bool IsMaterial => Item.Extension is ".cgmat" or ".cgmi";
+    }
 
     static StartupAsset? RequestedAsset(string[] args)
     {
         if (!args.Contains("--edit-asset")) return null;
-        if (args.Where(a => a is not ("--check" or "--warp")).ToArray() is not [var manifest, "--edit-asset", var path]
+        var options = args.Where(a => a is not ("--check" or "--warp")).ToArray();
+        if (options is not [var manifest, "--edit-asset", var path, .. var extra]
+            || extra is not ([] or ["--animation-source", _])
             || !manifest.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase) || !Path.IsPathFullyQualified(path))
             throw new ArgumentException("请使用 项目.cgproject --edit-asset 资源绝对路径。");
         // Resolve against the project's index, which excludes symlinks, sidecars and
@@ -38,14 +46,15 @@ partial class Studio
         var db = ProjectDatabase.Open(manifest);
         if (db.At(path) is not { IsFolder: false } item)
             throw new InvalidDataException("请选择当前项目 Assets 下已识别的资源文件。");
-        return new(db, item);
+        var source = extra.Length == 2 && item.Extension == ".cgstate" ? db.Find(extra[1]) : null;
+        return new(db, item, source is { Extension: ".glb" or ".gltf" or ".cganim" } ? source : null);
     }
 
     void ProjectStartup(StartupAsset? requested)
     {
         if (args.Contains("--check"))
         {
-            if (requested != null) LoadProject(requested.Project);
+            if (requested != null) OpenStartupProject(requested);
             return;
         }
         try
@@ -67,7 +76,7 @@ partial class Studio
                 !past.TryPeek(out var last) || last.scene != lastBackupEdit)) BackupScene();
         };
         ApplyPreferences(EditorPreferences.Load(), startup: true);
-        if (requested != null) LoadProject(requested.Project);
+        if (requested != null) OpenStartupProject(requested);
         else if (args.FirstOrDefault(a => a.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase)) is { } projectPath)
             ProjectAction(() => SwitchProject(projectPath));
     }
@@ -88,7 +97,7 @@ partial class Studio
         if (startup || next.ScaleStep != preferences.ScaleStep) scaleStep = next.ScaleStep;
         preferences = next;
         RefreshTransformControls();
-        UpdateToolbar();
+        if (loadedScene != null) UpdateToolbar();
     }
 
     void ProjectShutdown()
@@ -149,6 +158,7 @@ partial class Studio
         {
             if (projectWatcher != watcher) return;
             tablesChanged = true;
+            prefabIndex = null;
             projectUpdates.Start();
         });
         watcher.EnableRaisingEvents = true;
@@ -169,7 +179,8 @@ partial class Studio
         catch (Exception ex) { Log("最近场景记录失败  ·  " + ex.Message); }
     }
 
-    ProjectAsset[] ProjectScripts() => project?.Items.Where(item => item.Extension == ".cs")
+    ProjectAsset[] ProjectScripts() => project?.Items.Where(item => !item.IsFolder && item.Extension == ".cs" &&
+        Runtime.RuntimeAssets.IsGameScript(project.Root,item.Path))
         .OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
 
     void ImportTables(ProjectDatabase db)
@@ -183,11 +194,42 @@ partial class Studio
         catch (Exception ex) { Log("Assets/Xlsx  ·  " + ex.GetBaseException().Message); }
     }
 
-    void SyncProject(bool force = true)
+    static HashSet<ProjectAsset> ProjectPrefabs(ProjectDatabase db) =>
+        [.. db.Items.Where(item => item.Extension == ".prefab")];
+
+    bool ImportUiPrefabs(ProjectDatabase db)
+    {
+        try
+        {
+            int count = UiPrefabScripts.Sync(db.Root);
+            if (count > 0) Log($"已更新 {count} 项 UI 预制体代码。");
+            return count > 0;
+        }
+        catch (Exception ex)
+        {
+            Log("UI 预制体代码同步失败  ·  " + ex.GetBaseException().Message);
+            return false;
+        }
+    }
+
+    void RefreshProject()
+    {
+        prefabIndex = null;
+        SyncProject();
+    }
+
+    void SyncProject(bool force = true, string? generatedPrefab = null)
     {
         if (project == null) return;
         if (force || tablesChanged) ImportTables(project);
         bool changed = project.Refresh();
+        // Compare the indexed files, including moves of whole folders. Ignore watcher
+        // notifications for our own generated scripts and prefab saves already indexed.
+        if (generatedPrefab != null && project.At(generatedPrefab) is { } created) prefabIndex?.Add(created);
+        var prefabs = ProjectPrefabs(project);
+        if ((prefabIndex == null || !prefabIndex.SetEquals(prefabs)) && ImportUiPrefabs(project))
+            changed |= project.Refresh();
+        prefabIndex = prefabs;
         var scripts = ProjectScripts();
         if (!scripts.SequenceEqual(scriptIndex))
         {
@@ -198,10 +240,15 @@ partial class Studio
         if (activeSceneId != null && filePath != null)
         {
             filePath = project.Find(activeSceneId)?.Path;
+            loadedScene?.SetDocumentPath(filePath);
             if (filePath == null)
             {
-                activeSceneId = null; dirty = true;
-                UpdateToolbar(); Log("当前场景文件已移走，请另存为新场景。");
+                activeSceneId = null;
+                if (loadedScene != null)
+                {
+                    dirty = true;
+                    UpdateToolbar(); Log("当前场景文件已移走，请另存为新场景。");
+                }
             }
         }
         if (activeFolder != null && project.Find(activeFolder) == null) activeFolder = null;
@@ -227,21 +274,88 @@ partial class Studio
         if (dialog.ShowDialog(this) == true) ProjectAction(() => SwitchProject(dialog.FileName));
     }
 
-    void SwitchProject(string? path, bool create = false, bool garden = false)
+    void SwitchProject(string? path, bool create = false, bool garden = false,
+        RenderPipelinePreset preset = RenderPipelinePreset.BuiltIn)
     {
         if (!CanDiscard(true)) return;
         var next = path == null ? null : create ? ProjectDatabase.Create(path) : ProjectDatabase.Open(path);
+        if (create && next != null && preset != RenderPipelinePreset.BuiltIn)
+            new ProjectSettings { RenderPipeline = RenderPipelineAsset.ForPreset(preset) }.Save(next.Root);
         LoadProject(next, create, garden);
+    }
+
+    static ProjectAsset? InitialScene(ProjectDatabase db) =>
+        db.LastScene() ?? db.Items.FirstOrDefault(a => a.Extension == ".cgs");
+
+    Scene ReadInitialScene(ref string? path)
+    {
+        if (path != null)
+        {
+            try { return SceneFile.Load(path); }
+            catch (Exception ex)
+            {
+                Log("默认场景读取失败，可从项目菜单恢复备份  ·  " + ex.Message);
+                path = null;
+            }
+        }
+        return World.CreateEditorScene(false);
+    }
+
+    void OpenStartupProject(StartupAsset request)
+    {
+        if (!request.IsMaterial) { LoadProject(request.Project); return; }
+        // RequestedAsset has already indexed the project. No scene, table import,
+        // viewport or content tiles are needed to edit a material or its instance.
+        project = request.Project;
+        var initial = InitialScene(project);
+        filePath = initial?.Path;
+        activeSceneId = initial?.Id;
+        deferredDesktop = true;
+        tablesChanged = true;
+        assetsPending = true;
+        assetPage = project.Name == "AssetStudio" ? 0 : FolderPage;
+        AttachProject();
+        sceneTitle.Text = SceneLabel + "     ·     " + project.Name;
+        Log("已打开材质  ·  " + request.Item.Name);
+    }
+
+    Scene LoadDeferredScene()
+    {
+        loadedScene = ReadInitialScene(ref filePath);
+        if (filePath == null) activeSceneId = null;
+        selected = loadedScene.Objects.FirstOrDefault(o => o.Name == "朱漆山门") ?? Light;
+        RevealSelected();
+        camera.Match(MainCamera);
+        return loadedScene;
+    }
+
+    void ApplyProjectSettings(ProjectSettings? settings)
+    {
+        renderPipeline = settings?.RenderPipeline;
+        physicsLayers = settings?.PhysicsLayers ?? new();
+    }
+
+    void AttachProject()
+    {
+        ApplyProjectSettings(ProjectRendering.LoadSettings(ProjectRoot));
+        prefabIndex = deferredDesktop || project == null ? null : ProjectPrefabs(project);
+        scriptIndex = ProjectScripts();
+        try { WatchProject(); }
+        catch (Exception ex) { Log("请使用手动刷新  ·  " + ex.Message); }
+        if (project == null) return;
+        recentProjects.RemoveAll(p => string.Equals(p, project.ProjectFile, StringComparison.OrdinalIgnoreCase));
+        recentProjects.Insert(0, project.ProjectFile);
+        SaveRecent();
     }
 
     void LoadProject(ProjectDatabase? next, bool create = false, bool garden = false)
     {
         Scene initial;
         string? startPath = null;
-        if (next == null) initial = World.Create();
+        if (next == null) initial = Garden.Create();
         else if (create)
         {
-            initial = World.Create(garden);
+            initial = garden ? Garden.Create() : World.CreateEditorScene();
             if (!garden) initial.Name = "主场景";
             startPath = next.Destination(next.Folder("Scenes"), initial.Name + ".cgs");
             SceneFile.Save(initial, startPath);
@@ -249,26 +363,16 @@ partial class Studio
         }
         else
         {
-            startPath = next.LastScene()?.Path ?? next.Items.FirstOrDefault(a => a.Extension == ".cgs")?.Path;
-            try { initial = startPath == null ? World.Create(false) : SceneFile.Load(startPath); }
-            catch (Exception ex)
-            {
-                Log("默认场景读取失败，可从项目菜单恢复备份  ·  " + ex.Message);
-                startPath = null; initial = World.Create(false);
-            }
+            startPath = InitialScene(next)?.Path;
+            initial = ReadInitialScene(ref startPath);
         }
+        deferredDesktop = false;
         ClosePages(documents, false);
+        StopMaterialSession();
         project = next; activeFolder = activeSceneId = null; lastBackupEdit = null;
-        if (next != null) { ImportTables(next); next.Refresh(); }
-        resourceCache.Clear(); scriptIndex = ProjectScripts();
-        try { WatchProject(); }
-        catch (Exception ex) { Log("请使用手动刷新  ·  " + ex.Message); }
-        if (next != null)
-        {
-            recentProjects.RemoveAll(p => string.Equals(p, next.ProjectFile, StringComparison.OrdinalIgnoreCase));
-            recentProjects.Insert(0, next.ProjectFile);
-            SaveRecent();
-        }
+        if (next != null) { ImportTables(next); ImportUiPrefabs(next); next.Refresh(); }
+        resourceCache.Clear();
+        AttachProject();
         ReplaceScene(initial, startPath);
         ProjectChanged();
         ShowPane(Pane.Project);
@@ -351,8 +455,7 @@ partial class Studio
         List<(string, string, Action)> actions = [
             ("项目管理器…", "", () => ProjectHub()), ("创建项目…", "", () => ProjectHub(true)),
             ("打开项目…", "", ChooseProject),
-            ("导入 Unity 工程副本…", "", ImportUnityProject), ("打开 Unity 场景或预制体…", "", OpenUnity),
-            ("框架控制台", "", OpenFramework)];
+            ("资源控制台", "", OpenAssetConsole)];
         var sample = new[] { AppContext.BaseDirectory, Environment.CurrentDirectory }
             .Select(dir => Path.Combine(dir, "Samples", "AssetStudio", "AssetStudio.cgproject")).FirstOrDefault(File.Exists);
         if (sample != null) actions.Add(("打开资源编辑示例", "AssetStudio", () => ProjectAction(() => SwitchProject(sample))));
@@ -361,7 +464,7 @@ partial class Studio
         if (project != null) actions.AddRange([
             ("浏览 Assets", "", () => { ShowPane(Pane.Project); BrowseFolder(project.AssetRoot); }),
             ("新建资源…", "", AddAssetMenu), ("导入资源…", "", ImportAssets), ("将所选对象保存为预制体…", "", SavePrefab),
-            ("刷新资源", "", () => ProjectAction(() => SyncProject())),
+            ("刷新资源", "", () => ProjectAction(RefreshProject)),
             ("立即备份场景", "", BackupScene), ("从备份恢复…", "", () => ProjectAction(RestoreBackupMenu)),
             ("项目回收站…", "", () => ProjectAction(RestoreTrashMenu)),
             ("关闭当前项目", "", () => ProjectAction(() => SwitchProject(null)))]);

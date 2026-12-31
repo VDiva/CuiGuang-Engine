@@ -12,6 +12,9 @@ sealed partial class LogicForm
     static string OpName(BehaviorOp op) => op switch
     {
         BehaviorOp.Sequence => "顺序执行", BehaviorOp.Selector => "优先选择",
+        BehaviorOp.See => "看见目标", BehaviorOp.Hear => "听见声音", BehaviorOp.InRange => "攻击范围",
+        BehaviorOp.Chase => "追击目标", BehaviorOp.ReturnHome => "警戒后归位", BehaviorOp.Patrol => "巡逻",
+        BehaviorOp.Investigate => "调查记忆位置", BehaviorOp.Stop => "停止移动",
         BehaviorOp.AtLeast => "条件 ≥", BehaviorOp.Add => "累加", BehaviorOp.Set => "赋值", _ => "执行动作"
     };
     static string ActionName(GameAction action) => action switch
@@ -26,8 +29,19 @@ sealed partial class LogicForm
     void Behavior(BehaviorAsset asset)
     {
         hint.Text = "自上向下运行。顺序执行遇失败停止，优先选择遇成功停止。变量来自同一对象的黑板。";
-        var panel = Section("行为树", "tree");
-        panel.Children.Add(Label("间隔（秒）", Row(Number(asset.Interval, f => asset.Interval = f))));
+        var observe=Btn(Caption("target","观察场景",Green),"查看运行中的对象、感知范围、路径和黑板",()=>{});
+        observe.Click+=(_,_)=>ChooseBehavior(observe);
+        var demo=Btn("载入守卫模板","用追击、调查、返回、巡逻树替换当前草稿，可撤销",()=>
+            Change(()=>data=BehaviorAsset.Guard()));
+        var panel = Section("行为树", "tree",Row(demo,observe));
+        panel.Children.Add(Row(Label("间隔（秒）", Number(asset.Interval, f => asset.Interval = f)),
+            Label("视野角", Number(asset.ViewAngle,f=>asset.ViewAngle=f),52),
+            Label("眼高偏移",Number(asset.EyeHeight,f=>asset.EyeHeight=f),66)));
+        panel.Children.Add(Row(Label("记忆（秒）",Number(asset.MemorySeconds,f=>asset.MemorySeconds=f)),
+            Label("遮挡层掩码",Integer(asset.ObstacleLayers,f=>asset.ObstacleLayers=f),85)));
+        string note="巡逻点用逗号分隔。追击留空使用上次感知对象。脚本调用 ReportNoise 发出声音。";
+        panel.Children.Add(Text(note,Muted,11.5).Margin(8,4));
+        int order=0;
         panel.Children.Add(Branch(asset.Root, null, 1));
         FrameworkElement Branch(BehaviorStep step, List<BehaviorStep>? siblings, int depth)
         {
@@ -36,7 +50,7 @@ sealed partial class LogicForm
             var allowed = Enum.GetValues<BehaviorOp>().Where(op =>
                 (step.Children.Count == 0 || op is BehaviorOp.Sequence or BehaviorOp.Selector) &&
                 (depth < 20 || op is not (BehaviorOp.Sequence or BehaviorOp.Selector)));
-            var head = Row(Text(depth == 1 ? "根" : "↳", Muted).Margin(6),
+            var head = Row(Text($"#{++order}", Muted).Margin(6),
                 Pick(OpName(step.Op), allowed, OpName, op => step.Op = op), Line());
             if (composite)
             {
@@ -53,6 +67,15 @@ sealed partial class LogicForm
                     ActionName, a => step.Action = a));
                 if (step.Action.UsesTarget())
                     head.Children.Add(Label("目标（空为自身）", Input(step.Target, s => step.Target = s, 135), 113));
+            }
+            else if (step.Op>=BehaviorOp.See)
+            {
+                if(step.Op is BehaviorOp.See or BehaviorOp.Chase or BehaviorOp.Hear or BehaviorOp.InRange or BehaviorOp.Patrol)
+                    head.Children.Add(Label(step.Op==BehaviorOp.Patrol ? "巡逻点" : "目标",
+                        Input(step.Target,s=>step.Target=s,step.Op==BehaviorOp.Patrol ? 175 : 105),50));
+                if(step.Op!=BehaviorOp.Stop)
+                    head.Children.Add(Label(step.Op is BehaviorOp.See or BehaviorOp.Hear or BehaviorOp.InRange ? "米" : "米/秒",
+                        Number(step.Value,f=>step.Value=f,60),45));
             }
             else
             {
@@ -231,11 +254,14 @@ sealed partial class LogicForm
                 case TableAsset table:
                     Show($"通过类型、行标识与列名检查    ·    {table.Rows.Count} 行    {table.Columns.Count} 列");
                     break;
+                case StateMachineAsset machine:
+                    PreviewStateGraph(machine);
+                    break;
                 case ClipAsset clip:
                     if (clips.Length == 0) Show("配置有效。选择带动画的模型后重新打开，可检查序号范围。");
                     else
                     {
-                        var indices = clip is StateMachineAsset state ? new[] { clip.Clip, state.MovingClip, state.JumpClip } : new[] { clip.Clip };
+                        int[] indices = [clip.Clip];
                         Show(indices.Any(i => i >= clips.Length) ? $"片段序号超出范围，当前模型可选 0 到 {clips.Length - 1}。" :
                             "使用片段    ·    " + string.Join("    /    ", indices.Where(i => i >= 0).Select(i => clips[i])));
                     }

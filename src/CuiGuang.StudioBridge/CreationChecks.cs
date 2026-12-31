@@ -33,6 +33,17 @@ static partial class Program
         int CountCanvases() => doc.Scene.Objects.Count(o => o.Components.Any(c => c is CanvasComponent));
 
         doc.Open("",true);
+        Create("empty");
+        Add("CapsuleCollider");
+        Add("CharacterController");
+        Add("Rope");
+        Require(doc.Object.Get<RopeComponent>() != null && doc.Object.Get<RigidBodyComponent>() != null &&
+            doc.Object.GetComponents<ColliderComponent>() is [{ Shape: CollisionShape.Capsule }], "Adventure controller setup");
+        Create("empty");
+        Add("ThirdPersonCamera");
+        Require(doc.Object.Get<CameraComponent>() != null && doc.Object.Get<ThirdPersonCameraComponent>() != null,
+            "Third-person camera dependency");
+        doc.Open("", true);
         int button = Create("button");
         int canvas = doc.Scene.Objects.IndexOf(doc.Object.Parent!);
         Require(doc.Object.Get<HudComponent>()?.Widget?.Kind == UiKind.Button &&
@@ -80,7 +91,7 @@ static partial class Program
         Reject(() => Change("removeComponent",new { index=1 }));
         int panel = Create("panel",otherCanvas);
         Require(doc.Object.Parent == doc.Scene.Objects[otherCanvas] && doc.UiRect(800,600) is [_,0,0,800,600,0,0,1],"stretch panel");
-        foreach (string shape in new[] {"text","image","rawImage","toggle","inputField","slider"})
+        foreach (string shape in new[] {"tmpText","image","rawImage","toggle","inputField","slider"})
         {
             Create(shape,panel);
             Require(doc.Object.Parent == doc.Scene.Objects[panel] && doc.Object.Get<HudComponent>() != null &&
@@ -173,7 +184,7 @@ static partial class Program
             !Rows(0).ContainsKey("AnchoredPosition.X") && !Rows(1).ContainsKey("PlaneDistance") &&
             !Rows(1).ContainsKey("ScaleFactor") && doc.Object.Scale == new Vector3(.01f), "world canvas inspector");
         doc.History(false);
-        Require(doc.Object.Get<CanvasComponent>() is {RenderMode:UnityEngine.RenderMode.ScreenSpaceCamera, PlaneDistance:4.25f} &&
+        Require(doc.Object.Get<CanvasComponent>() is {RenderMode:CuiGuang.Core.RenderMode.ScreenSpaceCamera, PlaneDistance:4.25f} &&
             doc.Object.Scale == Vector3.One && doc.Object.Get<RectTransformComponent>()?.SizeDelta == Vector2.Zero, "mode undo");
         doc.History(true);
         Change("property",new { index=0,name="SizeDelta.X",value="450" });
@@ -187,10 +198,10 @@ static partial class Program
         int board = Create("worldCanvas",boardParent);
         Require(doc.Object.Parent == doc.Scene.Objects[boardParent] && UiLayout.IsWorldRoot(doc.Object) &&
             doc.Object.Get<RectTransformComponent>()!.SizeDelta == new Vector2(800,600), "world canvas shortcut");
-        int caption = Create("text",board);
+        int caption = Create("tmpText",board);
         Create("cameraCanvas",caption);
         Require(doc.Object.Parent == doc.Scene.Objects[boardParent] && CountEvents() == 1 &&
-            doc.Object.Get<CanvasComponent>()?.RenderMode == UnityEngine.RenderMode.ScreenSpaceCamera,
+            doc.Object.Get<CanvasComponent>()?.RenderMode == CuiGuang.Core.RenderMode.ScreenSpaceCamera,
             "explicit canvas modes create independent surfaces in the same scene hierarchy");
         Console.WriteLine("PASS Canvas creation shortcuts, camera binding, plane distance, world size, nested canvas and undo");
 
@@ -222,19 +233,21 @@ static partial class Program
         Add("StandaloneInputModule");
         Reject(() => Change("removeComponent",new { index=0 }));
         Require(CountEvents() == 1, "event dependencies");
-        int element = Create("text",controls);
+        int element = Create("tmpText",controls);
         Require(doc.Object.Parent == doc.Scene.Objects[root] && CountEvents() == 1, "non-UI parent fallback");
         Add("Button");
         Add("Image");
         Reject(() => Change("addComponent",new { ids=new[]{controls,element},type="Button" }));
         Require(doc.Scene.Objects[controls].Get<HudComponent>() == null, "batch attach rollback");
-        foreach (var type in new[] {"RawImage","Slider","Toggle","InputField","VerticalLayoutGroup","GridLayoutGroup",
+        foreach (var type in new[] {"RawImage","Slider","Toggle","InputField","VerticalLayoutGroup",
                                    "VisualLogic","Timeline","MaterialGraph"}) Add(type);
+        Reject(() => Add("GridLayoutGroup"));
         foreach (var shape in new[] {"square","circle","triangle","hexagon"})
         {
             Create(shape,root);
             var mesh = doc.Object.Meshes.Single();
-            Require(doc.Object.Parent == doc.Scene.Objects[root] && doc.Object.Get<ColliderComponent>() != null &&
+            Require(doc.Object.Parent == doc.Scene.Objects[root] && doc.Object.Get<ColliderComponent>() == null &&
+                doc.Object.Get<Collider2DComponent>()?.Shape == (shape == "circle" ? CollisionShape2D.Circle : CollisionShape2D.Box) &&
                 mesh.Vertices.All(v => v.Position.Z == 0 && v.Normal == Vector3.UnitZ) &&
                 mesh.Indices.Length == (shape switch { "square"=>6, "circle"=>192, "triangle"=>9, _=>18 }), "2D " + shape);
         }
@@ -244,8 +257,127 @@ static partial class Program
             Require(doc.Object.Parent == doc.Scene.Objects[root] && doc.Object.Components.Count == 1,shape);
         }
         int count = doc.Scene.Objects.Count;
-        Require(Create("camera") == 0 && Create("sun") == 1 && count == doc.Scene.Objects.Count, "unique scene objects");
-        Console.WriteLine("PASS component dependencies and rollback, 2D meshes, light, effects and audio presets");
+        int cameraNode = Create("camera",root), sunNode = Create("sun",root);
+        Require(doc.Scene.Objects.Count == count + 2 && doc.Scene.Objects[cameraNode].Parent == doc.Scene.Objects[root] &&
+            doc.Scene.Objects[cameraNode].Get<CameraComponent>() != null &&
+            doc.Scene.Objects[sunNode].Parent == doc.Scene.Objects[root] && doc.Scene.Objects[sunNode].Get<LightComponent>() != null,
+            "parented camera and directional light components");
+        Create("cube",root);
+        Add("MeshRenderer");
+        Require(doc.Object.Get<MeshRendererComponent>() is {Enabled:true,CastShadows:true}, "Mesh renderer defaults");
+        Console.WriteLine("PASS component dependencies and rollback, 2D meshes, camera, renderer, light, effects and audio presets");
+
+        var legacy = JsonSerializer.Deserialize<LodGroupComponent>("""{"MediumDistance":12,"FarDistance":48}""")!;
+        Require(legacy is { VirtualGeometry:false, PixelError:1.5f, MediumDistance:12, FarDistance:48 }, "legacy LOD defaults");
+        foreach (var (input, expected) in new[] { (0f,.1f), (99f,32f), (float.NaN,1.5f), (float.PositiveInfinity,1.5f) })
+        {
+            legacy.PixelError = input;
+            Require(legacy.PixelError == expected, "finite and bounded pixel error");
+        }
+        Add("LODGroup");
+        int lodObject = doc.Selected, lodIndex = doc.Object.Components.FindIndex(c => c is LodGroupComponent);
+        var lodFields = Rows(lodIndex);
+        Require(lodFields["VirtualGeometry"].GetProperty("caption").GetString() == "虚拟几何" &&
+            lodFields["PixelError"].GetProperty("range").GetProperty("max").GetSingle() == 32, "virtual geometry inspector");
+        Change("property", new { index=lodIndex, name="VirtualGeometry", value="true" });
+        Change("property", new { index=lodIndex, name="PixelError", value="2.75" });
+        doc.History(false);
+        Require(doc.Object.Get<LodGroupComponent>() is { VirtualGeometry:true, PixelError:1.5f }, "pixel error undo");
+        doc.History(true);
+        Change("property", new { index=lodIndex, name="CullDistance", value="123" });
+        var snapshot = new RenderSnapshot();
+        snapshot.Capture(doc.Scene);
+        var lodPath = Path.Combine(output,"virtual-geometry.cgs");
+        SceneFile.Save(doc.Scene, lodPath);
+        using var binary = new MemoryStream();
+        SceneFile.Write(doc.Scene, binary);
+        binary.Position = 0;
+        foreach (var copy in new[] { snapshot.Scene, SceneFile.Load(lodPath), SceneFile.Read(binary) })
+            Require(copy.Objects[lodObject].Get<LodGroupComponent>() is { VirtualGeometry:true, PixelError:2.75f, CullDistance:123 } lod &&
+                lod != doc.Object.Get<LodGroupComponent>(), "independent LOD snapshot and scene round trips");
+        Console.WriteLine("PASS virtual geometry settings, inspector, undo, render snapshot and text/binary scenes");
+
+        Create("water", root);
+        Require(doc.Object.Parent == doc.Scene.Objects[root] && doc.Object.Get<ColliderComponent>() == null &&
+            doc.Object.Get<WaterFlowComponent>() is { FollowRiver:false } &&
+            doc.Object.Meshes.Single().Material.Kind == (int)SurfaceModel.Water, "water object");
+        int flowIndex = doc.Object.Components.FindIndex(c => c is WaterFlowComponent);
+        var flowFields = Rows(flowIndex);
+        Require(flowFields["Speed"].GetProperty("range").GetProperty("min").GetDouble() < 0 &&
+            flowFields["FollowRiver"].GetProperty("type").GetString() == "bool" &&
+            flowFields["Buoyancy"].GetProperty("caption").GetString() == "浮力倍率", "water inspector");
+        Require(flowFields["WaveHeight"].GetProperty("range").GetProperty("max").GetDouble() == 3 &&
+            flowFields["WaveLength"].GetProperty("range").GetProperty("min").GetDouble() == 2 &&
+            flowFields["WaveDirection"].GetProperty("range").GetProperty("min").GetDouble() == -180 &&
+            flowFields["Breaking"].GetProperty("range").GetProperty("max").GetDouble() == 1, "wave controls");
+        Reject(() => Add("WaterFlow"));
+        Change("property",new { index=flowIndex, name="Speed", value="-2.5" });
+        Require(doc.Object.Get<WaterFlowComponent>()?.Speed == -2.5f, "reverse water flow");
+        doc.History(false);
+        Require(doc.Object.Get<WaterFlowComponent>()?.Speed > 0, "water flow undo");
+        Create("empty");
+        Add("WaterFlow");
+        Require(doc.Object.Get<WaterFlowComponent>() != null, "water current on empty object");
+        Change("property", new { index=0, name="WaveHeight", value="0.6" });
+        Require(doc.Object.Get<WaterFlowComponent>()?.WaveHeight == .6f, "wave height");
+        doc.History(false);
+        Require(doc.Object.Get<WaterFlowComponent>()?.WaveHeight == 0, "wave height undo");
+        Console.WriteLine("PASS water preset, signed flow speed, inspector, undo and component attachment");
+
+        int sky = Create("empty");
+        Add("Climate");
+        Require(doc.Object.Get<ClimateComponent>() is { DriveSun:false, DaySeconds:0, Weather:SkyWeather.Rain },
+            "standalone weather keeps authored daylight");
+        var weather = Rows(0);
+        Require(weather["Weather"].GetProperty("optionLabels")[(int)SkyWeather.Fog].GetString() == "雾天" &&
+            weather["Density"].GetProperty("range").GetProperty("max").GetDouble() == 1, "weather inspector");
+        Change("property", new { index=0, name="Weather", value="Fog" });
+        Require(doc.Object.Get<ClimateComponent>()?.Weather == SkyWeather.Fog, "change weather");
+        doc.History(false);
+        Require(doc.Object.Get<ClimateComponent>()?.Weather == SkyWeather.Rain, "weather undo");
+        Reject(() => Change("property", new { index=0, name="DaySeconds", value="-5" }));
+        Create("empty");
+        Reject(() => Add("Climate"));
+        Change("property", new { id=sky, index=0, name="Enabled", value="false" });
+        Create("empty");
+        Add("Climate");
+        Reject(() => Change("property", new { id=sky, index=0, name="Enabled", value="true" }));
+        Console.WriteLine("PASS weather controls, fog option, undo and single-controller enforcement");
+
+        int spriteObject = Create("empty");
+        Add("SpriteRenderer");
+        Add("Rigidbody2D");
+        Add("CircleCollider2D");
+        Add("BoxCollider2D");
+        void Edit2D(int index, string name, string value) => Change("property", new { index, name, value });
+        Require(Rows(0)["FrameSequence"].GetProperty("caption").GetString() == "帧序列" &&
+            Rows(0)["Tint.A"].GetProperty("caption").GetString() == "颜色 A" &&
+            Rows(1)["Velocity.X"].GetProperty("caption").GetString() == "速度 X" &&
+            Rows(2)["Shape"].GetProperty("optionLabels")[1].GetString() == "圆形", "2D translated fields");
+        Edit2D(0, "AtlasColumns", "3");
+        Edit2D(0, "FrameSequence", "0:0.1,2:0.4,1");
+        Edit2D(0, "Tint.A", "0.4");
+        Edit2D(1, "Velocity.X", "-2.5");
+        Edit2D(3, "Trigger", "true");
+        Reject(() => Edit2D(0, "FrameSequence", "1:-2"));
+        Reject(() => Edit2D(0, "AtlasColumns", "0"));
+        int mapObject = Create("empty");
+        Add("Tilemap");
+        Edit2D(0, "AtlasColumns", "4");
+        Edit2D(0, "Tiles", "0,1/2,-1|3");
+        Edit2D(0, "SolidLayer", "1");
+        Reject(() => Edit2D(0, "Tiles", "-2"));
+        Require(Rows(0)["SolidLayer"].GetProperty("caption").GetString() == "碰撞图层", "translated tile fields");
+        var file2D = Path.Combine(output,"2d-inspector.cgs");
+        SceneFile.Save(doc.Scene, file2D);
+        var saved2D = SceneFile.Load(file2D);
+        var hero2D = saved2D.Objects[spriteObject];
+        Require(hero2D.Get<SpriteRendererComponent>() is { FrameSequence:"0:0.1,2:0.4,1", AtlasColumns:3, Tint.W:.4f } &&
+            hero2D.Get<Rigidbody2DComponent>()?.Velocity.X == -2.5f &&
+            hero2D.Components.OfType<Collider2DComponent>().ToArray() is [{ Shape:CollisionShape2D.Circle }, { Trigger:true }] &&
+            saved2D.Objects[mapObject].Get<TilemapComponent>() is { Width:2, Height:2, Layers:2, SolidLayer:1 } map2D &&
+            map2D.GetTile(0, 0, 1) == 3 && map2D.GetTile(1, 1) == -1, "2D inspector persistence");
+        Console.WriteLine("PASS 2D component inspector, validation, labels, multiple colliders and scene reload");
 
         doc.CreateProject(Path.Combine(output,"PictureTest"));
         string folder = Directory.CreateDirectory(Path.Combine(doc.ProjectRoot,"Assets","Sprites")).FullName;
@@ -278,11 +410,148 @@ static partial class Program
         Require(restored.PictureName == "Sprites/图标.bmp" && restored.Picture!.SequenceEqual(pixel), "embedded UI image");
         Console.WriteLine("PASS UI texture choices, embedded bytes, project boundary, malformed image, size rejection, clear and undo");
 
+        doc.Open("",true);
+        int scroll = Create("scrollView");
+        Require(doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(320,200) &&
+            doc.Object.Get<HudComponent>()?.Widget?.Kind == UiKind.Image &&
+            doc.Object.Get<UiControllerComponent>() is { Kind:UiControllerKind.ScrollView, Horizontal:false, Vertical:true } &&
+            CountCanvases() == 1 && CountEvents() == 1, "scroll view preset and dependencies");
+        int scrollIndex = doc.Object.Components.FindIndex(c => c is UiControllerComponent { Kind:UiControllerKind.ScrollView });
+        var scrollFields = Rows(scrollIndex);
+        Require(Inspector().GetProperty("nodes")[scroll].GetProperty("components")[scrollIndex].GetString() == "ScrollViewComponent" &&
+            scrollFields.Keys.ToHashSet().SetEquals(["Enabled","Horizontal","Vertical","ScrollSensitivity",
+                "ContentSize.X","ContentSize.Y","ScrollOffset.X","ScrollOffset.Y"]) &&
+            scrollFields["ContentSize.Y"].GetProperty("caption").GetString() == "内容尺寸 Y", "scroll view inspector");
+        void SetScroll(string name, string value) => Change("property", new { index=scrollIndex, name, value });
+        SetScroll("Horizontal","true");
+        SetScroll("ContentSize.X","512");
+        SetScroll("ScrollOffset.Y","60");
+        SetScroll("ScrollSensitivity","22");
+        Reject(() => SetScroll("ScrollSensitivity","-1"));
+        Reject(() => SetScroll("ScrollOffset.X","-5"));
+        Reject(() => SetScroll("ContentSize.Y","-1"));
+        Reject(() => SetScroll("Columns","2"));
+        Reject(() => Add("ScrollView"));
+        doc.History(false);
+        Require(doc.Object.Get<UiControllerComponent>()!.ScrollSensitivity == 40, "scroll view edit undo");
+        doc.History(true);
+        int scrollChild = Create("tmpText",scroll);
+        string scrollPath = Path.Combine(output,"scroll.cgs");
+        doc.Save(scrollPath,false);
+        doc.Open(scrollPath);
+        Require(doc.Scene.Objects[scrollChild].Parent == doc.Scene.Objects[scroll] &&
+            doc.Scene.Objects[scroll].Get<UiControllerComponent>() is { Kind:UiControllerKind.ScrollView,
+                Horizontal:true, Vertical:true, ContentSize.X:512, ScrollOffset.Y:60, ScrollSensitivity:22 },
+            "scroll view children and properties round-trip");
+        Create("empty");
+        Add("ScrollView");
+        Require(doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(320,200) &&
+            doc.Object.Get<UiControllerComponent>()?.Kind == UiControllerKind.ScrollView, "attach scroll view");
+        Console.WriteLine("PASS Scroll view preset, component, inspector, undo and hierarchy reload");
+
+        doc.Open("",true);
+        int horizontal = Create("horizontalLayoutGroup");
+        Require(doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(480,100) &&
+            doc.Object.Get<UiControllerComponent>()?.Kind == UiControllerKind.HorizontalLayoutGroup &&
+            doc.Object.Parent?.Get<CanvasComponent>() != null && CountCanvases() == 1 && CountEvents() == 1,
+            "horizontal group creates a canvas and event system");
+        var linearFields = Rows(1);
+        Require(linearFields.ContainsKey("ChildControlWidth") && linearFields.ContainsKey("ChildControlHeight") &&
+            linearFields.ContainsKey("ChildForceExpandWidth") && linearFields.ContainsKey("ChildForceExpandHeight") &&
+            !linearFields.ContainsKey("CellSize.X") && !linearFields.ContainsKey("HorizontalFit") &&
+            linearFields["ChildAlignment"].GetProperty("optionLabels").GetArrayLength() == 9,
+            "linear layout inspector");
+        Set("ChildControlWidth","false");
+        Set("ChildForceExpandHeight","false");
+        Set("Spacing.X","6.5");
+        Set("ChildAlignment","BottomRight");
+        Set("ReverseArrangement","true");
+        Reject(() => Set("StartAxis","Vertical"));
+        int vertical = Create("verticalLayoutGroup");
+        Require(doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(240,360) &&
+            doc.Object.Get<UiControllerComponent>()?.Kind == UiControllerKind.VerticalLayoutGroup, "vertical group preset");
+        int grid = Create("gridLayoutGroup",vertical);
+        Require(doc.Object.Parent == doc.Scene.Objects[vertical] &&
+            doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(320,320) &&
+            doc.Object.Get<UiControllerComponent>()?.Kind == UiControllerKind.GridLayoutGroup &&
+            CountCanvases() == 1 && CountEvents() == 1, "nested grid group uses existing canvas");
+        var gridFields = Rows(1);
+        Require(!gridFields.ContainsKey("ChildControlWidth") &&
+            gridFields["StartAxis"].GetProperty("optionLabels").Deserialize<string[]>()!.SequenceEqual(["水平","垂直"]) &&
+            gridFields["StartCorner"].GetProperty("optionLabels").Deserialize<string[]>()!.SequenceEqual(["左上","右上","左下","右下"]),
+            "grid options are localized");
+        for (int side = 0; side < 4; side++)
+        {
+            string key = "Padding." + "XYZW"[side];
+            Require(gridFields[key].GetProperty("caption").GetString() == "左右上下"[side] + "内边距", "padding side " + key);
+            Set(key,(side+1).ToString());
+        }
+        Reject(() => Set("Padding.R","4"));
+        Reject(() => Set("Padding.Y","NaN"));
+        Reject(() => Set("Columns","-1"));
+        Reject(() => Set("Rows","-1"));
+        Reject(() => Set("CellSize.X","0"));
+        Set("CellSize.X","48");
+        Set("CellSize.Y","32");
+        Set("StartAxis","Vertical");
+        Set("StartCorner","LowerRight");
+        Set("Columns","3");
+        Set("Rows","2");
+        doc.History(false);
+        Require(doc.Object.Get<UiControllerComponent>() is { Columns:3, Rows:0 }, "grid edit undo");
+        doc.History(true);
+        Add("ContentSizeFitter");
+        var fitFields = Rows(2);
+        Require(fitFields.Keys.ToHashSet().SetEquals(["Enabled","HorizontalFit","VerticalFit"]) &&
+            fitFields["HorizontalFit"].GetProperty("value").GetString() == "PreferredSize" &&
+            fitFields["VerticalFit"].GetProperty("optionLabels").Deserialize<string[]>()!.SequenceEqual(["不限制","最小尺寸","首选尺寸"]),
+            "content size fitter modes");
+        void SetLayout(string name, string value) => Change("property",new { index=2, name, value });
+        SetLayout("HorizontalFit","Unconstrained");
+        SetLayout("VerticalFit","MinSize");
+        Reject(() => SetLayout("HorizontalFit","Horizontal"));
+        int layoutChild = Create("button",grid);
+        Add("LayoutElement");
+        Require(!UiLayout.CanEditAnchors(doc.Object) && Rows(2).Keys.ToHashSet().SetEquals(
+            ["Enabled","IgnoreLayout","MinWidth","MinHeight","PreferredWidth","PreferredHeight","FlexibleWidth","FlexibleHeight"]),
+            "layout element fields and parent-driven position");
+        SetLayout("IgnoreLayout","true");
+        Require(UiLayout.CanEditAnchors(doc.Object), "ignore layout restores anchor editing");
+        SetLayout("MinWidth","40");
+        SetLayout("PreferredHeight","55");
+        SetLayout("FlexibleWidth","2");
+        SetLayout("FlexibleHeight","-1");
+        Reject(() => SetLayout("MinWidth","-0.5"));
+        string layoutFile = Path.Combine(output,"layout.cgs");
+        doc.Save(layoutFile,false);
+        doc.Open(layoutFile);
+        Require(doc.Scene.Objects[horizontal].Get<UiControllerComponent>() is { ChildControlWidth:false,
+                ChildForceExpandHeight:false, ChildAlignment:UiTextAlignment.BottomRight, ReverseArrangement:true, Spacing.X:6.5f } &&
+            doc.Scene.Objects[grid].Get<UiControllerComponent>() is { StartAxis:UiGridAxis.Vertical, StartCorner:UiGridCorner.LowerRight,
+                Columns:3, Rows:2, Padding:var inset, CellSize:var cell } && inset == new Vector4(1,2,3,4) && cell == new Vector2(48,32) &&
+            doc.Scene.Objects[grid].Components[2] is UiControllerComponent { Kind:UiControllerKind.ContentSizeFitter,
+                HorizontalFit:UiFitMode.Unconstrained, VerticalFit:UiFitMode.MinSize } &&
+            doc.Scene.Objects[layoutChild].Get<UiControllerComponent>() is { Kind:UiControllerKind.LayoutElement, IgnoreLayout:true,
+                MinWidth:40, PreferredHeight:55, FlexibleWidth:2, FlexibleHeight:-1 }, "UI layout round-trip");
+        Console.WriteLine("PASS UI layout presets, localized inspector, all padding sides, sizing, exclusions, undo and reload");
+
         doc.CreateProject(Path.Combine(output,"TextInspector"));
-        int classic = Create("text");
+        int classic = Create("empty",Create("canvas"));
+        doc.Object.Add(new RectTransformComponent { SizeDelta = new(160,30) });
+        doc.Object.Add(new HudComponent { Text = "旧文本" });
+        doc.Save(doc.FilePath,true);
+        doc.Open(doc.FilePath);
+        doc.Selected = classic;
         Require(doc.Object.Get<RectTransformComponent>()!.SizeDelta == new Vector2(160,30) &&
-            doc.Object.Get<HudComponent>()!.Typography == null && Rows(1).ContainsKey("Typography.FontFamily") &&
+            doc.Object.Get<HudComponent>() is { Text:"旧文本", Typography:null } && Rows(1).ContainsKey("Typography.FontFamily") &&
             doc.Scene.Objects[classic].Get<HudComponent>()!.Typography == null,"classic text keeps legacy layout and data");
+        Create("empty");
+        Add("Text");
+        Require(doc.Object.Get<HudComponent>() is { FontSize:36, Typography.Alignment:UiTextAlignment.Center } &&
+            doc.Object.Get<RectTransformComponent>()?.SizeDelta == new Vector2(320,80), "Text component uses TMP defaults");
+        Create("text");
+        Require(doc.Object.Get<HudComponent>() is { FontSize:36, Typography.Alignment:UiTextAlignment.Center },
+            "old text command creates TMP text");
         Create("button");
         Require(Rows(1)["Typography.Alignment"].GetProperty("value").GetString() == "Center","button caption defaults");
         Set("Typography.Italic","true");

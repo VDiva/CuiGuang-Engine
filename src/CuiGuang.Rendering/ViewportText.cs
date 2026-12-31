@@ -16,7 +16,6 @@ public sealed partial class Renderer
             public Vector4 Box, Region, Top, Bottom, Effect;
         }
 
-        readonly SdfFontCache textFonts = new();
         readonly Dictionary<byte[],Vector4> atlasRegions = [];
         ID3D11VertexShader? textVertices;
         ID3D11PixelShader? textPixels;
@@ -28,7 +27,6 @@ public sealed partial class Renderer
 
         void ReleaseText()
         {
-            textFonts.Dispose();
             atlasRegions.Clear();
             textVertices?.Dispose();
             textPixels?.Dispose();
@@ -40,7 +38,7 @@ public sealed partial class Renderer
         unsafe void DrawText(Label label,PlaySession? session)
         {
             var key = UiTextKey.From(label.Spec,label.Spec.DisplayText(session),label.Quad.Box);
-            if (label.Layout?.Key != key) label.Layout = new(textFonts,key);
+            if (label.Layout?.Key != key) label.Layout = new(owner._textFonts,key);
             if (label.Layout.Quads.Count == 0) return;
             var device = owner._device;
             var context = owner._context;

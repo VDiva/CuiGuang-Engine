@@ -54,7 +54,7 @@
 
 ## 从源码构建
 
-在仓库根目录运行，需要 .NET 8 SDK 与 Windows 桌面环境。
+在仓库根目录运行，需要 .NET 10 SDK 与 Windows 桌面环境。
 
 ```powershell
 dotnet run --project extensions/CuiGuang.PlayKit -c Release

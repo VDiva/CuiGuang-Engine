@@ -2,16 +2,34 @@ use super::*;
 use gpui::{Anchor, anchored, deferred, point};
 use std::{collections::HashSet, path::PathBuf};
 
-const COMPONENTS: &[(&str, &str)] = &[
+pub(super) const COMPONENTS: &[(&str, &str)] = &[
     ("物理/刚体", "Rigidbody"),
     ("物理/角色控制器", "CharacterController"),
+    ("物理/水流", "WaterFlow"),
+    ("物理/绳索", "Rope"),
+    ("2D/精灵渲染器", "SpriteRenderer"),
+    ("2D/瓦片地图", "Tilemap"),
+    ("2D/刚体 2D", "Rigidbody2D"),
+    ("2D/矩形碰撞体 2D", "BoxCollider2D"),
+    ("2D/圆形碰撞体 2D", "CircleCollider2D"),
+    ("玩法/导航连接", "NavLink"),
+    ("物理/碰撞体/圆柱碰撞体", "CylinderCollider"),
+    ("物理/碰撞体/凸包碰撞体", "ConvexHullCollider"),
+    ("物理/碰撞体/静态网格碰撞体", "StaticMeshCollider"),
+    ("物理/碰撞体/胶囊碰撞体", "CapsuleCollider"),
     ("物理/碰撞体/盒碰撞体", "BoxCollider"),
     ("物理/碰撞体/球碰撞体", "SphereCollider"),
+    ("渲染/网格渲染器", "MeshRenderer"),
+    ("渲染/摄像机", "Camera"),
+    ("渲染/灯光/平行光", "DirectionalLight"),
     ("渲染/灯光/点光源", "Light"),
     ("渲染/灯光/聚光灯", "SpotLight"),
+    ("渲染/镜头区域", "CameraZone"),
+    ("渲染/第三人称相机", "ThirdPersonCamera"),
     ("渲染/跟随相机", "FollowCamera"),
     ("渲染/场景环境", "Environment"),
-    ("渲染/多级细节", "LODGroup"),
+    ("渲染/昼夜天气", "Climate"),
+    ("渲染/多级细节与虚拟几何", "LODGroup"),
     ("渲染/材质节点图", "MaterialGraph"),
     ("动画/动画控制器", "Animator"),
     ("动画/时间轴与运镜", "Timeline"),
@@ -22,17 +40,20 @@ const COMPONENTS: &[(&str, &str)] = &[
     ("音频与视频/视频播放器", "VideoPlayer"),
     ("UI/画布", "Canvas"),
     ("UI/画布组", "CanvasGroup"),
-    ("UI/控件/文本", "Text"),
+    ("UI/控件/TMP 文字", "Text"),
     ("UI/控件/图像", "Image"),
     ("UI/控件/原始图像", "RawImage"),
     ("UI/控件/按钮", "Button"),
     ("UI/控件/滑动条", "Slider"),
+    ("UI/控件/滑动框", "ScrollView"),
     ("UI/控件/开关", "Toggle"),
     ("UI/控件/输入框", "InputField"),
     ("UI/布局/矩形变换", "RectTransform"),
     ("UI/布局/水平布局组", "HorizontalLayoutGroup"),
     ("UI/布局/垂直布局组", "VerticalLayoutGroup"),
     ("UI/布局/网格布局组", "GridLayoutGroup"),
+    ("UI/布局/内容尺寸适配器", "ContentSizeFitter"),
+    ("UI/布局/布局元素", "LayoutElement"),
     ("UI/事件/图形射线检测器", "GraphicRaycaster"),
     ("UI/事件/事件系统", "EventSystem"),
     ("UI/事件/独立输入模块", "StandaloneInputModule"),
@@ -137,6 +158,13 @@ impl Picker {
             let alias = match command {
                 Command::BuiltIn("Light") => "pointlight",
                 Command::BuiltIn("Particles") => "particlesystem",
+                Command::BuiltIn("Environment") => SKY_SEARCH_TERMS,
+                Command::BuiltIn("Climate") => "weather rain snow thunderstorm fog 雨 雪 雷 雾",
+                Command::BuiltIn("LODGroup") => "virtualgeometry virtualized geometry nanite 高面数 分簇 像素误差",
+                Command::BuiltIn("WaterFlow") => "waves 海浪 浪花",
+                Command::BuiltIn("Text") => "tmptext 文本",
+                Command::BuiltIn("ScrollView") => "滚动视图 滚动框",
+                Command::BuiltIn("ContentSizeFitter") => "自适应大小",
                 Command::New => "new script",
                 _ => "",
             };
@@ -220,6 +248,7 @@ impl Picker {
 impl Studio {
     pub fn open_component_picker(&mut self) {
         self.dismiss_media();
+        self.session.selected_asset = None;
         self.wide = false;
         self.session.picker = Picker::default();
         self.begin_text(Field::Component, String::new());
@@ -281,7 +310,7 @@ impl Studio {
         let searching = picker.searching;
         let at_root = !searching && picker.folder.is_empty();
         let name = &self.doc.nodes[self.doc.id].name;
-        let verify = self.check.as_ref().is_some_and(|t| t.stage == 86);
+        let probe = checks::picker_probe(self, cx);
         let popup = column()
             .w(px(width))
             .h(px(342.))
@@ -296,8 +325,7 @@ impl Studio {
             .border_color(rgb(0x565d66))
             .overflow_hidden()
             .bg(rgb(PANEL))
-            .when(verify, |p| {
-                let entity = cx.weak_entity();
+            .when_some(probe, |p, entity| {
                 p.on_children_prepainted(move |children, w, _| {
                     checks::check_picker(entity.clone(), children[1], w);
                 })
@@ -577,7 +605,34 @@ mod tests {
         p.filter("角色 HERO");
         assert_eq!(p.shown.len(), 1);
         p.filter("rigidbody");
-        assert_eq!(p.shown.len(), 1);
+        let mut bodies: Vec<_> = p.shown.iter().map(|&i| p.entries[i].command.detail()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["Rigidbody", "Rigidbody2D"]);
+        for name in ["ThirdPersonCamera", "CameraZone", "Rope", "CapsuleCollider"] {
+            p.filter(name);
+            assert!(p.shown.iter().any(|&i| p.entries[i].command.detail() == name));
+        }
+        for (query, kind) in [
+            ("TMP 文字", "Text"),
+            ("UI 文本", "Text"),
+            ("滑动框", "ScrollView"),
+            ("UI 滑动条", "Slider"),
+            ("UI 自适应大小", "ContentSizeFitter"),
+            ("布局元素", "LayoutElement"),
+            ("布局 网格", "GridLayoutGroup"),
+            ("天气", "Climate"),
+            ("雾", "Climate"),
+            ("Thunderstorm", "Climate"),
+            ("天空盒", "Environment"),
+            ("HDRI", "Environment"),
+            ("skybox", "Environment"),
+            ("虚拟几何", "LODGroup"),
+            ("Nanite", "LODGroup"),
+            ("海浪", "WaterFlow"),
+        ] {
+            p.filter(query);
+            assert!(p.shown.iter().any(|&i| p.entries[i].command.detail() == kind));
+        }
         p.filter("zz_no_result");
         p.navigate(false);
         assert!(p.shown.is_empty());

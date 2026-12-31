@@ -16,7 +16,7 @@ impl Studio {
     }
 
     pub fn script_editor_result(&mut self, message: &Value) {
-        self.session.busy = false;
+        self.finish_busy(message["reqId"].as_u64());
         let text = message["message"].as_str().unwrap_or_default();
         if message["ok"] == true {
             self.log(text);

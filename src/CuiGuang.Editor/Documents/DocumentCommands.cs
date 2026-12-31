@@ -86,7 +86,7 @@ partial class Studio
             {
                 var file = CurrentFile(d);
                 BrowseFolder(Path.GetDirectoryName(file.Path)!);
-                if (!drawerOpen || activePage == null) ToggleDrawer();
+                ShowPane(Pane.Project);
             })));
         }
         left.Children.Add(Line());
@@ -95,9 +95,16 @@ partial class Studio
         var bar = Box(Docked(left, right, d.Caption), Header, 36);
         var page = d.Page.Content;
         // Keep the graph and preview in view. Only the details and node list scroll.
-        if (page is GraphPanel) page = new PlayViewport { Child = page };
-        page.MinWidth = Math.Max(page.MinWidth, d.Extension is ".cgmat" or ".cgbp" ? 1110 : 920);
-        page.MinHeight = Math.Max(page.MinHeight, 480);
+        bool graph = d.Extension is ".cgstate" or ".cgbp";
+        if (page is MaterialWorkspace || graph) page = new PlayViewport { Child = page };
+        page.MinWidth = Math.Max(page.MinWidth, d.Extension switch
+        {
+            ".cgmat" or ".cgmi" or ".cgfx" => 630,
+            ".cgstate" => 260,
+            ".cgbp" => 460,
+            _ => 920
+        });
+        page.MinHeight = Math.Max(page.MinHeight, graph ? 210 : 480);
         var view = new ScrollViewer { Content = page, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
         view.SizeChanged += (_, e) =>
@@ -253,7 +260,7 @@ partial class Studio
                 OpenSettings(shift ? SettingsPage.Build : SettingsPage.Run);
                 break;
             case Key.P when d != null: PlayWithScripts(); break;
-            case Key.Space: ToggleDrawer(); break;
+            case Key.Space: if (!e.IsRepeat) ToggleDrawer(); break;
             case Key.Tab when documents.Count > 0:
                 int n = documents.Count + 1;
                 int index = d == null ? 0 : documents.IndexOf(d) + 1;

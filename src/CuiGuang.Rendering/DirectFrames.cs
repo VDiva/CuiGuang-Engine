@@ -10,7 +10,13 @@ public sealed partial class Renderer
     // one frame is outstanding. Only the back texture may be touched by the producer.
     public sealed class DirectFrames : IDisposable
     {
-        public readonly record struct Output(nint Handle, int Slot, int Width, int Height, int Triangles, int Draws);
+        public readonly record struct Output(nint Handle, int Slot, int Width, int Height, int Triangles, int Draws)
+        {
+            public GpuTiming? Timing { get; init; }
+            public ResourceStats? Resources { get; init; }
+            public RenderEcsStats? RenderStats { get; init; }
+        }
+        public volatile bool EnableGpuProfiling;
         readonly RenderSnapshot snapshot = new();
         readonly AutoResetEvent ready = new(false);
         readonly Thread thread;
@@ -57,11 +63,14 @@ public sealed partial class Renderer
                 using var fence = renderer._device.CreateQuery(QueryType.Event, QueryFlags.None);
                 var context = renderer._context;
                 int next = 0;
+                long nextResources = 0;
+                ResourceStats? resources = null;
                 while (!stopping)
                 {
                     ready.WaitOne();
                     if (stopping) break;
                     var input = frame;
+                    renderer.EnableGpuProfiling = EnableGpuProfiling;
                     var color = renderer.DrawScene(snapshot.Scene,input);
                     uint w = (uint)input.Width, h = (uint)input.Height;
                     var tex = slots[next];
@@ -84,7 +93,16 @@ public sealed partial class Renderer
                         Thread.Sleep(1);
                     }
                     using var surface = tex.QueryInterface<IDXGIResource>();
-                    output = new(surface.SharedHandle,next,input.Width,input.Height,renderer.VisibleTriangleCount,renderer.DrawCalls);
+                    if (!renderer.EnableGpuProfiling) resources = null;
+                    else if (!resources.HasValue || Environment.TickCount64 >= nextResources)
+                    {
+                        resources = renderer.GetResourceStats();
+                        nextResources = Environment.TickCount64 + 250;
+                    }
+                    output = new(surface.SharedHandle,next,input.Width,input.Height,renderer.VisibleTriangleCount,renderer.DrawCalls)
+                    {
+                        Timing = renderer.LastGpuTiming, Resources = resources, RenderStats = renderer.RenderStats
+                    };
                     next ^= 1;
                     state = 2;
                 }

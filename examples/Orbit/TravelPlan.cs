@@ -1,7 +1,7 @@
-using UnityEngine;
+using CuiGuang;
 
-[CreateAssetMenu(menuName="示例/旅行路线",fileName="Travel")]
-public sealed class TravelPlan : ScriptableObject
+[AssetMenu(MenuName="示例/旅行路线",FileName="Travel")]
+public sealed class TravelPlan : DataAsset
 {
     public string first = "OrbitTrial";
     public string second = "Twilight";

@@ -69,7 +69,7 @@ partial class Studio
         if (dropTint == null)
         {
             dropText.HorizontalAlignment = HorizontalAlignment.Center;
-            dropTint = Box(Box(dropText.Margin(12, 6), "#EA453326", double.NaN, 4), "#34FFAA63", double.NaN, 4);
+            dropTint = Box(Box(dropText.Margin(12, 6), "#EE183C5F", double.NaN, 4), "#442F80D7", double.NaN, 4);
             ((Border)dropTint.Child).HorizontalAlignment = HorizontalAlignment.Center;
             ((Border)dropTint.Child).VerticalAlignment = VerticalAlignment.Center;
             dropTint.BorderBrush = B(Accent);
@@ -119,6 +119,7 @@ partial class Studio
     void ChangedLayout(Pane pane)
     {
         zoom = null;
+        collapsedBrowser = null;
         BuildWorkspace();
         ShowPane(pane);
         SaveLayout();

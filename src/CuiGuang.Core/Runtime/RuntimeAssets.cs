@@ -1,12 +1,54 @@
 using System.Text.Json;
 using CuiGuang.Core;
-using FrameWork;
 
 namespace CuiGuang.Runtime;
 
 /// <summary>Project-relative runtime content shared by preview, export and content updates.</summary>
 public static class RuntimeAssets
 {
+    public static IReadOnlyList<AssetAddress> InspectAssets(string root) => new AssetIndex(root).Addresses();
+    public static void ExportAssets(string? root, string destination) => new AssetIndex(root).CopyTo(destination);
+
+    public static bool IsGameScript(string root, string path)
+    {
+        string relative = Path.GetRelativePath(root,path).Replace('\\','/');
+        return IsRuntimePath(relative) && Names.Equals(Path.GetExtension(relative),".cs");
+    }
+
+    public static string[] GameScripts(string root)
+    {
+        string assets = Path.Combine(Path.GetFullPath(root),"Assets");
+        if (!Directory.Exists(assets)) return [];
+        if (!LocalRoot(assets)) throw new IOException("脚本目录必须位于本地项目内。");
+        return Files(assets,"*.cs").Order(Names).ToArray();
+    }
+
+    // Validate every shipped copy, including the on-disk version of the current scene.
+    public static void ValidateScripts(Scene snapshot, string? root, ScriptLibrary? library)
+    {
+        var missing = new List<string>();
+        void Check(Scene scene, string path)
+        {
+            foreach (var obj in scene.Objects)
+                foreach (var script in obj.Components.OfType<ScriptComponent>())
+                    if (script.Enabled && library?.Has(script.ClassName) != true)
+                    {
+                        missing.Add($"{path} · {obj.Name} · {script.ClassName}");
+                        if (missing.Count >= 50) return;
+                    }
+        }
+        Check(snapshot, "启动场景");
+        if (!string.IsNullOrWhiteSpace(root))
+            foreach (var entry in Enumerate(Path.GetFullPath(root)))
+            {
+                if (missing.Count >= 50) break;
+                if (entry.Kind == typeof(Scene) || entry.Kind == typeof(PrefabAsset))
+                    Check(SceneFile.Load(entry.FullName), entry.Relative);
+            }
+        if (missing.Count > 0)
+            throw new InvalidDataException("以下对象缺少可运行的脚本，请检查项目和类名。\n" + string.Join("\n", missing));
+    }
+
     static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
     static readonly char[] InvalidChars = Path.GetInvalidFileNameChars();
     const FileAttributes Excluded = FileAttributes.Hidden | FileAttributes.ReparsePoint | FileAttributes.System;
@@ -20,8 +62,9 @@ public static class RuntimeAssets
     static bool LocalRoot(string root)
     {
         if (!Path.IsPathFullyQualified(root) || root.StartsWith(@"\\",StringComparison.Ordinal)) return false;
-        var drive = new DriveInfo(Path.GetPathRoot(root)!);
-        if (drive.DriveType is not (DriveType.Fixed or DriveType.Removable or DriveType.Ram)) return false;
+        // Browser projects live on the runtime's in-memory filesystem, which has no drives.
+        if (!OperatingSystem.IsBrowser() && new DriveInfo(Path.GetPathRoot(root)!).DriveType
+            is not (DriveType.Fixed or DriveType.Removable or DriveType.Ram)) return false;
         var chain = new Stack<string>();
         for (var path = root; path != null; path = Path.GetDirectoryName(path)) chain.Push(path);
         foreach (var path in chain)
@@ -140,7 +183,7 @@ public static class RuntimeAssets
                 root.TryGetProperty("fields",out var fields) && fields.ValueKind == JsonValueKind.Object
                     ? type.GetString() : null;
         }
-        catch (JsonException) { return null; } // Ignore Unity YAML and unrelated binary assets.
+        catch (JsonException) { return null; } // Ignore unrelated binary assets.
     }
 
     /// <summary>Inspector choices must resolve to the same file in the game. Never load the script assembly here.</summary>
@@ -157,7 +200,7 @@ public static class RuntimeAssets
             var relative = Path.GetRelativePath(root,file).Replace('\\','/');
             if (AssetIndex.KindOf(Path.GetExtension(file)) is not { } type) continue;
             string? scriptType = null;
-            if (type == typeof(UnityEngine.ScriptableObject) && (scriptType = ScriptAssetType(file)) == null) continue;
+            if (type == typeof(DataAsset) && (scriptType = ScriptAssetType(file)) == null) continue;
             yield return new(relative,file,ReadId(file),type,scriptType);
         }
     }
@@ -193,8 +236,8 @@ public static class RuntimeAssets
         var entries = Collect(scene,projectRoot);
         // Game.cgs already contains the selected snapshot, which may override the project's default.
         var settings = ProjectSettings.Load(projectRoot) with { StartScene = "" };
-        if (settings != new ProjectSettings()) settings.Save(staging);
-        SceneFile.Save(scene,Path.Combine(staging,"Game.cgs"));
+        if (settings != new ProjectSettings()) settings.Write(staging);
+        SceneFile.SaveBinary(scene,Path.Combine(staging,"Game.cgs"));
         _ = SceneFile.Load(Path.Combine(staging,"Game.cgs"));
         if (scripts != null) File.WriteAllBytes(Path.Combine(staging,"Scripts.dll"),scripts);
         if (projectRoot != null && scene.SourcePath != null)
@@ -206,7 +249,7 @@ public static class RuntimeAssets
         return entries;
     }
 
-    static IReadOnlyCollection<AssetIndex.Entry> Collect(Scene scene,string? projectRoot)
+    internal static IReadOnlyCollection<AssetIndex.Entry> Collect(Scene scene,string? projectRoot)
     {
         var root = string.IsNullOrWhiteSpace(projectRoot) ? null : Path.GetFullPath(projectRoot);
         var files = new Dictionary<string,AssetIndex.Entry>(Names);
@@ -232,6 +275,7 @@ public static class RuntimeAssets
                 throw new FileNotFoundException($"{label}缺失、重名或路径无效，请使用 Assets/ 下的完整路径  ·  {name}");
         }
 
+        AssetIndex? stageIndex = null;
         void Visit(Scene data)
         {
             foreach (var obj in data.Objects)
@@ -243,6 +287,15 @@ public static class RuntimeAssets
                     if (ext.StartsWith(".cg",StringComparison.OrdinalIgnoreCase)) Link(id);
                 foreach (var component in obj.Components)
                 {
+                    if (component is Stage2DComponent stage)
+                    {
+                        stageIndex ??= new AssetIndex(root);
+                        var map = stageIndex.Find(typeof(byte[]),stage.Asset,true)!;
+                        if (!map.FullName.EndsWith(".cg2d",StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("2D 场景需要 .cg2d 资源。");
+                        using var input = File.OpenRead(map.FullName);
+                        _ = Studio2D.Stage.Read(input);
+                    }
                     if (component is AudioSourceComponent sound && !string.IsNullOrWhiteSpace(sound.File))
                         MediaFile(AudioPath(root,sound.File),sound.File,"音频");
                     if (component is VideoPlayerComponent movie && !string.IsNullOrWhiteSpace(movie.File))

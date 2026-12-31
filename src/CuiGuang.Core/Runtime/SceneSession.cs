@@ -1,8 +1,7 @@
 using CuiGuang.Runtime;
 using System.Runtime.CompilerServices;
-using U = UnityEngine;
-using Mode = UnityEngine.SceneManagement.LoadSceneMode;
-using Manager = UnityEngine.SceneManagement.SceneManager;
+using Mode = CuiGuang.Core.LoadSceneMode;
+using Manager = CuiGuang.Core.SceneManager;
 
 namespace CuiGuang.Core;
 
@@ -11,7 +10,7 @@ public sealed partial class PlaySession
     internal SceneSession? Scenes { get; private set; }
     internal void SceneEdited(bool reset, HashSet<GameObject> removed, GameObject[]? added = null)
     {
-        physics.Forget(removed);
+        if (removed.Count != 0) physics.Forget(removed);
         if (reset)
         {
             Score = 0;
@@ -25,7 +24,7 @@ public sealed partial class PlaySession
             Goal += (added?.Sum(Points) ?? 0) - removed.Sum(Points);
             if (!Won) CompletionTime = null;
         }
-        FrameWork.FrameworkLauncher.NotifyUIChanged();
+        NotifyUIChanged();
         if (SceneChanged != null)
             foreach (Action callback in SceneChanged.GetInvocationList())
                 try { callback(); } catch (Exception error) { Debug.Log(error.GetBaseException().Message); }
@@ -42,13 +41,11 @@ internal sealed class SceneSession
         public readonly SceneSession Host = host;
         public readonly int Index = index, Handle = Interlocked.Increment(ref next);
         public readonly string Name = entry.Name, Path = entry.Path;
-        public readonly GameObject? Camera = scene.Objects.FirstOrDefault(o => o.Source == World.Camera);
-        public readonly GameObject? Light = scene.Objects.FirstOrDefault(o => o.Source == World.Light);
         public bool LoadedNow = true, Shadows = scene.Shadows;
         public float Intensity = scene.SunIntensity;
     }
 
-    sealed record Request(U.AsyncOperation Operation, int Index, Mode Mode, Task<Scene>? Decode, Loaded? Remove);
+    sealed record Request(SceneLoadOperation Operation, int Index, Mode Mode, Task<Scene>? Decode, Loaded? Remove);
     readonly Queue<Request> queue = [];
     readonly ConditionalWeakTable<GameObject,Loaded> assigned = new();
     readonly PlaySession session;
@@ -57,6 +54,7 @@ internal sealed class SceneSession
     Entry[]? catalog;
     internal readonly List<Loaded> LoadedScenes = [];
     internal Loaded Active { get; private set; }
+    internal Loaded Persistent { get; }
     Scene WorldData => session.Scene;
     bool notified, stopped;
 
@@ -80,6 +78,7 @@ internal sealed class SceneSession
         string name = path.Length > 0 ? Path.GetFileNameWithoutExtension(path) : data.Name;
         startup = new(name,path,null,"");
         LoadedScenes.Add(Active = new(this,data,startup,0));
+        Persistent = new(this,data,new Entry("Persistent","",null,""),-1);
     }
 
     internal Entry[] Catalog => catalog ??= BuildCatalog();
@@ -106,7 +105,7 @@ internal sealed class SceneSession
         var key = name.Replace('\\','/');
         if (key.Contains(':') || key.Split('/').Any(p => p is "" or "." or ".."))
             throw new ArgumentException("场景名称必须是项目内的相对路径。");
-        return key.EndsWith(".unity",StringComparison.OrdinalIgnoreCase) || key.EndsWith(".cgs",StringComparison.OrdinalIgnoreCase)
+        return key.EndsWith(".cgs",StringComparison.OrdinalIgnoreCase)
             ? Path.ChangeExtension(key,null) : key;
     }
     static bool Matches(string key,string name,string path)
@@ -134,28 +133,30 @@ internal sealed class SceneSession
         var key = Key(name);
         return LoadedScenes.FirstOrDefault(e => Matches(key,e.Name,e.Path));
     }
-    internal U.AsyncOperation Load(int index, Mode mode, bool async)
+    internal SceneLoadOperation Load(int index, Mode mode, bool async)
     {
         if (stopped || (uint)index >= Catalog.Length || mode is not (Mode.Single or Mode.Additive))
             throw new ArgumentOutOfRangeException(nameof(index));
         var path = Catalog[index].File ?? throw new FileNotFoundException("请先保存启动场景。");
-        var operation = new U.AsyncOperation();
+        var operation = new SceneLoadOperation();
         Scene Read()
         {
             using var stream = File.OpenRead(path);
-            var data = SceneFile.Read(stream,operation.ReadProgress);
+            var data = SceneFile.Read(stream, operation.ReadProgress, root);
             data.SourcePath = path;
             return data;
         }
         var task = async ? Task.Run(Read) : Task.FromResult(Read());
         queue.Enqueue(new(operation,index,mode,task,null));
+        if (mode == Mode.Single) session.Windows?.HideAll();
         return operation;
     }
-    internal U.AsyncOperation Unload(Loaded? target)
+    internal SceneLoadOperation Unload(Loaded? target)
     {
+        if (target == Persistent) throw new InvalidOperationException("常驻场景随游戏会话结束，不能单独卸载。");
         if (stopped || target == null || !LoadedScenes.Contains(target) || LoadedScenes.Count <= 1)
             throw new InvalidOperationException("不能卸载最后一个场景或未加载的场景。");
-        var operation = new U.AsyncOperation();
+        var operation = new SceneLoadOperation();
         queue.Enqueue(new(operation,-1,Mode.Additive,null,target));
         return operation;
     }
@@ -198,20 +199,17 @@ internal sealed class SceneSession
     internal Loaded Owner(GameObject obj)
     {
         while (obj.Parent != null) obj = obj.Parent;
+        if (obj.Persistent) return Persistent;
         return assigned.TryGetValue(obj,out var found) && found.LoadedNow ? found : Active;
     }
-    internal U.GameObject[] Roots(Loaded scene) => WorldData.Objects.Where(o => o.Parent == null && Owner(o) == scene)
-        .Select(U.GameObject.Wrap).ToArray();
+    internal GameObject[] Roots(Loaded scene) => WorldData.Objects.Where(o => o.Parent == null && Owner(o) == scene)
+        .ToArray();
 
     void Switch(Loaded next)
     {
         var current = Active;
         current.Intensity = WorldData.SunIntensity;
         current.Shadows = WorldData.Shadows;
-        if (current.Camera != null) current.Camera.Source = "";
-        if (current.Light != null) current.Light.Source = "";
-        if (next.Camera != null) next.Camera.Source = World.Camera;
-        if (next.Light != null) next.Light.Source = World.Light;
         Active = next;
         WorldData.Name = next.Name;
         WorldData.SourcePath = Catalog[next.Index].File;
@@ -224,8 +222,11 @@ internal sealed class SceneSession
         if (next == null || !LoadedScenes.Contains(next)) return false;
         if (Active == next) return true;
         var before = Active;
+        // Remember the scene a root came from. Once it unloads, a persistent
+        // root can return to whichever scene is active when persistence ends.
         foreach (var obj in WorldData.Objects)
-            if (obj.Parent == null && !assigned.TryGetValue(obj,out _)) assigned.Add(obj,Active);
+            if (obj.Parent == null && (!assigned.TryGetValue(obj,out var origin) || !origin.LoadedNow && !obj.Persistent))
+                assigned.AddOrUpdate(obj,Active);
         Switch(next);
         session.SceneEdited(false,[]);
         Manager.NotifyActive(before,next);
@@ -234,19 +235,26 @@ internal sealed class SceneSession
 
     HashSet<GameObject> Remove(Loaded[] unloading)
     {
+        var networkRoots = session.Network is { Active:true, KeepAliveOnSceneLoad:true } network
+            ? network.RetainedSceneRoots(actor => unloading.Contains(Owner(actor))) : null;
         var removed = new HashSet<GameObject>();
         foreach (var obj in WorldData.Objects)
         {
             var root = obj;
             while (root.Parent != null) root = root.Parent;
+            if (root.Persistent)
+            {
+                if (obj == root) assigned.TryAdd(root,Active);
+                continue;
+            }
             if (!unloading.Contains(Owner(root))) continue;
-            if (U.GameObject.IsPersistent(root)) assigned.Remove(obj);
+            if (networkRoots?.Contains(root) == true) assigned.Remove(obj);
             else removed.Add(obj);
         }
+        if (networkRoots != null) session.Network.ForgetSceneRoom(removed);
         session.Scripts.DetachScene(removed);
-        FrameWork.ABMrg.ForgetScene(removed);
-        foreach (var obj in removed) U.GameObject.Invalidate(obj);
         WorldData.Objects.RemoveAll(removed.Contains);
+        WorldData.NotifyStructureChanged();
         foreach (var old in unloading)
         {
             old.LoadedNow = false;
@@ -260,19 +268,15 @@ internal sealed class SceneSession
     {
         var next = new Loaded(this,data,Catalog[index],index);
         var before = Active;
-        if (mode == Mode.Single) session.Network.Reset();
+        if (mode == Mode.Single && session.Network is not { Active:true, KeepAliveOnSceneLoad:true }) session.Network.Reset();
         var removed = mode == Mode.Single ? Remove(LoadedScenes.ToArray()) : [];
         var nodes = data.Objects.ToArray();
         if (WorldData.Objects.Count != 0) ScriptReferences.Remap(nodes);
         foreach (var node in nodes) assigned.Add(node,next);
         WorldData.Objects.AddRange(nodes);
+        WorldData.NotifyStructureChanged();
         LoadedScenes.Add(next);
         if (mode == Mode.Single) Switch(next);
-        else
-        {
-            next.Camera!.Source = "";
-            next.Light!.Source = "";
-        }
         session.SceneEdited(mode == Mode.Single,removed,nodes);
         data.Start();
         session.Scripts.AttachScene(nodes);
@@ -285,6 +289,11 @@ internal sealed class SceneSession
                 session.PlayAudio?.Invoke(audio);
     }
 
+    internal void RemoveListeners(ScriptLibrary library)
+    {
+        foreach (var request in queue) request.Operation.RemoveListeners(library);
+    }
+
     internal void Stop()
     {
         stopped = true;
@@ -294,6 +303,7 @@ internal sealed class SceneSession
             request.Operation.Finish(new OperationCanceledException("预览已停止。"));
         }
         foreach (var item in LoadedScenes) item.LoadedNow = false;
+        Persistent.LoadedNow = false;
         LoadedScenes.Clear();
         Manager.Reset();
     }

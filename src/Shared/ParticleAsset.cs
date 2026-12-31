@@ -8,8 +8,8 @@ internal static class ParticleAsset
 {
     public static void Apply(string path, GameObject target)
     {
-        // The scene particle component represents one emitter. Follow the first
-        // enabled output back through its actual links, including cross-layer links.
+        // Keep the complete graph in the scene. Scalar fields describe the first
+        // output for compatibility with scenes opened by earlier editors.
         var graph = FxGraph.Load(path);
         var output = graph.Layers.FirstOrDefault(layer => layer.Draw.Enabled)?.Draw
             ?? throw new InvalidDataException("请先在特效中启用一个渲染节点。");
@@ -19,7 +19,8 @@ internal static class ParticleAsset
         var particles = target.Components.OfType<ParticlesComponent>().FirstOrDefault()
             ?? target.Add(new ParticlesComponent());
         particles.Enabled = true;
-        particles.Rate = source.Rate + source.Burst / graph.Duration;
+        particles.Graph = graph;
+        particles.Rate = source.Rate;
         particles.Lifetime = source.Lifetime;
         particles.Speed = source.Speed;
         particles.Size = output.Scale * life.Size.Max() * 10;

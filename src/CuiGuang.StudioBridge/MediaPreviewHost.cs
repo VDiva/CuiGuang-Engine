@@ -90,10 +90,17 @@ static partial class Program
 
         public void Hide() => dispatcher.BeginInvoke(Close);
 
-        public void Dispose() => dispatcher.BeginInvoke(() =>
+        public void Dispose()
         {
-            Close();
-            dispatcher.InvokeShutdown();
-        });
+            try
+            {
+                dispatcher.BeginInvoke(() =>
+                {
+                    Close();
+                    dispatcher.InvokeShutdown();
+                });
+            }
+            catch { }
+        }
     }
 }

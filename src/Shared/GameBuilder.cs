@@ -7,9 +7,26 @@ namespace CuiGuang.Editor;
 // Shared by Studio and the full editor. Only publish the output after every dependency is staged.
 internal static class GameBuilder
 {
-    static string Distribution => File.Exists(Path.Combine(AppContext.BaseDirectory,"Player","CuiGuang.Player.exe"))
+    internal static bool HasSdk(string? folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder) ||
+            !File.Exists(Path.Combine(folder,"dotnet.exe"))) return false;
+        string sdk = Path.Combine(folder,"sdk");
+        return Directory.Exists(sdk) && Directory.EnumerateDirectories(sdk,"10.0.*")
+            .Any(path => Version.TryParse(Path.GetFileName(path), out _) && File.Exists(Path.Combine(path,"dotnet.dll")));
+    }
+
+    internal static string DotnetHost()
+    {
+        foreach (var folder in new[] { Environment.GetEnvironmentVariable("DOTNET_ROOT"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".dotnet"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"dotnet") })
+            if (HasSdk(folder)) return Path.Combine(folder!,"dotnet.exe");
+        return "dotnet.exe";
+    }
+    internal static string Distribution => File.Exists(Path.Combine(AppContext.BaseDirectory,"Player","CuiGuang.Player.exe"))
         ? AppContext.BaseDirectory : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"..","classic"));
-    static string? SourceRoot()
+    internal static string? SourceRoot()
     {
         for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder != null; folder = folder.Parent)
             if (File.Exists(Path.Combine(folder.FullName,"CuiGuangEngine.sln")) && File.Exists(Path.Combine(folder.FullName,"src","CuiGuang.Player","CuiGuang.Player.csproj")))
@@ -23,8 +40,7 @@ internal static class GameBuilder
         // Source tree launches can build the player without a pre-existing editor publish.
         var source = SourceRoot() ?? throw new FileNotFoundException("请保留编辑器附带的 Player 目录。");
         string output = Path.Combine(source,"build","Player-template");
-        var cli = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".dotnet","dotnet.exe");
-        var info = new ProcessStartInfo(File.Exists(cli) ? cli : "dotnet.exe") {
+        var info = new ProcessStartInfo(DotnetHost()) {
             WorkingDirectory=source,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,
             ArgumentList = { "publish","src/CuiGuang.Player","-c","Release","-r","win-x64","--self-contained","true",
                 "-p:PublishSingleFile=true","-p:IncludeNativeLibrariesForSelfExtract=true","-p:EnableCompressionInSingleFile=true",
@@ -73,13 +89,24 @@ internal static class GameBuilder
         try
         {
             CuiGuang.Runtime.RuntimeAssets.ExportGameData(data,root,staging,scripts);
-            foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","RUST-NATIVE-MIT.txt","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt","WINDOWSDESKTOP-LICENSE.txt","ASPNETCORE-THIRD-PARTY-NOTICES.txt"})
+            foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","RUST-NATIVE-MIT.txt","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt"})
             {
                 string origin=Path.Combine(Distribution,notice);
                 if (!File.Exists(origin) && SourceRoot() is { } source) origin=Path.Combine(source,notice);
                 if (File.Exists(origin)) File.Copy(origin,Path.Combine(staging,notice));
             }
-            File.Copy(player,Path.Combine(staging,"Game.exe"));
+            foreach (var nameInBundle in new[] { "Apache-2.0.txt","README.md","NAudio.txt" })
+            {
+                string origin = Path.Combine(Distribution,"AssetEditors","Licenses",nameInBundle);
+                if (!File.Exists(origin) && SourceRoot() is { } source)
+                    origin = Path.Combine(source,"extensions","CuiGuang.PlayKit",nameInBundle=="NAudio.txt" ? "Licenses" : "Physics",nameInBundle);
+                if (!File.Exists(origin)) continue;
+                var licenses = Directory.CreateDirectory(Path.Combine(staging,"Licenses"));
+                File.Copy(origin,Path.Combine(licenses.FullName,nameInBundle));
+            }
+            var executable = Path.Combine(staging,"Game.exe");
+            File.Copy(player,executable);
+            WindowsGameResources.Apply(executable, ProjectSettings.Load(staging), root, data.Name);
             string playerFolder = Path.GetDirectoryName(player)!;
             CuiGuang.Runtime.PlayerLibraries.CopyTo(playerFolder, staging);
             string? steam = string.IsNullOrWhiteSpace(root) ? null :

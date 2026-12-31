@@ -7,69 +7,92 @@ using System.Windows.Input;
 using System.Windows.Media;
 using CuiGuang.Core;
 using static CuiGuang.Editor.Kit;
-using Wire = System.Windows.Shapes.Path;
 
 namespace CuiGuang.Editor;
 
-sealed partial class GraphPanel : CreativePanel
+sealed partial class GraphPanel : MaterialWorkspace
 {
-    static readonly string[] Kinds = ["颜色", "棋盘格", "条纹", "渐变", "噪声", "相加", "相乘", "混合"];
+    static readonly string[] Kinds = ["颜色", "棋盘格", "条纹", "渐变", "噪声", "相加", "相乘", "混合", "标量"];
     readonly Canvas board = new() { Width = 854, Height = 510 };
     readonly GameObject? target;
     MaterialAsset source;
-    readonly string title;
     readonly Dictionary<int, SurfaceGraph> graphs = [];
     readonly HashSet<int> changed = [], committed = [];
     readonly ContentControl picker = new();
-    readonly MaterialPreview preview = new(256);
     readonly int[] originalSlots;
     int[] slots = [];
     SurfaceGraph graph = null!;
     SurfaceNode? selected, dragging;
     int slot, linking;
     Vector2 grip;
-    const float CardWidth = 166, CardHeight = 120;
-    const float EndX = 656, EndY = 173;
+    const float CardWidth = 182, CardHeight = 124, OutputWidth = 200, OutputHeight = 184;
+    const float EndX = 656, EndY = 142;
 
     public GraphPanel(GameObject owner) : this(MaterialAsset.Capture(owner), owner.Name, owner) { }
 
     public GraphPanel(MaterialAsset material, string name, GameObject? owner = null)
-        : base("材质编辑器", "material", "右键添加节点或拖动平移  ·  滚轮缩放  ·  单击输出再选输入端口  ·  F 显示全部", customInspector: true)
+        : base("材质编辑器", "右键添加或平移    ·    拖线到空白处添加节点    ·    Alt + 单击断线    ·    Ctrl+D 复制    ·    P 预览    ·    F 显示全部", 384)
     {
-        target = owner; source = material; title = name;
+        target = owner; source = material; graphStats.ToolTip = name;
         originalSlots = owner != null ? Enumerable.Range(0, owner.Meshes.Count).ToArray() :
             material.Slots.Keys.Union(material.Graphs.Keys).Append(0).Distinct().Order().ToArray();
-        Tools.Children.Add(Text("材质槽", Soft).Margin(6));
+        Tools.Children.Add(Caption("material", "材质槽").Margin(6));
         Tools.Children.Add(picker);
-        if (owner == null) Tools.Children.Add(Btn("+ 槽", "新增下一个空材质槽", () =>
+        if (owner == null) Tools.Children.Add(Tool("plus", "新增下一个空材质槽", () =>
         {
             int next = Enumerable.Range(0, slots.Length + 1).First(i => !slots.Contains(i));
             graphs[next] = SurfaceGraph.FromSlot(source, next);
             changed.Add(next); Switch(next); Checkpoint();
         }));
         Tools.Children.Add(Line());
-        var menu = Btn(Caption("plus", "新建节点", Cyan), "", () => { });
-        menu.Click += (_, _) => Menu(menu, Kinds.Select((name, i) => (name, "", (Action)(() => Add((SurfaceNodeKind)i)))).ToArray());
+        var menu = Btn(Caption("plus", "添加节点"), "搜索材质节点    Tab", () => { });
+        menu.Background = B(FocusBlue);
+        menu.Click += (_, _) => OpenPicker(null, anchor: menu);
         Tools.Children.Add(menu);
-        Tools.Children.Add(Btn("删除所选", "移除节点和相连的线", Remove));
+        Tools.Children.Add(Tool("trash", "删除所选节点和相连的线    Del", Remove));
         Tools.Children.Add(Line());
-        Tools.Children.Add(Btn("重置图", "用初始棋盘图替换当前槽的草稿", () =>
-        {
-            graphs[slot] = SurfaceGraph.Create(); changed.Add(slot); Switch(slot); Checkpoint();
-        }));
+        var preset = Btn(Caption("rotate", "预设"), "替换当前槽的草稿，可撤销", () => { });
+        preset.Click += (_, _) => Menu(preset,
+            ("重置为棋盘格", "", () => ReplaceGraph(SurfaceGraph.Create())),
+            ("铜绿斑驳", "多通道", () => ReplaceGraph(Patina())));
+        Tools.Children.Add(preset);
         BuildWorkspace();
         board.MouseMove += (_, e) =>
         {
             if (dragging == null || e.LeftButton != MouseButtonState.Pressed) return;
             var p = e.GetPosition(board);
-            dragging.Position = Vector2.Clamp(new Vector2((float)p.X, (float)p.Y) - grip,
-                new(-10000), new(10000));
-            changed.Add(slot); PaintGraph();
+            MoveNode(dragging, Vector2.Clamp(new Vector2((float)p.X, (float)p.Y) - grip, new(-10000), new(10000)));
         };
         board.MouseLeftButtonUp += (_, _) => board.ReleaseMouseCapture();
-        board.LostMouseCapture += (_, _) => { dragging = null; Checkpoint(); };
+        board.LostMouseCapture += (_, e) =>
+        {
+            if (e.OriginalSource != board) return;
+            dragging = null;
+            Checkpoint();
+        };
         Switch(0);
     }
+
+    internal void ReplaceGraph(SurfaceGraph replacement)
+    {
+        graphs[slot] = replacement;
+        changed.Add(slot);
+        Switch(slot);
+        Checkpoint();
+    }
+
+    internal static SurfaceGraph Patina() => new()
+    {
+        Nodes =
+        [
+            new() { Id = 1, Position = new(24, 35), Rgb = 0x084745 },
+            new() { Id = 2, Position = new(24, 210), Rgb = 0xFFC381 },
+            new() { Id = 3, Position = new(322, 25), Kind = SurfaceNodeKind.Noise, A = 1, B = 2, Frequency = 14 },
+            new() { Id = 4, Position = new(322, 182), Kind = SurfaceNodeKind.Scalar, Value = .29f },
+            new() { Id = 5, Position = new(322, 339), Kind = SurfaceNodeKind.Scalar, Value = .06f }
+        ],
+        Output = 3, MetallicInput = 3, RoughnessInput = 4, EmissionInput = 5
+    };
 
     void Switch(int id)
     {
@@ -77,7 +100,7 @@ sealed partial class GraphPanel : CreativePanel
         slot = slots.Contains(id) ? id : 0;
         int index = Array.IndexOf(slots, slot);
         var names = slots.Select(i => $"{(long)i + 1}   " + (target?.Meshes[i].Material.Name ?? "表面")).ToArray();
-        picker.Content = Choice(names, index, i => Switch(slots[i]), 146);
+        picker.Content = Choice(names, index, i => Switch(slots[i]), 136);
         if (!graphs.TryGetValue(slot, out var existing))
         {
             bool blank = target != null && !source.Slots.ContainsKey(slot) && target.Meshes[slot].BaseColorBgra == null;
@@ -86,20 +109,23 @@ sealed partial class GraphPanel : CreativePanel
             graphs[slot] = existing;
         }
         graph = existing;
+        solo = null;
         selected = graph.Nodes.FirstOrDefault(n => n.Id == graph.Output) ?? graph.Nodes.FirstOrDefault();
         linking = 0;
-        Document.Text = title + "    /    " + names[index];
-        Rebuild();
+        details.ScrollToTop();
+        Rebuild(refreshSurface: true);
         FitGraph();
     }
 
-    void Add(SurfaceNodeKind kind, Vector2? position = null)
+    void Add(SurfaceNodeKind kind, Vector2? position = null, SurfaceNode? duplicate = null)
     {
         if (graph.Nodes.Count >= 64) { Error("每个材质槽最多 64 个节点。"); return; }
         int next = Enumerable.Range(1, 65).First(i => graph.Nodes.All(n => n.Id != i));
         int a = selected?.Id ?? graph.Output;
-        var node = new SurfaceNode { Kind = kind, Id = next, Position = position ?? FreePosition() };
-        if (kind != SurfaceNodeKind.Color)
+        var node = duplicate?.Copy() ?? new SurfaceNode { Kind = kind };
+        node.Id = next;
+        node.Position = Vector2.Clamp(position ?? FreePosition(), new(-10000), new(10000));
+        if (HasInputs(kind) && duplicate == null)
         {
             node.A = a;
             node.B = graph.Nodes.FirstOrDefault(n => n.Id != a)?.Id ?? a;
@@ -109,9 +135,20 @@ sealed partial class GraphPanel : CreativePanel
         if (position == null) FitGraph();
     }
 
+    void Duplicate()
+    {
+        if (selected is not { } node) return;
+        var position = node.Position + new Vector2(0, CardHeight + 24);
+        bool occupied = graph.Nodes.Any(n => Math.Abs(n.Position.X - position.X) < CardWidth + 8 &&
+            Math.Abs(n.Position.Y - position.Y) < CardHeight + 8);
+        Add(node.Kind, occupied || position.Y > 10000 ? FreePosition() : position, node);
+        FitGraph();
+    }
+
     void Remove()
     {
         if (selected == null) return;
+        if (solo == selected) solo = null;
         graph.Remove(selected.Id); selected = graph.Nodes.LastOrDefault(); linking = 0;
         Update();
     }
@@ -120,129 +157,35 @@ sealed partial class GraphPanel : CreativePanel
     {
         changed.Add(slot);
         Checkpoint();
-        Rebuild();
+        Rebuild(refreshSurface: true);
     }
 
-    void Input(SurfaceNode? destination, bool b)
-    {
-        if (linking != 0)
-        {
-            if (destination?.Id == linking) { Error("节点不能连接自身。"); return; }
-            if (destination == null) graph.Output = linking;
-            else if (b) destination.B = linking;
-            else destination.A = linking;
-            selected = destination ?? selected; linking = 0; Update();
-        }
-        else
-        {
-            selected = destination ?? selected;
-            Rebuild(); Status("先单击源节点的「输出 ●」，再单击要连接的输入。");
-        }
-    }
+    string? graphError;
 
-    void DrawWire(int id, double x, double y)
+    void Rebuild(bool refreshSurface = false)
     {
-        if (graph.Nodes.FirstOrDefault(n => n.Id == id) is not { } source) return;
-        Point start = new(source.Position.X + CardWidth - 13, source.Position.Y + 97);
-        double offset = Math.Max(54, Math.Abs(x - start.X) * .42);
-        var bezier = new BezierSegment(new Point(start.X + offset, start.Y), new Point(x - offset, y), new Point(x, y), true);
-        var geometry = new PathGeometry([new PathFigure(start, [bezier], false)]);
-        board.Children.Add(new Wire { Data = geometry, Stroke = B(selected == source ? Accent : "#549C9F"),
-            StrokeThickness = selected == source ? 2.5 : 2, IsHitTestVisible = false });
-    }
-
-    void PaintGraph()
-    {
-        board.Children.Clear();
-        foreach (var node in graph.Nodes)
+        if (linking == 0 && dragLink) ReleaseLink();
+        var prior = source.Slots.GetValueOrDefault(slot);
+        if (refreshSurface)
         {
-            if (node.Kind == SurfaceNodeKind.Color) continue;
-            DrawWire(node.A, node.Position.X + 12, node.Position.Y + 50);
-            DrawWire(node.B, node.Position.X + 12, node.Position.Y + 80);
+            BuildThumbnails();
+            RefreshPreview(prior);
         }
-        DrawWire(graph.Output, EndX + 12, EndY + 51);
-        foreach (var n in graph.Nodes.OrderBy(n => selected == n))
-        {
-            var body = new Canvas();
-            var header = Box(Text($"   {n.Id}    {Kinds[(int)n.Kind]}", Fg, 13, true), selected == n ? "#39525C" : Slate, 31, 5);
-            header.Width = CardWidth - 3; header.Cursor = Cursors.SizeAll;
-            header.MouseLeftButtonDown += (_, e) =>
-            {
-                e.Handled = true;
-                selected = n; linking = 0;
-                Point p = e.GetPosition(board);
-                grip = new Vector2((float)p.X, (float)p.Y) - n.Position;
-                if (board.CaptureMouse()) dragging = n;
-                Rebuild();
-            };
-            At(body, header, 0, 0);
-            if (n.Kind == SurfaceNodeKind.Color)
-            {
-                var swatch = new Border { Background = ColorBrush($"#{n.Rgb:X6}"), CornerRadius = new(5), Width = 140, Height = 37 };
-                At(body, swatch, 11, 40); At(body, Text($"#{n.Rgb:X6}", Soft, 11), 10, 89);
-            }
-            else
-            {
-                void Port(bool b, int id)
-                {
-                    var btn = Btn(Text($"●   {(b ? 'B' : 'A')}     {(id > 0 ? id.ToString() : "空")}", id > 0 ? Cyan : Accent),
-                        "连接到此输入", () => Input(n, b));
-                    At(body, btn, 0, b ? 66 : 36);
-                }
-                Port(false, n.A); Port(true, n.B);
-                if (n.Kind is SurfaceNodeKind.Mix or SurfaceNodeKind.Checker or SurfaceNodeKind.Gradient or SurfaceNodeKind.Noise or SurfaceNodeKind.Stripe)
-                    At(body, Text(n.Kind == SurfaceNodeKind.Mix ? $"{n.Weight:P0}" : "× " + F(n.Frequency), Soft, 12), 110, 41);
-            }
-            var output = Btn(Text("输出  ●", linking == n.Id ? Accent : Cyan, 12, true), "再单击目标输入", () =>
-            {
-                selected = n; linking = linking == n.Id ? 0 : n.Id; Rebuild();
-            });
-            At(body, output, 104, 84);
-            var card = Box(body, "#282F39", CardHeight, 7);
-            card.Width = CardWidth; card.BorderBrush = B(selected == n ? Cyan : "#45505F"); card.BorderThickness = new(1.3);
-            card.MouseLeftButtonDown += (_, e) => { selected = n; e.Handled = true; Rebuild(); };
-            At(board, card, n.Position.X, n.Position.Y);
-        }
-        var sink = new StackPanel();
-        sink.Children.Add(Box(Text("   表面输出   /   PBR", Accent, 13, true), "#49372D", 31, 4));
-        var albedo = Btn(Text("●   底色    " + (graph.Output == 0 ? "未连接" : graph.Output), Cyan), "", () => Input(null, false));
-        albedo.HorizontalContentAlignment = HorizontalAlignment.Left;
-        sink.Children.Add(albedo.Margin(0, 5));
-        sink.Children.Add(Text($"金属度       {F(graph.Metallic)}", Soft).Margin(12, 3));
-        sink.Children.Add(Text($"粗糙度       {F(graph.Roughness)}", Soft).Margin(12, 3));
-        sink.Children.Add(Text($"自发光       {F(graph.Emission)}", Soft).Margin(12, 3));
-        var final = Box(sink, "#282D35", 155, 6); final.Width = 173;
-        final.BorderBrush = B("#8A6041"); final.BorderThickness = new(1.3);
-        At(board, final, EndX, EndY);
-    }
-
-    void Rebuild()
-    {
         PaintGraph();
         Inspector.Children.Clear();
-        Status(linking == 0 ? null : $"正在连接节点 {linking}  ·  请选择一个输入端口。");
-        graphStats.Text = $"{graph.Nodes.Count} 个节点    ·    表面输出 {graph.Output}";
-        var prior = source.Slots.GetValueOrDefault(slot);
-        try
-        {
-            var surface = changed.Contains(slot) || prior == null && source.Graphs.ContainsKey(slot)
-                ? BuildSlot(slot) : prior;
-            if (surface == null && !graph.TintOutput) surface = graph.BuildSlot(null);
-            preview.Show(source, surface);
-            preview.Visibility = Visibility.Visible;
-        }
-        catch (InvalidDataException e)
-        {
-            Error(e.Message);
-            preview.Visibility = Visibility.Hidden;
-            graphStats.Text = "请检查节点连接";
-        }
+        Status(linking == 0 ? null : $"正在连接节点 {linking}，请选择输入端口，或按 Esc 取消。");
+        if (graphError != null && linking == 0) Error(graphError);
+        graphStats.Text = graphError == null ? $"{graph.Nodes.Count} 个节点" : "⚠  定位错误";
+        graphStats.ToolTip = graphError;
+        graphStats.Cursor = graphError == null ? Cursors.Arrow : Cursors.Hand;
+        graphStats.Foreground = B(graphError == null ? Soft : "#FFAE89");
+        context.Text = selected == null ? "材质输出" : $"{Kinds[(int)selected.Kind]}   #{selected.Id}";
         if (selected is { } n)
         {
-            Section($"节点 {n.Id}    /    {Kinds[(int)n.Kind]}");
+            var node = Group("节点参数");
             if (n.Kind == SurfaceNodeKind.Color)
             {
-                Field("颜色", Entry($"#{n.Rgb:X6}", value =>
+                Property(node, "颜色", Entry($"#{n.Rgb:X6}", value =>
                 {
                     string hex = value.Trim().TrimStart('#');
                     if (hex.Length == 6 && uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb))
@@ -252,57 +195,63 @@ sealed partial class GraphPanel : CreativePanel
                 var palette = Row();
                 foreach (uint color in new uint[] { 0xF9EBC7, 0xDE934F, 0xA9433A, 0x22646C, 0x516FA0, 0x233142, 0x10171F })
                 {
-                    var swatch = new Border { Background = ColorBrush($"#{color:X6}"), Width = 23, Height = 19, CornerRadius = new(3) };
-                    var btn = Btn(swatch, $"#{color:X6}", () => { n.Rgb = color; Update(); }, 29); btn.Padding = new(1);
+                    var swatch = new Border { Background = ColorBrush($"#{color:X6}"), Width = 21, Height = 19, CornerRadius = new(3) };
+                    var btn = Btn(swatch, $"#{color:X6}", () => { n.Rgb = color; Update(); }, 27); btn.Padding = new(1);
                     palette.Children.Add(btn);
                 }
-                Inspector.Children.Add(palette);
+                node.Children.Add(palette);
             }
-            else if (n.Kind == SurfaceNodeKind.Mix) Field("混合系数", Number(n.Weight, v => { n.Weight = v; Update(); }, 0, 1));
+            else if (n.Kind == SurfaceNodeKind.Scalar) Property(node, "数值", LiveNumber(n.Value, v => n.Value=v, 0, 16));
+            else if (n.Kind == SurfaceNodeKind.Mix) Property(node, "混合系数", LiveNumber(n.Weight, v => n.Weight=v, 0, 1));
             else if (n.Kind is not (SurfaceNodeKind.Add or SurfaceNodeKind.Multiply))
-                Field("重复次数", Number(n.Frequency, v => { n.Frequency = MathF.Round(v); Update(); }, 1, 128));
-            Inspector.Children.Add(Btn("将此节点连接到底色", "", () => { linking = n.Id; Input(null, false); }));
+                Property(node, "重复次数", LiveNumber(n.Frequency, v => n.Frequency=v, 1, 128,true));
+            var connect = Btn(Caption("tree", "连接到", Blue), "将此节点连接到材质输出", () => { });
+            connect.Click += (_, _) => Menu(connect, Channels.Select(p =>
+                (PortLabel(p), SourceOf(null, p) == n.Id ? "已连接" : "", (Action)(() => Connect(n, p)))).ToArray());
+            var watch = Btn(Caption("eye", solo == n ? "退出预览" : "预览节点"), "仅预览此节点    P", () => ToggleSolo(n));
+            Highlight(watch, solo == n);
+            node.Children.Add(Row(watch, connect.Margin(6)).Margin(0, 5, 0, 0));
         }
-        Section("表面参数");
-        Field("金属度", Number(graph.Metallic, v => { graph.Metallic = v; Update(); }, 0, 1));
-        Field("粗糙度", Number(graph.Roughness, v => { graph.Roughness = v; Update(); }, 0, 1));
-        Field("自发光", Number(graph.Emission, v => { graph.Emission = v; Update(); }, 0, 16));
+        var surfaceFields = Group("表面参数");
+        SurfaceField(surfaceFields, Port.Metallic, graph.Metallic, v => graph.Metallic = v);
+        SurfaceField(surfaceFields, Port.Roughness, graph.Roughness, v => graph.Roughness = v);
+        SurfaceField(surfaceFields, Port.Emission, graph.Emission, v => graph.Emission = v);
         bool tintOnly = graph.TintOutput && graph.Nodes.Any(n => n.Id == graph.Output && n.Kind == SurfaceNodeKind.Color);
-        Inspector.Children.Add(Text(tintOnly ? "颜色输出保留原始贴图" : "保存时烘焙 256 × 256 底色贴图", Muted, 11).Margin(0, 10));
+        surfaceFields.Children.Add(Text(tintOnly ? "颜色输出保留原始贴图" : "保存时烘焙 256 × 256 底色贴图", Muted, 11).Margin(0, 6));
         if (OriginalTexture(slot) is { } original)
         {
-            Inspector.Children.Add(Text($"原图   {original.Name}   {original.Width} × {original.Height}", Soft, 11));
-            if (!tintOnly) Inspector.Children.Add(Btn("恢复原图", "切换到底色叠乘原图", () =>
+            surfaceFields.Children.Add(Text($"原图   {original.Name}   {original.Width} × {original.Height}", Soft, 11));
+            if (!tintOnly) surfaceFields.Children.Add(Btn("恢复原图", "切换到底色叠乘原图", () =>
             {
                 graphs[slot] = SurfaceGraph.FromSlot(source, slot); changed.Add(slot); Switch(slot); Checkpoint();
             }));
         }
-        Section("纹理设置");
+        var texture = Group("纹理设置", false);
         Vector2 tiling = graph.Tiling ?? prior?.Tiling ?? Vector2.One;
         Vector2 offset = graph.Offset ?? prior?.Offset ?? Vector2.Zero;
-        Field("平铺 U", Number(tiling.X, v => { graph.Tiling = new(v, tiling.Y); Update(); }, .01f, 16));
-        Field("平铺 V", Number(tiling.Y, v => { graph.Tiling = new(tiling.X, v); Update(); }, .01f, 16));
-        Field("偏移 U", Number(offset.X, v => { graph.Offset = new(v, offset.Y); Update(); }, -1, 1));
-        Field("偏移 V", Number(offset.Y, v => { graph.Offset = new(offset.X, v); Update(); }, -1, 1));
+        Property(texture, "平铺 U", Number(tiling.X, v => { graph.Tiling = new(v, tiling.Y); Update(); }, .01f, 16));
+        Property(texture, "平铺 V", Number(tiling.Y, v => { graph.Tiling = new(tiling.X, v); Update(); }, .01f, 16));
+        Property(texture, "偏移 U", Number(offset.X, v => { graph.Offset = new(v, offset.Y); Update(); }, -1, 1));
+        Property(texture, "偏移 V", Number(offset.Y, v => { graph.Offset = new(offset.X, v); Update(); }, -1, 1));
         if (prior?.Normal != null)
         {
-            Field("法线强度", Number(graph.NormalStrength ?? prior.NormalStrength, v => { graph.NormalStrength = v; Update(); }, 0, 3));
-            Inspector.Children.Add(Text("法线   " + prior.Normal.Name, Soft, 11));
+            Property(texture, "法线强度", Number(graph.NormalStrength ?? prior.NormalStrength, v => { graph.NormalStrength = v; Update(); }, 0, 3));
+            texture.Children.Add(Text("法线   " + prior.Normal.Name, Soft, 11));
         }
-        if (prior?.Orm != null) Inspector.Children.Add(Text("ORM   " + prior.Orm.Name, Soft, 11));
+        if (prior?.Orm != null) texture.Children.Add(Text("ORM   " + prior.Orm.Name, Soft, 11));
         if (target == null)
         {
-            Section("基础参数    /    未覆盖的材质槽");
-            Field("基础色", Entry(Hex(source.Tint), text =>
+            var defaults = Group("未覆盖槽的默认参数", false);
+            Property(defaults, "基础色", Entry(Hex(source.Tint), text =>
             {
                 if (ParseColor(text, source.Tint.W) is { } color) Defaults(source with { Tint = color });
                 else { Rebuild(); Error("颜色格式应为 #RRGGBB。"); }
             }));
-            Field("金属度", Number(Math.Max(0, source.Metallic), v => Defaults(source with { Metallic = v }), 0, 1));
-            Field("粗糙度", Number(source.Roughness < 0 ? .65f : source.Roughness,
+            Property(defaults, "金属度", Number(Math.Max(0, source.Metallic), v => Defaults(source with { Metallic = v }), 0, 1));
+            Property(defaults, "粗糙度", Number(source.Roughness < 0 ? .65f : source.Roughness,
                 v => Defaults(source with { Roughness = v }), 0, 1));
             if (!originalSlots.Contains(slot))
-                Inspector.Children.Add(Btn("取消新增槽", "移除此槽及其所有节点", () =>
+                defaults.Children.Add(Btn("取消新增槽", "移除此槽及其所有节点", () =>
                 {
                     changed.Remove(slot); graphs.Remove(slot); Switch(0); Checkpoint();
                 }));
@@ -369,7 +318,12 @@ sealed partial class GraphPanel : CreativePanel
                 if (OriginalTexture(i) is { } original && original != result.Slots[i].Albedo) result.OriginalAlbedo[i] = original;
                 else result.OriginalAlbedo.Remove(i);
             }
-            catch (InvalidDataException e) { throw new InvalidDataException($"槽 {i + 1}   ·   {e.Message}", e); }
+            catch (InvalidDataException e)
+            {
+                if (slot!=i) Switch(i);
+                CompileError(e); LocateError();
+                throw new InvalidDataException($"槽 {i + 1}   ·   {e.Message}", e);
+            }
         }
         return result;
     }
@@ -404,9 +358,54 @@ sealed partial class GraphPanel : CreativePanel
 
     public override void Exercise()
     {
-        Add(SurfaceNodeKind.Noise);
-        linking = selected!.Id; Input(null, false);
+        void Resize(int w, int h)
+        {
+            var size = new Size(w, h);
+            Measure(size); Arrange(new Rect(size)); UpdateLayout();
+        }
+        string original = Snapshot();
+        Resize(630, 480);
+        if (viewport.ActualWidth < 600 || details.ActualWidth < 240 || viewport.ActualHeight < 160)
+            throw new InvalidOperationException("分屏下未保留画布和细节面板。");
+        Resize(1320, 760);
+        preview.ToggleSurface();
+        search.Text = "noise";
+        if (!preview.IsFlat || library.ActualWidth < 140 || viewport.ActualHeight < Stage.ActualHeight - 35 || Snapshot() != original)
+            throw new InvalidOperationException("材质预览、缩放或节点库异常。");
+        preview.ToggleSurface();
+        var item = library.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single();
+        item.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (selected?.Kind != SurfaceNodeKind.Noise || !thumbnails.ContainsKey(selected.Id))
+            throw new InvalidOperationException("未生成噪声节点预览。");
+        var incoming = wires.First(w => w.target == selected).path;
+        var previousCurve = incoming.Data;
+        MoveNode(selected, selected.Position + new Vector2(18, 10));
+        if (incoming.Data == previousCurve || Canvas.GetLeft(cards[selected]) != selected.Position.X)
+            throw new InvalidOperationException("移动节点后连线没有更新。");
+        linking = selected.Id;
+        ClickOutput(Port.BaseColor);
         graph.Validate();
         if (graph.Output != 4 || board.Children.Count < 4) throw new InvalidOperationException("材质图节点编辑测试失败。");
+        var broken = graph.Nodes.Single(n=>n.Id==graph.Output);
+        int originalInput=broken.A;
+        broken.A=0; Rebuild(true); LocateError();
+        if(errorNode!=broken.Id || selected!=broken) throw new InvalidOperationException("未定位未连接的材质节点。");
+        broken.A=originalInput; Rebuild(true);
+        float previousFrequency=broken.Frequency;
+        var control=(DockPanel)LiveNumber(broken.Frequency,n=>broken.Frequency=n,1,128,true);
+        var scrub=control.Children.OfType<Slider>().Single();
+        var oldBake=thumbnails[broken.Id];
+        scrub.Value=previousFrequency==16 ? 15 : 16;
+        if (thumbnails[broken.Id]==oldBake || broken.Frequency==previousFrequency)
+            throw new InvalidOperationException("拖动参数未实时烘焙材质节点。");
+        scrub.Value=previousFrequency;
+        ExerciseChannels();
+        var originalNode = selected!;
+        int count = graph.Nodes.Count;
+        Duplicate();
+        if (graph.Nodes.Count != count + 1 || selected == originalNode || selected!.A != originalNode.A ||
+            selected.Kind != originalNode.Kind || selected.Id == originalNode.Id || selected.Position == originalNode.Position)
+            throw new InvalidOperationException("复制材质节点失败。");
+        graph.Validate();
     }
 }

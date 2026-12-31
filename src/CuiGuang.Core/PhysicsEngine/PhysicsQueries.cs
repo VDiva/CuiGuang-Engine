@@ -1,0 +1,371 @@
+using System.Numerics;
+using CuiGuang.Core.PhysicsEngine;
+
+namespace CuiGuang.Core;
+
+public sealed partial class Physics
+{
+    static bool MatchesQueryFilter(GameObject obj, int layerMask) =>
+        obj.Components.Count != 0 &&
+        obj.ActiveInHierarchy &&
+        (layerMask & (1 << obj.Layer)) != 0;
+
+    static void ExtractColliderTransform(GameObject owner, ColliderComponent col,
+        out Vector3 center, out Vector3 half, out Quaternion rotation, out bool isSphere)
+    {
+        var w = owner.World;
+        center = Vector3.Transform(col.Center, w);
+        var s = Vector3.Max(Vector3.Abs(col.Size) * 0.5f, new Vector3(0.0001f));
+        var x = new Vector3(w.M11, w.M12, w.M13);
+        var y = new Vector3(w.M21, w.M22, w.M23);
+        var z = new Vector3(w.M31, w.M32, w.M33);
+        float lx = x.Length(), ly = y.Length(), lz = z.Length();
+        isSphere = col.Shape == CollisionShape.Sphere;
+        if (isSphere)
+        {
+            float r = MathF.Max(lx * s.X, MathF.Max(ly * s.Y, lz * s.Z));
+            half = new Vector3(r);
+            rotation = Quaternion.Identity;
+        }
+        else
+        {
+            half = new Vector3(MathF.Max(0.0001f, lx * s.X), MathF.Max(0.0001f, ly * s.Y), MathF.Max(0.0001f, lz * s.Z));
+            if (lx > 1e-6f && ly > 1e-6f && lz > 1e-6f)
+            {
+                var rotMat = new Matrix4x4(
+                    x.X / lx, x.Y / lx, x.Z / lx, 0,
+                    y.X / ly, y.Y / ly, y.Z / ly, 0,
+                    z.X / lz, z.Y / lz, z.Z / lz, 0,
+                    0, 0, 0, 1);
+                rotation = Quaternion.Normalize(Quaternion.CreateFromRotationMatrix(rotMat));
+            }
+            else
+            {
+                rotation = Quaternion.Identity;
+            }
+        }
+    }
+
+    static bool RayHitCollider(Vector3 origin, Vector3 dir, Vector3 center, Vector3 half, Quaternion rot, bool isSphere,
+        float expandRadius, out float distance, out Vector3 normal)
+    {
+        normal = default;
+        distance = 0f;
+        if (isSphere)
+        {
+            float r = half.X + expandRadius;
+            var p = origin - center;
+            float b = Vector3.Dot(p, dir);
+            float c = p.LengthSquared() - r * r;
+            if (c <= 0f)
+            {
+                distance = 0f;
+                normal = p.LengthSquared() > 1e-10f ? Vector3.Normalize(p) : -dir;
+                return true;
+            }
+            float det = b * b - c;
+            if (b >= 0f || det < 0f) return false;
+            distance = -b - MathF.Sqrt(det);
+            if (distance < 0f) return false;
+            normal = Vector3.Normalize(p + dir * distance);
+            return true;
+        }
+
+        // Transform ray into OBB local space for exact rotated-box intersection.
+        var invRot = Quaternion.Conjugate(rot);
+        var lp = Vector3.Transform(origin - center, invRot);
+        var ld = Vector3.Transform(dir, invRot);
+        var ext = half + new Vector3(expandRadius);
+
+        float near = float.NegativeInfinity, far = float.PositiveInfinity;
+        int hitAxis = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            if (MathF.Abs(ld[i]) < 1e-9f)
+            {
+                if (MathF.Abs(lp[i]) > ext[i]) return false;
+                continue;
+            }
+            float t0 = (-ext[i] - lp[i]) / ld[i];
+            float t1 = (ext[i] - lp[i]) / ld[i];
+            if (t1 < t0) (t0, t1) = (t1, t0);
+            if (t0 > near) { near = t0; hitAxis = i; }
+            far = MathF.Min(far, t1);
+            if (far < near) return false;
+        }
+        if (far < 0f) return false;
+        if (near < 0f)
+        {
+            distance = 0f;
+            normal = -dir;
+            return true;
+        }
+        Vector3 localNormal = default;
+        localNormal[hitAxis] = ld[hitAxis] > 0f ? -1f : 1f;
+        normal = Vector3.Normalize(Vector3.Transform(localNormal, rot));
+        distance = near;
+        return true;
+    }
+
+    public static bool Raycast(Vector3 origin, Vector3 direction, out PhysicsHit hit,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true)
+    {
+        if (PlaySession.Current?.Scene is not { } scene) { hit = default; return false; }
+        return Raycast(scene, origin, direction, out hit, maxDistance, layerMask, hitTriggers);
+    }
+
+    public static bool Raycast(Scene scene, Vector3 origin, Vector3 direction, out PhysicsHit hit,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true) =>
+        RaycastIgnoring(scene, origin, direction, out hit, maxDistance, layerMask, hitTriggers, null);
+
+    internal static bool RaycastIgnoring(Scene scene, Vector3 origin, Vector3 direction, out PhysicsHit hit,
+        float maxDistance, int layerMask, bool hitTriggers, GameObject? ignore)
+    {
+        hit = default;
+        float len = direction.Length();
+        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
+        var dir = direction / len;
+        float best = maxDistance;
+        bool found = false;
+
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask) || InIgnoredHierarchy(obj,ignore)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                if (!RayHitShape(obj, col, origin, dir, out float t, out var n) || t > best)
+                    continue;
+                best = t;
+                found = true;
+                hit = new PhysicsHit(obj, col, null, origin + dir * t, n, t, PhysicsBodyHandle.Invalid);
+            }
+        }
+        return found;
+    }
+
+    public static PhysicsHit[] RaycastAll(Vector3 origin, Vector3 direction,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true) =>
+        PlaySession.Current?.Scene is { } scene
+            ? RaycastAll(scene, origin, direction, maxDistance, layerMask, hitTriggers)
+            : [];
+
+    public static PhysicsHit[] RaycastAll(Scene scene, Vector3 origin, Vector3 direction,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true)
+    {
+        float len = direction.Length();
+        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return [];
+        var dir = direction / len;
+        var hits = new List<PhysicsHit>();
+
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                if (!RayHitShape(obj, col, origin, dir, out float t, out var n) || t > maxDistance)
+                    continue;
+                hits.Add(new PhysicsHit(obj, col, null, origin + dir * t, n, t, PhysicsBodyHandle.Invalid));
+            }
+        }
+        hits.Sort((a, b) => a.Distance.CompareTo(b.Distance));
+        return hits.ToArray();
+    }
+
+    internal static bool InIgnoredHierarchy(GameObject? obj, GameObject? ignore)
+    {
+        if (ignore == null) return false;
+        for (var node = obj; node != null; node = node.Parent)
+            if (node == ignore) return true;
+        return false;
+    }
+
+    public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out PhysicsHit hit,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true, GameObject? ignore = null)
+    {
+        if (PlaySession.Current?.Scene is not { } scene) { hit = default; return false; }
+        return SphereCast(scene, origin, radius, direction, out hit, maxDistance, layerMask, hitTriggers, ignore);
+    }
+
+    public static bool SphereCast(Scene scene, Vector3 origin, float radius, Vector3 direction, out PhysicsHit hit,
+        float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true, GameObject? ignore = null)
+    {
+        hit = default;
+        float len = direction.Length();
+        if (!float.IsFinite(len) || len <= 1e-9f || !(radius >= 0f) || !(maxDistance >= 0f)) return false;
+        var dir = direction / len;
+        float best = maxDistance;
+        bool found = false;
+
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask) || InIgnoredHierarchy(obj, ignore)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                ExtractColliderTransform(obj, col, out var center, out var half, out var rot, out bool isSphere);
+                if (!RayHitCollider(origin, dir, center, half, rot, isSphere, radius, out float t, out var n) || t > best)
+                    continue;
+                best = t;
+                found = true;
+                var contactPoint = origin + dir * t - n * radius;
+                hit = new PhysicsHit(obj, col, null, contactPoint, n, t, PhysicsBodyHandle.Invalid);
+            }
+        }
+        return found;
+    }
+
+    public static bool BoxCast(Vector3 center, Vector3 halfExtents, Quaternion orientation, Vector3 direction,
+        out PhysicsHit hit, float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true)
+    {
+        if (PlaySession.Current?.Scene is not { } scene) { hit = default; return false; }
+        return BoxCast(scene, center, halfExtents, orientation, direction, out hit, maxDistance, layerMask, hitTriggers);
+    }
+
+    public static bool BoxCast(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation, Vector3 direction,
+        out PhysicsHit hit, float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true)
+    {
+        hit = default;
+        float len = direction.Length();
+        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
+        var dir = direction / len;
+        var queryHalf = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
+        var queryRot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
+        float best = maxDistance;
+        bool found = false;
+
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                ExtractColliderTransform(obj, col, out var targetCenter, out var targetHalf, out var targetRot, out bool isSphere);
+                // Minkowski-sum half-extents projected into target local space.
+                var invTarget = Quaternion.Conjugate(targetRot);
+                var relRot = Matrix4x4.CreateFromQuaternion(Quaternion.Normalize(invTarget * queryRot));
+                var projectedQueryHalf =
+                    new Vector3(MathF.Abs(relRot.M11), MathF.Abs(relRot.M12), MathF.Abs(relRot.M13)) * queryHalf.X +
+                    new Vector3(MathF.Abs(relRot.M21), MathF.Abs(relRot.M22), MathF.Abs(relRot.M23)) * queryHalf.Y +
+                    new Vector3(MathF.Abs(relRot.M31), MathF.Abs(relRot.M32), MathF.Abs(relRot.M33)) * queryHalf.Z;
+
+                Vector3 combinedHalf = isSphere ? new Vector3(targetHalf.X) + projectedQueryHalf : targetHalf + projectedQueryHalf;
+                if (!RayHitCollider(center, dir, targetCenter, combinedHalf, targetRot, false, 0f, out float t, out var n) || t > best)
+                    continue;
+                best = t;
+                found = true;
+                hit = new PhysicsHit(obj, col, null, center + dir * t, n, t, PhysicsBodyHandle.Invalid);
+            }
+        }
+        return found;
+    }
+
+    public static PhysicsHit[] OverlapSphere(Vector3 position, float radius, int layerMask = -1, bool hitTriggers = true) =>
+        PlaySession.Current?.Scene is { } scene
+            ? OverlapSphere(scene, position, radius, layerMask, hitTriggers)
+            : [];
+
+    public static PhysicsHit[] OverlapSphere(Scene scene, Vector3 position, float radius, int layerMask = -1, bool hitTriggers = true)
+    {
+        var results = new List<PhysicsHit>();
+        OverlapSphere(scene, position, radius, default, results, layerMask, hitTriggers);
+        return results.ToArray();
+    }
+
+    public static int OverlapSphere(Vector3 position, float radius, Span<PhysicsHit> hits, int layerMask = -1, bool hitTriggers = true) =>
+        PlaySession.Current?.Scene is { } scene ? OverlapSphere(scene, position, radius, hits, null, layerMask, hitTriggers) : 0;
+
+    static int OverlapSphere(Scene scene, Vector3 position, float radius, Span<PhysicsHit> hits, List<PhysicsHit>? results,
+        int layerMask, bool hitTriggers)
+    {
+        if (!(radius >= 0f) || results == null && hits.IsEmpty) return 0;
+        int count = 0;
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                ExtractColliderTransform(obj, col, out var center, out var half, out var rot, out bool isSphere);
+                PhysicsHit hit;
+                if (isSphere)
+                {
+                    var delta = position - center;
+                    float d = delta.Length();
+                    if (d > radius + half.X) continue;
+                    var n = d > 1e-6f ? delta / d : Vector3.UnitY;
+                    hit = new PhysicsHit(obj, col, null, center + n * MathF.Min(d, half.X), n, MathF.Max(0f, d - half.X), PhysicsBodyHandle.Invalid);
+                }
+                else
+                {
+                    var local = Vector3.Transform(position - center, Quaternion.Conjugate(rot));
+                    var closestLocal = Vector3.Clamp(local, -half, half);
+                    var diff = local - closestLocal;
+                    float d = diff.Length();
+                    if (d > radius) continue;
+                    var n = d > 1e-6f ? Vector3.Transform(diff / d, rot) : Vector3.UnitY;
+                    hit = new PhysicsHit(obj, col, null, center + Vector3.Transform(closestLocal, rot), n, d, PhysicsBodyHandle.Invalid);
+                }
+                if (results != null) results.Add(hit);
+                else hits[count] = hit;
+                count++;
+                if (results == null && count == hits.Length) return count;
+            }
+        }
+        return count;
+    }
+
+    public static PhysicsHit[] OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion orientation,
+        int layerMask = -1, bool hitTriggers = true) =>
+        PlaySession.Current?.Scene is { } scene
+            ? OverlapBox(scene, center, halfExtents, orientation, layerMask, hitTriggers)
+            : [];
+
+    public static PhysicsHit[] OverlapBox(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation,
+        int layerMask = -1, bool hitTriggers = true)
+    {
+        var queryHalf = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
+        var queryRot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
+        var results = new List<PhysicsHit>();
+        foreach (var obj in scene.Objects)
+        {
+            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            foreach (var c in obj.Components)
+            {
+                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                ExtractColliderTransform(obj, col, out var targetCenter, out var targetHalf, out var targetRot, out bool isSphere);
+                bool overlaps;
+                if (isSphere)
+                {
+                    var local = Vector3.Transform(targetCenter - center, Quaternion.Conjugate(queryRot));
+                    var closest = Vector3.Clamp(local, -queryHalf, queryHalf);
+                    overlaps = (local - closest).LengthSquared() <= targetHalf.X * targetHalf.X;
+                }
+                else
+                {
+                    overlaps = BepuWorld.ObbIntersectsObb(center, queryHalf, queryRot, targetCenter, targetHalf, targetRot);
+                }
+                if (!overlaps) continue;
+                var delta = targetCenter - center;
+                float d = delta.Length();
+                var n = d > 1e-6f ? delta / d : Vector3.UnitY;
+                results.Add(new PhysicsHit(obj, col, null, targetCenter, n, d, PhysicsBodyHandle.Invalid));
+            }
+        }
+        return results.ToArray();
+    }
+
+    /// <summary>Builds a standalone BepuPhysics 3D simulation populated from all active colliders in a scene.</summary>
+    public static BepuWorld CreateBepuWorld(Scene scene, Vector3? gravity = null)
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        var world = new BepuWorld(gravity ?? new Vector3(0, -9.81f, 0));
+        foreach (var obj in scene.Objects)
+        {
+            if (!obj.ActiveInHierarchy) continue;
+            if (PrimaryCollider(obj) is { } col) RegisterShapes(world, obj, col, MovableBody(obj));
+        }
+        return world;
+    }
+}

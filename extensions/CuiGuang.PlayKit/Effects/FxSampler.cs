@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Numerics;
 
 namespace CuiGuang.PlayKit.Effects;
@@ -12,8 +13,29 @@ public readonly record struct FxParticle(int Layer, int Id, float Age, float T, 
         var force=new Vector3(Motion.Wind,Motion.Gravity,0);
         float inertia=k<.001f?t*t*.5f:(t-d)/k;
         float travel=Curve.Travel(t/Lifetime)*Lifetime;
-        return Origin+Velocity*(k<.001f?travel:(1-MathF.Exp(-k*travel))/k)+force*inertia+
-            new Vector3(MathF.Sin(Id+4*t),0,MathF.Cos(Id-4*t))*Math.Min(1,t*3)*Motion.Curl;
+        var position=Origin+Velocity*(k<.001f?travel:(1-MathF.Exp(-k*travel))/k)+force*inertia;
+        if(Motion.Curl!=0)
+            position+=new Vector3(MathF.Sin(Id+4*t),0,MathF.Cos(Id-4*t))*Math.Min(1,t*3)*Motion.Curl;
+        // Evaluate at the requested age, including trail samples, without integrating previous frames.
+        if(t==0 || Motion.Updates.Count==0)return position;
+        foreach(var update in Motion.Updates)
+        {
+            if(!update.Enabled || update.Strength==0)continue;
+            switch(update.Kind)
+            {
+                case FxUpdateKind.Vortex:
+                    var (sin,cos)=MathF.SinCos(MathF.Tau*update.Strength*t);
+                    float x=position.X-update.X, z=position.Z-update.Z;
+                    position.X=update.X+x*cos+z*sin;
+                    position.Z=update.Z-x*sin+z*cos;
+                    break;
+                case FxUpdateKind.Attraction:
+                    var center=new Vector3(update.X,update.Y,update.Z);
+                    position=center+(position-center)*MathF.Exp(-update.Strength*t);
+                    break;
+            }
+        }
+        return position;
     }
 }
 
@@ -35,7 +57,8 @@ public static class FxSampler
             if(now<0 || now>e.Duration+e.Lifetime) continue;
             int n=e.Burst+(int)MathF.Floor(Math.Min(now,e.Duration)*e.Rate);
             var mesh=e.Shape==FxShape.Mesh?new FxMesh(e.Triangles):null;
-            uint a=Convert.ToUInt32(curve.Start[1..],16),b=Convert.ToUInt32(curve.End[1..],16);
+            uint a=uint.Parse(curve.Start.AsSpan(1),NumberStyles.HexNumber,CultureInfo.InvariantCulture);
+            uint b=uint.Parse(curve.End.AsSpan(1),NumberStyles.HexNumber,CultureInfo.InvariantCulture);
             for(int i=Math.Max(0,n-PerOutputLimit);i<n;i++)
             {
                 float birth=i<e.Burst ? 0 : (i-e.Burst+1)/e.Rate;
@@ -83,7 +106,7 @@ public static class FxSampler
 
 public static class FxPresets
 {
-    public static IReadOnlyList<string> Names { get; } = ["焰心与余烬","冲击爆破","月弧刀光","霜印法阵","晶体溶解","星尘环流"];
+    public static IReadOnlyList<string> Names { get; } = ["焰心与余烬","冲击爆破","月弧刀光","霜印法阵","晶体溶解","星尘环流","螺旋汇聚"];
     public static FxGraph Create(int index)
     {
         var graph=new FxGraph();
@@ -151,6 +174,17 @@ public static class FxPresets
                 orbit.Emit.Path=FxPath.Orbit; orbit.Emit.Y=.6f; orbit.Move.Gravity=1.3f;
                 var trail=Make("晶尘",FxStyle.Spark,"#D6FFF8","#888AFE",1,1,.06f,0);
                 trail.Move.From=0; trail.Move.Gravity=1.1f;
+                break;
+            case 6:
+                foreach(int sign in new[]{-1,1})
+                {
+                    var helix=Make(sign>0?"蓝焰":"金尘",FxStyle.Streak,sign>0?"#74EFFF":"#FFBC50",
+                        sign>0?"#8375FF":"#FF5644",92,2.4f,.044f,1.5f);
+                    helix.Emit.X=sign*1.65f; helix.Emit.Radius=.18f; helix.Emit.Spread=9;
+                    helix.Move.Gravity=helix.Move.Drag=helix.Move.Curl=0;
+                    helix.Move.Updates.Add(new(){Kind=FxUpdateKind.Vortex,Strength=.72f});
+                    helix.Move.Updates.Add(new(){Kind=FxUpdateKind.Attraction,Strength=.85f,Y=2.7f});
+                }
                 break;
             default: throw new ArgumentOutOfRangeException(nameof(index));
         }

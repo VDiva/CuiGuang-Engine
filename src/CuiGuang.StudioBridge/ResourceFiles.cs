@@ -15,7 +15,8 @@ internal static class ResourceFiles
     static bool Classic(string ext) => ext is ".cganim" or ".cgfx" or ".cgphys" or ".cgnav" or ".cgplay"
         or ".cginput" or ".cgaudio" or ".cgdisplay" or ".cg2d" or ".xlsx";
 
-    internal static string Create(ProjectDatabase project,string directory,string name,string ext,string? material)
+    internal static string Create(ProjectDatabase project,string directory,string name,string ext,string? material,
+        LogicAsset? template = null)
     {
         if (ext is not (".cgs" or ".cgmat" or ".cgmi" or ".cgworld" or ".cgtimeline" or ".cgui" or ".prefab" or ".csv")
             && !Logic(ext) && !Classic(ext)) throw new InvalidDataException("不支持此资源类型。");
@@ -45,6 +46,7 @@ internal static class ResourceFiles
         {
             if (ext == ".xlsx" && ProjectTables.InFolder(project.Root, path))
                 FrameworkSheet.CreateTemplate(temp);
+            else if (template != null) template.Save(temp,overwrite:false);
             else Write(temp,ext,name,project.Template,parent);
             if (!File.Exists(temp) || new FileInfo(temp).Length==0) throw new IOException("资源生成失败，文件为空。");
             if (Path.Exists(path+".meta")) throw new IOException("同名元数据已存在，已停止写入。");
@@ -178,9 +180,8 @@ internal static class ResourceFiles
             string source=Path.Combine(at.FullName,"src","CuiGuang.Editor");
             var project=Path.Combine(source,"CuiGuang.Editor.csproj");
             if (!File.Exists(project) || !File.Exists(Path.Combine(at.FullName,"CuiGuangEngine.sln"))) continue;
-            var sdk=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".dotnet","dotnet.exe");
-            var info=new ProcessStartInfo(File.Exists(sdk) ? sdk : "dotnet.exe") { WorkingDirectory=at.FullName };
-            var dll=new FileInfo(Path.Combine(source,"bin","Release","net8.0-windows","CuiGuang.Editor.dll"));
+            var info=new ProcessStartInfo(GameBuilder.DotnetHost()) { WorkingDirectory=at.FullName };
+            var dll=new FileInfo(Path.Combine(source,"bin","Release","net10.0-windows","CuiGuang.Editor.dll"));
             if (dll.Exists && dll.LastWriteTimeUtc>=File.GetLastWriteTimeUtc(Path.Combine(source,"Studio.cs")) &&
                 dll.LastWriteTimeUtc>=File.GetLastWriteTimeUtc(Path.Combine(source,"Documents","AssetCatalog.cs")))
                 info.ArgumentList.Add(dll.FullName);

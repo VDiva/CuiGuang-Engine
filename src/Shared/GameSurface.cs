@@ -19,6 +19,7 @@ internal sealed class GameSurface : Grid, IDisposable
         .Select(k => (k,k.ToString())).ToArray();
     readonly List<string> pressed = [];
     readonly Canvas ui = new();
+    readonly Image stageImage = new() { IsHitTestVisible = false, Stretch = Stretch.Uniform };
     readonly Canvas movies = new() { IsHitTestVisible = false, ClipToBounds = true };
     readonly Dictionary<VideoPlayerComponent,VideoFrame> video = [];
     readonly Effects effects = new() { IsHitTestVisible = false };
@@ -26,8 +27,9 @@ internal sealed class GameSurface : Grid, IDisposable
     readonly List<HudControl> visibleHud = [];
     SdfFontCache? textFonts;
     UiView displayedView;
-    readonly List<MediaPlayer> voices = [];
+    StudioBridge.GameAudio? audio;
     int hudVersion;
+    float wheel;
     PlaySession? game;
     public Func<int,bool>? ClickFilter { get; set; }
     public void ActivateButton(int index)
@@ -42,10 +44,23 @@ internal sealed class GameSurface : Grid, IDisposable
 
     public GameSurface()
     {
+        RenderOptions.SetBitmapScalingMode(stageImage,BitmapScalingMode.NearestNeighbor);
+        Children.Add(stageImage);
         Children.Add(effects); Children.Add(movies); Children.Add(ui);
         IsVisibleChanged += (_,_) =>
         {
             if (!IsVisible) foreach (var frame in video.Values) frame.Suspend();
+        };
+        PreviewMouseWheel += (_, e) =>
+        {
+            if (game == null) return;
+            wheel += e.Delta / 120f;
+            e.Handled = true;
+        };
+        PreviewMouseDown += (_, _) =>
+        {
+            if (game != null && Keyboard.FocusedElement is TextBox { IsMouseOver: false } field && IsAncestorOf(field))
+                Keyboard.ClearFocus();
         };
         ClipToBounds = true;
         TextElement.SetFontFamily(this, new FontFamily("Microsoft YaHei UI"));
@@ -62,6 +77,8 @@ internal sealed class GameSurface : Grid, IDisposable
             if (Mouse.MiddleButton == MouseButtonState.Pressed) pressed.Add("Mouse2");
         }
         var p = Mouse.GetPosition(this);
+        if (active) Input.PointerScrolled(wheel);
+        wheel = 0;
         Input.Sample(pressed, new((float)p.X, (float)p.Y));
     }
 
@@ -82,14 +99,16 @@ internal sealed class GameSurface : Grid, IDisposable
     {
         Dispose();
         game = session; root = projectRoot;
-        game.PlayAudio = PlaySound;
+        // Receive wheel input over the empty space between controls as well.
+        Background = Brushes.Transparent;
+        audio = new StudioBridge.GameAudio(game, projectRoot ?? "");
         game.Burst = effects.Burst;
         BindHud(session.Scene);
     }
 
     void BindHud(Scene scene)
     {
-        hudVersion = FrameWork.FrameworkLauncher.UiVersion;
+        hudVersion = PlaySession.UiVersion;
         ui.Children.Clear();
         hud.Clear();
         visibleHud.Clear();
@@ -112,13 +131,13 @@ internal sealed class GameSurface : Grid, IDisposable
                     text.Margin = new(0);
                     text.TextWrapping = TextWrapping.Wrap;
                 }
+                int index = hud.Count;
                 if (spec.Kind == HudKind.Button)
                 {
                     text.TextAlignment = TextAlignment.Center;
                     frame.Cursor = Cursors.Hand; frame.Background = BrushFor("#F52E4A60");
                     frame.MouseEnter += (_, _) => frame.Background = BrushFor("#FF42647B");
                     frame.MouseLeave += (_, _) => frame.Background = BrushFor("#F52E4A60");
-                    int index = hud.Count;
                     frame.MouseLeftButtonDown += (_, e) =>
                     {
                         e.Handled = true;
@@ -128,7 +147,6 @@ internal sealed class GameSurface : Grid, IDisposable
                 FrameworkElement control=frame;
                 if(spec.Widget is { } widget)
                 {
-                    var host = game != null ? UnityEngine.GameObject.Wrap(owner) : null;
                     switch(widget.Kind)
                     {
                         case UiKind.Image:
@@ -138,24 +156,23 @@ internal sealed class GameSurface : Grid, IDisposable
                             break;
                         case UiKind.Slider:
                             var slider=new Slider { IsMoveToPointEnabled=true,Focusable=false };
-                            if (host?.GetComponent<UnityEngine.UI.Slider>() is { } range)
-                                slider.ValueChanged+=(_,_)=> { if(!syncing && range.IsInteractable())range.value=(float)slider.Value; };
+                            if (game != null) slider.ValueChanged += (_,_) =>
+                                { if (!syncing && slider.IsEnabled) UiInput.SetSlider(spec, (float)slider.Value); };
                             control=slider;
                             break;
                         case UiKind.Toggle:
                             var toggle=new CheckBox { Foreground=text.Foreground,Focusable=false,VerticalContentAlignment=VerticalAlignment.Center };
-                            if (host?.GetComponent<UnityEngine.UI.Toggle>() is { } check)
-                                toggle.Click+=(_,_)=> { if(check.IsInteractable())check.isOn=toggle.IsChecked==true; };
+                            if (game != null) toggle.Click += (_,_) =>
+                                { if (toggle.IsEnabled) UiInput.SetToggle(spec, toggle.IsChecked == true); };
                             control=toggle;
                             break;
                         case UiKind.InputField:
-                            var edit=new TextBox { VerticalContentAlignment=VerticalAlignment.Center, Focusable=host!=null };
-                            if (host?.GetComponent<UnityEngine.UI.InputField>() is { } field)
+                            var edit=new TextBox { VerticalContentAlignment=VerticalAlignment.Center, Focusable=game!=null };
+                            if (game != null)
                             {
-                                edit.TextChanged+=(_,_)=> { if(!syncing && !field.readOnly)field.text=edit.Text; };
-                                edit.LostKeyboardFocus+=(_,_)=>field.onEndEdit.Invoke(field.text);
+                                edit.TextChanged+=(_,_)=> { if(!syncing && !edit.IsReadOnly) UiInput.SetText(spec,edit.Text); };
+                                edit.LostKeyboardFocus+=(_,_)=>UiInput.EndEdit(spec);
                                 edit.KeyDown+=(_,e)=> {if(e.Key==Key.Return) {e.Handled=true; Keyboard.ClearFocus();}};
-                                edit.GotKeyboardFocus+=(_,_)=>field.Select();
                             }
                             control=edit;
                             break;
@@ -171,7 +188,15 @@ internal sealed class GameSurface : Grid, IDisposable
                 if (game != null && UiInput.Clickable(spec))
                     control.PreviewMouseDown += (_, e) =>
                     {
-                        if (item.Anchored && !Hits(item, e.GetPosition(this))) e.Handled = true;
+                        if (!item.Anchored || game == null) return;
+                        var point = e.GetPosition(this);
+                        if (!Hits(item, point)) { e.Handled = true; return; }
+                        if (e.ChangedButton != MouseButton.Left || (spec.Kind != HudKind.Button && control is not CheckBox))
+                            return;
+                        Input.PointerMoved(new((float)point.X, (float)point.Y));
+                        if (UiInput.DeferScrollClick(game, owner, spec, new(.5f),
+                            spec.Kind == HudKind.Button && ClickFilter != null ? () => ClickFilter?.Invoke(index) != false : null))
+                            e.Handled = true;
                     };
                 hud.Add(item);
                 ui.Children.Add(control);
@@ -226,10 +251,25 @@ internal sealed class GameSurface : Grid, IDisposable
         finally {syncing=false;}
     }
 
+    unsafe void DrawStage(Scene scene)
+    {
+        Stage2DComponent? stage = null;
+        foreach (var owner in scene.Objects)
+            if (owner.ActiveInHierarchy && owner.Get<Stage2DComponent>() is { } active) stage = active;
+        if (stage == null || stage.Pixels.IsEmpty) { stageImage.Source = null; return; }
+        int width = stage.FrameWidth, height = stage.FrameHeight;
+        if (stageImage.Source is not WriteableBitmap frame || frame.PixelWidth != width || frame.PixelHeight != height)
+            stageImage.Source = frame = new WriteableBitmap(width,height,96,96,PixelFormats.Bgr32,null);
+        fixed (int* pixels = stage.Pixels)
+            frame.WritePixels(new(0,0,width,height),(nint)pixels,stage.Pixels.Length*4,width*4);
+    }
+
     public void Draw(FlyCamera camera, float dt)
     {
         if (game == null || ActualWidth <= 1 || ActualHeight <= 1) return;
-        if (hudVersion != FrameWork.FrameworkLauncher.UiVersion) BindHud(game.Scene);
+        audio?.Sync(camera, game.Paused || dt <= 0);
+        DrawStage(game.Scene);
+        if (hudVersion != PlaySession.UiVersion) BindHud(game.Scene);
         foreach (var (clip,frame) in video)
         {
             // The editor's pause button freezes scene time independently of PlaySession.Paused.
@@ -262,6 +302,7 @@ internal sealed class GameSurface : Grid, IDisposable
 
     bool Hits(HudControl item, Point point) =>
         item.Quad.TryHit(new((float)point.X, (float)point.Y), out var uv) &&
+        displayedView.InsideScrollViews(item.Owner, new((float)point.X, (float)point.Y)) &&
         (item.Quad.Overlay || !displayedView.Occluded(item.Quad, uv));
 
     // WPF and the scene bitmap are separate surfaces. For meshes too large
@@ -289,17 +330,19 @@ internal sealed class GameSurface : Grid, IDisposable
                 if (!MeshClip.TryBuild(scene, view, quad, ref triangleBudget, out clip))
                     visible = !Covered(view, quad);
             }
+            if (visible && anchored) visible = MeshClip.ClipScrollViews(owner, view, quad, ref clip);
             item.Visual.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
             if (!visible) continue;
             var box = quad.Box;
             item.Quad = quad;
             item.Anchored = anchored;
-            item.Order = (quad.Overlay || !anchored, box.SortingOrder, FrameWork.UiManager.GetLayer(owner),
-                quad.Overlay ? 0f : -quad.Depth, visibleHud.Count);
+            item.Order = (quad.Overlay || !anchored, game == null ? 0 : UiManager.GetLayer(owner),
+                UiLayout.SortingLayer(owner), box.SortingOrder, quad.Overlay ? 0f : -quad.Depth, visibleHud.Count);
             visibleHud.Add(item);
             control.Opacity=UiLayout.Opacity(owner);
             control.IsHitTestVisible = UiInput.Clickable(spec) && spec.Widget?.RaycastTarget != false;
             if(spec.Widget is {} widget)SyncControl(control,owner,spec,widget);
+            item.SyncColor();
             label.FontSize = anchored ? Math.Clamp(spec.FontSize * box.Scale, 1, 256) :
                 Math.Clamp(spec.FontSize * Math.Min(1, ActualWidth / 1050), 10, 140);
             var text = spec.DisplayText(game);
@@ -372,6 +415,52 @@ internal sealed class GameSurface : Grid, IDisposable
         }
 
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, Bounds> bounds = new();
+
+        public static bool ClipScrollViews(GameObject owner, UiView view, UiQuad quad, ref Geometry? clip)
+        {
+            Span<Vector4> planes = stackalloc Vector4[6];
+            for (var parent = UiLayout.ScrollParent(owner); parent != null; parent = UiLayout.ScrollParent(parent))
+            {
+                if (!view.TryProject(parent, out var frame) || !frame.Visible ||
+                    !UiClipProjection.TryCreate(frame, out var mask)) return false;
+
+                // Transform the frame's six clipping planes into the child's local
+                // UV space. Keep W until after clipping for perspective canvases.
+                Vector4 Project(Vector4 p) => mask.X * ((p.X + p.W) * quad.Viewport.X * .5f)
+                    + mask.Y * ((p.W - p.Y) * quad.Viewport.Y * .5f) + mask.Offset * p.W;
+                var a = Project(quad.TopLeft);
+                var u = Project(quad.TopRight) - a;
+                var v = Project(quad.BottomLeft) - a;
+                var h = new Vector4(u.Z,v.Z,a.Z,0);
+                planes[0] = new(u.X,v.X,a.X,0);
+                planes[1] = new(u.Y,v.Y,a.Y,0);
+                planes[2] = h - planes[0];
+                planes[3] = h - planes[1];
+                planes[4] = new(u.W,v.W,a.W,0);
+                planes[5] = new Vector4(quad.TopRight.W - quad.TopLeft.W,
+                    quad.BottomLeft.W - quad.TopLeft.W, quad.TopLeft.W, 0) - planes[4];
+                bool inside = true;
+                foreach (var plane in planes)
+                {
+                    if (plane.Z + Math.Max(0, plane.X) + Math.Max(0, plane.Y) < 0) return false;
+                    if (plane.Z + Math.Min(0, plane.X) + Math.Min(0, plane.Y) < 0) inside = false;
+                }
+                if (inside) continue;
+                StreamGeometry? region = null;
+                StreamGeometryContext? writer = null;
+                Vector4 tl = new(0,0,1,0), tr = new(1,0,1,0), bl = new(0,1,1,0), br = new(1,1,1,0);
+                try
+                {
+                    AddFace(tl, tr, br, planes, quad.Box, ref region, ref writer);
+                    AddFace(tl, br, bl, planes, quad.Box, ref region, ref writer);
+                }
+                finally { writer?.Close(); }
+                if (region == null) return false;
+                region.Freeze();
+                clip = clip == null ? region : new CombinedGeometry(GeometryCombineMode.Intersect, region, clip);
+            }
+            return true;
+        }
 
         public static bool TryBuild(Scene scene, UiView view, UiQuad quad, ref int budget, out Geometry? visible)
         {
@@ -478,9 +567,33 @@ internal sealed class GameSurface : Grid, IDisposable
         int captionWidth, captionHeight;
         public bool Anchored;
         public UiQuad Quad;
-        public (bool Overlay, int Canvas, int Layer, float Depth, int Index) Order;
+        public (bool Overlay, int Window, int Layer, int Canvas, float Depth, int Index) Order;
         Viewport3D? viewport;
         public FrameworkElement Visual => (FrameworkElement?)viewport ?? Control;
+
+        string color = Spec.Color;
+        public void SyncColor()
+        {
+            if (color != Spec.Color)
+            {
+                color = Spec.Color;
+                var brush = BrushFor(color);
+                Label.Foreground = brush;
+                if (Control is CheckBox toggle) toggle.Foreground = brush;
+                if (Control is Border frame)
+                {
+                    frame.BorderBrush = brush;
+                    if (Spec.Widget?.Kind is UiKind.Image or UiKind.RawImage && frame.Background is SolidColorBrush)
+                        frame.Background = brush;
+                }
+            }
+            // SyncControl can replace the picture while the tint stays the same.
+            if (Control is Border { Background: ImageBrush picture } && Label.Foreground is SolidColorBrush ink)
+            {
+                double opacity = ink.Color.A / 255d;
+                if (picture.Opacity != opacity) picture.Opacity = opacity;
+            }
+        }
 
         public void DrawCaption(SdfFontCache cache,string text)
         {
@@ -675,31 +788,17 @@ internal sealed class GameSurface : Grid, IDisposable
 
     internal static string? AudioPath(string? root, string relative) => Runtime.RuntimeAssets.AudioPath(root,relative);
 
-    void PlaySound(AudioSourceComponent sound)
-    {
-        try
-        {
-            if (AudioPath(root,sound.File) is not { } path) { Debug.Log("音频文件缺失  ·  " + sound.File); return; }
-            if (voices.Count >= 32) { voices[0].Close(); voices.RemoveAt(0); }
-            var player = new MediaPlayer { Volume = Math.Clamp(sound.Volume, 0, 1) };
-            voices.Add(player);
-            player.MediaEnded += (_, _) =>
-            {
-                if (sound.Loop && voices.Contains(player)) { player.Position = TimeSpan.Zero; player.Play(); }
-                else { player.Close(); voices.Remove(player); }
-            };
-            player.MediaFailed += (_, e) => { Debug.Log(e.ErrorException.Message); voices.Remove(player); player.Close(); };
-            player.Open(new Uri(path)); player.Play();
-        }
-        catch (Exception ex) { Debug.Log(ex.Message); }
-    }
     public void Dispose()
     {
-        if (game != null) { game.PlayAudio = null; game.Burst = null; game = null; }
+        Background = null;
+        wheel = 0;
+        stageImage.Source = null;
+        audio?.Dispose();
+        audio = null;
+        if (game != null) { game.Burst = null; game = null; }
         foreach (var frame in video.Values) frame.Close();
         video.Clear();
-        foreach (var sound in voices.ToArray()) sound.Close();
-        voices.Clear(); ui.Children.Clear(); hud.Clear(); visibleHud.Clear(); displayedView = default; effects.Reset();
+        ui.Children.Clear(); hud.Clear(); visibleHud.Clear(); displayedView = default; effects.Reset();
         textFonts?.Dispose();
         textFonts = null;
     }
@@ -726,9 +825,23 @@ internal sealed class GameSurface : Grid, IDisposable
                 var p = particles.Items[i];
                 var pt = Vector4.Transform(new Vector4(p.Position,1),vp);
                 if (pt.W <= .01f || pt.Z < 0 || pt.Z > pt.W) continue;
+                if (colors.Count > 8192) colors.Clear();
                 if (!colors.TryGetValue(p.Color,out var color)) colors[p.Color] = color = BrushFor(p.Color);
-                double r = p.Size * (1 - p.Age/p.Life) * Math.Clamp(ActualWidth / 1500, .4, 1.8);
-                dc.DrawEllipse(color,null,new Point((1+pt.X/pt.W)*ActualWidth*.5,(1-pt.Y/pt.W)*ActualHeight*.5),r,r);
+                double r = p.DisplaySize * Math.Clamp(ActualWidth / 1500, .4, 1.8);
+                if (p.Opacity < 1) dc.PushOpacity(p.Opacity);
+                var center = new Point((1+pt.X/pt.W)*ActualWidth*.5,(1-pt.Y/pt.W)*ActualHeight*.5);
+                if (p.Tail is { } end)
+                {
+                    var tail = Vector4.Transform(new Vector4(end,1),vp);
+                    r = Math.Max(1,r) * .5;
+                    if (tail.W > .01f && tail.Z >= 0 && tail.Z <= tail.W)
+                    {
+                        var pen = new Pen(color, r * 2) { EndLineCap = PenLineCap.Round };
+                        dc.DrawLine(pen, center, new Point((1+tail.X/tail.W)*ActualWidth*.5,(1-tail.Y/tail.W)*ActualHeight*.5));
+                    }
+                }
+                dc.DrawEllipse(color,null,center,r,r);
+                if (p.Opacity < 1) dc.Pop();
             }
         }
     }

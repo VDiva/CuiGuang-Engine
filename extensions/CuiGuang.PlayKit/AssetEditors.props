@@ -4,6 +4,7 @@
     <Compile Include="$(MSBuildThisFileDirectory)**/*.cs"
              Exclude="$(MSBuildThisFileDirectory)bin/**;$(MSBuildThisFileDirectory)obj/**;$(MSBuildThisFileDirectory)**/*Checks.cs;$(MSBuildThisFileDirectory)Shell.cs;$(MSBuildThisFileDirectory)Entry.cs;$(MSBuildThisFileDirectory)AssetWindow.cs"
              LinkBase="AssetEditors" />
+    <Compile Remove="$(MSBuildThisFileDirectory)Effects/FxGraph.cs;$(MSBuildThisFileDirectory)Effects/FxSampler.cs" />
     <PackageReference Include="BepuPhysics" Version="2.4.0" />
     <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <Content Include="$(MSBuildThisFileDirectory)Licenses/NAudio.txt;$(MSBuildThisFileDirectory)Physics/Apache-2.0.txt;$(MSBuildThisFileDirectory)Physics/README.md"

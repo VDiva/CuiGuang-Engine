@@ -64,7 +64,7 @@ internal sealed class AssetPackStream(ZipFile archive, int index, long length) :
             while (position < target)
             {
                 skip ??= new byte[32768];
-                Read(skip, 0, (int)Math.Min(skip.Length, target - position));
+                ReadExactly(skip, 0, (int)Math.Min(skip.Length, target - position));
             }
         }
         return position;

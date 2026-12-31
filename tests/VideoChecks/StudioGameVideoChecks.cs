@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using CuiGuang.Core;
 using CuiGuang.Rendering;
 using CuiGuang.StudioBridge;
-using FrameWork;
+using CuiGuang.Runtime;
 
 // Use the real Studio decoder, D3D upload and presentation path on a hidden WARP window.
 static class StudioGameVideoChecks
@@ -77,7 +77,7 @@ static class StudioGameVideoChecks
             Draw();
             if (clip.IsPlaying) throw new Exception("Studio owner disabled");
             owner.Enabled = true;
-            using var stream = ABMrg.LoadStream("Video/test.avi");
+            using var stream = CuiGuang.Runtime.Resources.OpenStream("Video/test.avi");
             int loops = 0;
             clip.OnLoopPointReached += () => loops++;
             clip.Play(stream,isLoop:true);
@@ -88,11 +88,10 @@ static class StudioGameVideoChecks
             if (clip.IsPlaying || !stream.CanRead) throw new Exception("Studio paused stream");
             clip.Resume();
             await Until(() => loops == 1 && clip.CurrentTimeSeconds is > .1 and < 1,"stream loop");
-            clip.Play(ABMrg.Load<byte[]>("Video/test.avi"),isLoop:true);
-            ABMrg.ReleaseAsset<byte[]>("Video/test.avi");
+            clip.Play(CuiGuang.Runtime.Resources.Load<byte[]>("Video/test.avi"),isLoop:true);
             await Until(() => clip.IsPrepared && clip.CurrentTimeSeconds > .05,"memory playback");
             if (stream.CanRead) throw new Exception("Studio retained replaced stream");
-            using var detached = ABMrg.LoadStream("Video/test.avi");
+            using var detached = CuiGuang.Runtime.Resources.OpenStream("Video/test.avi");
             clip.Play(detached);
             await Until(() => clip.IsPrepared && clip.CurrentTimeSeconds > .05,"stream before detach");
             scene.Objects.Remove(owner);

@@ -33,8 +33,15 @@ internal static class HierarchyTests
             "Sibling order and traversal");
         Require(!scene.Reparent(root, cube) && !scene.Reparent(cube, cube)
             && !scene.CanReparent(root, new GameObject("foreign")), "Reject cycles and foreign parents");
-        Require(!scene.Reparent(scene.Objects[0], root) && !scene.Reparent(scene.Objects[1], root)
-            && !scene.RemoveTree(scene.Objects[0]), "Protected roots");
+        var rig = new GameObject("相机支架") {Position = new(1,2,3)};
+        scene.Objects.Insert(2,rig);
+        var camera = scene.Objects[0];
+        var light = scene.Objects[1];
+        var originalCamera = camera.World;
+        var originalLight = light.World;
+        Require(scene.Reparent(camera, rig) && scene.Reparent(light, rig)
+            && SamePose(camera.World, originalCamera) && SamePose(light.World, originalLight)
+            && !scene.RemoveTree(camera), "Parent camera and light while preserving their world transforms");
         Require(cube.Clone().Parent == null, "Detached object clone");
 
         root.Position += Vector3.UnitY;
@@ -77,7 +84,28 @@ internal static class HierarchyTests
         pose = child.World;
         Require(scene.Reparent(child, null) && SamePose(pose, child.World), "Detach at Euler pole");
 
-        var garden = World.Create();
+        // Snapshot rendering and simulation can walk independent trees at the
+        // same time. Resolve only one branch before invalidating the root again.
+        Parallel.For(0, 4, worker =>
+        {
+            var top = new GameObject("root");
+            var leaf = top;
+            for (int i = 0; i < 256; i++)
+                leaf = new GameObject("link") { Parent = leaf, Position = Vector3.UnitY };
+            var side = new GameObject("side") { Parent = top };
+            for (int i = 0; i < 40; i++)
+            {
+                top.Position = new(worker, 0, i);
+                top.Enabled = i % 2 == 0;
+                Require(leaf.WorldPosition == top.Position + new Vector3(0, 256, 0) &&
+                    leaf.ActiveInHierarchy == top.Enabled, "Independent deep transform and activation walks");
+                if (i % 3 == 0)
+                    Require(side.WorldPosition == top.Position && side.ActiveInHierarchy == top.Enabled,
+                        "Unvisited sibling must inherit the latest root state");
+            }
+        });
+
+        var garden = Garden.Create();
         Require(garden.Objects.Any(o => o.Parent?.Parent != null)
             && Near(garden.Objects.Single(o => o.Name == "朱漆山门").WorldPosition, new(0, .63f, -1.5f)), "Garden layout");
         Console.WriteLine("PASS  Hierarchy / world transforms / activation / subtree editing / persistence");
@@ -91,10 +119,11 @@ internal static class HierarchyTests
         {
             SceneFile.Save(scene, path);
             var loaded = SceneFile.Load(path);
+            Require(loaded.Objects[0].Parent == loaded.Objects[2] && loaded.Objects[1].Parent == loaded.Objects[2], "Camera rig persisted");
             var restored = loaded.Objects[scene.Objects.IndexOf(cube)];
             Require(restored.World == cube.World && restored.Parent == loaded.Objects[scene.Objects.IndexOf(cube.Parent!)]
                 && restored.Parent?.Parent == loaded.Objects.Last(), "Forward parent references and duplicate names");
-            foreach (var (camera, first, second) in new[] { (-1, 3, 2), (-1, 2, 1), (-1, 4, 1), (2, 1, 1) })
+            foreach (var (camera, first, second) in new[] { (-1, 3, 2), (-1, 2, 1), (-1, 4, 1), (2, 0, 1) })
             {
                 using (var file = File.Create(path))
                 using (var packed = new GZipStream(file, CompressionLevel.Fastest))

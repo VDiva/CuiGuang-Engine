@@ -3,7 +3,8 @@
 # keep its history and created projects in a new, isolated working directory.
 param(
     [string]$Studio = "$PSScriptRoot\..\..\src\CuiGuang.StudioRust\target\release\cuiguang-studio.exe",
-    [string]$Output = "$PSScriptRoot\..\..\work\hub-test-$([Guid]::NewGuid().ToString('N'))"
+    [string]$Output = "$PSScriptRoot\..\..\work\hub-test-$([Guid]::NewGuid().ToString('N'))",
+    [switch]$Screenshots
 )
 $ErrorActionPreference = 'Stop'
 $Studio = (Resolve-Path -LiteralPath $Studio).Path
@@ -22,6 +23,9 @@ public static class StudioHubTest {
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll", ExactSpelling=true)] public static extern IntPtr GetClassLongPtrW(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left,Top,Right,Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     public static IntPtr Find(int id, string title) {
         IntPtr result = IntPtr.Zero;
         EnumWindows((h, state) => {
@@ -67,7 +71,23 @@ function Send-HubKey([int]$Key) {
     [void][StudioHubTest]::PostMessageW($hub, 257, $Key, 1)
     Start-Sleep -Milliseconds 180
 }
-function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode) {
+function Save-HubWindow([string]$File) {
+    if (!$Screenshots) { return }
+    $rect = [StudioHubTest+Rect]::new()
+    if (![StudioHubTest]::GetClientRect($hub, [ref]$rect)) { throw 'Project Hub unavailable for capture.' }
+    $bitmap = [Drawing.Bitmap]::new($rect.Right, $rect.Bottom)
+    try {
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $dc = $graphics.GetHdc()
+            try {
+                if (![StudioHubTest]::PrintWindow($hub, $dc, 3)) { throw "PrintWindow failed for $File." }
+            } finally { $graphics.ReleaseHdc($dc) }
+        } finally { $graphics.Dispose() }
+        $bitmap.Save((Join-Path $homeDir "$File.png"), [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
+}
+function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode, [string]$Pipeline = 'BuiltIn') {
     $start = [Diagnostics.ProcessStartInfo]::new($Studio)
     $start.UseShellExecute = $false
     $start.WindowStyle = 'Hidden'
@@ -90,6 +110,21 @@ function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode) {
                 foreach ($c in $Name.ToCharArray()) {
                     [void][StudioHubTest]::PostMessageW($hub, 258, [int]$c, 1)
                 }
+                if ($Mode -eq 'form') {
+                    # Tab from name to location to pipeline. Escape abandons the highlighted option.
+                    Send-HubKey 9
+                    Send-HubKey 9
+                    Save-HubWindow 'BuiltIn'
+                    Send-HubKey 13
+                    Save-HubWindow 'Pipelines'
+                    Send-HubKey 40
+                    Send-HubKey 27
+                    Send-HubKey 13
+                    Send-HubKey 40
+                    Send-HubKey 40
+                    Send-HubKey 13
+                    Save-HubWindow 'Selected'
+                }
                 Send-HubKey 13
             }
         }
@@ -102,6 +137,11 @@ function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode) {
             $manifest.Name -ne $Name -or !(Test-Path -LiteralPath "$homeDir\Projects\$Name\Assets\Scenes\Main.cgs")) {
             throw "Incorrect template or history for $Name"
         }
+        $settings = Join-Path $homeDir "Projects\$Name\ProjectSettings\Player.json"
+        $actual = if (Test-Path -LiteralPath $settings) {
+            (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).RenderPipeline.Preset ?? 'BuiltIn'
+        } else { 'BuiltIn' }
+        if ($actual -ne $Pipeline) { throw "Expected $Pipeline for $Name, got $actual" }
     } finally {
         foreach ($title in '项目中心','场景编辑器') {
             $window = [StudioHubTest]::Find($instance.Id, $title)
@@ -110,11 +150,11 @@ function Invoke-StudioCase([string]$Name, [string]$Template, [string]$Mode) {
         if (!$instance.WaitForExit(5000) -or $instance.ExitCode -ne 0) { throw "Studio close failed, process $($instance.Id)" }
         $instance.Dispose()
     }
-    Write-Host "PASS $Mode $Template $Name"
+    Write-Host "PASS $Mode $Template $Pipeline $Name"
 }
 Invoke-StudioCase '星光 森林' '2d' 'home'
-Invoke-StudioCase '浮岛' '3d' 'form'
-Invoke-StudioCase '浮岛' '3d' 'recent'
+Invoke-StudioCase '浮岛' '3d' 'form' 'HDRP'
+Invoke-StudioCase '浮岛' '3d' 'recent' 'HDRP'
 Invoke-StudioCase '星光 森林' '2d' 'direct'
 if (@(Get-Content -LiteralPath $history -Raw | ConvertFrom-Json).Count -ne 2) { throw 'History deduplication failed' }
 if (@(Get-ChildItem -LiteralPath "$homeDir\Projects" -Directory).Count -ne 2) { throw 'Cancelled creation left files' }

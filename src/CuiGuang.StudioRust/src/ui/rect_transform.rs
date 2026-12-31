@@ -37,8 +37,9 @@ impl Studio {
         info: &ComponentInfo,
         ui: bool,
         root_mode: Option<&str>,
+        filter: &DetailFilter,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Option<Div> {
         let prop = |name: &str| info.fields.iter().enumerate().find(|(_, p)| p.name == name);
         let read = |name: &str| {
             prop(name)
@@ -47,16 +48,22 @@ impl Studio {
         };
         let h = axis_preset(read("AnchorMin.X"), read("AnchorMax.X"));
         let v = axis_preset(read("AnchorMin.Y"), read("AnchorMax.Y"));
-        let mut layout = column().flex_none().gap_1().px_3();
+        let mut layout = column().flex_none().gap(px(2.)).pl(px(18.)).pr(px(7.));
+        let label_width = self.axis_label_width();
         let anchored = ui && root_mode.is_none();
-        if matches!(root_mode, Some("ScreenSpaceOverlay" | "ScreenSpaceCamera")) {
+        let mut found = false;
+        if matches!(root_mode, Some("ScreenSpaceOverlay" | "ScreenSpaceCamera"))
+            && filter.matches(&["位置 尺寸 Position Size"])
+        {
+            found = true;
             layout =
                 layout.child(label("位置和尺寸由画布模式与游戏视图决定", MUTED).text_size(px(11.)));
         }
         if self.doc.nodes[self.doc.id].can_edit_anchors
             && self.doc.group.is_empty()
-            && !self.session.playing
+            && filter.matches(&["锚点预设 Anchor Preset"])
         {
+            found = true;
             let current = h.zip(v);
             let expanded = self.session.anchor_picker;
             let caption = current
@@ -70,17 +77,20 @@ impl Studio {
                 .unwrap_or_else(|| "自定义".into());
             layout = layout.child(
                 row()
-                    .h(px(30.))
-                    .child(label("锚点预设", SOFT).w(px(72.)))
+                    .h(px(26.))
+                    .gap_1()
+                    .child(label("锚点预设", TEXT).w(px(label_width)).flex_none())
                     .child(
                         row()
                             .h_full()
                             .flex_1()
                             .gap_2()
                             .px_2()
-                            .rounded(px(3.))
+                            .rounded(px(2.))
+                            .border_1()
+                            .border_color(rgb(EDGE))
                             .cursor_pointer()
-                            .bg(rgb(BLACK))
+                            .bg(rgb(0x363636))
                             .hover(|r| r.bg(rgb(HOVER)))
                             .when_some(current, |r, (x, y)| r.child(preset_icon(x, y)))
                             .child(label(caption, TEXT).flex_1())
@@ -111,14 +121,13 @@ impl Studio {
                         cells=cells.child(row().justify_center().flex_1().h(px(31.)).rounded(px(3.))
                             .bg(rgb(if active { CURRENT } else { BLACK })).hover(|r|r.bg(rgb(HOVER)))
                             .cursor_pointer().child(preset_icon(x,y))
-                            .when(x == 2 && y == 2 && self.check.as_ref().is_some_and(|test|test.stage==121), |r|{
-                                let entity = cx.weak_entity();
-                                r.on_children_prepainted(move |children,w,_|{
-                                    checks::align_top_right(entity.clone(),children[0],w);
+                            .when_some(checks::anchor_probe(self, x, y, cx), |r, entity| {
+                                r.on_children_prepainted(move |children, w, _| {
+                                    checks::align_top_right(entity.clone(), children[0], w);
                                 })
                             })
                             .on_mouse_down(MouseButton::Left, cx.listener(move |s,e:&MouseDownEvent,w,cx|{
-                                if s.loading || s.saving || s.session.busy || s.session.playing { return; }
+                                if !s.inspector_ready() { return; }
                                 let bounds=s.viewport.bounds.get().size;
                                 let dimension=|size:Pixels|(f32::from(size)*w.scale_factor()).round() as i32;
                                 s.session.anchor_picker=false;
@@ -148,55 +157,25 @@ impl Studio {
             ("AnchorMin", "最小锚点"),
             ("AnchorMax", "最大锚点"),
         ] {
-            if prop(&format!("{key}.X")).is_none() {
+            let x = format!("{key}.X");
+            if prop(&x).is_none()
+                || !filter.matches(&[
+                    title, &x, &format!("{key}.Y"),
+                    if anchored && key == "AnchoredPosition" { "Position.Z" } else { "" },
+                ])
+            {
                 continue;
             }
+            found = true;
             let mut line = row()
-                .h(px(23.))
+                .h(px(22.))
                 .gap_1()
-                .child(label(title, SOFT).w(px(68.)));
-            for (axis, color) in [("X", RED), ("Y", GREEN)] {
-                let Some((index, field)) = prop(&format!("{key}.{axis}")) else {
+                .child(label(title, TEXT).w(px(label_width)).flex_none());
+            for axis in ["X", "Y"] {
+                let Some((index, _)) = prop(&format!("{key}.{axis}")) else {
                     continue;
                 };
-                let id = Field::Property(component, index);
-                let editing = self.editing(id);
-                let value = field.value.as_str().unwrap_or("");
-                let content = if editing {
-                    self.editor_field(cx)
-                } else {
-                    label(value, TEXT).flex_1().truncate()
-                };
-                line = line.child(
-                    row()
-                        .id(("rect-value", index))
-                        .h_full()
-                        .min_w_0()
-                        .flex_1()
-                        .px_1()
-                        .gap_1()
-                        .cursor_text()
-                        .rounded(px(3.))
-                        .bg(rgb(BLACK))
-                        .border_1()
-                        .border_color(rgb(if editing { ACTIVE } else { EDGE }))
-                        .hover(|r| r.border_color(rgb(SOFT)))
-                        .child(label(axis, color))
-                        .child(content)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, _, cx| {
-                                if s.loading || s.saving || s.session.busy || s.session.playing {
-                                    return;
-                                }
-                                let value = &s.doc.nodes[s.doc.id].properties[component].fields
-                                    [index]
-                                    .value;
-                                s.begin_text(id, value.as_str().unwrap_or("").to_owned());
-                                cx.notify();
-                            }),
-                        ),
-                );
+                line = line.child(self.property_axis(component, index, axis, cx));
             }
             if anchored && key == "AnchoredPosition" {
                 line = line.child(self.transform_axis(2, cx));
@@ -204,18 +183,22 @@ impl Studio {
             layout = layout.child(line);
         }
         if anchored {
-            for (first, title) in [(3, "旋转"), (6, "缩放")] {
+            for (first, title, aliases) in [(3, "旋转", "Rotation X Y Z"), (6, "缩放", "Scale X Y Z")] {
+                if !filter.matches(&[title, aliases]) {
+                    continue;
+                }
+                found = true;
                 let mut line = row()
-                    .h(px(23.))
+                    .h(px(22.))
                     .gap_1()
-                    .child(label(title, SOFT).w(px(68.)));
+                    .child(label(title, TEXT).w(px(label_width)).flex_none());
                 for axis in first..first + 3 {
                     line = line.child(self.transform_axis(axis, cx));
                 }
                 layout = layout.child(line);
             }
         }
-        layout
+        found.then_some(layout)
     }
 }
 

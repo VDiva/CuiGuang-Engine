@@ -1,0 +1,1039 @@
+{
+  "format": "CGS2",
+  "version": 2,
+  "name": "Backpack",
+  "sunIntensity": 1,
+  "shadows": false,
+  "objects": [
+    {
+      "MaterialSlots": {},
+      "Name": "主摄像机",
+      "Position": {
+        "X": 0,
+        "Y": 2.495,
+        "Z": 11.738
+      },
+      "Rotation": {
+        "X": -12,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "camera",
+          "FieldOfView": 52,
+          "NearPlane": 0.045,
+          "FarPlane": 350,
+          "Orthographic": true,
+          "OrthographicSize": 4,
+          "Depth": 0,
+          "ClearColor": {
+            "X": 0.09,
+            "Y": 0.16,
+            "Z": 0.21,
+            "W": 1
+          },
+          "IsMain": true,
+          "Enabled": true,
+          "SolidBackground": true
+        }
+      ],
+      "Source": "camera",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "平行光",
+      "Position": {
+        "X": 0,
+        "Y": 4,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 40,
+        "Y": -30,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "light",
+          "Kind": 0,
+          "Color": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Intensity": 1,
+          "Range": 10,
+          "InnerAngle": 24,
+          "OuterAngle": 50,
+          "CastShadows": true,
+          "Enabled": true
+        },
+        {
+          "$component": "environment",
+          "Panorama": null,
+          "SkyRotation": 0,
+          "SkyBrightness": 1,
+          "Ambient": 1,
+          "FogDensity": 0,
+          "FogTint": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Exposure": 0,
+          "Bloom": 0,
+          "AmbientOcclusion": 0.5,
+          "Vignette": 0.35,
+          "Saturation": 1,
+          "Contrast": 1,
+          "Temperature": 0,
+          "FocusDistance": 6,
+          "Aperture": 0,
+          "Reflections": 0,
+          "Cascades": true,
+          "Instancing": true,
+          "Enabled": true
+        }
+      ],
+      "Source": "light",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "托座",
+      "Position": {
+        "X": 3.2,
+        "Y": -1.75,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 3.9,
+        "Y": 0.13,
+        "Z": 3.9
+      },
+      "Tint": {
+        "X": 0.042,
+        "Y": 0.073,
+        "Z": 0.105,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.42,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 0,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "金线",
+      "Position": {
+        "X": 3.2,
+        "Y": -1.62,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 3.85,
+        "Y": 0.022,
+        "Z": 3.85
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.32,
+      "Metallic": 0.5,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 1,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "台面",
+      "Position": {
+        "X": 3.2,
+        "Y": -1.56,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 3.72,
+        "Y": 0.052,
+        "Z": 3.72
+      },
+      "Tint": {
+        "X": 0.063,
+        "Y": 0.1095,
+        "Z": 0.1575,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.42,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 2,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "瓶底",
+      "Position": {
+        "X": 3.2,
+        "Y": -1.44,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.4,
+        "Y": 0.08,
+        "Z": 1.4
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.26,
+      "Metallic": 0.5,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 3,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "药瓶",
+      "Position": {
+        "X": 3.2,
+        "Y": -0.36,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2.56,
+        "Y": 2.48,
+        "Z": 2.56
+      },
+      "Tint": {
+        "X": 0.036,
+        "Y": 0.42,
+        "Z": 0.34,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.21,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "球体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 4,
+      "PrimitiveShape": "球体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "瓶颈",
+      "Position": {
+        "X": 3.2,
+        "Y": 0.98,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.06,
+        "Y": 0.35,
+        "Z": 1.06
+      },
+      "Tint": {
+        "X": 0.036,
+        "Y": 0.42,
+        "Z": 0.34,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.24,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 5,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "瓶肩",
+      "Position": {
+        "X": 3.2,
+        "Y": 0.84,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.17,
+        "Y": 0.07,
+        "Z": 1.17
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.33,
+      "Metallic": 0.44,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 6,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "瓶口",
+      "Position": {
+        "X": 3.2,
+        "Y": 1.28,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.32,
+        "Y": 0.12,
+        "Z": 1.32
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.3,
+      "Metallic": 0.5,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 7,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "瓶塞",
+      "Position": {
+        "X": 3.2,
+        "Y": 1.56,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.97,
+        "Y": 0.17,
+        "Z": 0.97
+      },
+      "Tint": {
+        "X": 0.42,
+        "Y": 0.15,
+        "Z": 0.045,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.68,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 8,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "纹饰横",
+      "Position": {
+        "X": 3.2,
+        "Y": -0.13,
+        "Z": 1.25
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.78,
+        "Y": 0.245,
+        "Z": 0.16
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.42,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 9,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "纹饰竖",
+      "Position": {
+        "X": 3.2,
+        "Y": -0.13,
+        "Z": 1.25
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 0.245,
+        "Y": 0.78,
+        "Z": 0.16
+      },
+      "Tint": {
+        "X": 0.94,
+        "Y": 0.55,
+        "Z": 0.15,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.42,
+      "Metallic": 0,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 10,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "界面",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0,
+            "Y": 0
+          },
+          "AnchorMax": {
+            "X": 1,
+            "Y": 1
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 0
+          },
+          "SizeDelta": {
+            "X": 0,
+            "Y": 0
+          },
+          "Pivot": {
+            "X": 0.5,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "uiCanvas",
+          "RenderMode": 0,
+          "CameraId": null,
+          "PlaneDistance": 100,
+          "PixelPerfect": false,
+          "OverrideSorting": false,
+          "SortingOrder": 0,
+          "SortingLayerId": 0,
+          "TargetDisplay": 0,
+          "ScaleFactor": 1,
+          "ReferencePixelsPerUnit": 100,
+          "ScaleMode": 1,
+          "ScreenMatchMode": 0,
+          "ReferenceResolution": {
+            "X": 1280,
+            "Y": 720
+          },
+          "MatchWidthOrHeight": 0.5,
+          "Enabled": true
+        },
+        {
+          "$component": "uiController",
+          "Kind": 0,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "EventSystem",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiController",
+          "Kind": 1,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        },
+        {
+          "$component": "uiController",
+          "Kind": 2,
+          "FirstSelected": null,
+          "Navigation": true,
+          "IgnoreReversedGraphics": true,
+          "DragThreshold": 10,
+          "RepeatDelay": 0.5,
+          "ActionsPerSecond": 10,
+          "Spacing": {
+            "X": 0,
+            "Y": 0
+          },
+          "CellSize": {
+            "X": 100,
+            "Y": 100
+          },
+          "Padding": {
+            "X": 0,
+            "Y": 0,
+            "Z": 0,
+            "W": 0
+          },
+          "Columns": 0,
+          "ChildForceExpandWidth": true,
+          "ChildForceExpandHeight": true,
+          "BlocksRaycasts": true,
+          "Interactable": true,
+          "Alpha": 1,
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "栏目",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 157
+          },
+          "SizeDelta": {
+            "X": 400,
+            "Y": 38
+          },
+          "Pivot": {
+            "X": 0,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "行 囊    /    药 品",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 19,
+          "Color": "#F2C88E",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": false,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 3,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 13
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "标题",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": 86
+          },
+          "SizeDelta": {
+            "X": 500,
+            "Y": 102
+          },
+          "Pivot": {
+            "X": 0,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "随身物品",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 65,
+          "Color": "#F3F3E9",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": true,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 3,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 13
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "提示",
+      "Position": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "uiRect",
+          "AnchorMin": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchorMax": {
+            "X": 0.1,
+            "Y": 0.5
+          },
+          "AnchoredPosition": {
+            "X": 0,
+            "Y": -182
+          },
+          "SizeDelta": {
+            "X": 590,
+            "Y": 42
+          },
+          "Pivot": {
+            "X": 0,
+            "Y": 0.5
+          },
+          "Enabled": true
+        },
+        {
+          "$component": "hud",
+          "Kind": 0,
+          "Text": "<color=#FFCF85>[ B ]</color>   展开或收起背包",
+          "X": 3,
+          "Y": 4,
+          "FontSize": 20,
+          "Color": "#ACC5CD",
+          "Click": 0,
+          "Target": "",
+          "OnlyOnWin": false,
+          "Typography": {
+            "FontFamily": "Microsoft YaHei UI",
+            "Bold": false,
+            "Italic": false,
+            "Underline": false,
+            "Strikethrough": false,
+            "RichText": true,
+            "WordWrap": false,
+            "Alignment": 3,
+            "Overflow": 0,
+            "AutoSize": false,
+            "MinSize": 10,
+            "MaxSize": 48,
+            "CharacterSpacing": 0,
+            "WordSpacing": 0,
+            "LineSpacing": 0,
+            "ParagraphSpacing": 0,
+            "MaxVisibleCharacters": 2147483647,
+            "OutlineWidth": 0,
+            "OutlineColor": "#111827",
+            "Shadow": false,
+            "ShadowOffset": {
+              "X": 2,
+              "Y": -2
+            },
+            "ShadowSoftness": 0,
+            "ShadowColor": "#99000000",
+            "Gradient": false,
+            "GradientColor": "#85CCFF",
+            "GlowWidth": 0,
+            "GlowColor": "#8840AFFF"
+          },
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "ParentIndex": 13
+    }
+  ]
+}

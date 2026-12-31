@@ -1,0 +1,7 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)GameBuilder.cs" Link="GameBuilder.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)WindowsGameResources.cs" Link="WindowsGameResources.cs" />
+    <Reference Include="Microsoft.NET.HostModel" HintPath="$(MSBuildSDKsPath)/../Microsoft.NET.HostModel.dll" Private="true" />
+  </ItemGroup>
+</Project>

@@ -47,7 +47,7 @@ foreach (var group in shots.GroupBy(c=>c.Name=="stock" ? RenderProfile.Standard 
 {
     using var renderer = new Renderer(false,group.Key);
     Console.WriteLine($"{renderer.DeviceName} | {renderer.Samples}x MSAA | {group.Key}");
-    var scene = World.Create();
+    var scene = Garden.Create();
     var light = scene.Objects.Single(x=>x.Source==World.Light);
     var water = scene.Objects.Single(x=>x.Name=="烟波湖");
     bool standard = group.Key==RenderProfile.Standard;

@@ -1,0 +1,325 @@
+{
+  "format": "CGS2",
+  "version": 2,
+  "name": "浮动展示台",
+  "sunIntensity": 1,
+  "shadows": true,
+  "objects": [
+    {
+      "MaterialSlots": {},
+      "Name": "主摄像机",
+      "Position": {
+        "X": 3,
+        "Y": 3.1,
+        "Z": 6
+      },
+      "Rotation": {
+        "X": -16,
+        "Y": 26.6,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "camera",
+          "FieldOfView": 52,
+          "NearPlane": 0.045,
+          "FarPlane": 350,
+          "Orthographic": false,
+          "OrthographicSize": 5,
+          "Depth": 0,
+          "ClearColor": {
+            "X": 0.11,
+            "Y": 0.13,
+            "Z": 0.17,
+            "W": 1
+          },
+          "IsMain": true,
+          "Enabled": true,
+          "SolidBackground": false
+        }
+      ],
+      "Source": "camera",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "平行光",
+      "Position": {
+        "X": 0,
+        "Y": 4,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 55,
+        "Y": 32,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "light",
+          "Kind": 0,
+          "Color": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Intensity": 1,
+          "Range": 10,
+          "InnerAngle": 24,
+          "OuterAngle": 50,
+          "CastShadows": true,
+          "Enabled": true
+        },
+        {
+          "$component": "environment",
+          "Panorama": null,
+          "SkyRotation": 0,
+          "SkyBrightness": 1,
+          "Ambient": 0.85,
+          "GlobalIllumination": 0,
+          "FogDensity": 0.1,
+          "FogTint": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Exposure": 0,
+          "Bloom": 0.65,
+          "AmbientOcclusion": 1,
+          "Vignette": 1,
+          "Saturation": 1,
+          "Contrast": 1,
+          "Temperature": 0,
+          "FocusDistance": 6,
+          "Aperture": 0,
+          "Reflections": 0,
+          "Cascades": true,
+          "Instancing": true,
+          "Enabled": true
+        }
+      ],
+      "Source": "light",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "地板",
+      "Position": {
+        "X": 0,
+        "Y": -0.18,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 10,
+        "Y": 0.36,
+        "Z": 10
+      },
+      "Tint": {
+        "X": 0.1,
+        "Y": 0.17,
+        "Z": 0.24,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 0,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "底座",
+      "Position": {
+        "X": 0,
+        "Y": 0.2,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2.2,
+        "Y": 0.4,
+        "Z": 2.2
+      },
+      "Tint": {
+        "X": 0.14,
+        "Y": 0.25,
+        "Z": 0.33,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 1,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "铜边",
+      "Position": {
+        "X": 0,
+        "Y": 0.45,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2,
+        "Y": 0.1,
+        "Z": 2
+      },
+      "Tint": {
+        "X": 0.95,
+        "Y": 0.59,
+        "Z": 0.21,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": 0.7,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 2,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "展示台",
+      "Position": {
+        "X": 0,
+        "Y": 0.57,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1.9,
+        "Y": 0.14,
+        "Z": 1.9
+      },
+      "Tint": {
+        "X": 0.14,
+        "Y": 0.25,
+        "Z": 0.33,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 3,
+      "PrimitiveShape": "立方体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "晶体",
+      "Position": {
+        "X": 0,
+        "Y": 1.8,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 45,
+        "Y": 0,
+        "Z": 35.264
+      },
+      "Scale": {
+        "X": 0.76,
+        "Y": 0.76,
+        "Z": 0.76
+      },
+      "Tint": {
+        "X": 0.06,
+        "Y": 0.77,
+        "Z": 0.79,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.16,
+      "Metallic": 0.47,
+      "Components": [
+        {
+          "$component": "script",
+          "ClassName": "ShowcaseMotion",
+          "AssetPath": "",
+          "Fields": {},
+          "Enabled": true
+        },
+        {
+          "$component": "rotate",
+          "DegreesPerSecond": 20,
+          "Enabled": true
+        }
+      ],
+      "Source": "立方体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 4,
+      "PrimitiveShape": "立方体"
+    }
+  ]
+}

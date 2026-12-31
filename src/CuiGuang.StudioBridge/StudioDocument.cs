@@ -7,7 +7,7 @@ namespace CuiGuang.StudioBridge;
 
 // Geometry is immutable. History retains references to it and copies only the editable state.
 // A continuous drag records a single transaction on its first edit.
-internal sealed class StudioDocument
+internal sealed partial class StudioDocument
 {
     readonly ComponentCatalog catalog = new();
 
@@ -16,9 +16,9 @@ internal sealed class StudioDocument
         if (ProjectRoot.Length==0) catalog.Refresh([]);
         else
         {
-            var assets = Directory.EnumerateFiles(Path.Combine(ProjectRoot,"Assets"),"*.cs",ScanOptions).Select(Asset).ToArray();
+            var assets = Runtime.RuntimeAssets.GameScripts(ProjectRoot).Select(Asset).ToArray();
             foreach(var asset in assets) properties.Remember(asset);
-            catalog.Refresh(assets);
+            catalog.Refresh(assets,Settings);
         }
         return catalog;
     }
@@ -29,6 +29,14 @@ internal sealed class StudioDocument
     public Scene Scene { get; private set; } = null!;
     public string FilePath { get; private set; } = "";
     public string ProjectRoot { get; private set; } = "";
+    public ProjectSettings? Settings { get; private set; }
+    public void ReloadSettings()
+    {
+        Settings = ProjectRendering.LoadSettings(ProjectRoot);
+        properties.SetParseOptions(GameCompiler.ScriptOptions.From(Settings).Parse);
+    }
+    public string[] LayerLabels() => Settings?.PhysicsLayers is { } layers
+        ? Enumerable.Range(0, PhysicsLayers.Count).Select(layers.GetLabel).ToArray() : [];
     public bool ExplicitProject { get; private set; }
     public string ProjectFile { get; private set; } = "";
     public int Selected { get; set; }
@@ -36,8 +44,9 @@ internal sealed class StudioDocument
     public bool Dirty => revision != saved;
     public bool CanUndo => undo.Count != 0;
     public bool CanRedo => redo.Count != 0;
-    public GameObject MainCamera => Scene.Objects.Single(o => o.Source == World.Camera);
-    public GameObject Sun => Scene.Objects.Single(o => o.Source == World.Light);
+    public GameObject MainCamera => World.FindMainCamera(Scene) ?? throw new InvalidDataException("场景缺少摄像机。");
+    readonly GameObject fallbackSun = new("默认平行光") { Source = World.Light };
+    public GameObject Sun => World.FindPrimaryLight(Scene) ?? fallbackSun;
     ProjectDatabase? projectDb;
     ProjectDatabase? directAssets;
     readonly Dictionary<string,(long,long,string)?> prefabVersions = [];
@@ -53,16 +62,21 @@ internal sealed class StudioDocument
     }
 
     public bool NeedsBackup => projectDb != null && Dirty && Interlocked.Read(ref backedRevision) != revision;
-    public Task<string> Backup()
+    public Task<string> Backup(CancellationToken cancellationToken = default)
     {
         var db = projectDb ?? throw new InvalidOperationException("请先打开项目，再备份场景。");
+        cancellationToken.ThrowIfCancellationRequested();
         long current = revision;
         var snapshot = Scene.Clone();
         return SaveSnapshot();
 
         async Task<string> SaveSnapshot()
         {
-            string path = await Task.Run(() => db.Backup(snapshot)).ConfigureAwait(false);
+            string path = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return db.Backup(snapshot);
+            }, cancellationToken).ConfigureAwait(false);
             Interlocked.Exchange(ref backedRevision, current);
             return path;
         }
@@ -76,6 +90,9 @@ internal sealed class StudioDocument
         if (File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint)) throw new IOException("不支持链接文件。");
         var restored = SceneFile.Load(source);
         Scene = restored;
+        collaborationBase=null;
+        ClearRegions();
+        Scene.SetDocumentPath(null);
         FilePath = "";
         diskVersion = null;
         Selected = 0;
@@ -98,12 +115,9 @@ internal sealed class StudioDocument
         { CuiGuang.Debug.Log("无法更新最近场景记录，"+e.Message); }
     }
 
-    public static Scene Blank()
-    {
-        var scene = World.Create(false);
-        scene.Objects.RemoveAll(o => o.Source is not (World.Camera or World.Light));
-        return scene;
-    }
+    public static Scene Blank() => World.CreateEditorScene(empty: true);
+    bool IsOrthographic => MainCamera.Get<CameraComponent>()?.Orthographic ??
+        MainCamera.Get<CameraProjectionComponent>()?.Orthographic == true;
 
     public static readonly EnumerationOptions ScanOptions = new()
     {
@@ -111,9 +125,9 @@ internal sealed class StudioDocument
         AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
     };
 
-    public void CreateProject(string folder, string template = "3d")
+    public void CreateProject(string folder, string template = "3d", RenderPipelinePreset preset = RenderPipelinePreset.BuiltIn)
     {
-        Open(ProjectStarter.Create(folder,template));
+        Open(ProjectStarter.Create(folder,template,preset));
     }
 
     public void Open(string path, bool empty = false)
@@ -130,6 +144,11 @@ internal sealed class StudioDocument
             var assets = Path.Combine(root, "Assets");
             if (!Directory.Exists(assets)) throw new DirectoryNotFoundException("工程缺少 Assets 目录。");
             database = ProjectDatabase.Open(path);
+            try
+            {
+                if (UiPrefabScripts.Sync(root) > 0) database.Refresh();
+            }
+            catch (Exception ex) { CuiGuang.Debug.Log("UI 绑定未更新 · " + ex.GetBaseException().Message); }
             path = database.LastScene()?.Path ?? database.Items.Where(f => f.Extension == ".cgs")
                 .OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).FirstOrDefault()?.Path ?? "";
             empty = path == "";
@@ -149,14 +168,13 @@ internal sealed class StudioDocument
         bool converted = false;
         if (empty) next = (database ?? projectDb)?.Template is string template && root.Length!=0
             ? ProjectStarter.NewScene(template) : Blank();
-        else if (path == "") next = World.Create();
-        else if (Path.GetExtension(path).ToLowerInvariant() is ".unity" or ".prefab" && !NativePackage(path))
+        else if (path == "") next = Garden.Create();
+        else if (path.EndsWith(".prefab",StringComparison.OrdinalIgnoreCase))
         {
-            var imported = UnityImport.Read(path);
-            next = imported.Scene;
-            foreach (var note in imported.Notes.Take(15)) CuiGuang.Debug.Log(note);
-            converted = true;
-            path = "";
+            next = Blank();
+            var prefab = PrefabAsset.Load(new ProjectAsset("",path,false,0,0));
+            prefab.Instantiate(next);
+            next.Name = prefab.Root.Name;
         }
         else next = SceneFile.Load(path);
         if (path.Length > 0 && !path.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase))
@@ -171,23 +189,21 @@ internal sealed class StudioDocument
         directAssets = null;
         ProjectFile = project ? manifest : sameProject ? ProjectFile : "";
         Scene = next;
+        ClearRegions();
         Selected = Math.Max(0, next.Objects.FindIndex(o => o.Meshes.Any(m => m.Material.Kind is not (1 or 7))));
         FilePath = path;
         ProjectRoot = root;
+        ReloadSettings();
         prefabVersions.Clear();
+        RememberPrefabBaselines();
         affected=null;
         properties.Reset();
         diskVersion = stamp;
+        RememberBaseline();
         undo.Clear(); redo.Clear();
         revision = ++serial;
         saved = converted ? -1 : revision;
         if (!project) RememberScene();
-    }
-
-    static bool NativePackage(string path)
-    {
-        using var file = File.OpenRead(path);
-        return file.ReadByte() == 0x1f && file.ReadByte() == 0x8b;
     }
 
     ProjectAsset Asset(string path)
@@ -199,7 +215,7 @@ internal sealed class StudioDocument
         if(ProjectRoot.Length!=0 && path.StartsWith(Path.Combine(ProjectRoot,"Assets")+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
         {
             try { id=ResourceFiles.ReadId(path) ?? ""; }
-            catch(InvalidDataException) { } // A Unity sidecar is not a native project GUID.
+            catch(InvalidDataException) { }
         }
         return new ProjectAsset(id,path,false,file.LastWriteTimeUtc.Ticks,file.Length);
     }
@@ -215,6 +231,7 @@ internal sealed class StudioDocument
         string staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
+            if (Scene.Objects.Any(o=>o.CollaborationId!=Guid.Empty)) SceneChanges.Assign(Scene);
             SceneFile.Save(Scene, staging);
             if (replace && Stamp(path) != diskVersion)
                 throw new IOException("场景已在外部修改。请另存副本，避免覆盖其他编辑。");
@@ -222,20 +239,33 @@ internal sealed class StudioDocument
         }
         finally { if (File.Exists(staging)) File.Delete(staging); }
         FilePath = path;
+        Scene.SetDocumentPath(path);
         diskVersion = Stamp(path);
+        RememberBaseline();
         saved = revision;
         if (projectDb != null && !path.StartsWith(projectDb.AssetRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
         {
             // A standalone copy must never execute code from the previous project.
             ExplicitProject = false;
             ProjectFile = ProjectRoot = "";
+            Settings = null;
             projectDb = null;
             properties.Reset();
         }
         RememberScene();
     }
 
-    State Capture(bool clone) => new(clone ? Scene.Clone() : Scene, Selected, revision);
+    // Scene history clones objects. Carry a session-only identity across those
+    // snapshots, never into a saved file, duplicated subtree or play session.
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<GameObject, object> viewIds = new();
+    internal object ViewId(GameObject node) => viewIds.GetOrCreateValue(node);
+    State Capture(bool clone)
+    {
+        if (!clone) return new(Scene, Selected, revision);
+        var copy = Scene.Clone();
+        for (int i = 0; i < Scene.Objects.Count; ++i) viewIds.Add(copy.Objects[i], ViewId(Scene.Objects[i]));
+        return new(copy, Selected, revision);
+    }
     void Commit(State state)
     {
         if (undo.Count == 64) undo.RemoveAt(0);
@@ -243,7 +273,11 @@ internal sealed class StudioDocument
         redo.Clear();
         revision = ++serial;
     }
-    void Restore(State state) => (Scene, Selected, revision) = (state.Scene, state.Selection, state.Revision);
+    void Restore(State state)
+    {
+        (Scene, Selected, revision) = (state.Scene, state.Selection, state.Revision);
+        Scene.SetDocumentPath(FilePath);
+    }
 
     public void History(bool forward)
     {
@@ -263,7 +297,7 @@ internal sealed class StudioDocument
         return result;
     }
 
-    static string ValidateAssetName(string name, bool script)
+    internal static string ValidateAssetName(string name)
     {
         if (name != ProjectDatabase.ValidName(name) || name.StartsWith('.'))
             throw new InvalidDataException("请使用有效名称，首尾不要留空格。");
@@ -271,31 +305,8 @@ internal sealed class StudioDocument
         if (device is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
             (device.Length == 4 && (device[..3] is "COM" or "LPT") && "0123456789¹²³".Contains(device[3])))
             throw new InvalidDataException("该名称是系统保留名。");
-        if (script && (!Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(name) ||
-            Microsoft.CodeAnalysis.CSharp.SyntaxFacts.GetKeywordKind(name) != Microsoft.CodeAnalysis.CSharp.SyntaxKind.None ||
-            name is "MonoBehaviour" or "UnityEngine" or "Vector3" or "Time" or "SerializeField" or "SerializeFieldAttribute"
-                or "speed" or "axis" or "Update"))
-            throw new InvalidDataException("请输入有效的 C# 类名，例如 SpinController，无需输入扩展名。");
         return name;
     }
-
-    static string ComponentSource(string name) => $$"""
-        using UnityEngine;
-
-        public sealed class {{name}} : MonoBehaviour
-        {
-            // 在检视面板中调整每秒旋转角度和旋转轴。
-            [Header("旋转设置"), Tooltip("每秒旋转角度，负值反向旋转"), Range(-180f, 180f)]
-            [SerializeField] private float speed = 30f;
-            [SerializeField] private Vector3 axis = new(0f, 1f, 0f);
-
-            private void Update()
-            {
-                transform.Rotate(axis * (speed * Time.deltaTime));
-            }
-        }
-
-        """;
 
     // Direct .cgs opens can resolve project assets without granting script execution.
     ProjectDatabase AssetDatabase() => ProjectRoot.Length==0
@@ -308,9 +319,11 @@ internal sealed class StudioDocument
         if (ProjectRoot.Length == 0) throw new InvalidOperationException("请先新建或打开项目。");
         bool script = type is "script" or "scriptAttach" or "uiBindings";
         if (!script && type is not ("folder" or "prefab" or "config")) throw new InvalidDataException("未知资源类型。");
-        ValidateAssetName(name,script);
+        ValidateAssetName(name);
+        if (script) ScriptTemplate.ValidateName(name, uiBindings: type == "uiBindings");
         var project = AssetDatabase();
         if (type == "folder") return project.CreateFolder(directory,name);
+        if (type == "uiBindings") directory = Path.Combine(project.AssetRoot, ProjectDatabase.AutoScriptFolder);
         string path = project.Destination(directory,name + (script ? ".cs" : type=="config" ? ".asset" : ".prefab"));
         if (Path.Exists(path) || Path.Exists(path + ".meta"))
             throw new IOException("同名资源或元数据已存在，请换一个名称。");
@@ -330,12 +343,12 @@ internal sealed class StudioDocument
                 var source=type switch {
                     "config"=>AssetTemplates.Configuration(ProjectRoot,config),
                     "uiBindings"=>templates.UIBindings(Scene,target,name),
-                    _=>ComponentSource(name)
+                    _=>ScriptTemplate.Source(name)
                 };
                 using var writer = new StreamWriter(new FileStream(temp,FileMode.CreateNew,FileAccess.Write));
                 writer.Write(source);
             }
-            else PrefabAsset.Save(Scene,target,temp);
+            else PrefabAsset.Save(Scene,target,temp,preserveUiClass:false);
             File.Move(temp,path,false);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
@@ -355,19 +368,21 @@ internal sealed class StudioDocument
         return asset.Path;
     }
 
-    GameObject UpdatePrefab(GameObject target, bool apply)
+    GameObject UpdatePrefab(GameObject target, bool apply, bool preserveOverrides = false)
     {
         if (projectDb == null || target.PrefabId.Length==0) throw new InvalidOperationException("请打开实例所属项目。");
         projectDb.Refresh();
         var path=PrefabPath(target) ?? throw new FileNotFoundException("未找到关联的预制体。");
         var asset=Asset(path);
-        if (asset.Id!=target.PrefabId || !NativePackage(path) ||
+        if (asset.Id!=target.PrefabId ||
             File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidDataException("仅支持项目中已关联的原生预制体。");
+        var current=Stamp(path);
+        var template=PrefabAsset.Load(asset);
+        if (apply || preserveOverrides) template.CaptureInstances(Scene);
         if (!apply)
         {
-            var current=Stamp(path);
-            var result=PrefabAsset.Load(asset).RefreshInstance(Scene,target);
+            var result=template.RefreshInstance(Scene,target,preserveOverrides);
             prefabVersions[asset.Id]=current;
             return result;
         }
@@ -380,45 +395,142 @@ internal sealed class StudioDocument
             if (Stamp(path)!=prefabVersions[asset.Id] || Asset(path).Id!=target.PrefabId)
                 throw new IOException("预制体已在外部修改，请先还原或另存新预制体。");
             File.Move(staging,path,true);
+            PrefabAsset.Load(asset).Link(target);
             prefabVersions[asset.Id]=Stamp(path);
+            if (target.UiClass != null)
+            {
+                try { UiPrefabScripts.Sync(ProjectRoot); }
+                catch (Exception ex) { CuiGuang.Debug.Log("预制体已保存，UI 绑定未更新 · " + ex.GetBaseException().Message); }
+            }
         }
         finally { if(File.Exists(staging)) File.Delete(staging); }
         return target;
     }
 
-    public object Message(string kind, string device)
+    static string ComponentName(GameObject node, Component c) => c switch
+    {
+        HudComponent { Widget: {} widget } => widget.Kind + "Component",
+        HudComponent { Kind: HudKind.Label } when node.Get<RectTransformComponent>() != null => "TextComponent",
+        HudComponent { Kind: HudKind.Button } => "ButtonComponent",
+        UiControllerComponent ui => ui.Kind + "Component",
+        _ => c.GetType().Name
+    };
+
+    object DescribeNode(GameObject node, Dictionary<GameObject, int>? indices, ReferenceChoices references,
+        PlayInspector? play = null)
+    {
+        var runtime = play?.Session.Scripts;
+        object Description(Component c) => new
+        {
+            name = c is ScriptComponent script ? script.ClassName : ComponentName(node, c),
+            fields = properties.Describe(c, ProjectRoot, Asset, references, node.Get<RectTransformComponent>() != null, node, runtime).ToArray()
+        };
+        var owner = node.Parent;
+        int parent = owner == null ? -1 : play?.Id(owner) ?? indices?[owner] ?? Scene.Objects.IndexOf(owner);
+        return new
+        {
+            name = node.Name, parent, layer = node.Layer, prefab = PrefabPath(node),
+            controller = node.AssetLinks.TryGetValue(".cgstate", out var linked) &&
+                projectDb?.Find(linked) is { Extension: ".cgstate" } file ? file.Path : null,
+            animationSource = node.Get<AnimatorComponent>() == null ? null :
+                node.AssetLinks.GetValueOrDefault(".cganim") ?? (node.AssetId.Length > 0 ? node.AssetId : null),
+            canEditAnchors = UiLayout.CanEditAnchors(node),
+            source = node.Source, enabled = node.Enabled, meshes = node.Meshes.Count,
+            triangles = node.Meshes.Sum(mesh => (long)mesh.Indices.Length / 3),
+            components = node.Components.Select(c => ComponentName(node, c)),
+            properties = node.Components.Select(Description).ToArray(),
+            values = new[] { node.Position.X, node.Position.Y, node.Position.Z, node.Rotation.X, node.Rotation.Y,
+                node.Rotation.Z, node.Scale.X, node.Scale.Y, node.Scale.Z }
+        };
+    }
+
+    public object Message(string kind, string device, bool skySettings = false)
     {
         var ids=affected;
         affected=null;
         var references = new ReferenceChoices(Scene);
-        static string ComponentName(GameObject node, Component c) => c switch
-        {
-            HudComponent { Widget: {} widget } => widget.Kind + "Component",
-            HudComponent { Kind: HudKind.Label } when node.Get<RectTransformComponent>() != null => "TextComponent",
-            HudComponent { Kind: HudKind.Button } => "ButtonComponent",
-            UiControllerComponent ui => ui.Kind + "Component",
-            _ => c.GetType().Name
-        };
-        object Description(GameObject node, Component c) => new
-        {
-            name = c is ScriptComponent script ? script.ClassName : ComponentName(node,c),
-            fields = properties.Describe(c,ProjectRoot,Asset,references,node.Get<RectTransformComponent>() != null,node).ToArray()
-        };
         var indices = Scene.Objects.Select((node,i) => (node,i)).ToDictionary(x => x.node, x => x.i);
-        var nodes = Scene.Objects.Select(node => new
-        {
-            name = node.Name, parent = node.Parent == null ? -1 : indices[node.Parent], prefab=PrefabPath(node),
-            canEditAnchors = UiLayout.CanEditAnchors(node),
-            source = node.Source, enabled = node.Enabled, meshes = node.Meshes.Count,
-            triangles = node.Meshes.Sum(mesh => (long)mesh.Indices.Length / 3),
-            components = node.Components.Select(c => ComponentName(node,c)), properties = node.Components.Select(c => Description(node,c)).ToArray(),
-            values = new[] { node.Position.X, node.Position.Y, node.Position.Z, node.Rotation.X, node.Rotation.Y,
-                node.Rotation.Z, node.Scale.X, node.Scale.Y, node.Scale.Z }
-        }).ToArray();
+        var nodes = Scene.Objects.Select(node => DescribeNode(node, indices, references)).ToArray();
         return new { kind, name = Scene.Name, nodes, references=references.Options, id = Selected, path = FilePath, projectRoot = ProjectRoot, projectFile = ProjectFile, projectExplicit = ExplicitProject, device,
             preferences = kind == "loaded" ? EditorPreferences.Message() : (JsonElement?)null,
-            template = projectDb?.Template ?? "3d", ortho = MainCamera.Get<CameraProjectionComponent>()?.Orthographic == true,
-            ids, assetPath = TakeCreatedAsset(), canUndo = CanUndo, canRedo = CanRedo, dirty = Dirty };
+            layerLabels = kind == "loaded" ? LayerLabels() : null,
+            template = projectDb?.Template ?? "3d", ortho = IsOrthographic,
+            ids, skySettings, assetPath = TakeCreatedAsset(), canUndo = CanUndo, canRedo = CanRedo, dirty = Dirty };
+    }
+
+    public (int[] Updated, int[]? Selection)? TryTakeIncrementalIds(string op, JsonElement data)
+    {
+        if (op is "enabled" or "reset" or "layer")
+        {
+            var batch = affected;
+            affected = null;
+            int[] updated = batch ?? [Selected];
+            if (op == "enabled") updated = updated.Union(EnvironmentIds()).ToArray();
+            return (updated, batch);
+        }
+        if (op is "anchorPreset" or "alignCamera" or "panorama")
+        {
+            affected = null;
+            return (new[] { Selected }, null);
+        }
+        if (op == "property")
+        {
+            if (affected is { Length: > 1 }) return null;
+            affected = null;
+            int idx = data.GetProperty("index").GetInt32();
+            string propName = data.GetProperty("name").GetString() ?? "";
+            if ((uint)Selected < Scene.Objects.Count && (uint)idx < Scene.Objects[Selected].Components.Count)
+            {
+                var comp = Scene.Objects[Selected].Components[idx];
+                if (comp is CameraComponent or LightComponent or ClimateComponent &&
+                    propName is "SolidBackground" or "ClearColor" or "IsMain" or "Depth" or "Kind" or "Enabled" or "DriveSun")
+                    return (EnvironmentIds().Prepend(Selected).Distinct().ToArray(), null);
+                if (comp is ColliderComponent && propName == "Shape") return null;
+                if (comp is UiControllerComponent { Kind: UiControllerKind.HorizontalLayoutGroup or UiControllerKind.VerticalLayoutGroup or UiControllerKind.GridLayoutGroup }
+                    && propName == "Enabled")
+                {
+                    var owner = Scene.Objects[Selected];
+                    var ids = new List<int> { Selected };
+                    for (int i = 0; i < Scene.Objects.Count; i++)
+                        if (Scene.Objects[i].Parent == owner) ids.Add(i);
+                    return (ids.ToArray(), null);
+                }
+            }
+            return (new[] { Selected }, null);
+        }
+        return null;
+    }
+
+    public int[] TakeAffectedIds()
+    {
+        var ids = affected;
+        affected = null;
+        return ids is { Length: > 0 } ? ids : new[] { Selected };
+    }
+
+    public object NodeUpdatedMessage(IReadOnlyList<int> updatedIds, bool reconcile = false, string? message = null,
+        int[]? selectionIds = null, bool background = false, PlayInspector? play = null)
+    {
+        var references = new ReferenceChoices(play?.Session.Scene ?? Scene,play);
+        var updates = updatedIds.Distinct().Where(i => (uint)i < (play?.Count ?? Scene.Objects.Count))
+            .Select(i => (id:i, node:play == null ? Scene.Objects[i] : play.Inspect(i)))
+            .Where(item => item.node != null)
+            .Select(item => new { item.id, node = DescribeNode(item.node!, null, references, play) }).ToArray();
+        return new
+        {
+            kind = "nodeUpdated",
+            id = play is { Selected: >= 0 } ? play.Selected : Selected,
+            ids = selectionIds is { Length: > 1 } ? selectionIds : null,
+            updates,
+            references = references.Options.Count > 0 ? references.Options : null,
+            ortho = IsOrthographic,
+            canUndo = CanUndo,
+            canRedo = CanRedo,
+            dirty = Dirty,
+            reconcile,
+            background,
+            message
+        };
     }
 
     void BeginDragEdit(bool record)
@@ -464,17 +576,40 @@ internal sealed class StudioDocument
         if (z.HasValue) Object.Position = Object.Position with { Z = z.Value };
     }
 
-    public void Edit(JsonElement data, bool record)
+    public void Edit(JsonElement data, bool record, PlayInspector? play = null)
     {
-        var target = Scene.Objects[data.GetProperty("id").GetInt32()];
+        int index = data.GetProperty("id").GetInt32();
+        if ((uint)index >= (play?.Count ?? Scene.Objects.Count)) throw new InvalidOperationException("所选对象已不存在。");
+        var target = play?.Require(index) ?? Scene.Objects[index];
         var v = data.GetProperty("values").Deserialize<float[]>();
         bool enabled = data.GetProperty("enabled").GetBoolean();
         if (v is not {Length:9} || v.Any(n => !float.IsFinite(n))) throw new InvalidDataException("无效的变换。");
-        BeginDragEdit(record);
+        if (data.TryGetProperty("field",out var field))
+        {
+            var axis = field.GetInt32();
+            var ids = data.GetProperty("ids").Deserialize<int[]>() ?? [];
+            if ((uint)axis >= 9 || !ids.Contains(index) || ids.Any(i => (uint)i >= (play?.Count ?? Scene.Objects.Count)))
+                throw new InvalidOperationException("所选变换已改变。");
+            if (play == null) BeginDragEdit(record);
+            else play.Validate(ids);
+            foreach (int id in ids)
+            {
+                var item = play?.Require(id) ?? Scene.Objects[id];
+                var row = axis < 3 ? item.Position : axis < 6 ? item.Rotation : item.Scale;
+                row[axis % 3] = v[axis];
+                if (axis < 3) item.Position = row;
+                else if (axis < 6) item.Rotation = row;
+                else item.Scale = row;
+            }
+            return;
+        }
+        if (play == null) BeginDragEdit(record);
+        else if (index < play.Initial.Length) play.Touched.Add(index);
         target.Position = new(v[0],v[1],v[2]);
         target.Rotation = new(v[3],v[4],v[5]);
         target.Scale = new(v[6],v[7],v[8]);
         target.Enabled = enabled;
+        play?.Session.Scripts.RefreshTree(target);
     }
 
     // Pair objects by their identity in the initial clone. Runtime list indices can
@@ -513,19 +648,76 @@ internal sealed class StudioDocument
         return changed;
     }
 
-    public void Change(string op, JsonElement data, FlyCamera camera)
+    public AssetPlacement PreviewPlacement(string path, Scene? visible = null) => new(Scene, Asset(path), visible);
+
+    public void Place(AssetPlacement preview, FlyCamera camera)
+    {
+        if (Scene != preview.Original || preview.Asset is {} source && Asset(source.Path) != source)
+            throw new InvalidOperationException("场景或资源在拖动期间发生变化，请重新拖入。");
+        if (preview.Shape is {} shape)
+        {
+            Change("create", JsonSerializer.SerializeToElement(new { shape }), camera, preview);
+            return;
+        }
+        var path = preview.Asset!.Path;
+        int id = Selected;
+        if (preview.Root == null)
+        {
+            id = preview.MaterialTarget == null ? -1 : Scene.Objects.IndexOf(preview.MaterialTarget);
+            if (id < 0) throw new InvalidOperationException("请把材质拖到带网格的模型上。");
+        }
+        string op = preview.Root == null ? "material" : preview.Prefab == null ? "import" : "instantiate";
+        Change(op, JsonSerializer.SerializeToElement(new { path, id }), camera, preview);
+    }
+
+    public void Change(string op, JsonElement data, FlyCamera camera) => Change(op, data, camera, null);
+
+    static string ObjectName(string value)
+    {
+        string name = value.Trim();
+        if (name.Length is 0 or > 256 || name.Any(char.IsControl)) throw new InvalidDataException("请输入有效名称。");
+        return name;
+    }
+
+    void Change(string op, JsonElement data, FlyCamera camera, AssetPlacement? preview)
     {
         GameObject Node(int index) => (uint)index < Scene.Objects.Count ? Scene.Objects[index] :
             throw new InvalidOperationException("所选对象已不存在。");
         string Text(string k) => data.GetProperty(k).GetString() ?? "";
         int Number(string k) => data.GetProperty(k).GetInt32();
-        var target = data.TryGetProperty("id", out var id) ? Node(id.GetInt32()) : Object;
         affected=null;
+        if (op == "skySettings")
+        {
+            SelectSkySettings();
+            return;
+        }
+        if (op == "createAsset" && Text("type") == "fbx")
+        {
+            createdAsset = Modeling.ProjectFbx.Create(ResourceDatabase(),Text("directory"),Text("name"));
+            return;
+        }
+        if (op == "createAsset" && Text("type") == "uiPrefab")
+        {
+            var project = ResourceDatabase();
+            string path = project.Destination(Text("directory"), ValidateAssetName(Text("name")) + ".prefab");
+            UiPrefabScripts.Create(project.Root, path);
+            project.Refresh();
+            createdAsset = path;
+            try { GameCompiler.CreateIdeProject(ProjectRoot); }
+            catch (Exception ex) { CuiGuang.Debug.Log("UI 已创建，C# 工程同步失败 · " + ex.GetBaseException().Message); }
+            return;
+        }
+        var target = data.TryGetProperty("id", out var id) ? Node(id.GetInt32()) : Object;
+        if (op == "panorama")
+        {
+            SetPanorama(data, target);
+            return;
+        }
         if(op=="applyPrefab")
         {
             if(!data.GetProperty("confirmed").GetBoolean()) throw new InvalidOperationException("请确认更新预制体。");
             UpdatePrefab(target,true);
-            CuiGuang.Debug.Log("已更新预制体，其他实例可通过还原同步。");
+            CuiGuang.Debug.Log("已更新预制体，其他实例可通过同步保留覆写。");
             return;
         }
         if (op == "createAsset")
@@ -534,10 +726,12 @@ internal sealed class StudioDocument
             if (type=="resource")
             {
                 if (ProjectRoot.Length==0) throw new InvalidOperationException("请先新建或打开项目。");
-                string name = ValidateAssetName(Text("name"),false);
+                string name = ValidateAssetName(Text("name"));
                 var project = ResourceDatabase();
                 string? material = data.TryGetProperty("parentMaterial",out var source) ? source.GetString() : null;
-                createdAsset = ResourceFiles.Create(project,Text("directory"),name,Text("extension"),material);
+                var ext = Text("extension");
+                var template = ext == ".cgstate" ? SceneAssetApplication.NewLogicAsset(ext, target.Get<AnimatorComponent>()) : null;
+                createdAsset = ResourceFiles.Create(project,Text("directory"),name,ext,material,template);
                 return;
             }
             var templates=new AssetTemplates();
@@ -554,7 +748,7 @@ internal sealed class StudioDocument
                 if(type=="prefab")
                 {
                     projectDb?.Refresh();
-                    target.PrefabId=created.Id;
+                    PrefabAsset.Load(created).Link(target);
                     prefabVersions[created.Id]=Stamp(created.Path);
                 }
                 else
@@ -589,9 +783,9 @@ internal sealed class StudioDocument
                 {
                     case "duplicate": group=group.Select(Scene.DuplicateTree).ToList(); break;
                     case "delete":
-                        var fallback=group[0].Parent ?? MainCamera;
+                        var fallback=group[0].Parent;
                         foreach(var obj in group) if(!Scene.RemoveTree(obj)) throw new InvalidOperationException("对象不可删除。");
-                        group=[fallback];
+                        group=[fallback ?? MainCamera];
                         break;
                     case "reparent":
                         var destination=Parent();
@@ -599,8 +793,12 @@ internal sealed class StudioDocument
                             throw new InvalidOperationException("无法设置父级，已取消整组操作。");
                         break;
                     case "enabled": foreach(var obj in group) obj.Enabled=data.GetProperty("value").GetBoolean(); break;
+                    case "layer": foreach(var obj in group) obj.Layer=Number("value"); break;
                     case "reset": foreach(var obj in group) { obj.Position=obj.Rotation=Vector3.Zero; obj.Scale=Vector3.One; } break;
                     case "addComponent": foreach(var obj in group) Add(obj,Text("type")); break;
+                    case "property":
+                        SetProperty(target,group,data);
+                        break;
                     default: throw new InvalidOperationException("不支持此批量操作。");
                 }
                 if(Scene.Objects.Count>10000) throw new InvalidOperationException("场景最多支持 10000 个对象。");
@@ -611,21 +809,36 @@ internal sealed class StudioDocument
             }
             switch (op)
             {
+                case "layer": target.Layer = Number("value"); break;
+                case "refreshPrefab": target=UpdatePrefab(target,false,true); break;
                 case "revertPrefab": target=UpdatePrefab(target,false); break;
                 case "create":
                     var shape = Text("shape");
                     int count = Scene.Objects.Count;
                     target = SceneObjectFactory.Create(Scene, shape, Parent());
+                    if (preview?.Root is {} placed) target.Position = placed.Position;
                     if (Scene.Objects.Count == count)
                     {
                         Selected = Scene.Objects.IndexOf(target);
-                        CuiGuang.Debug.Log(shape == "camera" ? "已选中主摄像机。使用 Ctrl+Shift+F 对齐当前视角。" : $"已选中 {target.Name}。");
+                        CuiGuang.Debug.Log($"已选中 {target.Name}。");
                         return;
                     }
+                    // Give a new object its name in the same undo entry, never rename an existing EventSystem.
+                    if (data.TryGetProperty("initialName", out var initialName) && initialName.ValueKind != JsonValueKind.Null)
+                        target.Name = ObjectName(initialName.GetString() ?? "");
                     break;
                 case "import":
-                    var item = ModelLoader.Load(Path.GetFullPath(Text("path")));
-                    item.AssetId = Asset(Text("path")).Id;
+                    var modelAsset = preview?.Asset ?? Asset(Text("path"));
+                    var report = preview?.Report ?? default;
+                    var item = preview?.Root?.Clone() ?? ModelLoader.Load(modelAsset.Path, out report);
+                    if (modelAsset.Id == "" && ProjectRoot.Length != 0 &&
+                        modelAsset.Path.StartsWith(Path.Combine(ProjectRoot, "Assets") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ResourceDatabase().Refresh();
+                        modelAsset = Asset(modelAsset.Path);
+                    }
+                    item.AssetId = modelAsset.Id;
+                    CuiGuang.Debug.Log($"导入 {item.Name} · {report}");
                     var parent = Parent();
                     string name = item.Name;
                     var names = Scene.ChildrenOf(parent).Select(o => o.Name).ToHashSet();
@@ -635,22 +848,28 @@ internal sealed class StudioDocument
                     target = item;
                     break;
                 case "instantiate":
-                    var asset = Asset(Text("path"));
+                    var asset = preview?.Asset ?? Asset(Text("path"));
                     if (asset.Extension!=".prefab") throw new InvalidDataException("请选择预制体。");
-                    if (NativePackage(asset.Path))
-                    {
-                        target=PrefabAsset.Load(asset).Instantiate(Scene, Parent());
-                        if(asset.Id!="" && projectDb?.Find(asset.Id)==null) projectDb?.Refresh();
-                    }
-                    else
-                    {
-                        var imported=UnityImport.Read(asset.Path);
-                        var objects=imported.Scene.Objects.Where(x=>x.Source is not (World.Light or World.Camera)).ToList();
-                        target=objects.Single(o=>o.Parent==null);
-                        Scene.Objects.AddRange(objects);
-                        if (!Scene.Reparent(target,Parent(),false)) throw new InvalidDataException("无法放置预制体。");
-                        foreach(var note in imported.Notes.Take(10)) CuiGuang.Debug.Log(note);
-                    }
+                    target=(preview?.Prefab ?? PrefabAsset.Load(asset)).Instantiate(Scene, Parent());
+                    if(asset.Id!="" && projectDb?.Find(asset.Id)==null) projectDb?.Refresh();
+                    break;
+                case "applyAsset":
+                    var database = ResourceDatabase();
+                    var linkedPath = ProjectDatabase.Inside(database.AssetRoot,Path.GetFullPath(Text("path")));
+                    database.Refresh();
+                    var linked = database.At(linkedPath) ?? throw new InvalidDataException("项目中找不到此资源。");
+                    target = SceneAssetApplication.Apply(Scene,linked,target);
+                    SceneAssetApplication.Link(target,linked);
+                    break;
+                case "stage2d":
+                    // A map copied into an open project may not yet have a sidecar.
+                    var maps = ResourceDatabase();
+                    var mapPath = ProjectDatabase.Inside(maps.AssetRoot,Path.GetFullPath(Text("path")));
+                    if (!File.Exists(mapPath) || !mapPath.EndsWith(".cg2d",StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("请选择项目内的 .cg2d 资源。");
+                    maps.Refresh();
+                    var stageFile = maps.At(mapPath) ?? throw new InvalidDataException("找不到项目中的 2D 资源。");
+                    Stage2DComponent.Attach(target,stageFile);
                     break;
                 case "effect":
                     var effectPath=Path.GetFullPath(Text("path"));
@@ -679,6 +898,8 @@ internal sealed class StudioDocument
                     if (source.Id=="" && source.Extension==".cs" && ExplicitProject)
                         source=ProjectDatabase.Open(ProjectFile).At(source.Path) ?? source;
                     if (source.Extension!=".cs" || source.Id=="") throw new InvalidDataException("请打开工程，将脚本放入 Assets 后刷新资源索引。");
+                    if (!Runtime.RuntimeAssets.IsGameScript(ProjectRoot,source.Path))
+                        throw new InvalidDataException("编辑器专用脚本不能挂到运行时对象上。");
                     properties.Remember(source);
                     var registry=ScriptCatalog();
                     var selected=data.TryGetProperty("className",out var className) ? className.GetString() : null;
@@ -686,15 +907,14 @@ internal sealed class StudioDocument
                     target.Components.AddRange(registry.Plan(target,requested));
                     break;
                 case "rename":
-                    string newName = Text("name").Trim();
-                    if (newName.Length is 0 or > 256 || newName.Any(char.IsControl)) throw new InvalidDataException("请输入有效名称。");
-                    target.Name = newName;
+                    target.Name = ObjectName(Text("name"));
                     break;
                 case "duplicate": target = Scene.DuplicateTree(target); break;
                 case "delete":
-                    var fallback = target.Parent ?? MainCamera;
+                    var fallback = target.Parent;
                     if (!Scene.RemoveTree(target)) throw new InvalidOperationException("场景必须保留主摄像机和太阳光。");
-                    target = fallback;
+                    // Resolve the camera after removal: the deleted tree could own the active camera.
+                    target = fallback ?? MainCamera;
                     break;
                 case "reparent":
                     var nextParent = Parent();
@@ -703,33 +923,21 @@ internal sealed class StudioDocument
                     break;
                 case "alignCamera":
                     target = MainCamera;
-                    target.Position = camera.Position;
-                    target.Rotation = new(camera.Pitch / GameObject.Rad, camera.Yaw / GameObject.Rad, 0);
-                    var lens = target.Components.OfType<CameraProjectionComponent>().FirstOrDefault();
-                    if (camera.Orthographic || lens != null)
-                    {
-                        lens ??= target.Add(new CameraProjectionComponent());
-                        lens.Enabled=true;
-                        lens.Orthographic=camera.Orthographic;
-                        if (camera.Orthographic) lens.OrthographicSize=camera.OrthoHeight*.5f;
-                    }
+                    camera.Align(target);
                     break;
                 case "addComponent": Add(target, Text("type")); break;
                 case "anchorPreset":
-                    if (!UiLayout.ApplyAnchorPreset(target,Number("horizontal"),Number("vertical"),
-                        data.GetProperty("width").GetSingle(),data.GetProperty("height").GetSingle(),
-                        data.TryGetProperty("reset",out var reset) && reset.GetBoolean())) return;
+                    if (!SetAnchorPreset(target,data)) return;
                     break;
                 case "removeComponent":
                     int index=Number("index");
                     if (target.Components.Any(c=>c is ScriptComponent) || target.Components[index] is RectTransformComponent or CanvasComponent or UiControllerComponent)
                         ScriptCatalog().CheckRemoval(target,target.Components[index]);
-                    if (target.Components[index] is ParticlesComponent) target.AssetLinks.Remove(".cgfx");
+                    SceneAssetApplication.Detach(target,target.Components[index]);
                     target.Components.RemoveAt(index);
                     break;
                 case "property":
-                    var c = target.Components[Number("index")];
-                    properties.Set(c,Text("name"),data.GetProperty("value").ToString(),ProjectRoot,Asset,Scene,target);
+                    SetProperty(target,[target],data);
                     break;
                 default: throw new InvalidOperationException("无法识别的操作 " + op);
             }
@@ -740,7 +948,7 @@ internal sealed class StudioDocument
         catch { Restore(before); throw; }
     }
 
-    static void Add(GameObject o, string type)
+    void Add(GameObject o, string type)
     {
         if (type is "Text" or "Canvas" || UiWidgets.Known(type))
         {
@@ -749,12 +957,27 @@ internal sealed class StudioDocument
         }
         Component c = type switch
         {
+            "NavLink" => new NavLinkComponent(),
+            "SpriteRenderer" => new SpriteRendererComponent(), "Tilemap" => new TilemapComponent(),
+            "Rigidbody2D" => new Rigidbody2DComponent(), "BoxCollider2D" => new Collider2DComponent(),
+            "CircleCollider2D" => new Collider2DComponent { Shape = CollisionShape2D.Circle },
+            "CylinderCollider" => new ColliderComponent { Shape = CollisionShape.Cylinder },
+            "ConvexHullCollider" => new ColliderComponent { Shape = CollisionShape.ConvexHull },
+            "StaticMeshCollider" => new ColliderComponent { Shape = CollisionShape.StaticMesh, Static = true },
+            "CapsuleCollider" => new ColliderComponent { Shape = CollisionShape.Capsule, Size = new(1, 2, 1) },
+            "CameraZone" => new CameraZoneComponent(),
+            "Rope" => new RopeComponent(), "ThirdPersonCamera" => new ThirdPersonCameraComponent(),
             "BoxCollider" => new ColliderComponent(), "SphereCollider" => new ColliderComponent { Shape = CollisionShape.Sphere },
             "Rigidbody" => new RigidBodyComponent(), "Rotate" => new RotateComponent(), "Bob" => new BobComponent(),
+            "WaterFlow" => new WaterFlowComponent(),
+            "Climate" => ClimateComponent.CreateWeather(),
+            "MeshRenderer" => new MeshRendererComponent(), "Camera" => new CameraComponent(),
+            "DirectionalLight" => new LightComponent(),
             "Light" => new PointLightComponent(), "SpotLight" => new SpotLightComponent(), "AudioSource" => new AudioSourceComponent(),
             "CharacterController" => new CharacterComponent(), "FollowCamera" => new CameraFollowComponent(),
             "Particles" => new ParticlesComponent(), "Pickup" => new PickupComponent(), "HUD" => new HudComponent(),
-            "LODGroup" => new LodGroupComponent(), "Environment" => new EnvironmentComponent(),
+            "LODGroup" => new LodGroupComponent(),
+            "Environment" => EnvironmentComponent.ForPreset(Settings?.RenderPipeline.Preset ?? RenderPipelinePreset.BuiltIn),
             "VideoPlayer" => new VideoPlayerComponent(),
             "RectTransform" => new RectTransformComponent(), "VisualLogic" => new VisualLogicComponent(),
             "Timeline" => new TimelineComponent(), "MaterialGraph" => new MaterialGraphComponent(),
@@ -764,9 +987,12 @@ internal sealed class StudioDocument
             "NetworkAnimator" => new Networking.NetworkAnimator(),
             _ => throw new InvalidDataException("未知组件。")
         };
-        if (o.Components.Any(existing => existing.GetType() == c.GetType()) && c is not (HudComponent or ColliderComponent or VisualLogicComponent))
+        if (o.Components.Any(existing => existing.GetType() == c.GetType()) && c is not (HudComponent or ColliderComponent or Collider2DComponent or VisualLogicComponent))
             throw new InvalidOperationException("对象已包含该组件。");
-        if (c is CharacterComponent)
+        if (c is ClimateComponent climate && SceneComponentField.WeatherConflict(Scene, climate) is { } conflict)
+            throw new InvalidOperationException(conflict);
+        if (c is ThirdPersonCameraComponent && o.GetComponent<CameraComponent>() == null) o.Add(new CameraComponent());
+        if (c is CharacterComponent or RopeComponent)
         {
             if (!o.Components.OfType<ColliderComponent>().Any()) o.Add(new ColliderComponent());
             if (!o.Components.OfType<RigidBodyComponent>().Any()) o.Add(new RigidBodyComponent());

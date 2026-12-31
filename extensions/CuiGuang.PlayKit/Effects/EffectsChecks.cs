@@ -31,6 +31,29 @@ public static class EffectsChecks
             Require(first.SequenceEqual(FxSampler.At(graph,.61f)),"可重复采样");
             Require(!FxSampler.At(graph,graph.Duration+1).Any(),"超时停止");
         }
+        var legacy=FxGraph.Restore("""{"Version":1,"Layers":[{"Emit":{"Shape":"Point","Rate":0,"Burst":1,"X":2,"Speed":0},"Move":{"Gravity":0,"Curl":0}}]}"""u8.ToArray());
+        legacy.Validate();
+        var updates=legacy.Layers[0].Move.Updates;
+        Vector3 Sample()=>FxSampler.At(legacy,.25f).First().Position();
+        Require(updates.Count==0 && Sample()==new Vector3(2,0,0),"旧版资产不隐式添加更新模块");
+        var vortex=new FxUpdate{Kind=FxUpdateKind.Vortex};
+        var attract=new FxUpdate{Kind=FxUpdateKind.Attraction,Strength=4*MathF.Log(2),X=2};
+        updates.Add(vortex);
+        Require(Vector3.Distance(Sample(),new(0,0,-2))<1e-5,"绕局部 Y 轴旋转四分之一圈");
+        updates.Add(attract);
+        Require(Vector3.Distance(Sample(),new(1,0,-1))<1e-5,"涡旋后向目标收拢");
+        Require(FxSampler.At(legacy,.5f).First().Position(.25f)==Sample(),"拖尾和直接定位使用同一更新时刻");
+        updates.Reverse();
+        Require(Vector3.Distance(Sample(),new(0,0,-2))<1e-5,"改变更新顺序会改变轨迹");
+        var other=legacy.Add("共用发射源",FxStyle.Glow);
+        other.Move.From=0; other.Move.Gravity=other.Move.Curl=0;
+        Require(FxSampler.At(legacy,.25f).Last().Position()==new Vector3(2,0,0),"共用发射源时更新模块仍各自独立");
+        vortex.Enabled=false;
+        Require(Sample()==new Vector3(2,0,0),"停用模块保留其参数");
+        attract.Strength=-1; Reject(legacy.Validate,"负吸引强度"); attract.Strength=1;
+        vortex.X=float.NaN; Reject(legacy.Validate,"停用模块的无效轴心"); vortex.X=0;
+        updates.Add(null!); Reject(legacy.Validate,"空更新模块"); updates.RemoveAt(2);
+        legacy.Validate();
         var g=new FxGraph();
         var layer=g.Add("主",FxStyle.Streak);
         layer.Emit.Shape=FxShape.Point; layer.Emit.Rate=0; layer.Emit.Burst=5; layer.Emit.Delay=.5f;
@@ -54,6 +77,11 @@ public static class EffectsChecks
         string file=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".cgfx");
         try
         {
+            legacy.Save(file);
+            var copy=FxGraph.Load(file);
+            Require(copy.Layers[0].Move.Updates is [{Kind:FxUpdateKind.Attraction,X:2},{Kind:FxUpdateKind.Vortex,Enabled:false}]
+                && FxSampler.At(copy,.25f).First().Position()==Sample(),"保存更新顺序、参数和停用状态");
+            File.Delete(file);
             EffectsPanel.CreateAsset(file);
             Require(FxGraph.Load(file).Layers.Count>0,"创建独立资产");
             try
@@ -87,10 +115,24 @@ public static class EffectsChecks
                     .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var preview=Walk(panel).OfType<FxView>().Single();
                 var original=preview.Graph;
+                Require(Walk(panel).OfType<Button>().Count(b=>b.Content is "生命周期")==original.Layers.Count,
+                    "系统概览中每个发射器拥有独立的模块栈");
+                Click("网格");
+                Require(!preview.GridVisible && !panel.IsDirty,"网格只影响预览");
+                Click("网格");
+                var rate=Walk(panel).OfType<Slider>().Single(s=>s.Maximum==300);
+                var before=rate.Value;
+                rate.Value=before+1;
+                Require(panel.IsDirty && original.Layers[0].Emit.Rate==before+1,"细节面板更新当前发射器");
+                rate.Value=before;
+                Require(!panel.IsDirty,"恢复数值不留下修改");
                 var start=preview.Seconds;
                 Click("时间轴"); Click("下一帧"); host.UpdateLayout();
                 Require(Math.Abs(preview.Seconds-start-1/30f)<.0001f,"时间轴单帧定位");
-                Click("上一帧"); Click("节点图"); Click("生命周期");
+                Click("上一帧"); Click("节点图"); host.UpdateLayout();
+                Click("＋"); Click("−"); Click("显示全部");
+                Require(!panel.IsDirty,"节点图导航不修改文件");
+                Click("生命周期");
                 Require(Walk(panel).OfType<FxCurve>().Count()==4 && !panel.IsDirty,"从模块栈查看生命周期曲线");
                 Click("独");
                 Require(preview.Graph.Layers.Count(l=>l.Draw.Enabled)==1 && original.Layers.All(l=>l.Draw.Enabled)
@@ -99,9 +141,35 @@ public static class EffectsChecks
                 Require(!original.Layers[0].Draw.Enabled && panel.IsDirty,"关闭单个渲染输出");
                 Click("关");
                 Require(preview.Graph==original && !panel.IsDirty,"恢复全部渲染输出");
+                Click("＋ 更新模块");
+                Require(!panel.IsDirty,"进入更新模块不修改资产");
+                Click("＋ 涡旋"); Click("＋ 点吸引");
+                var modules=original.Layers[0].Move.Updates;
+                Require(modules.Count==2 && original.Layers[1].Move.Updates.Count==0 && panel.IsDirty,"只向选中发射器添加更新模块");
+                Click("独显");
+                Require(preview.Graph.Layers[0].Move.Updates.Count==1 && modules.All(m=>m.Enabled),"更新模块独显不修改资产");
+                Click("独显");
+                Click("停用");
+                Require(!modules[0].Enabled && modules[1].Enabled,"独立停用涡旋");
+                Click("启用"); Click("↓");
+                Require(modules[0].Kind==FxUpdateKind.Attraction,"下移更新模块");
+                panel.Undo();
+                Require(preview.Graph.Layers[0].Move.Updates[0].Kind==FxUpdateKind.Vortex && panel.CanRedo,"撤销更新模块排序");
+                panel.Redo();
+                Require(preview.Graph.Layers[0].Move.Updates[0].Kind==FxUpdateKind.Attraction,"重做更新模块排序");
+                var spin=Walk(panel).OfType<Slider>().Single(s=>s.Minimum==-5 && s.Maximum==5);
+                spin.Value=-2;
+                Require(preview.Graph.Layers[0].Move.Updates[1].Strength==-2,"编辑涡旋反向转速");
+                panel.Undo();
+                Require(preview.Graph.Layers[0].Move.Updates[1].Strength==.6f && panel.CanRedo,"撤销参数编辑");
+                Click("×"); Click("×");
+                Require(!panel.CanRedo && !panel.IsDirty,"删除新增模块回到已保存状态，并清除旧的重做分支");
                 var small=new Size(630,460);
                 host.Measure(small);host.Arrange(new Rect(small));host.UpdateLayout();
-                Click("系统概览"); Click("发射器");
+                Click("系统概览"); host.UpdateLayout();
+                Require(Walk(panel).OfType<Button>().Any(b=>b.Content is "参数" && b.ActualWidth>0) && !panel.IsDirty,
+                    "小尺寸可从概览返回参数");
+                Click("发射器"); host.UpdateLayout();
                 Require(preview.ActualWidth>=300 && Walk(panel).OfType<GridSplitter>().Count()==3,"小尺寸切换系统概览与参数");
                 var editor=Walk(panel).OfType<TextBox>().Single();
                 var name=editor.Text;

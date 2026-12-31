@@ -1,14 +1,25 @@
 use super::*;
 use crate::ui::{icon, logo};
-use gpui::{Div, FontWeight, ObjectFit, Stateful, div, img, rgb, rgba};
+use gpui::{Div, FontWeight, ObjectFit, Stateful, deferred, div, img, rgb, rgba};
 
-const BG: u32 = 0x191c22;
-const PANEL: u32 = 0x20242c;
-const EDGE: u32 = 0x343a45;
-const TEXT: u32 = 0xf1f4fa;
-const MUTED: u32 = 0x99a4b6;
-const BLUE: u32 = 0x79b4ff;
-const GREEN: u32 = 0x61dac8;
+const BG: u32 = 0x191919;
+const PANEL: u32 = 0x242424;
+const EDGE: u32 = 0x383838;
+const TEXT: u32 = 0xeeeeee;
+const MUTED: u32 = 0xadadad;
+const BLUE: u32 = 0x70b5ff;
+const GREEN: u32 = 0x6bd98a;
+
+impl Pipeline {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BuiltIn => ("内置渲染管线", "默认 · 兼容现有场景"),
+            Self::Urp => ("URP 通用渲染管线", "前向渲染，优先保障性能"),
+            Self::Hdrp => ("HDRP 高清渲染管线", "延迟渲染，增强光照与后处理"),
+            Self::Toon => ("二次元渲染管线", "分层明暗与轮廓描边"),
+        }
+    }
+}
 
 fn row() -> Div {
     div().flex().flex_row().items_center()
@@ -39,12 +50,12 @@ fn button(
         .px(px(16.))
         .gap(px(8.))
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(4.))
         .border_1()
         .flex_none()
-        .border_color(rgb(if primary { 0x428ef3 } else { 0x424957 }))
-        .bg(rgb(if primary { 0x2876e4 } else { 0x282d36 }))
-        .hover(move |d| d.bg(rgb(if primary { 0x3688f8 } else { 0x353c49 })))
+        .border_color(rgb(if primary { 0x428ef3 } else { 0x474747 }))
+        .bg(rgb(if primary { 0x246ec5 } else { 0x303030 }))
+        .hover(move |d| d.bg(rgb(if primary { 0x3688f8 } else { 0x414141 })))
         .cursor_pointer()
         .when(!symbol.is_empty(), |d| d.child(icon(symbol, ink, 17.)))
         .child(text(title, 14., ink).font_weight(FontWeight::MEDIUM))
@@ -54,7 +65,7 @@ impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         text(self.0, 12., TEXT)
             .font_family("Microsoft YaHei UI")
-            .bg(rgb(0x11151a))
+            .bg(rgb(0x141414))
             .border_1()
             .border_color(rgb(EDGE))
             .rounded(px(5.))
@@ -70,27 +81,30 @@ fn tool(id: (&'static str, usize), symbol: &str, hint: &'static str, color: u32)
         .flex_none()
         .rounded(px(5.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x38414e)))
+        .hover(|s| s.bg(rgb(0x414141)))
         .tooltip(move |_, cx| cx.new(|_| Tip(hint)).into())
         .child(icon(symbol, color, 17.))
 }
 
 impl Hub {
-    fn header(&self, cx: &mut Context<Self>) -> Div {
+    fn header(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
         let title = row()
+            .flex_1()
+            .h_full()
+            .window_control_area(gpui::WindowControlArea::Drag)
             .gap(px(11.))
             .child(logo(32.))
             .child(text("淬光 Studio", 20., TEXT).font_weight(FontWeight::SEMIBOLD))
-            .child(div().w(px(1.)).h(px(19.)).mx(px(5.)).bg(rgb(0x3c434e)))
+            .child(div().w(px(1.)).h(px(19.)).mx(px(5.)).bg(rgb(0x404040)))
             .child(text("项目中心", 15., MUTED));
         let mut bar = row()
-            .h(px(76.))
-            .px(px(40.))
+            .h(px(64.))
+            .pl(px(26.))
             .flex_none()
             .justify_between()
             .border_b_1()
             .border_color(rgb(EDGE))
-            .bg(rgb(0x1d2128))
+            .bg(rgb(0x141414))
             .child(title);
         if self.create {
             bar = bar.child(
@@ -115,7 +129,12 @@ impl Hub {
                     ),
             );
         }
-        bar
+        bar.child(
+            col()
+                .h_full()
+                .ml(px(24.))
+                .child(crate::ui::caption_buttons(maximized)),
+        )
     }
 
     fn card(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -150,7 +169,7 @@ impl Hub {
             .flex_1()
             .min_w_0()
             .h_full()
-            .rounded(px(12.))
+            .rounded(px(6.))
             .overflow_hidden()
             .bg(rgb(if index == 0 { 0x17374b } else { 0x342752 }))
             .border_2()
@@ -318,7 +337,7 @@ impl Hub {
             .gap(px(14.))
             .border_t_1()
             .border_color(rgb(EDGE))
-            .hover(|s| s.bg(rgb(0x29313d)))
+            .hover(|s| s.bg(rgb(0x303030)))
             .child(open)
             .child(actions)
     }
@@ -359,7 +378,7 @@ impl Hub {
             .h(px(36.))
             .cursor_pointer()
             .when(self.pinned, |s| s.bg(rgb(0x213955)))
-            .hover(|s| s.bg(rgb(0x2a3543)))
+            .hover(|s| s.bg(rgb(0x343434)))
             .child(icon("pin", if self.pinned { BLUE } else { MUTED }, 15.))
             .child(text("仅置顶", 13., if self.pinned { BLUE } else { MUTED }))
             .on_click(cx.listener(|s, _, _, cx| {
@@ -380,7 +399,7 @@ impl Hub {
                                 .px(px(8.))
                                 .py(px(2.))
                                 .rounded(px(9.))
-                                .bg(rgb(0x303641)),
+                                .bg(rgb(0x353535)),
                         ),
                     )
                     .child(
@@ -405,7 +424,7 @@ impl Hub {
                             .px(px(18.))
                             .flex_none()
                             .gap(px(14.))
-                            .bg(rgb(0x252a33))
+                            .bg(rgb(0x292929))
                             .child(text("项目名称", 12., MUTED).flex_1())
                             .child(text("模板", 12., MUTED).w(px(92.)))
                             .child(text("最近使用", 12., MUTED).w(px(125.)))
@@ -415,7 +434,92 @@ impl Hub {
             )
     }
 
-    fn form(&self, cx: &mut Context<Self>) -> Div {
+    fn pipeline_picker(&self, w: &Window, cx: &mut Context<Self>) -> Div {
+        let (label, hint) = self.pipeline.label();
+        let expanded = self.pipeline_menu.is_some();
+        let focused = self.pipeline_focus.is_focused(w);
+        let button = row()
+            .id("hub-pipeline")
+            .track_focus(&self.pipeline_focus)
+            .size_full()
+            .rounded(px(6.))
+            .px(px(12.))
+            .gap(px(12.))
+            .bg(rgb(0x151515))
+            .border_1()
+            .border_color(rgb(if focused || expanded {
+                0x5c9eff
+            } else {
+                0x434343
+            }))
+            .cursor_pointer()
+            .hover(|b| b.bg(rgb(0x202020)))
+            .child(text(label, 14., TEXT).flex_1())
+            .child(text(hint, 12., MUTED))
+            .child(icon("down", TEXT, 14.))
+            // The Hub handles Enter/Space itself. Avoid GPUI's second, synthetic
+            // keyboard click on key-up by handling only pointer presses here.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    if !s.busy {
+                        s.pipeline_focus.focus(w, cx);
+                        s.pipeline_menu = (!expanded).then_some(s.pipeline);
+                        cx.notify();
+                    }
+                }),
+            );
+        row()
+            .relative()
+            .flex_1()
+            .h(px(38.))
+            .child(button)
+            .when_some(self.pipeline_menu, |field, active| {
+                // The field sits near the bottom edge even at the minimum window height.
+                let mut menu = col()
+                    .absolute()
+                    .left_0()
+                    .bottom(px(42.))
+                    .w_full()
+                    .occlude()
+                    .rounded(px(6.))
+                    .p(px(4.))
+                    .shadow_lg()
+                    .bg(rgb(0x282828))
+                    .border_1()
+                    .border_color(rgb(0x505050))
+                    .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                        s.pipeline_menu = None;
+                        cx.notify();
+                    }));
+                for (i, choice) in Pipeline::ALL.into_iter().enumerate() {
+                    let (title, hint) = choice.label();
+                    menu = menu.child(
+                        row()
+                            .id(("hub-pipeline-item", i))
+                            .h(px(38.))
+                            .flex_none()
+                            .gap(px(9.))
+                            .px(px(9.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .when(choice == active, |b| b.bg(rgb(0x254362)))
+                            .hover(|b| b.bg(rgb(0x34597c)))
+                            .child(div().size(px(16.)).when(choice == self.pipeline, |d| {
+                                d.child(icon("check", BLUE, 16.))
+                            }))
+                            .child(text(title, 14., TEXT).flex_1())
+                            .child(text(hint, 12., MUTED))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.select_pipeline(choice, w, cx);
+                            })),
+                    );
+                }
+                field.child(deferred(menu))
+            })
+    }
+
+    fn form(&self, w: &Window, compact: bool, cx: &mut Context<Self>) -> Div {
         let name = self.name.read(cx).text();
         let base = self.location.read(cx).text();
         let path = Path::new(base).join(name);
@@ -429,7 +533,7 @@ impl Hub {
         col()
             .flex_1()
             .min_h_0()
-            .gap(px(15.))
+            .gap(px(if compact { 10. } else { 15. }))
             .child(heading("项目设置"))
             .child(
                 col()
@@ -437,8 +541,9 @@ impl Hub {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(EDGE))
-                    .p(px(23.))
-                    .gap(px(17.))
+                    .px(px(23.))
+                    .py(px(if compact { 13. } else { 23. }))
+                    .gap(px(if compact { 10. } else { 17. }))
                     .child(
                         row()
                             .gap(px(14.))
@@ -454,6 +559,12 @@ impl Hub {
                                 button("location", "folder", "浏览…", false)
                                     .on_click(cx.listener(|s, _, w, cx| s.pick(true, w, cx))),
                             ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(14.))
+                            .child(text("渲染管线", 14., TEXT).w(px(88.)).flex_none())
+                            .child(self.pipeline_picker(w, cx)),
                     )
                     .child(
                         row()
@@ -495,14 +606,22 @@ impl Hub {
 
 impl Render for Hub {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = w.viewport_size().height < px(690.);
+        let compact = w.viewport_size().height < px(if self.create { 728. } else { 690. });
         let content = if self.create {
-            self.form(cx)
+            self.form(w, compact, cx)
         } else {
             self.recent(cx)
         };
-        let footer = if !self.error.is_empty() {
+        let footer = if self.pipeline_menu.is_some() {
+            row().child(text(
+                "↑ ↓ 选择管线      Enter 确认      Esc 关闭",
+                12.,
+                MUTED,
+            ))
+        } else if !self.error.is_empty() {
             row().child(text(&self.error, 13., 0xffaa94).truncate())
+        } else if self.create && self.pipeline_focus.is_focused(w) {
+            row().child(text("Enter 展开管线列表      Tab 切换输入框", 12., MUTED))
         } else if self.create {
             row().child(text("Enter 创建项目      Esc 返回", 12., MUTED))
         } else {
@@ -547,7 +666,7 @@ impl Render for Hub {
                 }
                 cx.notify();
             }))
-            .child(self.header(cx))
+            .child(self.header(w.is_maximized(), cx))
             .child(
                 col()
                     .flex_1()

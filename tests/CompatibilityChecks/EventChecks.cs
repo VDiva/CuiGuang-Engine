@@ -1,7 +1,8 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Editor;
-using UnityEngine.Events;
-using U = UnityEngine;
 
 static class EventChecks
 {
@@ -12,96 +13,118 @@ static class EventChecks
 
     public static void Run(string folder, List<string> logs)
     {
-        var signal = new UnityEvent();
-        List<string> trace = [];
+        string file = Path.Combine(folder, "ClickController.cs");
+        File.WriteAllText(file, """
+            public class ClickController : Behaviour
+            {
+                [Serialize] HudComponent action;
+                float speed = 1;
+                void Update() => transform.Translate(Vector3.UnitX * speed * Time.deltaTime);
+                void OnEnable() => action.Clicked += Clicked;
+                void OnDisable() => action.Clicked -= Clicked;
+                void Clicked() => Debug.Log("controller");
+                void Start()
+                {
+                    // These intentionally stay subscribed to exercise cleanup on hot reload.
+                    action.Clicked += Other;
+                    Input.CursorLockChanged += OnLock;
+                    SceneManager.sceneLoaded += (scene, mode) => Debug.Log(scene.name);
+                    PlaySession.Current.SceneChanged += () => Debug.Log("changed");
+                    GetComponent<VideoPlayerComponent>().OnPrepared += Other;
+                    DOTween.To(() => speed, value => speed = value, 2f, 10f).Pause().OnKill(Other);
+                }
+                static void OnLock(bool locked) => Debug.Log("lock");
+                public void Other() => Debug.Log("other");
+            }
+            """);
+        var compiled = GameCompiler.Compile([file]);
+        Check(compiled.Assembly != null && compiled.Symbols is {Length:>0}, string.Join("\n", compiled.Issues.Select(i => i.Message)));
+        var scene = new Scene();
+        var owner = new GameObject("UI");
+        var hud = owner.Add(new HudComponent { Kind = HudKind.Button, Click = GameAction.AddScore });
+        var actor = new GameObject("Controller");
+        actor.Add(new VideoPlayerComponent());
+        actor.Add(new ScriptComponent { ClassName = "ClickController", Fields = new() { ["action"] = ScriptLibrary.Reference(hud) } });
+        scene.Objects.AddRange([actor, owner]);
+        logs.Clear();
+        int host = 0;
+        hud.Clicked += () => host++;
+        using var play = new PlaySession(scene);
+        var weak = TestReload(play,compiled,owner,hud,actor,logs);
+        for (int i=0;i<12 && weak.IsAlive;i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+        Check(!weak.IsAlive, "old script assembly still reachable after hot reload");
+        Check(play.ClickHud(owner,hud) && host==4 && play.Score==4 && logs.Count==5, "host callback preserved and script callbacks released");
+        Input.CursorLocked = true;
+        Check(logs.Count==5,"cursor callbacks survived unload");
+        Input.CursorLocked = false;
+        var trace = new List<string>();
+        Action second = () => trace.Add("second");
         bool nested = false;
-        UnityAction second = () => trace.Add("second");
         void First()
         {
             trace.Add("first");
             if (nested) return;
             nested = true;
-            signal.RemoveListener(second);
-            signal.AddListener(() => trace.Add("added"));
-            signal.Invoke();
+            hud.Clicked -= second;
+            hud.Clicked += () => trace.Add("added");
+            play.ClickHud(owner,hud);
         }
-        signal.AddListener(First);
-        signal.AddListener(second);
-        signal.AddListener(second);
-        signal.Invoke();
-        Check(trace.SequenceEqual(new[] { "first", "first", "added", "second" }), "event snapshots and duplicate subscription");
+        hud.Clicked += First;
+        hud.Clicked += second;
+        play.ClickHud(owner,hud);
+        Check(trace.SequenceEqual(["first","first","added","second"]), "event snapshots during nested callbacks");
+        var edit = (HudComponent)UiWidgets.Create("InputField")!;
+        var toggle = (HudComponent)UiWidgets.Create("Toggle")!;
+        var slider = (HudComponent)UiWidgets.Create("Slider")!;
+        owner.Add(edit); owner.Add(toggle); owner.Add(slider);
+        edit.Widget!.CharacterLimit = 3;
+        slider.Widget!.Max = 10;
+        slider.Widget.WholeNumbers = true;
+        float value = 0;
+        bool active = false;
+        string? ended = null;
+        edit.EditEnded += text=>ended=text;
+        slider.SliderChanged += x=>value=x;
+        toggle.ToggleChanged += x=>active=x;
+        Check(UiInput.Activate(play,owner,edit),"keyboard focus");
+        UiInput.TextInput = "字😀x";
+        play.Step(.016f);
+        Check(edit.Text=="字😀","committed input and surrogate pair limit");
+        UiInput.TextInput = "\b甲";
+        play.Step(.016f);
+        Check(UiInput.Activate(play,owner,toggle) && active && ended=="字甲","toggle and focus loss");
+        Check(UiInput.Activate(play,owner,slider,.67f) && value==7,"slider change");
+        Console.WriteLine("PASS  click, nested dispatch, native controls, focused text, hot reload and collectible assembly release");
+    }
 
-        int total = 0;
-        var one = new UnityEvent<int>();
-        var two = new UnityEvent<string,int>();
-        var three = new UnityEvent<int,int,int>();
-        var four = new UnityEvent<string,int,bool,float>();
-        one.AddListener(x => { total += x; one.RemoveAllListeners(); });
-        one.AddListener(x => total += x * 2);
-        one.Invoke(2);
-        one.Invoke(2);
-        two.AddListener((s, n) => total += s.Length * n);
-        two.Invoke("AB", 5);
-        three.AddListener((a, b, c) => total += a * b + c);
-        three.Invoke(2, 4, 1);
-        UnityAction<string,int,bool,float> listener = (s, n, ok, factor) =>
-            total += ok ? (int)(s.Length * n * factor) : 0;
-        four.AddListener(listener);
-        four.Invoke("ABC", 5, true, 2);
-        four.RemoveListener(listener);
-        four.Invoke("ABC", 5, true, 2);
-        Check(total == 55, "typed UnityEvents 1 through 4");
-
-        string file = Path.Combine(folder, "ClickController.cs");
-        File.WriteAllText(file, """
-            using UnityEngine;
-            using UnityEngine.Events;
-            using UnityEngine.UI;
-            public class ClickController : MonoBehaviour
-            {
-                [SerializeField] Button action;
-                void OnEnable() => action.onClick.AddListener(Clicked);
-                void OnDisable() => action.onClick.RemoveListener(Clicked);
-                void Clicked() => Debug.Log("controller");
-                public void Other() => Debug.Log("other");
-            }
-            """);
-        var compiled = GameCompiler.Compile([file]);
-        Check(compiled.Assembly != null, string.Join("\n", compiled.Issues.Select(i => i.Message)));
-        using var library = new ScriptLibrary(compiled.Assembly!);
-        var scene = new Scene();
-        var owner = new GameObject("UI");
-        var hud = owner.Add(new HudComponent { Kind = HudKind.Button, Click = GameAction.AddScore });
-        var actor = new GameObject("Controller");
-        actor.Add(new ScriptComponent { ClassName = "ClickController", Fields = new() { ["action"] = ScriptLibrary.Reference(hud) } });
-        scene.Objects.AddRange([actor, owner]);
-        logs.Clear();
-        using var play = new PlaySession(scene);
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static WeakReference TestReload(PlaySession play, GameCompiler.Result compiled, GameObject owner, HudComponent hud,
+        GameObject actor, List<string> logs)
+    {
+        using var library = new ScriptLibrary(compiled.Assembly!,compiled.Symbols);
         play.Start(library);
-        var button = U.GameObject.Wrap(owner).GetComponent<U.UI.Button>()!;
-        var script = U.GameObject.Wrap(actor).GetComponent<U.MonoBehaviour>()!;
-        Check(play.ClickHud(owner, hud) && play.Score == 1 && logs.SequenceEqual(new[] { "controller" }), "HUD action and click");
-        button.interactable = false;
-        Check(!play.ClickHud(owner, hud), "non-interactable button");
-        button.interactable = true;
-        button.enabled = false;
-        Check(!play.ClickHud(owner, hud), "disabled button");
-        button.enabled = true;
-        button.gameObject.SetActive(false);
-        Check(!play.ClickHud(owner, hud), "inactive button");
-        button.gameObject.SetActive(true);
-        script.enabled = false;
-        Check(play.ClickHud(owner, hud) && play.Score == 2 && logs.Count == 1, "unsubscribe on disable");
-        script.enabled = true;
-        button.onClick.AddListener((UnityAction)Delegate.CreateDelegate(typeof(UnityAction), script, "Other"));
-        Check(play.ClickHud(owner, hud) && logs.SequenceEqual(new[] { "controller", "controller", "other" }), "resubscribe on enable");
-        U.Object.Destroy(script);
+        Check(play.Scripts.EcsStats.MotionComponents == 1, "Missing motion field reader before reload");
+        var script = actor.GetComponent<Behaviour>()!;
+        var weak = new WeakReference(AssemblyLoadContext.GetLoadContext(script.GetType().Assembly)!);
+        Check(play.ClickHud(owner,hud) && play.Score==1 && logs.SequenceEqual(["controller","other"]), "HUD action and click");
+        hud.Interactable = false;
+        Check(!play.ClickHud(owner,hud), "non-interactable button");
+        hud.Interactable = true;
+        hud.Enabled = false;
+        Check(!play.ClickHud(owner,hud), "disabled button");
+        hud.Enabled = true;
+        owner.Enabled = false;
+        Check(!play.ClickHud(owner,hud), "inactive button");
+        owner.Enabled = true;
+        actor.Enabled = false;
         play.Step(.02f);
-        Check(play.ClickHud(owner, hud) && play.Score == 4 && logs.Count == 3, "skip destroyed callback targets");
-        var dynamicButton = new U.GameObject("Runtime").AddComponent<U.UI.Button>();
-        dynamicButton.onClick.AddListener(() => logs.Add("runtime"));
-        Check(play.ClickHud(dynamicButton.gameObject.Raw, dynamicButton.gameObject.Raw.Get<HudComponent>()!)
-            && logs.Last() == "runtime", "dynamic button route");
-        Console.WriteLine("PASS  UnityEvents 0..4 / edit during dispatch / Button click / disable and destroy");
+        Check(play.ClickHud(owner,hud) && logs.SequenceEqual(["controller","other","other"]), "unsubscribe on disable");
+        actor.Enabled = true;
+        play.Step(.02f);
+        Check(play.ClickHud(owner,hud) && logs.SequenceEqual(["controller","other","other","other","controller"]), "resubscribe on enable");
+        Check(DOTween.TotalActiveTweens() == 1, "paused script tween missing before reload");
+        play.Scripts.Bind(play.Scene,null);
+        Check(DOTween.TotalActiveTweens() == 0 && logs.Count == 5, "reload must release old tweens silently");
+        return weak;
     }
 }

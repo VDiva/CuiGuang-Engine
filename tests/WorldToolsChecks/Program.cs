@@ -1,6 +1,7 @@
 using System.Numerics;
 using CuiGuang;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 
 static void Check(bool value,string name)
 {
@@ -86,10 +87,89 @@ try
     climate.Weather=SkyWeather.Snow;game.Step(.05f);
     Check(drops.Meshes[0].Material.Name=="飞雪","动态切换雪景");
     Meshes(loaded);
+    var snapshot = new RenderSnapshot();
+    snapshot.Capture(loaded);
+    Check(ClimateComponent.Find(snapshot.Scene) is { Weather: SkyWeather.Snow, UsesWeatherMeshes:true, DriveSun:true },
+        "草图天气快照保留几何降水标记，避免重复渲染");
+    climate.Weather=SkyWeather.Fog;game.Step(.05f);
+    var sky=World.FindPrimaryLight(loaded)!.Get<EnvironmentComponent>()!;
+    var bolt=loaded.Objects.Single(o=>o.Name=="闪电");
+    Check(sky.FogDensity>5 && drops.Meshes.Count==0 && bolt.Meshes.Count==0 && !bolt.Enabled && climate.Flash==0,
+        "雾天增加雾密度并清除降水和闪电");
+    climate.Weather=SkyWeather.Thunderstorm;climate.Density=0;game.Step(.04f);
+    Check(climate.Flash==0 && drops.Meshes.Count==0 && bolt.Meshes.Count==0 && !bolt.Enabled,
+        "雷暴强度为零时无降水和闪电");
+    climate.Density=1;
     climate.Weather=SkyWeather.Clear;climate.DaySeconds=0;climate.Hour=12;game.Step(.05f);
-    Check(loaded.SunIntensity>.9f && drops.Meshes.Count==0 && climate.CurrentHour==12,"固定晴昼");
+    Check(loaded.SunIntensity>.9f && drops.Meshes.Count==0 && climate.CurrentHour==12 && Equal(sky.FogDensity,.7f),"固定晴昼");
+    climate.DriveSun=false;game.Step(.05f);
+    Check(!climate.UsesWeatherMeshes && clouds.Meshes.Count==0,"改用独立天气后移除旧云层");
 }
 finally{if(File.Exists(file))File.Delete(file);}
+Check(ClimateComponent.Lightning(2.14f)==1 && ClimateComponent.Lightning(2.25f)==0 &&
+    ClimateComponent.Lightning(2.34f) is >0 and <1 && Equal(ClimateComponent.Lightning(9.84f),1),"闪电双脉冲与重复周期");
+{
+    var standalone=World.Create(true);
+    var sun=World.FindPrimaryLight(standalone)!;
+    var rotation=sun.LocalRotation;
+    standalone.SunIntensity=.54f;
+    var env=sun.Add(new EnvironmentComponent { FogDensity=.81f, SkyBrightness=.66f, SkyRotation=61, Ambient=.37f });
+    var owner=new GameObject("天气");
+    standalone.AddObject(owner);
+    var controller=owner.Add(ClimateComponent.CreateWeather());
+    controller.Weather=SkyWeather.Fog;
+    try
+    {
+        SceneFile.SaveBinary(standalone,file);
+        Check(ClimateComponent.Find(SceneFile.Load(file)) is { Weather: SkyWeather.Fog, DriveSun:false, DaySeconds:0 },
+            "独立天气二进制场景读写");
+    }
+    finally{if(File.Exists(file))File.Delete(file);}
+    var second=sun.Add(new ClimateComponent { Weather=SkyWeather.Rain, Enabled=false });
+    using var play=new PlaySession(standalone);
+    play.Start();play.Step(.05f);
+    var capture=new RenderSnapshot();
+    capture.Capture(standalone);
+    controller.Weather=SkyWeather.Thunderstorm;
+    for(int i=0;i<42;i++)play.Step(.05f);
+    Check(controller.Flash>0 && !controller.UsesWeatherMeshes && standalone.Objects.Count==3 &&
+        sun.LocalRotation==rotation && standalone.SunIntensity==.54f &&
+        env is { FogDensity:.81f, SkyBrightness:.66f, SkyRotation:61, Ambient:.37f },
+        "独立天气不改动日光、环境和场景对象");
+    Check(ClimateComponent.Find(capture.Scene) is { Weather:SkyWeather.Fog, UsesWeatherMeshes:false },
+        "渲染快照隔离天气状态");
+    capture.Capture(standalone);
+    Check(ClimateComponent.Find(capture.Scene)?.Flash==controller.Flash,"渲染快照更新闪电亮度");
+    second.Enabled=true;
+    Check(ClimateComponent.Find(standalone)==second,"启用多个控制器时使用首个");
+    second.Enabled=false;owner.Enabled=false;
+    capture.Capture(standalone);
+    Check(ClimateComponent.Find(standalone)==null && ClimateComponent.Find(capture.Scene)==null,"跳过已禁用的天气和对象");
+}
+{
+    var project=Directory.CreateTempSubdirectory("climate-");
+    try
+    {
+        var initial=World.Create(true);
+        World.FindPrimaryLight(initial)!.Add(ClimateComponent.CreateWeather());
+        var snowy=World.Create(true);
+        World.FindPrimaryLight(snowy)!.Add(ClimateComponent.CreateWeather()).Weather=SkyWeather.Snow;
+        var assets=project.CreateSubdirectory("Assets");
+        SceneFile.Save(snowy,Path.Combine(assets.FullName,"Winter.cgs"));
+        using var play=new PlaySession(initial);
+        play.Start(projectRoot:project.FullName);
+        SceneManager.LoadScene("Winter",LoadSceneMode.Additive);
+        play.Step(.02f);
+        var capture=new RenderSnapshot();
+        capture.Capture(initial);
+        Check(ClimateComponent.Find(capture.Scene)?.Weather==SkyWeather.Rain &&
+            SceneManager.SetActiveScene(SceneManager.GetSceneByName("Winter")),"叠加加载保留当前场景天气");
+        capture.Capture(initial);
+        Check(ClimateComponent.Find(initial)?.Weather==SkyWeather.Snow &&
+            ClimateComponent.Find(capture.Scene)?.Weather==SkyWeather.Snow,"切换活动场景后快照使用新天气");
+    }
+    finally { project.Delete(true); }
+}
 string source = Path.ChangeExtension(file, ".cgworld");
 try
 {
@@ -129,6 +209,30 @@ using(var session=new PlaySession(physics))
     Input.Sample(["Space"]);session.Step(1f/60);Input.Sample([]);
     Check(ball.Position.Y>.54f,"地表起跳");
 }
+WaterFlowChecks.Run(Check);
+var archiveFile = Path.Combine(Path.GetTempPath(), $"coop-{Guid.NewGuid():N}.cga");
+try
+{
+    var regions = new Scene();
+    regions.Objects.Add(new GameObject("camera") { Source=World.Camera });
+    regions.Objects.Add(new GameObject("light") { Source=World.Light });
+    var points = new Vector3[] { new(-.1f,0,0), new(25,0,0), new(80,0,0), new(50,0,0) };
+    for (int i=0;i<points.Length;i++) regions.Objects.Add(new GameObject($"zone{i}") {Position=points[i]});
+    await WorldArchive.BakeAsync(regions,archiveFile,10);
+    var stream = await new WorldArchive(archiveFile).OpenAsync();
+    await stream.MoveManyAsync([points[0],points[1],points[0]], [points[1],points[2]], radius:0);
+    var shared = stream.Scene.Objects.Single(o=>o.Name=="zone1");
+    Check(stream.LoadedCount==3 && stream.Scene.Objects.Any(o=>o.Name=="zone0") &&
+        stream.Scene.Objects.Any(o=>o.Name=="zone2") && !stream.Scene.Objects.Any(o=>o.Name=="zone3"),
+        "多人分区合并、负坐标、落点预加载与重复焦点去重");
+    try { await stream.MoveManyAsync([points[3]],token:new CancellationToken(true)); throw new Exception("未取消"); }
+    catch (OperationCanceledException) { Check(stream.LoadedCount==3,"取消加载后保留当前分区"); }
+    await stream.MoveAsync(points[1],0);
+    Check(stream.LoadedCount==1 && stream.Scene.Objects.Contains(shared),"共享分区保留对象实例");
+    await stream.MoveManyAsync([]);
+    Check(stream.LoadedCount==0 && !stream.Scene.Objects.Contains(shared),"玩家离开后释放分区");
+}
+finally { if (File.Exists(archiveFile)) File.Delete(archiveFile); }
 if (args is ["--example",var destination])
 {
     var demo=WorldBuilder.CreateValleyDemo();

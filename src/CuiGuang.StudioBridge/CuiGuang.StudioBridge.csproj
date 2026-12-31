@@ -1,35 +1,57 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../extensions/CuiGuang.Adventure/CuiGuang.Adventure.csproj" />
+    <ProjectReference Include="../../extensions/CuiGuang.Demos/CuiGuang.Demos.csproj" />
     <Using Include="System.IO" />
     <InternalsVisibleTo Include="ProjectTemplateChecks" />
+    <EmbeddedResource Include="Modeling/StarterCube.fbx" LogicalName="Modeling.StarterCube.fbx" />
     <Compile Include="../CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
+    <Compile Include="../CuiGuang.Editor/ProjectRendering.cs" Link="ProjectRendering.cs" />
+    <Compile Include="../CuiGuang.Editor/Documents/EditorPage.cs" Link="EditorPage.cs" />
+    <Compile Include="../CuiGuang.Editor/WorldTools/WorldDesigner.cs" Link="WorldDesigner.cs" />
+    <Compile Include="../CuiGuang.Editor/WorldTools/WorldMap.cs" Link="WorldMap.cs" />
+    <Compile Include="../CuiGuang.Editor/Creative/CreativePanel.cs" Link="CreativePanel.cs" />
+    <Compile Include="../CuiGuang.Editor/Creative/TimelinePanel.cs" Link="TimelinePanel.cs" />
     <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
     <Compile Include="../CuiGuang.Editor/Settings/*.cs" Link="Settings/%(Filename)%(Extension)" />
     <Page Include="../CuiGuang.Editor/Styles.xaml" Link="Styles.xaml" />
     <Page Include="../CuiGuang.Editor/Settings/Controls.xaml" Link="Settings/Controls.xaml" />
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.5.0" />
+    <None Include="../../extensions/CuiGuang.PlayKit/Physics/Apache-2.0.txt" Link="Licenses/Apache-2.0.txt"
+          CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <ProjectReference Include="../CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
     <ProjectReference Include="../../tools/CuiGuang.Tables/CuiGuang.Tables.csproj" />
     <Compile Include="../Shared/ProjectTables.cs" Link="ProjectTables.cs" />
+    <Compile Include="../Shared/UiPrefabScripts.cs" Link="UiPrefabScripts.cs" />
     <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
-    <Compile Include="../Shared/GameBuilder.cs" Link="GameBuilder.cs" />
+    <Compile Include="../CuiGuang.Editor/ScriptTemplate.cs" Link="ScriptTemplate.cs" />
+    <Compile Include="../CuiGuang.Editor/BehaviourCompiler.cs" Link="BehaviourCompiler.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
     <Compile Include="../Shared/UiTextInspector.cs" Link="UiTextInspector.cs" />
+    <Compile Include="../Shared/WaterFlowField.cs" Link="WaterFlowField.cs" />
+    <Compile Include="../Shared/SceneComponentField.cs" Link="SceneComponentField.cs" />
     <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />
+    <Compile Include="../Shared/SceneAssetApplication.cs" Link="SceneAssetApplication.cs" />
+    <Compile Include="../Shared/AnimationWatch.cs" Link="AnimationWatch.cs" />
+    <Compile Include="../Shared/BlueprintWatch*.cs" LinkBase="Debug" />
+    <Compile Include="../Shared/RegionMap.cs" LinkBase="World" />
+    <Compile Include="../Shared/ReferenceExplorer.cs" Link="ReferenceExplorer.cs" />
+    <Compile Include="../../extensions/CuiGuang.PlayKit/Animation/*.cs" Exclude="../../extensions/CuiGuang.PlayKit/Animation/*Checks.cs" LinkBase="Animation" />
     <Compile Include="../Shared/ScriptIde.cs" Link="ScriptIde.cs" />
-    <Compile Include="../../extensions/CuiGuang.PlayKit/Effects/FxGraph.cs" Link="FxGraph.cs" />
     <EmbeddedResource Include="../../tools/CuiGuang.Tables/Examples/Items.csv" LogicalName="Items.csv" />
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" Private="true" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
   </ItemGroup>
   <Import Project="../Shared/VlcMedia.props" />
+  <Import Project="../Shared/GameBuilder.props" />
 </Project>

@@ -4,6 +4,12 @@ using CuiGuang.Core;
 
 internal static class ComponentTests
 {
+    sealed class Callback(Action<GameObject>? start = null, Action<GameObject>? update = null) : Component
+    {
+        public override void Start(GameObject owner) => start?.Invoke(owner);
+        public override void Update(GameObject owner, float dt) => update?.Invoke(owner);
+    }
+
     internal static void Run(string directory)
     {
         static void Require(bool ok, string reason)
@@ -45,6 +51,35 @@ internal static class ComponentTests
         loaded.Start();
         loaded.Update(.5f);
         Require(copy.Position.Y == 3.5f && copy.Rotation.Y == -45, "Loaded components execute");
+
+        var changing = new Scene();
+        var events = new List<string>();
+        GameObject Trace(string name) => new(name) { Components = { new Callback(
+            _ => events.Add("start " + name), _ => events.Add(name)) } };
+        var removed = Trace("removed");
+        var first = new GameObject("first");
+        first.Add(new Callback(start: _ => changing.RemoveObject(removed), update: self =>
+        {
+            changing.RemoveObject(self);
+            changing.AddObject(Trace("spawned"));
+        }));
+        changing.Objects.AddRange([first, removed, Trace("a"), Trace("b")]);
+        changing.Start();
+        Require(events.SequenceEqual(["start a", "start b"]), "Start skips removed owners and visits shifted siblings");
+        events.Clear();
+        var late = new GameObject("late");
+        late.Add(new Callback(start: self =>
+        {
+            self.Components.Clear();
+            self.Add(new Callback(update: _ => events.Add("replacement")));
+        }, update: _ => events.Add("detached")));
+        changing.AddObject(late);
+        changing.Update(.1f);
+        Require(events.SequenceEqual(["a", "b"]), "Update skips detached components and defers additions");
+        events.Clear();
+        changing.Update(.1f);
+        Require(events.SequenceEqual(["a", "b", "replacement", "start spawned", "spawned"]),
+            "New components and objects run on the next frame in scene order");
 
         // CGS1 objects before components were added have no Components member.
         using (var file = File.Create(path))

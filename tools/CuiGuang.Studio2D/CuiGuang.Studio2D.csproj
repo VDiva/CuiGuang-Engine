@@ -1,8 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/CuiGuang.Core/TwoD/Stage.cs;../../src/CuiGuang.Core/TwoD/Raster.cs;../../src/CuiGuang.Core/TwoD/Simulation.cs" Link="Shared/%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

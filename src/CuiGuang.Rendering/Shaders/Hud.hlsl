@@ -2,7 +2,7 @@
 // and perspective-correct interpolation, even on a tilted canvas.
 cbuffer Hud : register(b3)
 {
-    float4 Rect; // xy: layout size, z: depth test
+    float4 Rect; // xy: layout size, z: depth test, w: scroll mask count
     float4 Ink;
     float4 Style; // x: plain text (-1), HUD (0), button (1). y: progress. zw: glyph origin.
     float4 Region;
@@ -12,6 +12,20 @@ cbuffer Hud : register(b3)
 Texture2D Glyph : register(t2);
 Texture2D<float> SceneDepth : register(t3);
 SamplerState LinearClamp : register(s2);
+
+struct ScrollMask { float4 x, y, offset; };
+cbuffer ScrollViewports : register(b6) { ScrollMask Masks[256]; };
+
+void ClipScrollViews(float2 pixel)
+{
+    [loop] for (int i = 0; i < (int)Rect.w; i++)
+    {
+        // UiClipProjection maps this pixel onto the ancestor's own plane.
+        // q.xy / q.z is the local UV, q.w is the projected depth.
+        float4 q = Masks[i].x*pixel.x + Masks[i].y*pixel.y + Masks[i].offset;
+        if (any(q.xy < 0) || any(q.xy >= q.z) || q.w < 0 || q.w > 1) discard;
+    }
+}
 
 struct HudVertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -27,6 +41,7 @@ HudVertex VSHud(uint id : SV_VertexID)
 
 float4 PSHud(HudVertex v) : SV_Target
 {
+    ClipScrollViews(v.position.xy);
     if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy,0)) + 1e-7) discard;
     float2 size = Rect.xy;
     float2 p = v.uv * size;
@@ -109,6 +124,7 @@ float4 PSText(TextVertex v) : SV_Target
 {
     float footprint = max(length(ddx(v.texel)),length(ddy(v.texel)));
     if (any(v.uv < 0) || any(v.uv >= 1)) discard;
+    ClipScrollViews(v.position.xy);
     if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy,0)) + 1e-7) discard;
     float coverage = 1;
     if (v.effect.x > 0)

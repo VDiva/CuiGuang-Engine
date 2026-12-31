@@ -13,7 +13,8 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
-    WriteableBitmap? frameBitmap, nextBitmap, gameBitmap, nextGameBitmap;
+    WriteableBitmap? frameBitmap, nextBitmap, gameBitmap, miniBitmap, nextSecondaryBitmap;
+    Button projection = null!;
     Renderer? secondRenderer;
     DirectView? directView;
     void ToggleDirect()
@@ -36,9 +37,10 @@ partial class Studio
     }
     readonly Grid gameScreen = new() { Background = B(Dark), Focusable = true, ClipToBounds = true };
     readonly Image gameImage = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
-    readonly Grid miniView = new() { Width = 256, Height = 144, HorizontalAlignment = HorizontalAlignment.Right,
+    readonly Grid miniView = new() { HorizontalAlignment = HorizontalAlignment.Right,
         VerticalAlignment = VerticalAlignment.Bottom, Margin = new(16), IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     readonly Image miniImage = new() { Stretch = Stretch.Fill };
+    readonly TextBlock miniName = Text("", Fg, 11).Margin(6);
     double previousGame;
     float lastSurfaceTime;
     event Action? OnFrame;
@@ -64,14 +66,15 @@ partial class Studio
         grid = Tool("grid", "网格  G", ToggleGrid);
         shadow = Tool("sun", "实时阴影", () => { Remember(); scene.Shadows = !scene.Shadows; UpdateToolbar(); RebuildInspector(); });
         mode = Btn("着色", "切换实体 / 线框", ToggleWire);
+        projection = Btn("透视", "透视 / 正交视图  O", ToggleProjection);
         perf = Tool("bars", "性能监控", () => { statsBox.Visibility = statsBox.IsVisible ? Visibility.Collapsed : Visibility.Visible; UpdateToolbar(); });
-        var actions = Row(BuildTransformControls(), Line(), mode, Line(), grid, shadow, perf, Line(), Tool("target", "重置场景视角  Home", Home),
+        var actions = Row(projection, mode, Line(), BuildTransformControls(), Line(), grid, shadow, perf, Line(), Tool("target", "重置场景视角  Home", Home),
             Tool("expand", "最大化视口  Shift+空格", () => ToggleZoom(Pane.Scene))).Margin(4);
         gameScreen.Children.Add(gameImage);
         gameScreen.Children.Add(gameUI);
         gameScreen.Children.Add(gameSurface);
         miniView.Children.Add(miniImage);
-        var miniCaption = Box(Text("  主摄像机", Fg, 11), "#B0161920", 22);
+        var miniCaption = Box(miniName, "#B0141414", 22);
         miniCaption.VerticalAlignment = VerticalAlignment.Top;
         miniView.Children.Add(miniCaption);
         gameScreen.MouseDown += (_, _) => SetView(true);
@@ -81,7 +84,7 @@ partial class Studio
         screen.Children.Add(miniView);
         overlay.Children.Add(marquee); overlay.Children.Add(vertexMarker);
         Panel.SetZIndex(vertexMarker, 5);
-        statsBox = Box(Row(Icon("bars", "#89D9A2", 14), stats.Margin(7, 0, 0)).Margin(9), "#C3171A21", 25, 4).Margin(12);
+        statsBox = Box(Row(Icon("bars", "#89D9A2", 14), stats.Margin(7, 0, 0)).Margin(9), "#CC141414", 25, 4).Margin(12);
         statsBox.HorizontalAlignment = HorizontalAlignment.Left; statsBox.VerticalAlignment = VerticalAlignment.Bottom; statsBox.IsHitTestVisible = false;
         screen.Children.Add(statsBox);
         RenderOptions.SetBitmapScalingMode(viewport, BitmapScalingMode.Linear);
@@ -133,18 +136,19 @@ partial class Studio
 
     void UpdateToolbar()
     {
-        sceneTitle.Text = SceneLabel + "   /   CuiGuang Studio";
+        sceneTitle.Text = SceneLabel + "     ·     " + (project?.Name ?? "CuiGuang Studio");
         undo.IsEnabled = !playing && past.Count > 0; redo.IsEnabled = !playing && future.Count > 0;
-        play.Content = Icon(playing ? "stop" : "play", playing ? Accent : Fg, 16); play.Background = B(playing ? Active : "#393D45");
-        pause.IsEnabled = step.IsEnabled = playing; pause.Background = B(paused ? Active : "#393D45");
+        play.Content = Icon(playing ? "stop" : "play", playing ? "#FF776E" : "#72DD7E", 18);
+        pause.IsEnabled = step.IsEnabled = playing;
+        Highlight(pause, paused || BlueprintWatch.Local.Paused);
+        if(BlueprintWatch.Local.Banner is {} debug) sceneTitle.Text = debug;
         for (int i = 0; i < tools.Length; i++)
         {
-            Highlight(tools[i], i == tool && !gameView);
-            if (tools[i].Content is Viewbox old && old.Child is Grid g && g.Children[0] is System.Windows.Shapes.Path path)
-                path.Stroke = B(i == tool && !gameView ? Accent : Fg);
+            tools[i].Background = B(i == tool && !gameView ? FocusBlue : "Transparent");
         }
         Highlight(grid, showGrid); Highlight(shadow, scene.Shadows); Highlight(perf, statsBox.Visibility == Visibility.Visible);
         shadow.Content = Icon("sun", scene.Shadows ? Accent : Soft, 17);
+        projection.Content = Row(Icon("camera", Soft, 15), Text(camera.Orthographic ? "正交" : "透视").Margin(5, 0, 0));
         mode.Content = Row(Icon(wireframe ? "sphere" : "material", Soft, 15), Text(wireframe ? "线框" : "着色").Margin(5, 0, 0));
         overlayWidth = -1;
     }
@@ -314,7 +318,8 @@ partial class Studio
         SampleGame(ref dt);
         sceneTime += dt;
         session!.Step(dt);
-        if (session.RestartRequested) { BeginGame(); RefreshAll(); }
+        if (session.RestartRequested && !BlueprintWatch.Local.Paused) { BeginGame(); RefreshAll(); }
+        else RefreshPlayHierarchy();
         if (selected.Components.Count != 0 && Keyboard.FocusedElement is not TextBox) SyncNumbers();
     }
 
@@ -346,37 +351,64 @@ partial class Studio
         return true;
     }
 
+    GameObject? UpdateCameraPreview(bool editing, bool showGame, double width, double height)
+    {
+        // Keep the 16:9 inset below half the scene size in either direction.
+        double unit = Math.Floor(Math.Min(16, Math.Min(width / 32, height / 18)));
+        if (!editing || showGame || unit < 8 || !World.IsCamera(selected))
+        {
+            miniView.Visibility = Visibility.Collapsed;
+            return null;
+        }
+        miniView.Width = 16 * unit;
+        miniView.Height = 9 * unit;
+        miniName.Text = selected.Name;
+        miniView.Visibility = Visibility.Visible;
+        return selected;
+    }
+
+    string? lastBlueprintBanner;
     void Draw(object? sender, EventArgs args)
     {
-        if (WindowState == WindowState.Minimized) return;
+        if (closingWorkspace || WindowState == WindowState.Minimized) return;
+        if (sceneRenderer == null && !playing && !screen.IsVisible && !gameScreen.IsVisible) return;
         // WPF may call Rendering more than once for a single display time. A fixed
         // wall-clock cutoff can also accidentally discard the tick after a slow frame.
         var tick = ((RenderingEventArgs)args).RenderingTime;
         if (previousTick == tick) return;
         double now = timer.Elapsed.TotalSeconds;
-        if (renderer.IsSoftware && now - previous < .06 && previous > 0) return;
+        if (sceneRenderer?.IsSoftware == true && now - previous < .06 && previous > 0) return;
         float dt = previousTick is { } lastTick ? (float)Math.Clamp((tick - lastTick).TotalSeconds, 0, .08) : 0;
         previousTick = tick;
         previous = now;
         Input(dt);
-        try { if (!paused) Advance(dt); }
+        try
+        {
+            BlueprintWatch.Local.Tick(Environment.TickCount64);
+            if (!paused && !BlueprintWatch.Local.Paused) Advance(dt);
+            if(lastBlueprintBanner!=BlueprintWatch.Local.Banner)
+            {
+                lastBlueprintBanner=BlueprintWatch.Local.Banner;
+                UpdateToolbar();
+                if(lastBlueprintBanner!=null) Log(lastBlueprintBanner);
+            }
+        }
         catch (Exception ex) { if (playing) TogglePlay(); Report(ex); return; }
-        RecordPerformance(now);
+        if (sceneRenderer != null) RecordPerformance(now);
         if (numbersDirty && inspector.IsVisible) { SyncNumbers(); numbersDirty = false; }
         try
         {
             bool editing = screen.IsVisible && screen.ActualWidth > 1 && screen.ActualHeight > 1;
             bool showGame = gameScreen.IsVisible && gameScreen.ActualWidth > 1 && gameScreen.ActualHeight > 1;
             DrawCanvasPreview(editing, showGame);
-            bool mini = editing && !showGame && selected == MainCamera && screen.ActualWidth > 420 && screen.ActualHeight > 260;
-            miniView.Visibility = mini ? Visibility.Visible : Visibility.Collapsed;
+            var previewCamera = UpdateCameraPreview(editing, showGame, screen.ActualWidth, screen.ActualHeight);
             if (editing)
                 RenderView(renderer, screen, viewport, ref frameBitmap, ref nextBitmap, false, now);
             // When both views are visible, give the working camera priority.
-            if ((showGame && (!editing || now - previousGame >= .030)) || (mini && miniView.ActualWidth > 1 && now - previousGame >= .07))
+            if ((showGame && (!editing || now - previousGame >= .030)) || (previewCamera != null && miniView.ActualWidth > 1 && now - previousGame >= .07))
             {
                 previousGame = now;
-                gameCamera.Match(MainCamera);
+                gameCamera.Match(previewCamera ?? MainCamera);
                 if (showGame && directView != null)
                 {
                     try
@@ -388,16 +420,19 @@ partial class Studio
                         var sun = Light;
                         directView.Draw(gameImage,scene,new(w,h,gameCamera.View,gameCamera.Projection((float)w/h),
                             gameCamera.Position,World.Sun(sun),sun.ActiveInHierarchy ? scene.SunIntensity : 0,
-                            sceneTime,scene.Shadows && sun.ActiveInHierarchy,false,false,null));
+                            sceneTime,scene.Shadows,false,false,null) { AssetRoot = ProjectRoot, Pipeline = renderPipeline });
                     }
                     catch (Exception ex) { ToggleDirect(); Log("直显已停用  ·  " + ex.GetBaseException().Message); }
                 }
                 else
                 {
                     secondRenderer ??= new Renderer(renderer.IsSoftware);
-                    RenderView(secondRenderer, mini ? miniView : gameScreen, mini ? miniImage : gameImage, ref gameBitmap, ref nextGameBitmap, true, now);
+                    if (previewCamera != null)
+                        RenderView(secondRenderer, miniView, miniImage, ref miniBitmap, ref nextSecondaryBitmap, true, now);
+                    else
+                        RenderView(secondRenderer, gameScreen, gameImage, ref gameBitmap, ref nextSecondaryBitmap, true, now);
                 }
-                if (showGame && playing) gameSurface.Draw(gameCamera, paused ? 0 : Math.Clamp(sceneTime - lastSurfaceTime, 0, .1f));
+                if (showGame && playing) gameSurface.Draw(gameCamera, paused || BlueprintWatch.Local.Paused ? 0 : Math.Clamp(sceneTime - lastSurfaceTime, 0, .1f));
                 lastSurfaceTime = sceneTime;
             }
         }
@@ -432,8 +467,9 @@ partial class Studio
         var light = Light;
         var viewScene = game ? scene : PreviewScene();
         var data = new RenderFrame(w, h, cam.View, cam.Projection((float)w / h), cam.Position, World.Sun(light),
-            light.ActiveInHierarchy ? scene.SunIntensity : 0, sceneTime, scene.Shadows && light.ActiveInHierarchy,
-            !game && wireframe, !game && showGrid, game ? null : preview?.Model ?? selected);
+            light.ActiveInHierarchy ? scene.SunIntensity : 0, sceneTime, scene.Shadows,
+            !game && wireframe, !game && showGrid, game ? null : preview?.Model ?? selected)
+            { AssetRoot = ProjectRoot, Pipeline = renderPipeline, CameraOverride = surface == miniView ? selected : null };
         if (!game && preview == null) data = data with { Selection = SelectedObjects };
         if (!device.TrySubmit(viewScene, data) && counters != null) counters.QueueFull++;
         if (!presented || game) return;

@@ -10,35 +10,84 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
-    void CreateLogicAsset(string path)
+    void OpenAnimationController()
     {
-        NewLogicAsset(Path.GetExtension(path), selected?.Get<AnimatorComponent>()).Save(path, overwrite: false);
+        if (playing) { Log("请先停止运行。"); return; }
+        var owner = selected;
+        if (owner.AssetLinks.TryGetValue(".cgstate", out var id))
+        {
+            if (project?.Find(id) is { Extension: ".cgstate" } linked)
+                ProjectAction(() => UseResource(linked));
+            else Log("找不到已关联的动画控制器，请检查项目资源。");
+            return;
+        }
+        if (owner.Get<AnimatorComponent>() is not { } animator ||
+            owner.AssetLinks.Keys.Any(k => k is ".cgclip" or ".cganim"))
+        {
+            RequestResource(AssetKindOf(".cgstate")!, null);
+            return;
+        }
+        EditInlineLogic(owner, animator, ".cgstate", () => SceneAssetApplication.NewLogicAsset(".cgstate", animator));
     }
 
-    static LogicAsset NewLogicAsset(string extension, AnimatorComponent? source)
+    void CreateLogicAsset(string path)
     {
-        var data = LogicAsset.Create(extension);
-        if (data is ClipAsset clip && source != null)
-        {
-            clip.Clip = source.Clip;
-            clip.Loop = source.Loop;
-            clip.Speed = source.Speed;
-            clip.FadeSeconds = source.FadeSeconds;
-            if (clip is StateMachineAsset state)
-                (state.MovingClip, state.JumpClip) = (source.MovingClip, source.JumpClip);
-        }
-        return data;
+        SceneAssetApplication.NewLogicAsset(Path.GetExtension(path), selected?.Get<AnimatorComponent>()).Save(path, overwrite: false);
     }
+
+    // A Studio model may not be in the last saved scene. Resolve it by project ID
+    // only for the initial asset tab, without changing the editor's selection.
+    ProjectAsset? animationSource;
 
     EditorPage EditLogicAsset(ProjectAsset item)
     {
         var data = LogicAsset.Load(item.Path);
-        if (data is BlueprintAsset blueprint) return new LogicGraph(selected, scene, blueprint).Page();
-        return new LogicForm(data, selected).Page();
+        if (data is BlueprintAsset blueprint)
+            return new LogicGraph(selected, scene, blueprint) { DebugProjectRoot = ProjectRoot, BlueprintId = item.Id }.Page();
+        // Prefer an explicitly supplied or selected actor. An adjacent, same-name
+        // GLB lets a controller travel with its preview without storing a path.
+        var preview = animationSource;
+        if (data is StateMachineAsset && preview == null && selected?.Get<AnimatorComponent>() == null)
+            preview = project?.At(Path.ChangeExtension(item.Path, ".glb"));
+        if (data is StateMachineAsset && preview is { } source)
+        {
+            GameObject? model = null;
+            try
+            {
+                if (source.Extension == ".cganim")
+                {
+                    var actor = new GameObject(source.Name);
+                    SceneAssetApplication.ApplyMotion(source, actor);
+                    model = actor;
+                }
+                else model = Resource(source) as GameObject;
+            }
+            catch (Exception ex) { Log("动画源读取失败，按片段序号编辑  ·  " + ex.GetBaseException().Message); }
+            return new LogicForm(data, model) { DebugProjectRoot = ProjectRoot, PreferredActor = selected?.Name, ControllerId = item.Id }.Page();
+        }
+        return new LogicForm(data, selected) { DebugProjectRoot = ProjectRoot, PreferredActor = selected?.Name, ControllerId = item.Id }.Page();
     }
 
     static LogicAsset CopyAsset(LogicAsset source) =>
         JsonSerializer.Deserialize<LogicAsset>(JsonSerializer.SerializeToUtf8Bytes(source))!;
+
+    void EditInlineLogic(GameObject owner, Component component, string extension, Func<LogicAsset> read)
+    {
+        string title = AssetKindOf(extension)!.Label + " · " + owner.Name;
+        ShowInlinePage(extension, owner, title, () =>
+        {
+            var form = new LogicForm(CopyAsset(read()), owner) { DebugProjectRoot = ProjectRoot, PreferredActor = owner.Name };
+            return form.Page(data =>
+            {
+                if (!owner.Components.Contains(component)) throw new InvalidOperationException("该组件已被移除。请另存为资源。");
+                data.Validate();
+                Remember();
+                if (component is AnimatorComponent animator) ((ClipAsset)data).Apply(animator);
+                else SceneAssetApplication.Assign((LogicAssetsComponent)component, CopyAsset(data));
+                RefreshAll();
+            });
+        });
+    }
 
     void AddLogicButtons(GameObject owner, Component component, StackPanel settings)
     {
@@ -49,25 +98,13 @@ partial class Studio
             if (owner.AssetLinks.ContainsKey(extension)) return;
             string label = AssetKindOf(extension)!.Label;
             settings.Children.Add(Btn("编辑" + label, "修改此对象的配置，或另存为项目资源", () =>
-                ShowInlinePage(extension, owner, label + " · " + owner.Name, () =>
-                {
-                    var form = new LogicForm(CopyAsset(read()), owner);
-                    return form.Page(data =>
-                    {
-                        if (!owner.Components.Contains(component)) throw new InvalidOperationException("该组件已被移除。请另存为资源。");
-                        data.Validate();
-                        Remember();
-                        if (component is AnimatorComponent animator) ((ClipAsset)data).Apply(animator);
-                        else Assign((LogicAssetsComponent)component, CopyAsset(data));
-                        RefreshAll();
-                    });
-                })));
+                EditInlineLogic(owner, component, extension, read)));
         }
         if (component is AnimatorComponent animator &&
             !owner.AssetLinks.Keys.Any(k => k is ".cgstate" or ".cgclip" or ".cganim"))
         {
-            Entry(".cgclip", () => NewLogicAsset(".cgclip", animator));
-            Entry(".cgstate", () => NewLogicAsset(".cgstate", animator));
+            Entry(".cgclip", () => SceneAssetApplication.NewLogicAsset(".cgclip", animator));
+            Entry(".cgstate", () => SceneAssetApplication.NewLogicAsset(".cgstate", animator));
         }
         if (component is not LogicAssetsComponent cfg) return;
         if (cfg.Behavior != null) Entry(".cgbt", () => cfg.Behavior);
@@ -76,39 +113,6 @@ partial class Studio
         if (cfg.Quest != null) Entry(".cgquest", () => cfg.Quest);
         if (cfg.Skill != null) Entry(".cgskill", () => cfg.Skill);
         if (cfg.Table != null) Entry(".cgtable", () => cfg.Table);
-    }
-
-    static void Assign(LogicAssetsComponent config, LogicAsset data)
-    {
-        switch (data)
-        {
-            case BehaviorAsset value: config.Behavior = value; break;
-            case BlackboardAsset value: config.Blackboard = value; break;
-            case DialogueAsset value: config.Dialogue = value; break;
-            case QuestAsset value: config.Quest = value; break;
-            case SkillAsset value: config.Skill = value; break;
-            case TableAsset value: config.Table = value; break;
-        }
-    }
-
-    GameObject ApplyLogicAsset(ProjectAsset item, GameObject target)
-    {
-        var data = LogicAsset.Load(item.Path);
-        if (data is BlueprintAsset graph) ApplyRules(target, graph.Compile());
-        else if (data is ClipAsset clip)
-        {
-            var animator = target.Components.OfType<AnimatorComponent>().FirstOrDefault() ?? new AnimatorComponent();
-            clip.Apply(animator);
-            animator.Enabled = true;
-            if (!target.Components.Contains(animator)) target.Add(animator);
-        }
-        else
-        {
-            var config = target.Components.OfType<LogicAssetsComponent>().FirstOrDefault() ?? target.Add(new LogicAssetsComponent());
-            config.Enabled = true;
-            Assign(config, data);
-        }
-        return target;
     }
 
     void CheckLogicAssets(string dir)
@@ -125,13 +129,18 @@ partial class Studio
             editor.Content.Measure(new Size(840, 550));
             editor.Content.Arrange(new Rect(0, 0, 840, 550));
             editor.Save(file);
-            ApplyLogicAsset(item, actor);
-            ApplyLogicAsset(item, actor);
+            SceneAssetApplication.ApplyLogicAsset(item, actor);
+            SceneAssetApplication.ApplyLogicAsset(item, actor);
         }
         if (actor.Components.Count != 3 || actor.Get<AnimatorComponent>() == null || actor.Get<VisualLogicComponent>() == null ||
             actor.Get<LogicAssetsComponent>() is not { Behavior: not null, Blackboard: not null, Dialogue: not null,
                 Quest: not null, Skill: not null, Table: not null }) throw new InvalidOperationException("玩法资源挂载失败。");
         LogicForm.Check();
+        var motion = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".cganim");
+        CreatePlayAsset(motion);
+        var previewModel = new GameObject("动画预览测试");
+        SceneAssetApplication.ApplyMotion(new ProjectAsset("motion", motion, false, 0, 0), previewModel);
+        LogicForm.CheckPlayback(previewModel);
         CuiGuang.Tables.TablesPanel.SelfTest(dir);
     }
 }

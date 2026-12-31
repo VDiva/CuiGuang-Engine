@@ -20,6 +20,7 @@ sealed class WorldMap : FrameworkElement
     public WorldBlock? Ghost { get; set; }
     public LineKind Tool { get; set; }
     public float LineWidth { get; set; }
+    public float RiverSpeed { get; set; } = 3;
     public bool GridLines { get; set; } = true;
     readonly WriteableBitmap relief = new(N,N,96,96,PixelFormats.Bgra32,null);
     readonly byte[] pixels = new byte[N*N*4];
@@ -90,7 +91,7 @@ sealed class WorldMap : FrameworkElement
         if (Draft.Count>0)
         {
             var nodes = CursorAt is { } q ? Draft.Append(q).ToArray() : Draft.ToArray();
-            Trace(dc,new(Tool,nodes,LineWidth),true);
+            Trace(dc,new(Tool,nodes,LineWidth,RiverSpeed),true);
             foreach(var p in Draft) dc.DrawEllipse(B(Accent),new Pen(B(Dark),1.5),Screen(p),5,5);
         }
         if(CursorAt is { } pos && BrushRadius>0)
@@ -138,6 +139,23 @@ sealed class WorldMap : FrameworkElement
         var stroke=new Pen(B(color),width){ LineJoin=PenLineJoin.Round };
         if(l.Kind==LineKind.Patrol) stroke.DashStyle=DashStyles.Dash;
         dc.DrawGeometry(null,stroke,shape);
+        if (l.Kind==LineKind.River && l.Speed!=0)
+        {
+            var marker=new Pen(B("#135469"),1.8) { StartLineCap=PenLineCap.Round, EndLineCap=PenLineCap.Round };
+            double nextMark=20;
+            for(int i=1;i<path.Length;i++)
+            {
+                var step=Screen(path[i])-Screen(path[i-1]);
+                nextMark-=step.Length;
+                if(nextMark>0 || step.Length<.001) continue;
+                var forward=step*(Math.Sign(l.Speed)/step.Length);
+                var side=new System.Windows.Vector(-forward.Y,forward.X)*Math.Clamp(width*.25,2.5,4);
+                var tip=Screen(path[i])+forward*3;
+                dc.DrawLine(marker,tip-forward*6+side,tip);
+                dc.DrawLine(marker,tip-forward*6-side,tip);
+                nextMark=64;
+            }
+        }
         if(l.Kind==LineKind.Fence)
             for(int i=0;i<path.Length;i+=5) dc.DrawEllipse(B("#3E3025"),null,Screen(path[i]),3,3);
     }

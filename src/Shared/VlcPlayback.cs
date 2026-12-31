@@ -10,26 +10,31 @@ namespace CuiGuang;
 // host's owning thread. Decoder threads only update flags and the frame buffers.
 internal sealed class VlcPlayback : IDisposable
 {
+    /// <summary>Enable automatic LibVLC hardware decoding (with software fallback). Set before first video open.</summary>
+    public static bool HardwareDecoding { get; set; } =
+        !string.Equals(Environment.GetEnvironmentVariable("CUIGUANG_VLC_HW"), "none", StringComparison.OrdinalIgnoreCase);
+
     static readonly Lazy<LibVLC> engine = new(() =>
     {
         string root = AppContext.BaseDirectory;
         // The all-in-one Studio bundle keeps one copy in the export template.
         // Standalone hosts load only their own adjacent runtime.
-        if (!Directory.Exists(Path.Combine(root,"libvlc")))
+        if (!Directory.Exists(Path.Combine(root, "libvlc")))
         {
             root = typeof(VlcPlayback).Assembly.GetName().Name switch
             {
-                "CuiGuang.StudioBridge" => Path.GetFullPath(Path.Combine(root,"..","classic","Player")),
-                "CuiGuang.Editor" => Path.Combine(root,"Player"),
+                "CuiGuang.StudioBridge" => Path.GetFullPath(Path.Combine(root, "..", "classic", "Player")),
+                "CuiGuang.Editor" => Path.Combine(root, "Player"),
                 _ => root
             };
         }
-        string folder = Path.Combine(root,"libvlc","win-x64");
-        if (!File.Exists(Path.Combine(folder,"libvlc.dll")))
+        string folder = Path.Combine(root, "libvlc", "win-x64");
+        if (!File.Exists(Path.Combine(folder, "libvlc.dll")))
             throw new FileNotFoundException("播放器缺少 libvlc/win-x64，请使用完整的发布包。");
         LibVLCSharp.Shared.Core.Initialize(folder);
-        return new LibVLC("--no-video-title-show","--no-sub-autodetect-file","--no-osd",
-            "--no-plugins-cache","--avcodec-hw=none","--quiet");
+        string hwArg = HardwareDecoding ? "--avcodec-hw=any" : "--avcodec-hw=none";
+        return new LibVLC("--no-video-title-show", "--no-sub-autodetect-file", "--no-osd",
+            "--no-plugins-cache", hwArg, "--quiet");
     });
 
     readonly Frames frames = new();
@@ -245,71 +250,115 @@ internal sealed class VlcPlayback : IDisposable
         stream = null;
     }
 
-    // RV32 with aligned pitch. Keep only the latest frame if the host is busy.
+    // RV32 triple-buffered with aligned pitch so the host uploads outside the lock
+    // without stalling LibVLC's decoder thread or risking concurrent buffer reuse/free.
     sealed unsafe class Frames : IDisposable
     {
         readonly object gate = new();
-        nint write, ready;
-        int w,h,stride;
+        nint write, ready, front;
+        List<nint>? retired;
+        int w, h, stride;
+        bool presenting;
         volatile bool pending;
         public bool Pending => pending;
 
-        public uint Format(ref nint opaque,nint chroma,ref uint width,ref uint height,ref uint pitch,ref uint lines)
+        public uint Format(ref nint opaque, nint chroma, ref uint width, ref uint height, ref uint pitch, ref uint lines)
         {
-            if (width is 0 or > 16384 || height is 0 or > 16384 || (long)width*height > 4096L*8192) return 0;
-            pitch = (width*4+31) & ~31u;
-            lines = (height+31) & ~31u;
-            "RV32"u8.CopyTo(new Span<byte>((void*)chroma,4));
+            if (width is 0 or > 16384 || height is 0 or > 16384 || (long)width * height > 4096L * 8192) return 0;
+            pitch = (width * 4 + 31) & ~31u;
+            lines = (height + 31) & ~31u;
+            "RV32"u8.CopyTo(new Span<byte>((void*)chroma, 4));
+            nuint bytes = (nuint)pitch * lines;
             lock (gate)
             {
-                Free();
-                w=(int)width; h=(int)height; stride=(int)pitch;
+                FreeLocked();
+                w = (int)width; h = (int)height; stride = (int)pitch;
                 try
                 {
-                    write = (nint)NativeMemory.AlignedAlloc(pitch*lines,32);
-                    ready = (nint)NativeMemory.AlignedAlloc(pitch*lines,32);
+                    write = (nint)NativeMemory.AlignedAlloc(bytes, 32);
+                    ready = (nint)NativeMemory.AlignedAlloc(bytes, 32);
+                    front = (nint)NativeMemory.AlignedAlloc(bytes, 32);
                 }
-                catch (OutOfMemoryException) { Free(); return 0; }
+                catch (OutOfMemoryException) { FreeLocked(); return 0; }
                 return 1;
             }
         }
 
-        public nint Lock(nint opaque,nint planes)
-        {
-            Marshal.WriteIntPtr(planes,write);
-            return 0;
-        }
-
-        public void Display(nint opaque,nint picture)
+        public nint Lock(nint opaque, nint planes)
         {
             lock (gate)
             {
-                (ready,write) = (write,ready);
+                Marshal.WriteIntPtr(planes, write);
+                return write;
+            }
+        }
+
+        public void Display(nint opaque, nint picture)
+        {
+            lock (gate)
+            {
+                if (write == 0 || ready == 0) return;
+                (ready, write) = (write, ready);
                 pending = true;
             }
         }
 
-        public void Present(Action<nint,int,int,int> present,out int width,out int height)
+        public void Present(Action<nint, int, int, int> present, out int width, out int height)
         {
+            nint buffer;
+            int localW, localH, localStride;
             lock (gate)
             {
-                width=height=0;
-                if (!pending || ready == 0) return;
+                width = height = 0;
+                if (!pending || ready == 0 || front == 0) return;
                 pending = false;
-                width=w;
-                height=h;
-                present(ready,w,h,stride);
+                (front, ready) = (ready, front);
+                buffer = front;
+                localW = w;
+                localH = h;
+                localStride = stride;
+                presenting = true;
+            }
+            width = localW;
+            height = localH;
+            try
+            {
+                // Invoke D3D11/WPF texture upload completely outside the lock.
+                present(buffer, localW, localH, localStride);
+            }
+            finally
+            {
+                List<nint>? toFree = null;
+                lock (gate)
+                {
+                    presenting = false;
+                    if (retired is { Count: > 0 })
+                    {
+                        toFree = retired;
+                        retired = null;
+                    }
+                }
+                if (toFree != null)
+                {
+                    for (int i = 0; i < toFree.Count; i++)
+                        NativeMemory.AlignedFree((void*)toFree[i]);
+                }
             }
         }
 
         public void Cleanup(ref nint opaque) => Dispose();
-        public void Dispose() { lock (gate) Free(); }
-        void Free()
+        public void Dispose() { lock (gate) FreeLocked(); }
+        void FreeLocked()
         {
-            NativeMemory.AlignedFree((void*)write);
-            NativeMemory.AlignedFree((void*)ready);
-            write=ready=0;
-            pending=false;
+            if (write != 0) { NativeMemory.AlignedFree((void*)write); write = 0; }
+            if (ready != 0) { NativeMemory.AlignedFree((void*)ready); ready = 0; }
+            if (front != 0)
+            {
+                if (presenting) (retired ??= []).Add(front);
+                else NativeMemory.AlignedFree((void*)front);
+                front = 0;
+            }
+            pending = false;
         }
     }
 }

@@ -63,12 +63,17 @@ try
     Check(stream.LoadedCount==1 && !stream.Scene.Objects.Contains(old) && stream.Scene.Objects[^1].Name=="far","unload old regions");
     var valley=WorldBuilder.CreateScene(WorldPlan.Generate(73));
     int Indices(Scene s)=>s.Objects.Sum(o=>o.Meshes.Sum(m=>m.Indices.Length));
+    var ground=valley.Objects.Single(o=>o.Name=="地表");
+    ground.Add(new LodGroupComponent { VirtualGeometry=true, PixelError=1.25f, CullDistance=180 });
     await WorldArchive.BakeAsync(valley,At("mountains.cgw"),12);
     var terrain=await new WorldArchive(At("mountains.cgw")).OpenAsync();
     await terrain.MoveAsync(Vector3.Zero,0);
     Check(Indices(terrain.Scene)>0 && Indices(terrain.Scene)<Indices(valley),"partial generated terrain");
     await terrain.MoveAsync(Vector3.Zero,5);
     Check(Indices(terrain.Scene)==Indices(valley) && terrain.LoadedCount>=16,"all world cells restore original triangles");
+    var streamedIndices=terrain.Scene.Objects.Where(o=>o.Get<LodGroupComponent>() is
+        { VirtualGeometry:true, PixelError:1.25f, CullDistance:180 }).SelectMany(o=>o.Meshes).Sum(m=>m.Indices.Length);
+    Check(streamedIndices==ground.Meshes.Single().Indices.Length,"all streamed ground fragments retain virtual geometry settings");
     SceneFile.Save(scene,At("test.cgs"));
     string packPath=At("assets.cgpack");
     await AssetPack.BuildAsync(packPath,new Dictionary<string,string>{{"Assets/场景.cgs",At("test.cgs")}});
@@ -85,6 +90,7 @@ try
     Check(frozen.WorldPosition==point && frozen.Meshes.Count>0,"render snapshot independent of live transforms");
     shot.Capture(scene);
     Check(frozen.WorldPosition==point+Vector3.UnitZ && frozen.Meshes.Count==0,"reuse render objects");
+    RenderSnapshotChecks.Run(Check);
     var db=ProjectDatabase.Create(At("Sample"));
     var model=db.Import(WriteAsset(At("ref.obj")),db.Folder("Models"));
     string WriteAsset(string path) { File.WriteAllText(path,"v 0 0 0"); return path; }
@@ -132,32 +138,33 @@ try
     Input.Sample([],default,[]);
     GamepadState pad=new(2,PadButtons.A|PadButtons.Y,22000,-8000,short.MinValue,0,30,200);
     Input.Sample([],default,[pad]);
-    float horizontal=UnityEngine.Input.GetAxis("Horizontal");
+    float horizontal=Input.GetAxis("Horizontal");
     Check(horizontal is >.4f and <.8f && Input.GetAxis("Vertical")<0 && Input.GetAxis("RightStickX")==-1 &&
         Input.GetAxis("LeftTrigger")==0 && Input.GetAxis("RightTrigger") is >.7f and <.8f &&
-        UnityEngine.Input.GetJoystickNames() is ["","", "XInput Controller"],"XInput stick direction, trigger normalization and slot identity");
-    Check(UnityEngine.Input.GetButtonDown("Jump") && UnityEngine.Input.GetButtonDown("Fire1") &&
-        UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Joystick3Button0) &&
-        !UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.Joystick1Button0),"gamepad face, trigger and per-device buttons");
+        Input.GetJoystickNames() is ["","", "XInput Controller"],"XInput stick direction, trigger normalization and slot identity");
+    Check(Input.GetButtonDown("Jump") && Input.GetButtonDown("Fire1") &&
+        Input.GetKeyDown("Joystick3Button0") &&
+        !Input.GetKeyDown("Joystick1Button0"),"gamepad face, trigger and per-device buttons");
     var padTape=InputTape.Begin(trial);
     padTape.Capture(.01f,[]);
     Input.Sample(["A"],default,[pad,new(0,PadButtons.B,3000)]);
-    Check(Input.GetAxis("Horizontal")==-1 && UnityEngine.Input.GetButtonDown("Cancel") &&
-        !UnityEngine.Input.GetButtonDown("Jump"),"keyboard precedence and multiple simultaneous controllers");
+    Check(Input.GetAxis("Horizontal")==-1 && Input.GetButtonDown("Cancel") &&
+        !Input.GetButtonDown("Jump"),"keyboard precedence and multiple simultaneous controllers");
     Input.Sample([],default,[new(0,PadButtons.Up,2000)]);
-    Check(Input.GetAxis("Vertical")==1 && UnityEngine.Input.GetButtonUp("Jump"),"D-pad and disconnect releases");
+    Check(Input.GetAxis("Vertical")==1 && Input.GetButtonUp("Jump"),"D-pad and disconnect releases");
     padTape.Capture(.02f,[]);
     padTape.Save(At("pad.cgr"));
     var pads=InputTape.Load(At("pad.cgr"));
     Input.Sample([],default,[new(0,0,1000,1000,2000,2000)]);
     Check(Input.GetAxis("Horizontal")==0 && Input.GetAxis("RightStickY")==0,"radial dead zone");
     pads.Frames[0].Apply();
-    Check(Input.GetAxis("Horizontal")==horizontal && UnityEngine.Input.GetButtonDown("Submit") &&
-        UnityEngine.Input.GetKey(UnityEngine.KeyCode.Joystick3Button3),"pad tape restores analog and digital state");
+    Check(Input.GetAxis("Horizontal")==horizontal && Input.GetButtonDown("Submit") &&
+        Input.GetKey("Joystick3Button3"),"pad tape restores analog and digital state");
     pads.Frames[1].Apply();
-    Check(UnityEngine.Input.GetButtonUp("Submit") && Input.GetAxis("Vertical")==1,"pad tape release");
+    Check(Input.GetButtonUp("Submit") && Input.GetAxis("Vertical")==1,"pad tape release");
     tape.Frames[0].Apply();
-    Check(UnityEngine.Input.GetJoystickNames().Length==0 && Input.GetAxis("RightTrigger")==0,"legacy tape clears gamepad state");
+    Check(Input.GetJoystickNames().Length==0 && Input.GetAxis("RightTrigger")==0,"legacy tape clears gamepad state");
+    PlayerOptionsChecks.Run(tmp.FullName,Check);
     File.WriteAllText(At("broken.cgr"),"{\"Frames\":[null]}");
     try { InputTape.Load(At("broken.cgr")); throw new Exception(); }
     catch(InvalidDataException) { Check(true,"reject malformed tape"); }

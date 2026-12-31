@@ -1,4 +1,5 @@
 use gpui::{Bounds, Pixels, Window};
+mod companions;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +14,12 @@ use std::{
     thread,
 };
 use windows_sys::Win32::{
-    Foundation::HWND, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
+    Foundation::HWND,
+    Graphics::Gdi::{
+        CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::WindowsAndMessaging::*,
 };
 
 pub fn native_id(window: &Window) -> HWND {
@@ -28,10 +34,12 @@ pub fn native_id(window: &Window) -> HWND {
 #[derive(Clone)]
 pub struct Viewport {
     handle: HWND,
+    panes: Rc<RefCell<[companions::Pane; 3]>>,
     placement: Rc<Cell<Placement>>,
+    clip: Rc<Cell<Option<ViewportClip>>>,
     preview: Rc<RefCell<Option<(PathBuf, [i32; 4])>>>,
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
-    sender: mpsc::Sender<Value>,
+    sender: Rc<RefCell<mpsc::Sender<Value>>>,
 }
 
 fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> [i32; 4] {
@@ -42,6 +50,28 @@ fn physical_rect(bounds: Bounds<Pixels>, scale: f32) -> [i32; 4] {
         bounds.size.height,
     ]
     .map(|n| (f32::from(n) * scale).round() as i32)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewportClip {
+    size: [i32; 2],
+    holes: [[i32; 4]; 2],
+    corner: i32,
+}
+
+impl ViewportClip {
+    fn measure(rect: [i32; 4], controls: [Bounds<Pixels>; 2], scale: f32) -> Option<Self> {
+        let [x, y, w, h] = rect;
+        let holes = controls.map(|b| {
+            let [left, top, width, height] = physical_rect(b, scale);
+            [left - x, top - y, left - x + width, top - y + height]
+        });
+        (w > 0 && h > 0 && holes.iter().all(|r| r[2] > r[0] && r[3] > r[1])).then_some(Self {
+            size: [w, h],
+            holes,
+            corner: (10. * scale).round() as i32,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -68,21 +98,96 @@ pub(crate) fn bridge() -> io::Result<Command> {
     let packaged = std::env::current_exe()?
         .with_file_name("bridge")
         .join("CuiGuang.StudioBridge.exe");
-    let mut command =
-        if packaged.is_file() {
-            Command::new(packaged)
-        } else {
-            let mut command = Command::new("dotnet");
-            command.arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
-                "../CuiGuang.StudioBridge/bin/Release/net8.0-windows/CuiGuang.StudioBridge.dll",
-            ));
-            command
-        };
+    let mut command = if packaged.is_file() {
+        Command::new(packaged)
+    } else {
+        let mut command = Command::new("dotnet");
+        command.arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../CuiGuang.StudioBridge/bin/Release/net10.0-windows/CuiGuang.StudioBridge.dll",
+        ));
+        command
+    };
     command.creation_flags(0x08000000);
     Ok(command)
 }
 
+fn spawn_bridge(handle: HWND) -> io::Result<(mpsc::Sender<Value>, async_channel::Receiver<Value>)> {
+    // The input regression test requests a trace of presented camera poses.
+    // No per-frame IPC in normal use, and never overwrite an existing file.
+    let mut trace = std::env::var_os("CUIGUANG_FLIGHT_TRACE")
+        .and_then(|path| std::fs::File::create_new(path).ok());
+    let mut command = bridge()?;
+    command.arg("--viewport").arg((handle as isize).to_string());
+    if trace.is_some() {
+        command.arg("--check-flight");
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel::<Value>();
+    let (events, messages) = async_channel::unbounded::<Value>();
+    // Never block the window thread on a render call (DXGI may itself
+    // synchronously send a message to the HWND during resize/present).
+    thread::spawn(move || {
+        for command in receive {
+            if writeln!(input, "{command}").is_err() {
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                if let Some(file) = &mut trace
+                    && event["kind"] == "flightFrame"
+                {
+                    let _ = writeln!(file, "{line}");
+                } else if events.send_blocking(event).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = child.wait();
+        let _ = events.send_blocking(json!({"kind":"disconnected"}));
+    });
+    Ok((send, messages))
+}
+
 impl Viewport {
+    pub fn toolbar_visible(&self) -> bool {
+        let Some(clip) = self.clip.get() else {
+            return false;
+        };
+        let [left, right] = clip.holes;
+        self.placement.get().visible
+            && left[2] < right[0]
+            && clip.holes.iter().all(|hole| {
+                hole[0] >= 0 && hole[1] >= 0 && hole[2] <= clip.size[0] && hole[3] <= clip.size[1]
+            })
+    }
+
+    pub fn screen_center(&self) -> Option<(i32, i32)> {
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        // Only capture the mouse while this child belongs to the foreground
+        // window. GetWindowRect and SetCursorPos both use physical pixels.
+        unsafe {
+            if !self.placement.get().visible
+                || GetAncestor(self.handle, GA_ROOT) != GetForegroundWindow()
+                || IsWindowVisible(self.handle) == 0
+                || GetWindowRect(self.handle, &mut rect) == 0
+            {
+                return None;
+            }
+        }
+        Some((
+            rect.left + (rect.right - rect.left) / 2,
+            rect.top + (rect.bottom - rect.top) / 2,
+        ))
+    }
+
     pub fn open(window: &Window) -> io::Result<(Self, async_channel::Receiver<Value>)> {
         let parent = native_id(window);
         // SAFETY: executed on the parent window thread. STATIC is a built-in
@@ -108,52 +213,14 @@ impl Viewport {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // The input regression test requests a trace of presented camera poses.
-        // No per-frame IPC in normal use, and never overwrite an existing file.
-        let mut trace = std::env::var_os("CUIGUANG_FLIGHT_TRACE")
-            .and_then(|path| std::fs::File::create_new(path).ok());
-        let mut command = bridge()?;
-        command.arg("--viewport").arg((handle as isize).to_string());
-        if trace.is_some() {
-            command.arg("--check-flight");
-        }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let (send, receive) = mpsc::channel::<Value>();
-        let (events, messages) = async_channel::unbounded::<Value>();
-        // Never block the window thread on a render call (DXGI may itself
-        // synchronously send a message to the HWND during resize/present).
-        thread::spawn(move || {
-            for command in receive {
-                if writeln!(input, "{command}").is_err() {
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                    if let Some(file) = &mut trace
-                        && event["kind"] == "flightFrame"
-                    {
-                        let _ = writeln!(file, "{line}");
-                    } else if events.send_blocking(event).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = child.wait();
-            let _ = events.send_blocking(json!({"kind":"disconnected"}));
-        });
+        let (send, messages) = spawn_bridge(handle)?;
         Ok((
             Self {
                 handle,
-                sender: send,
+                panes: Rc::default(),
+                sender: Rc::new(RefCell::new(send)),
                 placement: Rc::default(),
+                clip: Rc::default(),
                 preview: Rc::default(),
                 bounds: Rc::default(),
             },
@@ -161,8 +228,35 @@ impl Viewport {
         ))
     }
 
+    pub fn restart(&self) -> io::Result<async_channel::Receiver<Value>> {
+        let (send, messages) = spawn_bridge(self.handle)?;
+        *self.sender.borrow_mut() = send;
+        self.hide_companions();
+        self.preview.borrow_mut().take();
+        let previous = self.placement.replace(Placement::default());
+        let [_, _, w, h] = previous.rect;
+        if w > 0 && h > 0 {
+            // Re-hide the child HWND until the new bridge presents a matching frame.
+            // SAFETY: executed on the parent UI thread and self.handle is owned by parent.
+            unsafe {
+                SetWindowPos(
+                    self.handle,
+                    HWND_TOP,
+                    previous.rect[0],
+                    previous.rect[1],
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+            }
+            self.placement.set(Placement::new(previous.rect, false));
+            self.post(json!({"op":"size", "width":w, "height":h}));
+        }
+        Ok(messages)
+    }
+
     pub fn post(&self, command: Value) {
-        let _ = self.sender.send(command);
+        let _ = self.sender.borrow().send(command);
     }
 
     pub fn matches_frame(&self, width: i64, height: i64) -> bool {
@@ -196,9 +290,52 @@ impl Viewport {
         }
     }
 
-    pub fn arrange(&self, bounds: Bounds<Pixels>, scale: f32, ready: bool) {
+    // Direct3D presents into a native child window above the GPUI surface.
+    // Cut out only the two measured control clusters, keeping the full field
+    // of view (and therefore picking and the gizmo's coordinates) unchanged.
+    fn clip_toolbar(&self, next: Option<ViewportClip>) {
+        if self.clip.get() == next {
+            return;
+        }
+        // SAFETY: runs on the owning UI thread. A successful SetWindowRgn
+        // transfers the region to Windows. Temporary regions remain ours.
+        unsafe {
+            let mut mask = null_mut();
+            if let Some(c) = next {
+                mask = CreateRectRgn(0, 0, c.size[0], c.size[1]);
+                if mask.is_null() {
+                    return;
+                }
+                for [l, t, r, b] in c.holes {
+                    let hole = CreateRoundRectRgn(l, t, r + 1, b + 1, c.corner, c.corner);
+                    let ok = !hole.is_null() && CombineRgn(mask, mask, hole, RGN_DIFF) != 0;
+                    if !hole.is_null() {
+                        DeleteObject(hole);
+                    }
+                    if !ok {
+                        DeleteObject(mask);
+                        return;
+                    }
+                }
+            }
+            if SetWindowRgn(self.handle, mask, 1) != 0 {
+                self.clip.set(next);
+            } else if !mask.is_null() {
+                DeleteObject(mask);
+            }
+        }
+    }
+
+    pub fn arrange(
+        &self,
+        bounds: Bounds<Pixels>,
+        scale: f32,
+        ready: bool,
+        controls: [Bounds<Pixels>; 2],
+    ) {
         self.bounds.set(bounds);
         let [x, y, w, h] = physical_rect(bounds, scale);
+        self.clip_toolbar(ViewportClip::measure([x, y, w, h], controls, scale));
         // Allocate the real swap-chain size immediately, but keep the child
         // hidden until it owns a complete frame. WS_CLIPCHILDREN would otherwise
         // punch an unpainted hole through the editor during renderer startup.
@@ -210,6 +347,8 @@ impl Viewport {
             } else {
                 SWP_HIDEWINDOW
             };
+            // Keep the preview above the scene even if moving the left or top
+            // edge changes only the main window's rect, leaving the inset fixed.
             // SAFETY: GPUI arranges the child on its owning UI thread.
             unsafe {
                 SetWindowPos(
@@ -219,7 +358,7 @@ impl Viewport {
                     y,
                     w,
                     h,
-                    SWP_NOACTIVATE | visibility,
+                    SWP_NOACTIVATE | SWP_NOZORDER | visibility,
                 );
             }
             if old.rect[2..] != next.rect[2..] {
@@ -232,6 +371,17 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_exclusions_follow_the_viewport_origin_and_dpi() {
+        use gpui::{point, px, size};
+        let view = [300, 150, 1350, 750];
+        let a = Bounds::new(point(px(208.), px(108.)), size(px(120.), px(32.)));
+        let b = Bounds::new(point(px(800.), px(108.)), size(px(192.), px(32.)));
+        let clip = ViewportClip::measure(view, [a, b], 1.5).unwrap();
+        assert_eq!(clip.holes, [[12, 12, 192, 60], [900, 12, 1188, 60]]);
+        assert!(ViewportClip::measure(view, [Bounds::default(); 2], 1.5).is_none());
+    }
 
     #[test]
     fn showing_the_first_frame_does_not_require_a_resize() {

@@ -11,129 +11,6 @@ using static CuiGuang.Editor.Kit;
 
 namespace CuiGuang.Editor;
 
-partial class Studio
-{
-    void OpenTimeline()
-    {
-        var owner = lockedObject ?? selected;
-        ShowInlinePage(".cgtimeline", owner, "时间轴与运镜", () =>
-            new TimelinePanel(scene, owner, camera, renderer.IsSoftware).Page(ApplyDraft));
-    }
-
-    void OpenHudDesigner()
-    {
-        var owner = lockedObject ?? selected;
-        ShowInlinePage(".cgui", owner, "游戏界面", () => new HudPanel(scene, owner, renderer).Page(ApplyDraft));
-    }
-
-    void OpenMaterialGraph()
-    {
-        var owner = lockedObject ?? selected;
-        if (owner.Meshes.Count == 0) { Log("请先选择带有网格的对象，再打开节点材质。"); return; }
-        var extension = project?.Find(owner.MaterialId)?.Extension == ".cgmi" ? ".cgmi" : ".cgmat";
-        ShowInlinePage(extension, owner, "节点材质", () => new GraphPanel(owner).Page(ApplyDraft));
-    }
-
-    void ApplyDraft(Action change)
-    {
-        Remember();
-        change();
-        RefreshAll();
-    }
-
-    void CreateCreativeAsset(string path)
-    {
-        switch (System.IO.Path.GetExtension(path).ToLowerInvariant())
-        {
-            case ".cgmat": MaterialAsset.Create().Save(path); break;
-            case ".cgmi": new MaterialInstanceAsset().Save(path); break;
-            case ".cgworld": new WorldAsset(WorldPlan.Generate(73)).Save(path); break;
-            case ".cgtimeline": new TimelineAsset(new TimelineComponent()).Save(path); break;
-            case ".cgui": new HudAsset([new HudComponent()]).Save(path); break;
-            default: throw new InvalidOperationException("未知的创作资源类型。");
-        }
-    }
-
-    EditorPage EditCreativeAsset(ProjectAsset item)
-    {
-        return item.Extension switch
-        {
-            ".cgmat" => new GraphPanel(MaterialAsset.Load(item.Path), item.Name).Page(),
-            ".cgmi" => new InstancePanel(MaterialInstanceAsset.Load(item.Path), project).Page(),
-            ".cgworld" => WorldPage(item.Name, WorldAsset.Load(item.Path)),
-            ".cgtimeline" => new TimelinePanel(scene, selected, camera, renderer.IsSoftware, TimelineAsset.Load(item.Path)).Page(),
-            ".cgui" => new HudPanel(scene, selected, renderer, HudAsset.Load(item.Path)).Page(),
-            _ => throw new InvalidOperationException("未知的创作资源类型。")
-        };
-    }
-
-    GameObject ApplyCreativeAsset(ProjectAsset item, GameObject target)
-    {
-        switch (item.Extension)
-        {
-            case ".cgworld": return WorldAsset.Load(item.Path).Apply(scene, target);
-            case ".cgtimeline":
-                var animation = TimelineAsset.Load(item.Path);
-                animation.Prepare(scene, target)();
-                if (animation.Subject == null) return MainCamera;
-                break;
-            case ".cgui": HudAsset.Load(item.Path).Apply(target); break;
-            case ".cgmat":
-            case ".cgmi":
-                if (target.Meshes.Count == 0) throw new InvalidOperationException("请先选择带有网格的对象。");
-                var surface = item.Extension == ".cgmat" ? MaterialAsset.Load(item.Path)
-                    : MaterialInstanceAsset.Load(item.Path).Resolve(project);
-                surface.Apply(target, item.Id);
-                break;
-            default: throw new InvalidOperationException("未知的创作资源类型。");
-        }
-        return target;
-    }
-
-    void CheckCreativeTools()
-    {
-        // Only operate on a separate scene. Tests exercise the same WPF panels and apply callbacks as the menus.
-        var sample = World.Create(false);
-        var target = World.Primitive("立方体");
-        sample.Objects.Add(target);
-        foreach (var (suffix, factory) in new (string, Func<CreativePanel>)[]
-        {
-            (".cgtimeline", () => new TimelinePanel(sample, target, camera, renderer.IsSoftware)),
-            (".cgmat", () => new GraphPanel(target)),
-            (".cgui", () => new HudPanel(sample, target, renderer)),
-            (".cgmi", () => new InstancePanel(new(), null))
-        })
-        {
-            var panel = factory();
-            using var page = panel.Page(change => change());
-            panel.Measure(new Size(1120, 700)); panel.Arrange(new Rect(0, 0, 1120, 700)); panel.UpdateLayout();
-            if (page.Dirty()) throw new InvalidOperationException("打开文档时出现多余修改。");
-            panel.Exercise();
-            if (!page.Dirty()) throw new InvalidOperationException(panel.Title + " 缺少修改标记。");
-            if (suffix != ".cgmi") page.Save("");
-            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N") + suffix);
-            try
-            {
-                page.Save(path);
-                if (page.Dirty()) throw new InvalidOperationException(panel.Title + " 保存标记错误。");
-                page.Undo!();
-                if (!page.Dirty()) throw new InvalidOperationException(panel.Title + " 撤销错误。");
-                page.Redo!();
-                if (page.Dirty()) throw new InvalidOperationException(panel.Title + " 重做错误。");
-                using var reopened = EditCreativeAsset(new("", path, false, 0, 0));
-                reopened.Save(path);
-            }
-            finally { System.IO.File.Delete(path); }
-        }
-        if (target.Get<TimelineComponent>()?.Tracks.Count != 9 ||
-            target.Get<MaterialGraphComponent>()?.Graphs.Count != 1 ||
-            target.MaterialSlots[0].Albedo?.Valid != true || target.Get<HudComponent>()?.Kind != HudKind.Button)
-            throw new InvalidOperationException("创作面板未写回场景。");
-        if (sample.Clone().Objects[^1].Get<TimelineComponent>()?.Tracks.Count != 9)
-            throw new InvalidOperationException("时间轴副本不完整。");
-    }
-}
-
 /// <summary>Document history contains only editable source, never scene objects or texture buffers.</summary>
 abstract class CreativePanel : DockPanel, IDisposable
 {
@@ -150,22 +27,25 @@ abstract class CreativePanel : DockPanel, IDisposable
     TextBox? input;
     string? beforeInput;
 
-    protected CreativePanel(string title, string icon, string guidance, bool customInspector = false)
+    protected CreativePanel(string title, string icon, string guidance, bool customLayout = false)
     {
         Title = title; Guidance = guidance;
-        var header = Box(Docked(Row(Caption(icon, title, Accent), Line()), null, Document).Margin(16), Header, 45);
-        SetDock(header, Dock.Top); Children.Add(header);
-        var footer = Box(Hint.Margin(14), "#1D2026", 33);
+        if (!customLayout)
+        {
+            var header = Box(Docked(Row(Caption(icon, title, Accent), Line()), null, Document).Margin(16), Header, 45);
+            SetDock(header, Dock.Top); Children.Add(header);
+        }
+        var footer = Box(Hint.Margin(customLayout ? 12 : 14), customLayout ? Bg : "#1D2026", customLayout ? 26 : 33);
         SetDock(footer, Dock.Bottom); Children.Add(footer);
-        if (!customInspector)
+        if (!customLayout)
         {
             var side = Box(Scroll(Inspector.Margin(13, 6)), "#252931");
             side.Width = 242;
             SetDock(side, Dock.Right); Children.Add(side);
+            var toolbar = new ScrollViewer { Content = Tools.Margin(10), HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            Children.Add(Below(Box(toolbar, "#20242C", 48), Stage));
         }
-        var toolbar = new ScrollViewer { Content = Tools.Margin(10), HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
-        Children.Add(Below(Box(toolbar, "#20242C", 48), Stage));
         Status();
     }
 

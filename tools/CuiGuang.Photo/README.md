@@ -4,7 +4,7 @@
 
 ## 运行
 
-在 Windows x64 安装 .NET 8 SDK，在源代码根目录执行以下命令。需要 Direct3D 11，首次还原 NuGet 包需要网络或本地缓存。
+在 Windows x64 安装 .NET 10 SDK，在源代码根目录执行以下命令。需要 Direct3D 11，首次还原 NuGet 包需要网络或本地缓存。
 
 ```powershell
 dotnet run --project tools/CuiGuang.Photo -c Release

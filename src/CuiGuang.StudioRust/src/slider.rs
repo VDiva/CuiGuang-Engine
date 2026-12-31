@@ -78,12 +78,7 @@ impl Studio {
         let Some(mut drag) = self.session.slider.take() else {
             return;
         };
-        if self.loading
-            || self.saving
-            || self.session.busy
-            || self.session.playing
-            || self.doc.id != drag.object
-        {
+        if !self.inspector_ready() || self.doc.id != drag.object {
             return;
         }
         drag.pointer = pointer;
@@ -99,7 +94,7 @@ impl Studio {
         let Some(value) = drag.preview(prop) else {
             return;
         };
-        if prop.value.as_str() == Some(&value) {
+        if !self.session.playing && prop.value.as_str() == Some(&value) && self.doc.mixed(drag.component, prop) != Some(true) {
             return;
         }
         self.request(json!({"op":"property","id":drag.object,"index":drag.component,"name":prop.name,"value":value}));

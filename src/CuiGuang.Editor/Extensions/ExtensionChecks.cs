@@ -96,15 +96,12 @@ partial class Studio
             public class ExtensionSample : Behaviour
             {
                 void Start() {
-                    var world = new EntityWorld();
-                    var id = world.Create();
-                    world.Set(id, transform.position);
-                    Debug.Log(world.Count);
+                    Debug.Log(transform.position);
                 }
             }
             """);
         var sample = Path.Combine(AppContext.BaseDirectory,"examples","Multiplayer","LanAvatar.cs");
-        var compiled=GameCompiler.Compile(File.Exists(sample) ? [testScript,sample] : [testScript]);
+        var compiled=GameCompiler.Compile(File.Exists(sample) ? [testScript,sample,.. Directory.GetFiles(Path.Combine(Path.GetDirectoryName(sample)!,"Standalone"),"*.cs")] : [testScript]);
         Require(compiled.Issues.Length==0,string.Join("\n",compiled.Issues.Select(e=>e.Message)));
         File.WriteAllText(Path.Combine(dir,"extensions.txt"),
             $"{renderer.DeviceName}\nWorld, timeline, graph, HUD, keeper, replay and script checks passed.\n"+

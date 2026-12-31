@@ -10,19 +10,22 @@ namespace CuiGuang.StudioBridge;
 
 // The renderer stays on its original thread. While modal, the document and the render command
 // queue are paused, and a separate STA pumps WPF messages for the shared editor window.
-internal static class SettingsHost
+internal static partial class SettingsHost
 {
     [DllImport("user32.dll")] static extern nint GetParent(nint window);
+    internal static nint OwnerOf(nint viewport) => GetParent(viewport);
     [DllImport("user32.dll")] static extern bool EnableWindow(nint window, bool enable);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint window);
 
-    internal static string Show(nint viewport, JsonElement request, StudioDocument doc, string? root,
-        Func<string,string,Task<string>> build,Func<string,string,string,Task<PublishedUpdate>> exportDelta)
+    internal static string Show(nint viewport, JsonElement request, StudioDocument doc, string? root, bool editing,
+        out bool sceneChanged,
+        Func<string,string,string,Task<string>> build,Func<string,string,string,Task<PublishedUpdate>> exportDelta)
     {
         var page = request.GetProperty("page").GetString() switch
         {
             "build" => SettingsPage.Build, "run" => SettingsPage.Run,
             "project" => SettingsPage.Project, "preferences" => SettingsPage.Preferences,
+            "layers" => SettingsPage.Layers,
             _ => throw new ArgumentException("未知的设置窗口。")
         };
         nint owner = viewport == 0 ? 0 : GetParent(viewport);
@@ -30,19 +33,21 @@ internal static class SettingsHost
             throw new InvalidOperationException("编辑器窗口已关闭。");
 
         string result = "";
+        CuiGuang.Core.Scene? lighting = null;
         ExceptionDispatchInfo? failure = null;
         var thread = new Thread(() =>
         {
             try
             {
-                var window = new StudioSettingsWindow(root,doc.Scene.Name,doc.FilePath,page,build,doc.ExplicitProject,exportDelta);
+                var window = new StudioSettingsWindow(root,doc.Scene.Name,doc.FilePath,page,build,doc.ExplicitProject,exportDelta,
+                    usedLayers: doc.Scene.Objects.Select(o => o.Layer).Distinct().ToArray(),currentScene:editing ? doc.Scene : null);
                 // WPF only disables owners on the same dispatcher. Our owner is the GPUI window.
                 if (owner != 0)
                 {
                     new WindowInteropHelper(window).Owner = owner;
                     EnableWindow(owner, false);
                 }
-                window.ShowDialog();
+                if(window.ShowDialog()==true) lighting = window.PendingLighting;
                 result = window.ResultMessage;
             }
             catch (Exception e) { failure = ExceptionDispatchInfo.Capture(e); }
@@ -60,6 +65,18 @@ internal static class SettingsHost
         thread.Start();
         thread.Join();
         failure?.Throw();
+        sceneChanged = lighting != null;
+        if (lighting != null) doc.ApplyLighting(lighting);
         return result;
+    }
+}
+
+internal sealed partial class StudioDocument
+{
+    internal void ApplyLighting(CuiGuang.Core.Scene snapshot)
+    {
+        var before = Capture(true);
+        CuiGuang.Core.LightBaker.Apply(Scene, snapshot);
+        Commit(before);
     }
 }

@@ -3,21 +3,50 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 
 // IncludeAllContentForSelfExtract makes BaseDirectory the extracted bundle directory.
-var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Studio", "cuiguang-studio.exe"));
+var mcp = args is ["--mcp"];
+var bridge = mcp || args is ["--model-studio", ..] or ["--check-model-studio", ..];
+var root = Path.Combine(AppContext.BaseDirectory, "Studio");
+var start = new ProcessStartInfo(bridge
+    ? Path.Combine(root, "bridge", "CuiGuang.StudioBridge.exe")
+    : Path.Combine(root, "cuiguang-studio.exe"))
+{
+    UseShellExecute = false,
+    CreateNoWindow = bridge,
+    RedirectStandardInput = mcp,
+    RedirectStandardOutput = mcp
+};
+if (Environment.ProcessPath is { } launcher)
+    start.Environment["CUIGUANG_LAUNCHER_PATH"] = launcher;
 foreach (var argument in args)
     start.ArgumentList.Add(argument);
 
 try
 {
     using var studio = Process.Start(start);
+    if (mcp)
+    {
+        // A GUI-subsystem launcher cannot rely on the console child inheriting
+        // the client's redirected handles. Relay bytes verbatim, including EOF.
+        var input = studio.StandardInput.BaseStream;
+        _ = Task.Run(async () =>
+        {
+            try { await Console.OpenStandardInput().CopyToAsync(input); }
+            catch (IOException) { }
+            finally { input.Dispose(); }
+        });
+        try { await studio.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput()); }
+        catch (IOException) { if (!studio.HasExited) studio.Kill(); }
+    }
     studio.WaitForExit();
     return studio.ExitCode;
 }
 catch (Win32Exception error)
 {
-    MessageBoxW(IntPtr.Zero, $"无法启动淬光 Studio。\n{error.Message}\n{start.FileName}", "淬光 Studio", 0x10);
+    if (mcp) Console.Error.WriteLine(error.Message);
+    else MessageBoxW(IntPtr.Zero, $"无法启动淬光 Studio。\n{error.Message}\n{start.FileName}", "淬光 Studio", 0x10);
     return 1;
 }
 

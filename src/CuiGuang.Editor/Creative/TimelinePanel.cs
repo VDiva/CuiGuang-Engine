@@ -31,6 +31,11 @@ sealed class TimelinePanel : CreativePanel
     readonly Image shot = new() { Stretch = Stretch.Uniform };
     readonly StackPanel lanes = new();
     readonly List<System.Windows.Shapes.Line> playheads = [];
+    readonly List<System.Windows.Shapes.Line> sequenceHeads = [];
+    readonly Dictionary<int,string> bindings = [];
+    readonly HashSet<int> proxies = [];
+    bool viewThroughCamera;
+    float End => drafts.Values.Max(track => track.Duration);
     readonly Button motion;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(48) };
     readonly Stopwatch clock = new();
@@ -57,7 +62,8 @@ sealed class TimelinePanel : CreativePanel
     {
         destination = source; target = owner; asset = file;
         scene = source.Clone(); view = camera; software = useSoftware;
-        initial = source.Objects.IndexOf(owner); primary = scene.Objects.FindIndex(o => o.Source == World.Camera);
+        initial = source.Objects.IndexOf(owner); primary = scene.Objects.IndexOf(World.FindMainCamera(scene)!);
+        if (primary < 0 || initial < 0) throw new InvalidOperationException("请先在含主摄像机的场景中选择一个对象。");
         if (file != null)
         {
             if (owner.Source is World.Camera or World.Light || initial < 0)
@@ -71,6 +77,20 @@ sealed class TimelinePanel : CreativePanel
             foreach (int i in new[] { initial, primary }) scene.Objects[i].Components.RemoveAll(c => c is TimelineComponent);
             if (file.Subject != null) scene.Objects[initial].Add(file.Subject);
             if (file.Camera != null) scene.Objects[primary].Add(file.Camera);
+            foreach (var binding in file.Bindings)
+            {
+                var candidates = scene.Objects.Select((o,i)=>(o,i)).Where(p=>p.i!=initial && p.i!=primary && p.o.Name==binding.Name).ToArray();
+                int index = candidates.Length == 1 ? candidates[0].i : scene.Objects.Count;
+                if (index == scene.Objects.Count)
+                {
+                    var proxy = World.Primitive("立方体");
+                    proxy.Name = binding.Name;
+                    scene.Objects.Add(proxy);
+                    proxies.Add(index);
+                }
+                bindings[index] = binding.Name;
+                drafts[index] = (TimelineComponent)binding.Clip.Clone();
+            }
         }
         preview = scene.Clone();
         foreach (int i in new[] { initial, primary })
@@ -84,6 +104,8 @@ sealed class TimelinePanel : CreativePanel
         motion = Tool("play", "播放或暂停曲线", Play, 34);
         Tools.Children.Add(motion);
         Tools.Children.Add(Tool("stop", "回到起点", () => Seek(0)));
+        Tools.Children.Add(Btn("−帧","前一帧 · 30 fps",()=>Seek((MathF.Round(seconds*30)-1)/30)));
+        Tools.Children.Add(Btn("+帧","后一帧 · 30 fps",()=>Seek((MathF.Round(seconds*30)+1)/30)));
         Tools.Children.Add(stamp.Margin(6));
         Tools.Children.Add(Line());
         Tools.Children.Add(Btn("记录姿态", "用当前对象的原始变换写入九条通道", Capture));
@@ -91,6 +113,10 @@ sealed class TimelinePanel : CreativePanel
         Tools.Children.Add(Line());
         if (initial != primary) Tools.Children.Add(Btn("所选对象", "编辑选中对象", () => Switch(initial)));
         Tools.Children.Add(Btn("主摄像机", "切换到摄像机轨道", () => Switch(primary)));
+        var addTrack = Btn(Caption("plus","对象轨道",Accent), "添加场景对象，使用唯一名称绑定", () => {});
+        addTrack.Click += (_,_) => PickBinding(addTrack);
+        Tools.Children.Add(addTrack);
+        Tools.Children.Add(Toggle("锁定镜头",false, enabled => {viewThroughCamera=enabled; Refresh();}));
         var templates = Btn(Caption("plus", "动作预设", Cyan), "为对应通道创建一组关键帧", () => { });
         templates.Click += (_, _) => Menu(templates,
             ("上下浮动", "覆盖位置 Y", () => Preset(TrackChannel.PositionY)),
@@ -98,7 +124,7 @@ sealed class TimelinePanel : CreativePanel
             ("呼吸缩放", "覆盖缩放 XYZ", () => Preset(TrackChannel.ScaleX)));
         Tools.Children.Add(templates);
         var top = new Grid();
-        var rail = Box(Scroll(lanes.Margin(6)), "#1D2128"); rail.Width = 182;
+        var rail = Box(Scroll(lanes.Margin(6)), Bg); rail.Width = 227;
         top.Children.Add(Docked(rail, null, Box(shot, "#101216")));
         Stage.RowDefinitions.Add(new RowDefinition { Height = new GridLength(55, GridUnitType.Star) });
         Stage.RowDefinitions.Add(new RowDefinition { Height = new GridLength(45, GridUnitType.Star) });
@@ -119,8 +145,8 @@ sealed class TimelinePanel : CreativePanel
         timer.Tick += (_, _) =>
         {
             var time = from + (float)clock.Elapsed.TotalSeconds;
-            if (time >= Sequence.Duration && !Sequence.Loop) { Seek(Sequence.Duration); return; }
-            seconds = time % Sequence.Duration;
+            if (time >= End && !Sequence.Loop) { Seek(End); return; }
+            seconds = time % End;
             ShowFrame();
         };
         Switch(file is { Subject: null, Camera: not null } ? primary : initial);
@@ -130,9 +156,76 @@ sealed class TimelinePanel : CreativePanel
     {
         Pause();
         editing = index;
-        seconds = Math.Min(seconds, Sequence.Duration);
+        seconds = Math.Min(seconds, End);
         channel = Sequence.Tracks.FirstOrDefault(t => t.Value.Keys.Count > 0).Key;
         Refresh();
+    }
+
+    void PickBinding(Button anchor)
+    {
+        Pause();
+        var names = scene.Objects.ToLookup(o=>o.Name);
+        var available = scene.Objects.Select((o,i)=>(o,i)).Where(p=>!drafts.ContainsKey(p.i) && !proxies.Contains(p.i)
+            && !string.IsNullOrWhiteSpace(p.o.Name) && names[p.o.Name].Count()==1).ToList();
+        if (available.Count==0) { Error("没有可绑定的对象。请确保对象名称唯一。"); return; }
+        var menu = new ContextMenu { PlacementTarget=anchor, MaxHeight=430 };
+        var filter = new TextBox { Width=224,ToolTip="按名称过滤对象" };
+        menu.Items.Add(new MenuItem {Header=filter,StaysOpenOnClick=true});
+        void ListMatches()
+        {
+            while (menu.Items.Count>1) menu.Items.RemoveAt(menu.Items.Count-1);
+            foreach (var (o,index) in available.Where(p=>p.o.Name.Contains(filter.Text,StringComparison.OrdinalIgnoreCase)).Take(80))
+            {
+                var item = new MenuItem { Header=o.Name };
+                item.Click+=(_,_)=>AddBinding(index);
+                menu.Items.Add(item);
+            }
+        }
+        filter.TextChanged+=(_,_)=>ListMatches();
+        menu.Opened+=(_,_)=>filter.Focus();
+        ListMatches(); menu.IsOpen=true;
+    }
+
+    void AddBinding(int index)
+    {
+        var obj = scene.Objects[index];
+        bindings[index] = obj.Name;
+        var old = obj.Components.OfType<TimelineComponent>().FirstOrDefault();
+        drafts[index] = old == null ? new TimelineComponent { Duration=End } : (TimelineComponent)old.Clone();
+        if (old==null) drafts[index].Capture(obj,0);
+        modified.Add(index);
+        Checkpoint(); Switch(index);
+    }
+
+    void DrawBindings()
+    {
+        sequenceHeads.Clear();
+        lanes.Children.Add(Text($"序列    /    {drafts.Count} 条对象轨道",Accent,11,true).Margin(6,6));
+        float end=End;
+        foreach(var (index,track) in drafts.OrderBy(p=>p.Key==primary ? 0 : p.Key==initial ? 1 : 2))
+        {
+            bool active=index==editing;
+            string name=index==primary ? "主摄像机" : scene.Objects[index].Name;
+            var rail = new Canvas { Width=82,Height=18,Background=B(Dark),ClipToBounds=true,Cursor=Cursors.Hand };
+            Stroke(rail,0,9,82*track.Duration/end,9,active ? "#336898" : "#2D5149",12);
+            foreach (var t in track.Tracks.Values.SelectMany(c=>c.Keys).Select(k=>k.Seconds).Distinct().Where(t=>t<=track.Duration))
+                Stroke(rail,82*t/end,4,82*t/end,14,active ? Accent : Cyan,2);
+            var head=new System.Windows.Shapes.Line {Y1=0,Y2=18,Stroke=B(SelectedGold),StrokeThickness=1.5};
+            sequenceHeads.Add(head); rail.Children.Add(head);
+            rail.PreviewMouseLeftButtonDown+=(_,e)=>
+            {
+                e.Handled=true;
+                seconds=Math.Clamp((float)e.GetPosition(rail).X/82,0,1)*end;
+                Switch(index);
+            };
+            var caption=Text((proxies.Contains(index)?"代理 · ":"")+name,active ? Fg : Soft,11.5);
+            caption.MaxWidth=92;
+            var button=Btn(Docked(null,rail,caption),$"{name}    {track.Duration:0.##} s",()=>Switch(index));
+            button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            button.Background=B(active ? Active : Bg);
+            lanes.Children.Add(button.Margin(0,1));
+        }
+        lanes.Children.Add(Text("局部通道",Muted,11,true).Margin(6,6));
     }
 
     void Capture()
@@ -166,6 +259,37 @@ sealed class TimelinePanel : CreativePanel
         Changed();
     }
 
+    void CutTo(int index)
+    {
+        Pause();
+        var shotCamera=scene.Objects[index];
+        var subject=scene.Objects[primary];
+        var oldPosition=subject.Position;
+        var oldRotation=subject.Rotation;
+        // Convert the chosen camera into the animated camera's parent space.
+        try
+        {
+            subject.WorldPosition=shotCamera.WorldPosition;
+            subject.WorldRotation=shotCamera.WorldRotation;
+            for(int i=0;i<6;i++)
+            {
+                var ch=(TrackChannel)i;
+                var curve=Sequence.Track(ch);
+                if(seconds>0)
+                {
+                    var prev=curve.Keys.LastOrDefault(k=>k.Seconds<seconds);
+                    if(prev!=null) curve.Put(prev with {Mode=CurveMode.Hold});
+                    else curve.Put(new(0,i<3 ? oldPosition[i] : oldRotation[i-3],CurveMode.Hold));
+                }
+                curve.Put(new(seconds,TimelineComponent.Read(subject,ch)));
+            }
+        }
+        finally { subject.Position=oldPosition; subject.Rotation=oldRotation; }
+        Sequence.Rig=CameraRig.Keyframes;
+        Sequence.Duration=Math.Max(Sequence.Duration,seconds);
+        Changed();
+    }
+
     void CaptureCamera()
     {
         if (!IsCamera) Switch(primary);
@@ -187,7 +311,7 @@ sealed class TimelinePanel : CreativePanel
     void Play()
     {
         if (timer.IsEnabled) { Pause(); Refresh(); return; }
-        from = seconds >= Sequence.Duration ? 0 : seconds;
+        from = seconds >= End ? 0 : seconds;
         clock.Restart(); timer.Start();
         motion.Content = Icon("pause", Cyan);
         Inspector.IsEnabled = false;
@@ -196,7 +320,7 @@ sealed class TimelinePanel : CreativePanel
     void Seek(float time)
     {
         Pause();
-        seconds = Math.Clamp(time, 0, Sequence.Duration);
+        seconds = Math.Clamp(time, 0, End);
         Refresh();
     }
 
@@ -209,9 +333,10 @@ sealed class TimelinePanel : CreativePanel
 
     void Refresh()
     {
-        Document.Text = (asset == null ? "" : "预览    /    ") + Original.Name + "    /    " + (IsCamera ? "游戏镜头" : "场景视角");
+        Document.Text = (asset == null ? "" : "预览    /    ") + Original.Name + "    /    " + (IsCamera || viewThroughCamera ? "游戏镜头" : "场景视角");
         Status();
         lanes.Children.Clear(); playheads.Clear();
+        DrawBindings();
         for (int i = 0; i < Channels.Length; i++)
         {
             var ch = (TrackChannel)i;
@@ -243,6 +368,11 @@ sealed class TimelinePanel : CreativePanel
             lanes.Children.Add(btn.Margin(0, 1));
         }
         Inspector.Children.Clear();
+        if (editing!=initial && editing!=primary)
+            Inspector.Children.Add(Btn("移出序列","取消此轨道的草稿，保留场景中的原始动画",()=>
+            {
+                drafts.Remove(editing); modified.Remove(editing); Checkpoint(); Switch(initial);
+            }));
         Section("播放设置");
         Field("时长 / 秒", Number(Sequence.Duration, n =>
         {
@@ -271,6 +401,13 @@ sealed class TimelinePanel : CreativePanel
         if (IsCamera)
         {
             Section("摄影机约束");
+            var shots=scene.Objects.Select((o,i)=>(o,i)).Where(p=>p.i!=primary && World.IsCamera(p.o)).ToArray();
+            if(shots.Length>0)
+            {
+                var cut=Btn("插入镜头切换 ▾","复制其他摄像机的姿态，前段保持到当前时间",()=>{});
+                cut.Click+=(_,_)=>Menu(cut,shots.Select(p=>(p.o.Name,"",(Action)(()=>CutTo(p.i)))).ToArray());
+                Inspector.Children.Add(cut);
+            }
             Field("运镜", Choice(["关键帧", "始终注视", "跟随目标", "环绕目标"], (int)Sequence.Rig, i => { Sequence.Rig = (CameraRig)i; Changed(); }));
             if (Sequence.Rig != CameraRig.Keyframes)
             {
@@ -299,16 +436,18 @@ sealed class TimelinePanel : CreativePanel
 
     void ShowFrame()
     {
-        stamp.Text = $"{seconds:0.00}  /  {Sequence.Duration:0.##} s";
-        cursor.X1 = cursor.X2 = X(seconds);
-        foreach (var head in playheads) head.X1 = head.X2 = seconds / Sequence.Duration * 72;
+        stamp.Text = $"{seconds:0.00}  /  {End:0.##} s";
+        float local = seconds <= Sequence.Duration ? seconds : Sequence.Loop ? seconds % Sequence.Duration : Sequence.Duration;
+        cursor.X1 = cursor.X2 = X(local);
+        foreach (var head in playheads) head.X1 = head.X2 = local / Sequence.Duration * 72;
+        foreach (var head in sequenceHeads) head.X1 = head.X2 = seconds / End * 82;
         legend.Text = $"{Channels[(int)channel]}    {F(Value)}       ·       {Curve?.Keys.Count ?? 0} 个关键帧";
         RenderShot();
     }
 
-    void RenderShot()
+    void RenderShot(bool capture=false)
     {
-        if (!IsLoaded || previewError) return;
+        if ((!IsLoaded && !capture) || previewError) return;
         try
         {
             device ??= new Renderer(software);
@@ -316,16 +455,17 @@ sealed class TimelinePanel : CreativePanel
             {
                 GameObject original = scene.Objects[index], obj = preview.Objects[index];
                 var track = drafts.GetValueOrDefault(index) ?? original.Get<TimelineComponent>();
-                if (track == null) return;
                 obj.Position = original.Position; obj.Rotation = original.Rotation; obj.Scale = original.Scale;
+                if (track == null) return;
                 float t = track.Loop && track.Duration > 0 && seconds > track.Duration ? seconds % track.Duration : seconds;
                 track.Sample(obj, t, preview);
             }
-            for (int i = 0; i < preview.Objects.Count; i++) if (i != primary) Sample(i);
+            for (int i = 0; i < preview.Objects.Count; i++)
+                if (i != primary && (drafts.ContainsKey(i) || bindings.ContainsKey(i) || scene.Objects[i].Get<TimelineComponent>()!=null)) Sample(i);
             Sample(primary);
             var lens = view;
-            if (IsCamera) { lens = new(); lens.Match(preview.Objects[primary]); }
-            var sun = preview.Objects.Single(o => o.Source == World.Light);
+            if (IsCamera || viewThroughCamera) { lens = new(); lens.Match(preview.Objects[primary]); }
+            var sun = World.FindPrimaryLight(preview) ?? new GameObject("默认平行光");
             var frame = new RenderFrame(480, 270, lens.View, lens.Projection(16f / 9), lens.Position, World.Sun(sun),
                 sun.Enabled ? preview.SunIntensity : 0, seconds, false, false, false, null);
             var data = device.Render(preview, frame);
@@ -424,7 +564,8 @@ sealed class TimelinePanel : CreativePanel
         drafts.Clear();
         foreach (var pair in restored.Drafts) drafts.Add(pair.Key, pair.Value);
         modified.Clear(); modified.UnionWith(restored.Modified);
-        Pause(); seconds = Math.Min(seconds, Sequence.Duration);
+        if (!drafts.ContainsKey(editing)) editing=initial;
+        Pause(); seconds = Math.Min(seconds, End);
         Refresh();
     }
 
@@ -434,7 +575,8 @@ sealed class TimelinePanel : CreativePanel
         bool includeSubject = initial != primary && (modified.Contains(initial) || toFile && (asset?.Subject != null || asset == null));
         bool includeCamera = modified.Contains(primary) || toFile && (asset?.Camera != null || initial == primary);
         // Editing only the camera in a fresh file must not replace the selected object's own animation.
-        if (includeCamera && !modified.Contains(initial) && drafts[initial].Tracks.Count == 0 && modified.Contains(primary))
+        if ((includeCamera || drafts.Keys.Any(i=>i!=initial && i!=primary)) && !modified.Contains(initial) &&
+            drafts[initial].Tracks.Count == 0 && (modified.Contains(primary) || asset?.Subject==null))
             includeSubject = false;
         TimelineComponent? Track(int index, bool include)
         {
@@ -443,7 +585,10 @@ sealed class TimelinePanel : CreativePanel
             if (modified.Contains(index)) clip.Enabled = true;
             return clip;
         }
-        return new(Track(initial, includeSubject), Track(primary, includeCamera));
+        return new(Track(initial, includeSubject), Track(primary, includeCamera)) {
+            Bindings = drafts.Keys.Where(i=>i!=initial && i!=primary && (toFile || modified.Contains(i)))
+                .Select(i=>new TimelineBinding(bindings[i],Track(i,true)!)).ToList()
+        };
     }
 
     protected override void SaveFile(string path) => Export(true).Save(path);
@@ -457,7 +602,8 @@ sealed class TimelinePanel : CreativePanel
             // Undo can cross a previous Save. Restore slots removed by the undo from the original scene snapshot.
             foreach (int i in restore)
             {
-                var live = i == primary ? destination.Objects.Single(o => o.Source == World.Camera) : target;
+                var live = i == primary ? World.FindMainCamera(destination)! : i==initial ? target :
+                    destination.Objects.Single(o=>o.Name==bindings[i]);
                 var original = scene.Objects[i];
                 int slot = live.Components.FindIndex(c => c is TimelineComponent);
                 if (original.Components.OfType<TimelineComponent>().FirstOrDefault() is { } clip)
@@ -478,6 +624,22 @@ sealed class TimelinePanel : CreativePanel
         Capture(); Preset(TrackChannel.PositionY);
         if (Sequence.Tracks.Count != 9 || Value != Original.Position.Y + .8f || graph.Children.Count == 0)
             throw new InvalidOperationException("曲线编辑器测试失败。");
+    }
+
+    internal void ExerciseSequence(int other, int camera)
+    {
+        Exercise();
+        AddBinding(other); Preset(TrackChannel.Yaw);
+        Switch(primary); seconds=1; CutTo(camera);
+        Seek(.999f); RenderShot(true);
+        var before=preview.Objects[primary].Position;
+        Seek(1); RenderShot(true);
+        if (previewError || shot.Source==null || before==preview.Objects[primary].Position ||
+            preview.Objects[primary].WorldPosition!=scene.Objects[camera].WorldPosition)
+            throw new InvalidOperationException("镜头预览未在切换点更新。"+Hint.Text);
+        if (drafts.Count<3 || bindings.Count!=1 ||
+            Sequence.Track(TrackChannel.PositionX).Keys[0].Mode!=CurveMode.Hold)
+            throw new InvalidOperationException("多对象时间轴或镜头切换无效。");
     }
 
     public override void Dispose()

@@ -18,6 +18,8 @@ public sealed partial class Renderer
         ID3D11PixelShader? hudShader;
         ID3D11BlendState? hudBlend;
         ID3D11Buffer? hudBuffer;
+        ID3D11Buffer? scrollBuffer;
+        UiClipProjection[]? scrollMasks;
         PlaySession? displayed;
         Scene? displayedScene;
         UiView displayedView;
@@ -36,6 +38,7 @@ public sealed partial class Renderer
         {
             if (item.BoxWidth > 0)
                 return item.Quad.TryHit(new(x,y),out uv) &&
+                    displayedView.InsideScrollViews(item.Owner,new(x,y)) &&
                     (item.Quad.Overlay || !displayedView.Occluded(item.Quad,uv));
             uv = new((x-item.X)/item.DrawWidth,(y-item.Y)/item.DrawHeight);
             return uv.X >= 0 && uv.Y >= 0 && uv.X < 1 && uv.Y < 1;
@@ -66,7 +69,8 @@ public sealed partial class Renderer
                 if (!UiInput.Clickable(spec) || spec.Widget?.RaycastTarget == false || !Hit(item,x,y,out var uv) ||
                     !IsVisible(session, item.Owner, spec) || !item.Owner.Components.Contains(spec) ||
                     !session.Scene.Objects.Contains(item.Owner)) continue;
-                return UiInput.Activate(session,item.Owner,spec,uv.X,uv.Y);
+                return UiInput.DeferScrollClick(session,item.Owner,spec,uv) ||
+                    UiInput.Activate(session,item.Owner,spec,uv.X,uv.Y);
             }
             return false;
         }
@@ -81,7 +85,27 @@ public sealed partial class Renderer
             stale.Clear();
         }
 
-        void DrawHud(ID3D11Texture2D image, PlaySession? session) => DrawUi(image,session?.Scene,session);
+        // All descendants with the same nearest scroll viewport share its mask stack.
+        // The depth limit matches UiLayout.Resolve. Invisible ancestors hide their subtree.
+        unsafe int BindScrollMasks(GameObject viewport)
+        {
+            scrollMasks ??= new UiClipProjection[256];
+            int count = 0;
+            for (GameObject? p = viewport; p != null; p = UiLayout.ScrollParent(p))
+            {
+                if (count >= scrollMasks.Length || !displayedView.TryProject(p,out var quad) ||
+                    !UiClipProjection.TryCreate(quad,out scrollMasks[count])) return -1;
+                count++;
+            }
+            scrollBuffer ??= owner._device.CreateBuffer((uint)(scrollMasks.Length*Unsafe.SizeOf<UiClipProjection>()),
+                BindFlags.ConstantBuffer,ResourceUsage.Dynamic,CpuAccessFlags.Write);
+            var context = owner._context;
+            var mapping = context.Map(scrollBuffer,0,MapMode.WriteDiscard);
+            try { scrollMasks.AsSpan(0,count).CopyTo(new Span<UiClipProjection>(mapping.DataPointer.ToPointer(),count)); }
+            finally { context.Unmap(scrollBuffer,0); }
+            context.PSSetConstantBuffer(6,scrollBuffer);
+            return count;
+        }
 
         // Preview anchored UI directly from the document without starting a play session.
         void DrawUi(ID3D11Texture2D image, Scene? scene, PlaySession? session)
@@ -90,6 +114,8 @@ public sealed partial class Renderer
             if (scene == null) return;
             displayedScene = scene;
             displayed = session;
+            // The studio can project a filtered scene without disabling its objects in play mode.
+            if (session != null) session.InputView = displayedView;
             foreach (var item in visible) item.Visible = false;
             visible.Clear();
             foreach (var obj in scene.Objects)
@@ -104,7 +130,8 @@ public sealed partial class Renderer
                 if (!labels.TryGetValue(spec, out var label)) labels.Add(spec, label = new Label(spec));
                 label.Visible = true;
                 label.Owner = obj;
-                label.Layer = FrameWork.UiManager.GetLayer(obj);
+                label.WindowOrder = session == null ? 0 : UiManager.GetLayer(obj);
+                label.Layer = UiLayout.SortingLayer(obj);
                 label.Order = visible.Count;
                 label.CanvasOrder = layout.SortingOrder;
                 label.Quad = quad;
@@ -130,8 +157,9 @@ public sealed partial class Renderer
             visible.Sort(static (a,b) =>
             {
                 if (a.Overlay != b.Overlay) return a.Overlay ? 1 : -1;
-                if (a.CanvasOrder != b.CanvasOrder) return a.CanvasOrder.CompareTo(b.CanvasOrder);
+                if (a.WindowOrder != b.WindowOrder) return a.WindowOrder.CompareTo(b.WindowOrder);
                 if (a.Layer != b.Layer) return a.Layer.CompareTo(b.Layer);
+                if (a.CanvasOrder != b.CanvasOrder) return a.CanvasOrder.CompareTo(b.CanvasOrder);
                 if (!a.Overlay && a.Quad.Depth != b.Quad.Depth) return b.Quad.Depth.CompareTo(a.Quad.Depth);
                 return a.Order.CompareTo(b.Order);
             });
@@ -140,12 +168,13 @@ public sealed partial class Renderer
             hudBlend ??= owner._device.CreateBlendState(BlendDescription.AlphaBlend);
             hudBuffer ??= owner._device.CreateBuffer((uint)Unsafe.SizeOf<HudData>(),BindFlags.ConstantBuffer);
             var context = owner._context;
-            using var target = owner._device.CreateRenderTargetView(image);
+            var target = owner.AcquireRenderTargetView(image, out var owned);
+            using var temporary = owned ? target : null;
             context.OMSetRenderTargets(target);
             try
             {
                 context.OMSetBlendState(hudBlend);
-                context.RSSetState(owner._solid);
+                context.RSSetState(owner._doubleSided);
                 context.RSSetViewport(0,0,w,h);
                 context.VSSetShader(hudVertices);
                 context.VSSetConstantBuffer(3,hudBuffer);
@@ -153,8 +182,18 @@ public sealed partial class Renderer
                 context.PSSetConstantBuffer(3,hudBuffer);
                 context.PSSetShaderResource(3,owner._postDepthView);
                 if (visibleVideos.Count != 0) DrawVideos();
+                GameObject? boundViewport = null;
+                int boundCount = 0;
                 foreach (var label in visible)
                 {
+                    var viewport = label.BoxWidth > 0 ? UiLayout.ScrollParent(label.Owner) : null;
+                    if (viewport != null && viewport != boundViewport)
+                    {
+                        boundViewport = viewport;
+                        boundCount = BindScrollMasks(viewport);
+                    }
+                    int maskCount = viewport != null ? boundCount : 0;
+                    if (maskCount < 0) continue;
                     var spec = label.Spec;
                     int size = float.IsFinite(spec.FontSize)
                         ? (int)MathF.Round(Math.Clamp(spec.FontSize * label.Scale,10,140)) : 18;
@@ -168,7 +207,7 @@ public sealed partial class Renderer
                     var picture = spec.Widget?.Kind is UiKind.Image or UiKind.RawImage;
                     var data = new HudData
                     {
-                        Rect = new(width,height,label.Overlay ? 0 : 1,0),
+                        Rect = new(width,height,label.Overlay ? 0 : 1,maskCount),
                         Ink = UiRichText.SceneColor(spec.Color),
                         UV = spec.Widget?.UV ?? default,
                         Params = new(UiLayout.Opacity(label.Owner),spec.Widget?.Fill??1,spec.Widget?.PreserveAspect==true?1:0,spec.Widget?.Direction??0),
@@ -206,6 +245,7 @@ public sealed partial class Renderer
                 context.PSSetShaderResource(3,null!);
                 context.VSSetConstantBuffer(3,null!);
                 context.PSSetConstantBuffer(3,null!);
+                context.PSSetConstantBuffer(6,null!);
                 context.OMSetBlendState(null!);
                 context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
                 context.RSSetViewport(0,0,w,h);
@@ -218,7 +258,7 @@ public sealed partial class Renderer
         {
             public readonly HudComponent Spec = spec;
             public GameObject Owner = null!;
-            public int Layer, Order, X, Y, Width, Height, CanvasOrder;
+            public int WindowOrder, Layer, Order, X, Y, Width, Height, CanvasOrder;
             public int BoxWidth, BoxHeight;
             public UiQuad Quad;
             public bool Overlay => BoxWidth == 0 || Quad.Overlay;
@@ -239,7 +279,7 @@ public sealed partial class Renderer
                     if(picture==image.Picture)return;
                     Dispose();
                     picture=image.Picture;
-                    if(picture!=null && HudPicture.Decode(picture,out int width,out int height) is {} pixels)
+                    if(picture!=null && ImageDecoder.Decode(picture,out int width,out int height) is {} pixels)
                     {
                         Width=width;Height=height;
                         View=UploadTexture(renderer._device,renderer._context,pixels,width,height);

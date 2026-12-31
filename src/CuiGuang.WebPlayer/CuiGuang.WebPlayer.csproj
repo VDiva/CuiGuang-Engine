@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RuntimeIdentifier>browser-wasm</RuntimeIdentifier>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PublishTrimmed>false</PublishTrimmed>
+    <WasmEnableWebcil>true</WasmEnableWebcil>
+    <WasmBuildNative>false</WasmBuildNative>
+    <WasmEnableThreads>false</WasmEnableThreads>
+    <CompressionEnabled>false</CompressionEnabled>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
+    <ProjectReference Include="../../extensions/CuiGuang.Adventure/CuiGuang.Adventure.csproj" />
+  </ItemGroup>
+</Project>

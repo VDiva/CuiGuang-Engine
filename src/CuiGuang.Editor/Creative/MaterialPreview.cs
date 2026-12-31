@@ -11,6 +11,9 @@ namespace CuiGuang.Editor;
 /// <summary>Shared, scene-independent sphere and UV preview for material graphs and parameter instances.</summary>
 sealed class MaterialPreview : Image
 {
+    const float Radius = .413f, CenterY = .466f;
+    static readonly Brush Backlight = Fade(Color.FromArgb(92, 142, 165, 190));
+    static readonly Brush Shadow = Fade(Color.FromArgb(236, 3, 5, 8));
     readonly int size;
     readonly WriteableBitmap bitmap;
     readonly int[] pixels;
@@ -42,7 +45,35 @@ sealed class MaterialPreview : Image
         };
     }
 
-    public void ToggleSurface() { flat = !flat; Render(); }
+    public bool IsFlat => flat;
+    public event Action? SurfaceChanged;
+    public void ToggleSurface()
+    {
+        flat = !flat;
+        Cursor = flat ? Cursors.Arrow : Cursors.SizeWE;
+        Render();
+        SurfaceChanged?.Invoke();
+    }
+
+    static Brush Fade(Color color)
+    {
+        var brush = new RadialGradientBrush(color, Color.FromArgb(0, color.R, color.G, color.B));
+        brush.Freeze();
+        return brush;
+    }
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        // Keep the edges transparent so the stage blends into either editor's viewport.
+        if (Source != null && !flat)
+        {
+            var floor = new Point(size * .5, size * (CenterY + Radius));
+            dc.DrawEllipse(Backlight, null, new(size * .5, size * .54), size * .5, size * .46);
+            dc.DrawEllipse(Shadow, null, floor, size * .4, size * .095);
+            dc.DrawEllipse(Shadow, null, floor, size * .23, size * .035);
+        }
+        base.OnRender(dc);
+    }
 
     public void Show(MaterialAsset source, MaterialSlot? slot)
     {
@@ -52,11 +83,27 @@ sealed class MaterialPreview : Image
         Source = bitmap;
     }
 
-    static Vector3 Sample(TextureMap map, Vector2 uv)
+    static Vector3 Sample(TextureMap map, Vector2 uv, bool flat = false)
     {
-        static int Coord(float t, int size) => Math.Clamp((int)((t - MathF.Floor(t)) * size), 0, size - 1);
-        int p = (Coord(uv.Y, map.Height) * map.Width + Coord(uv.X, map.Width)) * 4;
-        return new Vector3(map.Bgra[p + 2], map.Bgra[p + 1], map.Bgra[p]) / 255;
+        int w = map.Width, h = map.Height;
+        var data = map.Bgra;
+        Vector3 Texel(int x, int y)
+        {
+            int p = (y * w + x) * 4;
+            return new(data[p + 2], data[p + 1], data[p]);
+        }
+        static float Wrap(float t) => float.IsFinite(t) ? t - MathF.Floor(t) : 0;
+        float u = Wrap(uv.X) * w, v = Wrap(uv.Y) * h;
+        // Show exact texels on the plane. Filter across the wrap seam on the sphere.
+        if (flat) return Texel(Math.Min((int)u, w - 1), Math.Min((int)v, h - 1)) / 255;
+        u -= .5f; v -= .5f;
+        int x0 = (int)MathF.Floor(u), y0 = (int)MathF.Floor(v);
+        u -= x0; v -= y0;
+        if (x0 < 0) x0 += w;
+        if (y0 < 0) y0 += h;
+        int x1 = x0 + 1 == w ? 0 : x0 + 1, y1 = y0 + 1 == h ? 0 : y0 + 1;
+        return Vector3.Lerp(Vector3.Lerp(Texel(x0, y0), Texel(x1, y0), u),
+            Vector3.Lerp(Texel(x0, y1), Texel(x1, y1), u), v) / 255;
     }
 
     void Render()
@@ -70,50 +117,64 @@ sealed class MaterialPreview : Image
         float emission = Math.Max(0, slot?.Emission ?? 0);
         var light = Vector3.Normalize(new Vector3(MathF.Sin(lightAngle), .76f, MathF.Cos(lightAngle)));
         var half = Vector3.Normalize(light + Vector3.UnitZ);
+        var up = new Vector3(0, MathF.Cos(.26f), MathF.Sin(.26f));
+        var rim = Vector3.Normalize(new Vector3(.8f, .5f, -.48f));
         static int Byte(float c) => (int)MathF.Round(255 * Math.Clamp(c, 0, 1));
-        static int Rgb(Vector3 c) => unchecked((int)0xff000000) | Byte(c.X) << 16 | Byte(c.Y) << 8 | Byte(c.Z);
-        static float Tone(float c) => MathF.Pow(c / (1 + c * .64f), 1 / 2.2f);
+        static int Rgb(Vector3 c, float alpha = 1) =>
+            Byte(alpha) << 24 | Byte(c.X * alpha) << 16 | Byte(c.Y * alpha) << 8 | Byte(c.Z * alpha);
+        static float Tone(float c) => MathF.Min(1, MathF.Pow(c / (1 + c * .64f), 1 / 2.2f));
         Parallel.For(0, size, y =>
         {
             for (int x = 0; x < size; x++)
             {
                 int index = y * size + x;
-                float u = (2 * x + 1 - size) / (size * .94f), v = (size - 2 * y - 1) / (size * .94f);
+                float u = (x + .5f - size * .5f) / (size * Radius), v = (size * CenterY - y - .5f) / (size * Radius);
                 float depth = 1 - u * u - v * v;
                 if (!flat && depth <= 0) { pixels[index] = 0; continue; }
                 Vector3 normal = new(u, v, MathF.Sqrt(Math.Max(0, depth)));
                 Vector2 uv = flat ? new((x + .5f) / size, (y + .5f) / size)
-                    : new(.5f + (MathF.Atan2(u, normal.Z) + yaw) / MathF.Tau, MathF.Acos(v) / MathF.PI);
+                    : new(.5f + (MathF.Atan2(u, normal.Z * up.Y - v * up.Z) + yaw) / MathF.Tau,
+                        MathF.Acos(Math.Clamp(Vector3.Dot(normal, up), -1, 1)) / MathF.PI);
                 if (slot != null) uv = uv * slot.Tiling + slot.Offset;
-                var color = slot?.Albedo == null ? baseColor : baseColor * Sample(slot.Albedo, uv);
+                var color = slot?.Albedo == null ? baseColor : baseColor * Sample(slot.Albedo, uv, flat);
                 if (flat) { pixels[index] = Rgb(color); continue; }
                 if (slot?.Normal != null)
                 {
                     var local = Sample(slot.Normal, uv) * 2 - Vector3.One;
-                    var tangent = Vector3.Normalize(new Vector3(normal.Z, 0, -normal.X));
+                    var tangent = Vector3.Normalize(Vector3.Cross(up, normal));
                     var mapped = normal * local.Z + slot.NormalStrength *
                         (local.X * tangent + local.Y * Vector3.Cross(normal, tangent));
                     if (mapped.LengthSquared() > 1e-8f) normal = Vector3.Normalize(mapped);
                 }
                 var orm = slot?.Orm == null ? Vector3.One : Sample(slot.Orm, uv);
                 float metal = metallic * orm.Z, rough = Math.Clamp(roughness * orm.Y, .04f, 1);
-                // GGX directional highlight and a soft studio reflection.
+                // GGX key light, a soft overhead panel and a cool rim opposite the key.
                 float nl = Math.Clamp(Vector3.Dot(normal, light), 0, 1);
                 float nh = Math.Clamp(Vector3.Dot(normal, half), 0, 1);
                 float nv = Math.Clamp(normal.Z, .01f, 1);
                 float a = rough * rough, q = nh * nh * (a * a - 1) + 1, k = (rough + 1) * (rough + 1) / 8;
                 float specular = a * a / (4 * MathF.PI * q * q * (nv * (1 - k) + k) * (nl * (1 - k) + k));
-                float reflection = Vector3.Reflect(-Vector3.UnitZ, normal).Y;
-                float band = (reflection - .4f) / (.11f + .36f * rough);
-                float studio = .12f + .38f * MathF.Max(0, reflection) + MathF.Exp(-band * band) * (1.8f - rough);
+                var reflection = Vector3.Reflect(-Vector3.UnitZ, normal);
+                float overhead = MathF.Max(0, reflection.Y);
+                float floor = MathF.Max(0, -reflection.Y) * (.16f - .08f * reflection.X);
+                float panel = MathF.Pow(overhead, 12 - 9 * rough) * (1 - rough);
+                float spread = (reflection.Z + .24f) / (.1f + .7f * rough);
+                float strip = MathF.Exp(-spread * spread - 3 * reflection.Y * reflection.Y)
+                    * MathF.Max(0, reflection.X) * (1 - rough) * (1 - rough);
+                float edge = MathF.Pow(MathF.Max(0, Vector3.Dot(rim, normal)), 3);
+                var studio = new Vector3(.11f + floor + .43f * overhead + 1.8f * panel)
+                    + new Vector3(.7f, .84f, 1) * (edge * (2 - rough) + 1.6f * strip);
                 color *= color;
                 var f0 = Vector3.Lerp(new Vector3(.04f), color, metal);
                 var fresnel = Vector3.Lerp(f0, Vector3.One, MathF.Pow(1 - nv, 5));
-                var result = color * ((1 - metal) * (.2f * orm.X + nl * .88f) + emission)
+                float ambient = (.21f + .12f * normal.Y + .32f * edge) * orm.X;
+                var result = color * ((1 - metal) * (ambient + nl * 1.1f) + emission)
                     + f0 * (nl * specular * 2.1f) + fresnel * (studio * orm.X);
-                pixels[index] = Rgb(new(Tone(result.X), Tone(result.Y), Tone(result.Z)));
+                float coverage = MathF.Min(1, depth * size * Radius * .5f);
+                pixels[index] = Rgb(new(Tone(result.X), Tone(result.Y), Tone(result.Z)), coverage);
             }
         });
         bitmap.WritePixels(new Int32Rect(0, 0, size, size), pixels, size * 4, 0);
+        InvalidateVisual();
     }
 }

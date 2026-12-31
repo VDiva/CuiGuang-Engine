@@ -34,16 +34,16 @@
 .\Game.exe --net-mode WebSocketClient --net-address ws://127.0.0.1:31242/game
 ```
 
-自定义菜单可将房间设为 `Offline`，在两端[注册相同的预制体](networking.md#自定义房间和预制体)后，用 `net.StartHost(WebSocketTransport.Listen(), "player")` 建房，另一实例调用 `net.StartClient(WebSocketTransport.Connect("ws://127.0.0.1:31242/game"))` 加入。[FrameWork](framework.md) 读取 `Config.ServerIp` 时不会自动连接。确认该地址对应淬光服务端后，再将它传给 `WebSocketTransport.Connect`。
+自定义菜单可将房间设为 `Offline`，在两端[注册相同的预制体](networking.md#自定义房间和预制体)后，用 `net.StartHost(WebSocketTransport.Listen(), "player")` 建房，另一实例调用 `net.StartClient(WebSocketTransport.Connect("ws://127.0.0.1:31242/game"))` 加入。服务端基于 .NET 10 的 `TcpListener`、HTTP/1.1 升级握手和 `WebSocket`。独立游戏和服务端都无需另装 ASP.NET Core 运行时。
 
 ## 部署网页和加密连接
 
 - 独立托管网页时，通过 HTTP 或 HTTPS 提供 `Web/index.html`。例如网页位于 `http://127.0.0.1:8080`，则在普通主机或独立服务端命令后加 `--net-origin http://127.0.0.1:8080`。若握手返回 403，核对网页来源，尤其注意 `localhost` 和 `127.0.0.1` 是不同主机。
 - `Origin` 用于限制网页来源，客户端可以伪造或省略它。对外开放前请另行实现玩家身份验证和授权。`GameKey` 仅区分游戏及版本。[微软的 WebSocket 来源限制说明](https://learn.microsoft.com/en-us/aspnet/core/fundamentals/websockets#websocket-origin-restriction)
-- 内置监听使用明文 `ws://`。对外提供 `wss://` 时，可让反向代理使用有效证书处理 TLS，保留 `Origin`，将 `/game` 通过 HTTP/1.1 转发到本机的 `127.0.0.1:31242`，并转发 `Upgrade` 与 `Connection` 请求头。HTTPS 页面填入对应的 `wss://` 地址。[NGINX 的 HTTPS 配置](https://nginx.org/en/docs/http/configuring_https_servers.html) · [WebSocket 代理说明](https://nginx.org/en/docs/http/websocket.html)
+- 房间组件默认监听 `ws://`。自定义 C# 宿主可给 `WebSocketTransport.Listen(certificate: certificate)` 传入含私钥的 `X509Certificate2`，通过 `SslStream` 直接监听 `wss://`。客户端使用系统证书验证。对外提供 `wss://` 时，可让反向代理使用有效证书处理 TLS，保留 `Origin`，将 `/game` 通过 HTTP/1.1 转发到本机的 `127.0.0.1:31242`，并转发 `Upgrade` 与 `Connection` 请求头。HTTPS 页面填入对应的 `wss://` 地址。[NGINX 的 HTTPS 配置](https://nginx.org/en/docs/http/configuring_https_servers.html) · [WebSocket 代理说明](https://nginx.org/en/docs/http/websocket.html)
 
 ## 协议与验证
 
 两端使用相同的 `GameKey` 和淬光 `CGN2` 协议。每条 WebSocket 二进制消息承载一个完整游戏包，长度 1 至 65,536 字节，不额外添加 TCP 长度前缀。允许消息分片，空消息、文本消息和超长消息会断开该连接。已有的 JSON 或其他协议服务器需要适配游戏握手和消息格式。
 
-在源码根目录运行 `dotnet run --project tests/TransportChecks -c Release`，可检查双进程房间、路径、网页来源、分片、消息长度和重连。
+在源码根目录运行 `dotnet run --project tests/TransportChecks -c Release`，可检查双进程房间、路径、网页来源、分片、消息长度和重连。运行 `dotnet run --project tests/NetworkingChecks -c Release` 还会验证实际脚本同步与[大房间晚加入](networking.md#同步范围与晚加入)。

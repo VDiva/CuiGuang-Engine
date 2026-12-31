@@ -21,6 +21,10 @@ internal sealed class DirectView : IDisposable
     public int Count { get; private set; }
     public int Triangles { get; private set; }
     public int DrawCalls { get; private set; }
+    public bool EnableGpuProfiling { set => frames.EnableGpuProfiling = value; }
+    public Renderer.GpuTiming? Timing { get; private set; }
+    public Renderer.ResourceStats? Resources { get; private set; }
+    public RenderEcsStats? RenderStats { get; private set; }
     int missed;
 
     public DirectView(Window window)
@@ -71,6 +75,8 @@ internal sealed class DirectView : IDisposable
             }
             finally { image.Unlock(); }
             Count++; Triangles = output.Triangles; DrawCalls = output.Draws;
+            Timing = output.Timing; Resources = output.Resources;
+            RenderStats = output.RenderStats;
             frames.Presented();
         }
         if (frames.Idle) frames.Submit(scene,frame);

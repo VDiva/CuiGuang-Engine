@@ -14,11 +14,16 @@ partial class Studio
     int compileEpoch;
     bool trusted, compilationFailed;
     ProjectAsset[] compiledIndex = [];
+    GameCompiler.ScriptOptions? compiledOptions;
+
+    bool ScriptsCurrent(ProjectAsset[] current) => !compilationFailed && current.SequenceEqual(compiledIndex) &&
+        (current.Length == 0 || compiledOptions == GameCompiler.ScriptOptions.From(ProjectSettings.Load(ProjectRoot)));
+
     void ProjectChanged()
     {
         compileEpoch++;
         scripts?.Dispose(); scripts = null; scriptBytes = null;
-        trusted = compilationFailed = false; compiledIndex = [];
+        trusted = compilationFailed = false; compiledIndex = []; compiledOptions = null;
         if (scriptIndex.Length > 0) Log($"发现 {scriptIndex.Length} 个 C# 文件，使用「开发 → 编译脚本」启用");
         RebuildInspector();
     }
@@ -48,7 +53,16 @@ partial class Studio
         }
     }
 
-    async Task<bool> CompileScripts()
+    // Unlike background import, compilation and export must stop on generation errors.
+    ProjectAsset[] PrepareScriptSources(ProjectDatabase db)
+    {
+        ProjectTables.Sync(db.Root);
+        UiPrefabScripts.Sync(db.Root);
+        db.Refresh();
+        prefabIndex = ProjectPrefabs(db);
+        return ProjectScripts();
+    }
+    async Task<bool> CompileScripts(ProjectAsset[]? prepared = null)
     {
         var db = project;
         if (db == null) { Log("先通过「项目」创建或打开项目"); return false; }
@@ -56,13 +70,11 @@ partial class Studio
         int job = ++compileEpoch;
         try
         {
-            ProjectTables.Sync(db.Root);
-            db.Refresh();
-            var current = ProjectScripts();
+            var current = prepared ?? PrepareScriptSources(db);
             scriptIndex = current;
             var files = current.Select(x => x.Path).ToArray();
             Log($"正在编译  ·  {files.Length} 个源文件");
-            var result = await Task.Run(() => GameCompiler.Compile(files));
+            var result = await Task.Run(() => GameCompiler.Compile(files, projectRoot:db.Root));
             if (job != compileEpoch || project != db || closingWorkspace) return false;
             if (result.Issues.Length != 0)
             {
@@ -74,7 +86,7 @@ partial class Studio
             var fresh = result.Assembly == null ? null : new ScriptLibrary(result.Assembly);
             session?.Scripts.Bind(scene, fresh);
             scripts?.Dispose(); scripts = fresh; scriptBytes = result.Assembly;
-            compiledIndex = current; compilationFailed = false;
+            compiledIndex = current; compiledOptions = result.Options; compilationFailed = false;
             RebuildInspector();
             Log($"{(playing ? "脚本已重载" : "编译完成")}  ·  {scripts?.Classes.Count() ?? 0} 个行为  ·  {scripts?.Plugins.Count() ?? 0} 个插件");
             return true;
@@ -90,16 +102,15 @@ partial class Studio
         if (playing || project == null) { TogglePlay(); return; }
         try
         {
-            ProjectTables.Sync(project.Root);
-            project.Refresh();
-            if (ProjectScripts().SequenceEqual(compiledIndex) && !compilationFailed) { TogglePlay(); return; }
-            CompileAndPlay();
+            var current = PrepareScriptSources(project);
+            if (ScriptsCurrent(current)) { TogglePlay(); return; }
+            CompileAndPlay(current);
         }
         catch (Exception ex) { Report(ex); }
     }
-    async void CompileAndPlay()
+    async void CompileAndPlay(ProjectAsset[] current)
     {
-        if (await CompileScripts() && !playing) TogglePlay();
+        if (await CompileScripts(current) && !playing) TogglePlay();
         else if (compilationFailed && scripts != null && !playing &&
             MessageBox.Show(this, "本次编译失败。使用上一次成功的脚本预览？", "淬光引擎", MessageBoxButton.YesNo) == MessageBoxResult.Yes) TogglePlay();
     }
@@ -111,26 +122,9 @@ partial class Studio
     void WriteNewScript(string file)
     {
         var name = Path.GetFileNameWithoutExtension(file);
-        if (!Microsoft.CodeAnalysis.CSharp.SyntaxFacts.IsValidIdentifier(name) ||
-            Microsoft.CodeAnalysis.CSharp.SyntaxFacts.GetKeywordKind(name) != Microsoft.CodeAnalysis.CSharp.SyntaxKind.None)
-            throw new InvalidDataException("请使用合法的 C# 类名，如 PlayerController。");
+        ScriptTemplate.ValidateName(name);
         using (var output = new StreamWriter(new FileStream(file, FileMode.CreateNew, FileAccess.Write)))
-            output.WriteLine($$"""
-                using CuiGuang;
-                using System.Numerics;
-
-                public class {{name}} : Behaviour
-                {
-                    public float Speed = 5f;
-                    void Start() => Debug.Log("游戏开始");
-                    void Update()
-                    {
-                        var direction = new Vector3(Input.GetAxis("Horizontal"), 0, -Input.GetAxis("Vertical"));
-                        if (direction.LengthSquared() > 1) direction = Vector3.Normalize(direction);
-                        transform.Translate(direction * Speed * Time.deltaTime);
-                    }
-                }
-                """);
+            output.Write(ScriptTemplate.Source(name));
         // Project generation is optional here. A successfully written script must
         // still be indexed and attached if the IDE metadata cannot be updated.
         try { GameCompiler.CreateIdeProject(project!.Root); }
@@ -138,6 +132,11 @@ partial class Studio
     }
     void AttachScript(string path, GameObject owner)
     {
+        if (project == null || !Runtime.RuntimeAssets.IsGameScript(project.Root, path))
+        {
+            Log("请挂载当前项目中 Editor 目录以外的游戏脚本。");
+            return;
+        }
         string name = Path.GetFileNameWithoutExtension(path);
         var full = scripts?.Classes.FirstOrDefault(x => x.Split('.').Last() == name) ?? name;
         RegisterComponent(owner, new ScriptComponent { AssetPath = project?.At(path)?.Id ?? "", ClassName = full });

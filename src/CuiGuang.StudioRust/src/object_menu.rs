@@ -4,6 +4,39 @@ use super::*;
 use native_menu::{Item, Item::*, command};
 use project::NewAsset;
 
+pub fn layers(doc: &Document, playing: bool) -> Vec<Item> {
+    let selected = doc.selected_layer();
+    let mut used = [false; 32];
+    for node in &doc.nodes {
+        if node.parent != -2 && node.layer < 32 {
+            used[usize::from(node.layer)] = true;
+        }
+    }
+    let mut rows = Vec::new();
+    let mut unnamed = Vec::new();
+    let mut more = Vec::new();
+    for layer in 0..32 {
+        let action = Action::SetLayer(layer);
+        let item = if selected == Some(layer) { Checked } else { Command };
+        if let Some(name) = doc.layer_name(layer) {
+            // Win32 uses ampersands for mnemonics and aligns text after a tab to the right.
+            rows.push(item(format!("{}\t{layer}", name.replace('&', "&&")), action));
+        } else {
+            let group = if used[usize::from(layer)] { &mut unnamed } else { &mut more };
+            group.push(item(format!("未命名层 {layer}"), action));
+        }
+    }
+    rows.extend(unnamed);
+    if !more.is_empty() {
+        rows.push(Group("更多层", more));
+    }
+    if !playing && !doc.project_root.as_os_str().is_empty() {
+        rows.push(Separator);
+        rows.push(command("添加层…", Action::Dialog(commands::DialogPage::Layers)));
+    }
+    rows
+}
+
 pub fn items(menu: Menu) -> Vec<Item> {
     let child = matches!(menu, Menu::Context);
     let create = |name: &str, shape| {
@@ -27,6 +60,25 @@ pub fn items(menu: Menu) -> Vec<Item> {
         )
     };
     let mut rows = Vec::new();
+    rows.push(Group("贴面放置", vec![
+        command("立方体", Action::Place("cube")),
+        command("球体", Action::Place("sphere")),
+        command("平面", Action::Place("plane")),
+        command("圆柱体", Action::Place("cylinder")),
+        command("胶囊体", Action::Place("capsule")),
+        command("点光源", Action::Place("light")),
+        command("聚光灯", Action::Place("spotLight")),
+        command("平行光", Action::Place("sun")),
+        command("摄像机", Action::Place("camera")),
+        command("粒子系统", Action::Place("particles")),
+        command("空对象", Action::Place("empty")),
+    ]));
+    if child {
+        rows.push(command("临时隐藏所选\tH", Action::Hide));
+        rows.push(command("隔离或恢复所选\tI", Action::Isolate));
+    }
+    rows.push(command("显示全部\tShift+H", Action::ShowAll));
+    rows.push(Separator);
     if child {
         rows.extend([
             command("复制\tCtrl+C", Action::Copy),
@@ -57,6 +109,7 @@ pub fn items(menu: Menu) -> Vec<Item> {
                 create("圆柱体", "cylinder"),
                 create("平面", "plane"),
                 create("四边形", "quad"),
+                create("水流", "water"),
             ],
         ),
         Group(
@@ -77,7 +130,7 @@ pub fn items(menu: Menu) -> Vec<Item> {
                 create("点光源", "light"),
                 create("聚光灯", "spotLight"),
                 Separator,
-                command("选择平行光", Action::Create("sun")),
+                create("平行光", "sun"),
             ],
         ),
         Group("特效", vec![create("粒子系统", "particles")]),
@@ -86,7 +139,6 @@ pub fn items(menu: Menu) -> Vec<Item> {
         Group(
             "UI",
             vec![
-                widget("文本", "text"),
                 widget("TMP 文字", "tmpText"),
                 widget("图像", "image"),
                 widget("原始图像", "rawImage"),
@@ -94,8 +146,17 @@ pub fn items(menu: Menu) -> Vec<Item> {
                 widget("按钮", "button"),
                 widget("开关", "toggle"),
                 widget("滑动条", "slider"),
+                widget("滑动框", "scrollView"),
                 widget("输入框", "inputField"),
                 widget("面板", "panel"),
+                Group(
+                    "布局",
+                    vec![
+                        widget("水平布局组", "horizontalLayoutGroup"),
+                        widget("垂直布局组", "verticalLayoutGroup"),
+                        widget("网格布局组", "gridLayoutGroup"),
+                    ],
+                ),
                 Separator,
                 create("画布", "canvas"),
                 create("摄像机画布", "cameraCanvas"),
@@ -103,7 +164,7 @@ pub fn items(menu: Menu) -> Vec<Item> {
                 command("事件系统", Action::Create("eventSystem")),
             ],
         ),
-        command("选择主摄像机", Action::Create("camera")),
+        create("摄像机", "camera"),
     ]);
     if !matches!(menu, Menu::Root) {
         rows.extend([
@@ -159,6 +220,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layer_menu_keeps_ids_and_only_edits_project_settings_outside_play() {
+        let mut doc = Document::default();
+        doc.project_root = "Project".into();
+        doc.layer_labels = vec!["0 · Default".into(), "1".into(), "2 · A&B".into()];
+        for layer in [7, 2] {
+            doc.nodes.push(serde_json::from_value(json!({
+                "layer":layer,"name":"","source":"","parent":-1,"meshes":0,"triangles":0,
+                "components":[],"enabled":true,"values":[0,0,0,0,0,0,1,1,1]
+            })).unwrap());
+        }
+        let menu = layers(&doc, false);
+        assert!(matches!(&menu[1], Command(name, Action::SetLayer(2)) if name == "A&&B\t2"));
+        assert!(matches!(&menu[2], Checked(_, Action::SetLayer(7))));
+        assert!(matches!(&menu[3], Group(_, more) if more.len() == 29
+            && matches!(more.last(), Some(Command(_, Action::SetLayer(31))))));
+        assert!(matches!(menu.last(), Some(Command(_, Action::Dialog(commands::DialogPage::Layers)))));
+        doc.group.extend([0, 1]);
+        assert!(layers(&doc, true).iter().all(|item| !matches!(item, Checked(..) | Command(_, Action::Dialog(_)))));
+        doc.project_root.clear();
+        assert!(matches!(layers(&doc, false).last(), Some(Group(..))));
+    }
+
+    #[test]
     fn native_submenus_preserve_creation_target() {
         for origin in [Menu::Root, Menu::Create, Menu::Context] {
             let mut actions = Vec::new();
@@ -166,10 +250,16 @@ mod tests {
             unsafe {
                 DestroyMenu(menu);
             }
+            assert!(!actions.iter().any(|action| matches!(
+                action, Action::Create("text") | Action::CreateChild("text")
+            )));
             for key in [
                 "cube",
+                "water",
                 "circle",
                 "canvas",
+                "camera",
+                "sun",
                 "cameraCanvas",
                 "worldCanvas",
                 "light",
@@ -177,9 +267,12 @@ mod tests {
                 "audio",
                 "video",
                 "button",
-                "text",
                 "tmpText",
+                "scrollView",
                 "inputField",
+                "horizontalLayoutGroup",
+                "verticalLayoutGroup",
+                "gridLayoutGroup",
             ] {
                 let children: Vec<_> = actions
                     .iter()
@@ -191,7 +284,8 @@ mod tests {
                     .collect();
                 let expected = matches!(origin, Menu::Context)
                     || matches!(origin, Menu::Create)
-                        && matches!(key, "button" | "text" | "tmpText" | "inputField");
+                        && matches!(key, "button" | "tmpText" | "scrollView" | "inputField"
+                            | "horizontalLayoutGroup" | "verticalLayoutGroup" | "gridLayoutGroup");
                 assert_eq!(children, [expected], "{key}");
             }
         }

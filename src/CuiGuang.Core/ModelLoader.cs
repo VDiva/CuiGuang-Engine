@@ -1,43 +1,76 @@
 using System.Globalization;
 using System.Numerics;
 using SharpGLTF.Schema2;
+using SharpGLTF.Validation;
 
 namespace CuiGuang.Core;
+
+public readonly record struct ModelImportReport(int Meshes, int Vertices, int Triangles, int Animations,
+    int NormalMaps, int MissingImages, bool RepairedDirections)
+{
+    public override string ToString() =>
+        $"{Meshes} 个网格 · {Vertices:N0} 顶点 · {Triangles:N0} 三角形 · {Animations} 段动画 · {NormalMaps} 个法线贴图槽" +
+        (RepairedDirections ? " · 已修正异常切线或法线" : "") +
+        (MissingImages > 0 ? $" · {MissingImages} 张贴图解码失败" : "");
+}
 
 public static class ModelLoader
 {
     public delegate (byte[]? Bgra, int Width, int Height) DecodeImage(ReadOnlyMemory<byte> content);
 
-    public static GameObject Load(string path, DecodeImage? decode = null)
+    public static GameObject Load(string path, DecodeImage? decode = null) => Load(path, out _, decode);
+
+    public static GameObject Load(string path, out ModelImportReport report, DecodeImage? decode = null)
     {
+        if (decode == null && OperatingSystem.IsWindows())
+            decode = static data => (ImageDecoder.Decode(data.ToArray(), out int w, out int h, resize: true), w, h);
+        bool repaired = false;
+        int missing = 0, clips = 0;
         var obj = new GameObject(Path.GetFileNameWithoutExtension(path)) { Source = "model" };
         var ext = Path.GetExtension(path).ToLowerInvariant();
         if (ext == ".obj") LoadObj(path, obj);
-        else if (ext is ".glb" or ".gltf") LoadGltf(path, obj, decode);
+        else if (ext is ".glb" or ".gltf") LoadGltf(path, obj, decode, out repaired, out missing, out clips);
         else throw new NotSupportedException("请选择 .obj、.gltf 或 .glb 模型。");
         if (obj.Meshes.Count == 0) throw new InvalidDataException("模型中没有可渲染的三角形。");
+        foreach (var mesh in obj.Meshes) MeshDetail.Prepare(mesh);
+        obj.RememberModel();
+        report = new(obj.Meshes.Count, obj.Meshes.Sum(m => m.VertexCount), obj.Meshes.Sum(m => m.Indices.Length / 3),
+            clips, obj.MaterialSlots.Values.Count(m => m.Normal != null), missing, repaired);
         return obj;
     }
 
-    static void LoadGltf(string path, GameObject obj, DecodeImage? decode)
+    static void LoadGltf(string path, GameObject obj, DecodeImage? decode, out bool repaired, out int missing, out int clips)
     {
-        var model = ModelRoot.Load(path);
+        ModelRoot model;
+        repaired = false;
+        try { model = ModelRoot.Load(path); }
+        catch (DataException e) when (e.Message.Contains(" TANGENT[", StringComparison.Ordinal) ||
+                                      e.Message.Contains(" NORMAL[", StringComparison.Ordinal))
+        {
+            // Some exporters emit zero tangents at degenerate UVs. Never edit the user's file
+            // or bypass validation. The serializer also validates the repaired asset.
+            model = ModelRoot.Load(path, new ReadSettings { Validation = ValidationMode.TryFix });
+            if (model.LogicalAnimations.Count == 0) model.WriteGLB();
+            repaired = true;
+        }
+        clips = model.LogicalAnimations.Count;
         var scene = model.DefaultScene ?? model.LogicalScenes.FirstOrDefault()
             ?? throw new InvalidDataException("缺少 glTF 场景。");
         if (model.LogicalAnimations.Count != 0)
         {
             var animator = obj.Add(new AnimatorComponent { Data = model.WriteGLB().ToArray() });
-            animator.ReadClips(model);
+            animator.UseImportedModel(model);
         }
-        Dictionary<SharpGLTF.Schema2.Image, TextureMap> images = [];
+        Dictionary<SharpGLTF.Schema2.Image, TextureMap?> images = [];
         Dictionary<(TextureMap?, TextureMap?, float), TextureMap> packedMaps = [];
         TextureMap? Decode(MaterialChannel? channel)
         {
             var image = channel?.Texture?.PrimaryImage;
-            if (decode == null || image == null) return null;
+            if (image == null) return null;
             if (images.TryGetValue(image, out var cached)) return cached;
+            if (decode == null) return images[image] = null;
             var (pixels, width, height) = decode(image.Content.Content);
-            if (pixels == null) return null;
+            if (pixels == null) return images[image] = null;
             var map = new TextureMap(image.Name ?? $"Texture {image.LogicalIndex + 1}", width, height, pixels);
             if (!map.Valid) throw new InvalidDataException("无效的 glTF 贴图尺寸。");
             return images[image] = map;
@@ -46,7 +79,9 @@ public static class ModelLoader
             channel?.Parameters.FirstOrDefault()?.Value is float value ? value : 1;
         foreach (var node in Node.Flatten(scene))
         {
-            if (node.Mesh == null || !Matrix4x4.Invert(node.WorldMatrix, out var inv)) continue;
+            if (node.Mesh == null) continue;
+            var world = node.WorldMatrix;
+            if (!Matrix4x4.Invert(world, out var inv)) continue;
             Matrix4x4 normals = Matrix4x4.Transpose(inv);
             foreach (var prim in node.Mesh.Primitives)
             {
@@ -67,12 +102,15 @@ public static class ModelLoader
                 for (int i = 0; i < p.Count; i++)
                 {
                     var color = albedo * (cs?[i] ?? Vector4.One);
-                    vertices[i] = new(Vector3.Transform(p[i], node.WorldMatrix),
+                    vertices[i] = new(Vector3.Transform(p[i], world),
                         ns == null ? Vector3.Zero : Unit(Vector3.TransformNormal(ns[i], normals)),
                         new(Gamma(color.X), Gamma(color.Y), Gamma(color.Z), color.W), uv?[i] ?? default);
                 }
                 var indices = new List<int>();
-                foreach (var (a, b, c) in prim.GetTriangleIndices()) indices.AddRange([a, b, c]);
+                foreach (var (a, b, c) in prim.GetTriangleIndices())
+                {
+                    indices.Add(a); indices.Add(b); indices.Add(c);
+                }
                 if (indices.Count == 0) continue;
                 var material = new Material(prim.Material?.Name ?? "glTF",
                     mr?.GetFactor("RoughnessFactor") ?? .65f, mr?.GetFactor("MetallicFactor") ?? 0);
@@ -89,8 +127,21 @@ public static class ModelLoader
                     if (!packedMaps.TryGetValue(key, out orm))
                         packedMaps[key] = orm = CombineOrm(mrMap, aoMap, strength);
                 }
-                if (normalMap != null || orm != null)
-                    obj.MaterialSlots[obj.Meshes.Count] = new() { Normal = normalMap, NormalStrength = Factor(normal), Orm = orm };
+                if (prim.Material is { } imported)
+                {
+                    obj.MaterialSlots[obj.Meshes.Count] = new()
+                    {
+                        Normal = normalMap, NormalStrength = Factor(normal), Orm = orm,
+                        AlphaMode = imported.Alpha switch
+                        {
+                            AlphaMode.BLEND => MaterialAlphaMode.Blend,
+                            AlphaMode.MASK => MaterialAlphaMode.Mask,
+                            _ => MaterialAlphaMode.Opaque
+                        },
+                        AlphaCutoff = imported.AlphaCutoff,
+                        DoubleSided = imported.DoubleSided
+                    };
+                }
                 obj.Meshes.Add(new(vertices, indices.ToArray(), material)
                 {
                     BaseColorBgra = albedoMap?.Bgra,
@@ -99,6 +150,7 @@ public static class ModelLoader
                 });
             }
         }
+        missing = images.Values.Count(map => map == null);
     }
 
     // glTF stores metallic in blue and roughness in green. Occlusion can use

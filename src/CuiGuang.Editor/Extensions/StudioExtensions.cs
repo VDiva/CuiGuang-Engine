@@ -225,26 +225,44 @@ partial class Studio
             var stream = await archive.OpenAsync();
             if (closingWorkspace || project != currentProject || documents.Any(d => d.Extension == key)) return;
             var cam = new FlyCamera();
-            var light = stream.Scene.Objects.Single(o=>o.Source==World.Light);
-            var center = stream.Scene.Objects.Single(o=>o.Source==World.Camera).Position;
+            var light = World.FindPrimaryLight(stream.Scene) ?? new GameObject("默认平行光");
+            var center = World.FindMainCamera(stream.Scene)!.WorldPosition;
             center.Y=0;
             var label = Text("",Soft);
             var preview = new Image { Stretch=Stretch.Uniform };
             var nav = Row();
             var bar = Docked(nav,null,label.Margin(16,0,0));
             var stop = new CancellationTokenSource();
-            var page = new EditorPage(Below(bar.Margin(12,10),preview), () => false, _ => { },
+            var map=new RegionMap(archive.Cells);
+            var sidebar=new DockPanel { Width=325,Margin=new Thickness(8) };
+            var buttons=new WrapPanel();
+            foreach(var (name,op) in new[]{("加载","load"),("卸载","unload"),("仅加载所选","only"),("常驻","pin"),("取消常驻","unpin")})
+                buttons.Children.Add(Btn(name,"对地图框选的区域生效",()=>map.Action(op)).Margin(2));
+            var commands=Below(Text("分区地图    框选  /  Ctrl 多选",Accent,13,true).Margin(6),buttons);
+            DockPanel.SetDock(commands,Dock.Top);
+            sidebar.Children.Add(commands);
+            sidebar.Children.Add(map);
+            var page = new EditorPage(Below(bar.Margin(12,10),Docked(sidebar,null,preview)), () => false, _ => { },
                 () => { stop.Cancel(); stop.Dispose(); });
-            async void Move(int x,int z)
+            map.Changed=()=>Move(0,0,true);
+            async void Move(int x,int z,bool manual=false)
             {
-                nav.IsEnabled=false;
+                sidebar.IsEnabled=nav.IsEnabled=false;
                 try
                 {
                     var next = center + new Vector3(x,0,z)*archive.Size;
-                    await stream.MoveAsync(next,1,stop.Token);
+                    var cell=Cell.At(next,archive.Size);
+                    var targets=manual ? map.Loaded.ToHashSet() : archive.Cells.Where(c=>Math.Abs((long)c.X-cell.X)<=1 && Math.Abs((long)c.Z-cell.Z)<=1).ToHashSet();
+                    targets.UnionWith(map.Pins);
+                    if(manual && map.Selection.Count>0 && map.Selection.Any(targets.Contains))
+                    {
+                        cell=map.Selection.First(targets.Contains);
+                        next=new Vector3(cell.X+.5f,0,cell.Z+.5f)*archive.Size;
+                    }
+                    await stream.MoveManyAsync(targets.Select(c=>new Vector3(c.X+.5f,0,c.Z+.5f)*archive.Size),null,0,stop.Token);
                     if (stop.IsCancellationRequested) return;
                     center=next;
-                    var cell=Cell.At(center,archive.Size);
+                    map.Set(stream.LoadedCells);
                     label.Text=$"中心  {cell.X}, {cell.Z}     ·     驻留  {stream.LoadedCount} / {archive.Count} 分区     ·     {stream.Scene.Objects.Count} 对象";
                     cam.Look(0,-.85f);
                     cam.Position=new Vector3((cell.X+.5f)*archive.Size,0,(cell.Z+.5f)*archive.Size)-cam.Forward*archive.Size*2.3f;
@@ -254,7 +272,7 @@ partial class Studio
                 }
                 catch(OperationCanceledException) { }
                 catch(Exception ex) { label.Text=ex.Message; }
-                finally { nav.IsEnabled=true; }
+                finally { sidebar.IsEnabled=nav.IsEnabled=true; }
             }
             foreach(var (name,dx,dz) in new[]{ ("← 西",-1,0),("↑ 北",0,-1),("↓ 南",0,1),("东 →",1,0) })
                 nav.Children.Add(Btn(name,"移动一个分区",()=>Move(dx,dz),68).Margin(2));

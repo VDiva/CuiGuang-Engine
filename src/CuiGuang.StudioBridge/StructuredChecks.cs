@@ -30,14 +30,14 @@ static partial class Program
         Asset("Items/Broken.asset","""{"type":"Item"}""");
         File.WriteAllText(file,"""
             using System.Collections.Generic;
-            using UnityEngine;
+            using CuiGuang;
             [System.Serializable] public class Loot
             {
-                [SerializeField] int amount=2;
+                [Serialize] int amount=2;
                 public Transform owner;
             }
-            public class Item : ScriptableObject { public int damage; }
-            public class ItemList : MonoBehaviour
+            public class Item : DataAsset { public int damage; }
+            public class ItemList : Behaviour
             {
                 public List<Loot> drops=new List<Loot>();
                 public int[] levels={1,3,5};
@@ -56,11 +56,11 @@ static partial class Program
         doc.History(false);
         if(doc.Object.Get<ScriptComponent>()!.Fields.ContainsKey("item")) throw new InvalidDataException("undo asset change");
         JsonElement Snapshot()=>JsonSerializer.SerializeToElement(doc.Message("changed","test"));
-        var options=Snapshot().GetProperty("references").GetProperty("asset:ScriptableObject:Item").Deserialize<string[]>()!;
+        var options=Snapshot().GetProperty("references").GetProperty("asset:DataAsset:Item").Deserialize<string[]>()!;
         const string axe="Assets/Items/Axe.v2.asset";
         if (!options.ToHashSet().SetEquals(["（无）","Sword",axe,"Assets/One/Resources/Twin.asset","Assets/Two/Resources/Twin.asset",
             "Assets/Resources/Shield.asset","Assets/Inventory/Shield.asset","Assets/Resources/Items/Spear.asset","Assets/Items/Spear.asset"]) ||
-            options.Length!=9) throw new InvalidDataException("ScriptableObject paths, duplicates or excluded files");
+            options.Length!=9) throw new InvalidDataException("DataAsset paths, duplicates or excluded files");
         Edit("item",axe);
         var field=Snapshot().GetProperty("nodes")[doc.Selected].GetProperty("properties")[0]
             .GetProperty("fields").EnumerateArray().Single(p=>p.GetProperty("name").GetString()=="item");
@@ -68,6 +68,6 @@ static partial class Program
             throw new InvalidDataException("explicit asset selection");
         try { Edit("item","Twin"); throw new Exception("ambiguous asset accepted"); }
         catch (InvalidDataException) { }
-        Console.WriteLine("PASS array, nested List inspector edits, Resources aliases, explicit ScriptableObject paths and undo");
+        Console.WriteLine("PASS array, nested List inspector edits, Resources aliases, explicit DataAsset paths and undo");
     }
 }

@@ -1,9 +1,9 @@
+using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Editor;
-using FrameWork;
-using SM = UnityEngine.SceneManagement.SceneManager;
-using Mode = UnityEngine.SceneManagement.LoadSceneMode;
-using U = UnityEngine;
+using CuiGuang.Networking;
+using SM = CuiGuang.Core.SceneManager;
+using Mode = CuiGuang.Core.LoadSceneMode;
 
 static void Check(bool ok,string label)
 {
@@ -15,6 +15,36 @@ static bool Rejected(Action action)
 {
     try { action(); return false; }
     catch (Exception error) when (error is InvalidDataException or FileNotFoundException) { return true; }
+}
+
+static void CheckPersistentRig()
+{
+    var scene = World.CreateEditorScene(true);
+    scene.Name = "Persistent";
+    using var play = new PlaySession(scene);
+    play.Start();
+    var persistent = SM.GetPersistentScene();
+    Check(persistent.isLoaded && persistent.rootCount == 0 && SM.GetSceneByName(scene.Name) == SM.GetActiveScene() &&
+        !SM.GetActiveScene().isPersistent, "empty persistent scene does not shadow a level with the same name");
+
+    var camera = World.FindMainCamera(scene)!;
+    var sun = World.FindPrimaryLight(scene)!;
+    camera.Get<CameraComponent>()!.Depth = 100;
+    var rig = new GameObject("Rig") { Persistent = true };
+    scene.AddObject(rig);
+    Check(scene.Reparent(camera,rig) && scene.Reparent(sun,rig) && persistent.GetRootGameObjects().SequenceEqual([rig]) &&
+        World.FindMainCamera(scene) == camera && World.FindPrimaryLight(scene) == sun, "persistent rig supplies a fallback camera and light");
+    Check(Rejected(() => SceneFile.WriteText(scene,Stream.Null)) && Rejected(() => SceneFile.Write(scene,Stream.Null)),
+        "saving cannot leave a level without a camera when the only rig is persistent");
+    var localCamera = new GameObject("Level camera") { Components = { new CameraComponent() } };
+    var localSun = new GameObject("Level sun") { Components = { new LightComponent() } };
+    scene.AddObject(localCamera);
+    scene.AddObject(localSun);
+    var snapshot = new RenderSnapshot();
+    snapshot.Capture(scene);
+    Check(World.FindMainCamera(scene) == localCamera && World.FindPrimaryLight(scene) == localSun &&
+        World.FindMainCamera(snapshot.Scene)?.Name == localCamera.Name && World.FindPrimaryLight(snapshot.Scene)?.Name == localSun.Name,
+        "active camera and light take priority over the persistent rig in live and captured frames");
 }
 
 static void CheckPlayerExport(DirectoryInfo temp)
@@ -52,29 +82,24 @@ CuiGuang.Debug.Sink = log.Add;
 try
 {
     CheckPlayerExport(temp);
+    CheckPersistentRig();
     string script = Path.Combine(assets.FullName,"Level.cs");
     File.WriteAllText(script, """
-        using UnityEngine;
-        using UnityEngine.SceneManagement;
-        using System.Collections;
-        public class Level : MonoBehaviour
+        using CuiGuang;
+        public class Level : Behaviour
         {
+            string name => gameObject.Name;
             int ticks;
             void Awake()
             {
                 Debug.Log("awake-" + name);
                 if (name == "Keep")
                 {
-                    DontDestroyOnLoad(this);
+                    gameObject.Persistent = true;
                     SceneManager.sceneLoaded += Loaded;
                 }
-                if (name == "C") FrameWork.ABMrg.RegisterSceneInitialization(() =>
-                {
-                    Debug.Log("initialized");
-                    return System.Threading.Tasks.Task.CompletedTask;
-                });
             }
-            void Loaded(Scene scene, LoadSceneMode mode) => Debug.Log("loaded-" + scene.name);
+            void Loaded(SceneHandle scene, LoadSceneMode mode) => Debug.Log("loaded-" + scene.name);
             void OnEnable() => Debug.Log("enable-" + name);
             void Start() => Debug.Log("start-" + name);
             void Update() { if (name == "Keep") Debug.Log("tick-" + (++ticks)); }
@@ -127,16 +152,67 @@ try
         "legacy projects and loose scenes use defaults without writing files");
     Check(ProjectSettings.Scenes(root).SequenceEqual(["Assets/Levels/A.cgs","Assets/Levels/B.cgs","Assets/Levels/C.cgs"]),
         "start scene choices match the runtime catalog");
+    string playerSettings = Path.Combine(temp.CreateSubdirectory("ProjectSettings").FullName, "Player.json");
+    File.WriteAllText(playerSettings, """{"Width":1280}""");
+    Check(ProjectSettings.Load(root) is { ApplicationIdentifier:"", BuildNumber:1, DefaultIcon:"",
+            RunInBackground:true, AllowFullscreenSwitch:true, ForceSingleInstance:false, UsePlayerLog:true,
+            DevelopmentBuild:false, AllowUnsafeCode:false, ScriptingDefineSymbols:"" },
+        "legacy settings retain window, logging and script defaults");
+    Check(ProjectSettings.Load(root).RenderPipeline is { Preset: RenderPipelinePreset.BuiltIn,
+        Path: RenderPath.Forward, WaterReflections: true,
+        Weather: true, PostProcessing: true, LightTiles: true }, "legacy settings preserve the full forward pipeline");
+    File.WriteAllText(playerSettings, """{"RenderPipeline":{"Path":"Deferred"}}""");
+    Check(ProjectSettings.Load(root).RenderPipeline == new RenderPipelineAsset { Path=RenderPath.Deferred },
+        "a partial pipeline uses defaults for omitted features");
+    foreach (var preset in Enum.GetValues<RenderPipelinePreset>())
+    {
+        File.WriteAllText(playerSettings, $$"""{"RenderPipeline":{"Preset":"{{preset}}"} }""");
+        var asset = ProjectSettings.Load(root).RenderPipeline;
+        Check(asset == RenderPipelineAsset.ForPreset(preset) && asset.Preset == preset,
+            $"preset {preset} applies defaults when individual settings are missing");
+        var custom = asset with { Path = asset.Path == RenderPath.Forward ? RenderPath.Deferred : RenderPath.Forward,
+            WaterReflections = !asset.WaterReflections, PostProcessing = false, LightTiles = false };
+        new ProjectSettings { RenderPipeline = custom }.Save(root);
+        Check(ProjectSettings.Load(root).RenderPipeline == custom, $"preset {preset} preserves explicit overrides");
+    }
+    foreach (string json in new[] { "null", """{"Path":-1}""", """{"Path":"Unknown"}""",
+        """{"Preset":"Unknown"}""", """{"Preset":999}""" })
+    {
+        File.WriteAllText(playerSettings, """{"RenderPipeline":""" + json + "}");
+        Check(Rejected(() => ProjectSettings.Load(root)), "reject invalid pipeline " + json);
+    }
+    foreach (string json in new[] { "null", """{"Names":{"32":"X"}}""", """{"Names":{"2":null}}""",
+        """{"DisabledCollisions":null}""", """{"DisabledCollisions":[{"First":1}]}""",
+        """{"DisabledCollisions":[{"First":-1,"Second":31}]}""",
+        """{"DisabledCollisions":[{"First":1,"Second":2},{"First":2,"Second":1}]}""" })
+    {
+        File.WriteAllText(playerSettings, """{"PhysicsLayers":""" + json + "}");
+        Check(Rejected(() => ProjectSettings.Load(root)), "reject invalid layer settings " + json);
+    }
     var settings = new ProjectSettings
     {
         ProductName="场景测试", CompanyName="淬光", Version="2.0-beta", StartScene="Assets/Levels/B.cgs",
-        Width=1280, Height=720, Fullscreen=true, Resizable=false, FrameRate=30, Shadows=false, RenderHeight=720
+        ApplicationIdentifier="com.game.test", BuildNumber=21, AllowFullscreenSwitch=false, ForceSingleInstance=true,
+        UsePlayerLog=false, RunInBackground=false, ScriptingDefineSymbols="DEMO;TEST2",
+        Width=1280, Height=720, Fullscreen=true, Resizable=false, FrameRate=30, Shadows=false, RenderHeight=720,
+        PhysicsLayers = new() { Names = { [31]="道具" }, DisabledCollisions = [new(0,31)] },
+        RenderPipeline = new() { Path=RenderPath.Deferred, WaterReflections=false, Weather=false,
+            PostProcessing=false, LightTiles=false }
     };
     settings.Save(root);
+    foreach (var broken in new[] { settings with { ApplicationIdentifier="demo" }, settings with { ApplicationIdentifier="com.0test" },
+        settings with { ApplicationIdentifier="com..game" }, settings with { BuildNumber=0 }, settings with { BuildNumber=2100000001 },
+        settings with { DefaultIcon="../app.ico" }, settings with { DefaultIcon="Assets/../icon.png" },
+        settings with { DefaultIcon="Assets/Editor/private.png" }, settings with { DefaultIcon="Assets/missing.png" },
+        settings with { DefaultIcon="Assets/Level.cs" }, settings with { ScriptingDefineSymbols="DEMO;not valid" } })
+        Check(Rejected(()=>broken.Save(root)) && ProjectSettings.Load(root)==settings,
+            "invalid build settings cannot overwrite the project");
     Check(ProjectSettings.Load(root) == settings && ProjectSettings.ResolveScene(root,settings.StartScene,current).Name == "B" &&
         current.Name == "A","settings round-trip and independent startup scene selection");
     Check(Rejected(() => (settings with { Width=0 }).Save(root)) &&
         Rejected(() => (settings with { FrameRate=15 }).Save(root)) &&
+        Rejected(() => (settings with { RenderPipeline=new() { Path=(RenderPath)42 } }).Save(root)) &&
+        Rejected(() => (settings with { PhysicsLayers=new() { DisabledCollisions=[new(1,32)] } }).Save(root)) &&
         Rejected(() => (settings with { StartScene="Assets/Editor/Ignore.cgs" }).Save(root)) &&
         Rejected(() => ProjectSettings.ResolveScene(root,launch,current)) &&
         Rejected(() => ProjectSettings.ResolveScene(root,"Assets/Levels/../Levels/A.cgs",current)) &&
@@ -148,6 +224,12 @@ try
         "a moved startup scene can be corrected without silently changing the build");
     File.Move(second+".moved",second);
     string target = GameBuilder.WriteGame(Path.Combine(root,"Build"),current,Environment.ProcessPath!,compiled.Assembly,root);
+    if (OperatingSystem.IsWindows())
+    {
+        var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(Path.Combine(target,"Game.exe"));
+        Check(info.ProductName==settings.ProductName && info.CompanyName==settings.CompanyName &&
+            info.ProductVersion==settings.Version, "Windows product name, company and human-readable version");
+    }
     Check(ProjectSettings.Load(target) == settings with { StartScene="" } && ProjectSettings.Load(root) == settings &&
         File.ReadAllText(Path.Combine(target,"Game.scene")) == "Assets/Levels/A.cgs",
         "player receives window and graphics settings while the selected snapshot overrides the project default");
@@ -156,11 +238,14 @@ try
         !File.Exists(Path.Combine(target,"Assets","Resources","raw.asset")) && !File.Exists(Path.Combine(target,"Assets","Resources","other.asset")) &&
         !File.Exists(Path.Combine(target,"Assets","Editor","Ignore.cgs")) && !File.Exists(Path.Combine(target,"Assets","Level.cs")),
         "export scenes, secondary audio and Resource assets without editor data or source");
+    SceneHandle persistent;
+    Tween retained;
+    using var exitSave = new MemoryStream();
     using (var play = new PlaySession(SceneFile.Load(Path.Combine(target,"Game.cgs")).Clone()))
     {
         play.Start(library,target);
-        Check(U.Application.productName == settings.ProductName && U.Application.companyName == settings.CompanyName &&
-            U.Application.version == settings.Version,"scripts can read exported player identity");
+        Check(play.Settings.ProductName == settings.ProductName && play.Settings.CompanyName == settings.CompanyName &&
+            play.Settings.Version == settings.Version,"scripts can read exported player identity");
         void TickUntil(Func<bool> ready)
         {
             for(int i=0; i<3000 && !ready(); ++i) { play.Step(.02f); Thread.Sleep(1); }
@@ -169,63 +254,165 @@ try
         Check(SM.sceneCountInBuildSettings == 3 && SM.GetActiveScene().path == "Assets/Levels/A.cgs" &&
             log.IndexOf("loaded-A") >= 0 && log.IndexOf("loaded-A") < log.IndexOf("start-A"),"startup path and lifecycle");
         var old = SM.GetActiveScene();
-        var keeper = U.GameObject.Find("Keep")!;
-        var child = U.GameObject.Find("Child")!;
-        var victim = U.GameObject.Find("A")!;
+        var keeper = play.Find("Keep")!;
+        var child = play.Find("Child")!;
+        var victim = play.Find("A")!;
+        retained = new Transform(child).DOLocalMoveY(1, 1).SetLoops(-1, LoopType.Yoyo);
+        var outgoing = new Transform(victim).DOMoveX(5, 1).Pause();
+        persistent = SM.GetPersistentScene();
+        Check(persistent.isPersistent && persistent.isLoaded && persistent.name == "Persistent" && persistent.buildIndex == -1 &&
+            persistent.path == "" && SM.sceneCount == 1 && SM.GetSceneAt(0) == old &&
+            persistent.GetRootGameObjects().SequenceEqual([keeper]) && !old.GetRootGameObjects().Contains(keeper),
+            "Awake assigns the root exclusively to a runtime-only persistent scene");
+        foreach (bool binary in new[] { false, true })
+        {
+            using var stream = new MemoryStream();
+            if (binary) SceneFile.Write(play.Scene,stream); else SceneFile.WriteText(play.Scene,stream);
+            stream.Position = 0;
+            var saved = SceneFile.Read(stream);
+            Check(saved.Objects.Any(o => o.Name == "A") && !saved.Objects.Any(o => o.Name is "Keep" or "Child"),
+                (binary ? "binary" : "text") + " scene save excludes the persistent tree");
+        }
         int changes=0, callbacks=0;
         play.SceneChanged += () => changes++;
         SM.sceneUnloaded += scene => log.Add("unloaded-" + scene.name);
         SM.activeSceneChanged += (previous,next) => log.Add(previous.name + ">" + next.name);
-        var op = SM.LoadSceneAsync("Assets/Levels/B.unity");
+        var op = SM.LoadSceneAsync("Assets/Levels/B.cgs");
         op.allowSceneActivation = false;
         op.completed += _ => callbacks++;
         TickUntil(() => op.progress >= .9f);
         play.Step(.02f);
-        Check(!op.isDone && SM.GetActiveScene() == old && victim,"activation barrier");
+        Check(!op.isDone && SM.GetActiveScene() == old && play.Scene.Objects.Contains(victim),"activation barrier");
+        float beforeActivation = retained.Elapsed();
+        Check(outgoing.IsActive(), "outgoing tween survives pending load");
         op.allowSceneActivation = true;
         TickUntil(() => op.isDone);
         Check(op.error == null && op.progress == 1 && callbacks == 1 && changes == 1 && SM.GetActiveScene().name=="B" &&
-            !old.isLoaded && keeper && child && !victim && play.Find("A") == null, "replace and persist complete object tree");
+            !old.isLoaded && play.Scene.Objects.Contains(keeper) && play.Scene.Objects.Contains(child) && !play.Scene.Objects.Contains(victim) && play.Find("A") == null, "replace and persist complete object tree");
+        Check(!outgoing.IsActive() && retained.IsPlaying() && retained.Elapsed() > beforeActivation,
+            "scene replacement cancels outgoing tweens and advances persistent children");
         Check(log.Contains("disable-A") && log.Contains("destroy-A") && log.Contains("unloaded-A") && log.Contains("A>B") &&
             log.IndexOf("enable-B") < log.IndexOf("loaded-B") && log.IndexOf("loaded-B") < log.IndexOf("start-B") &&
             log.Count(s=>s=="awake-Keep")==1 && log.Contains("tick-2"),"script callbacks and persistent instance continuity");
 
+        var b = SM.GetActiveScene();
+        Check(SM.GetPersistentScene() == persistent && persistent.GetRootGameObjects().SequenceEqual([keeper]) &&
+            child.Parent == keeper && !b.GetRootGameObjects().Contains(keeper), "Single keeps the same persistent scene and hierarchy");
         SM.LoadScene("C",Mode.Additive);
         play.Step(.02f);
         var c = SM.GetSceneByName("C");
         Check(SM.sceneCount == 2 && c.isLoaded && SM.GetActiveScene().name == "B" && play.Goal==3 &&
-            c.GetRootGameObjects().Any(o => o.name=="C") && U.GameObject.Find("C")!.scene==c &&
-            SM.SetActiveScene(c) && play.Scene.Objects.Single(o=>o.Source==World.Camera).Position.X==3, "additive ownership and active camera");
+            c.GetRootGameObjects().Contains(play.Find("C")!) &&
+            SM.SetActiveScene(c) && World.FindMainCamera(play.Scene)!.WorldPosition.X==3, "additive ownership and active camera");
+        try { SM.UnloadSceneAsync(persistent); throw new Exception("persistent scene unload accepted"); }
+        catch (InvalidOperationException) { }
+        Check(!SM.SetActiveScene(persistent) && SM.GetActiveScene() == c, "persistent scene cannot be unloaded or activated");
+        var fromB = play.Find("B")!;
+        fromB.Persistent = true;
+        Check(persistent.GetRootGameObjects().Contains(fromB) && !b.GetRootGameObjects().Contains(fromB),
+            "a root from an inactive level can become persistent");
+        fromB.Persistent = false;
+        Check(b.GetRootGameObjects().Contains(fromB) && !c.GetRootGameObjects().Contains(fromB),
+            "clearing persistence returns the root to its original level while loaded");
+        var runtime = new GameObject("Runtime");
+        play.Scene.AddObject(runtime);
+        runtime.Persistent = true;
+        Check(persistent.rootCount == 2 && persistent.GetRootGameObjects().Contains(runtime) &&
+            !c.GetRootGameObjects().Contains(runtime), "a runtime root can become persistent immediately");
         var unload = SM.UnloadSceneAsync(c);
         play.Step(.02f);
         Check(unload.isDone && !c.IsValid() && SM.sceneCount==1 && SM.GetActiveScene().name=="B" && play.Find("C")==null && play.Goal==0 &&
-            play.Scene.Objects.Single(o=>o.Source==World.Camera).Position.X==2, "unload active additive scene");
-        List<float> progress = [];
-        bool done=false, failed=false;
-        bool stale=false;
-        ABMrg.LoadSceneAsync("A",call:()=>stale=true);
-        play.Step(.02f);
-        var gate = new TaskCompletionSource();
-        ABMrg.SceneLoading = _ => gate.Task;
-        ABMrg.SceneLoaded = name => log.Add("ab-" + name);
-        ABMrg.SceneLoadingFinished = name => log.Add("finish-" + name);
-        ABMrg.LoadSceneAsync("C",progress.Add,()=>done=true,_=>failed=true);
-        play.Step(.02f);
-        Check(!done && progress.SequenceEqual(new[]{0f}),"framework async gate");
-        gate.SetResult();
-        TickUntil(()=>done || failed);
-        Check(done && !stale && !failed && !log.Contains("B>A") && progress[0] == 0 && progress[^1] == 1 && progress.Contains(.9f) &&
-            log.IndexOf("initialized") > log.LastIndexOf("start-C") && log.Contains("ab-C") && log.Contains("finish-C"),
-            "ABMrg progress and initialization after Start");
-        ABMrg.LoadSceneAsync("../outside",failure:_=>failed=true);
-        play.Step(.02f);
-        Check(failed && SM.GetActiveScene().name=="C","bad path leaves current scene untouched");
+            World.FindMainCamera(play.Scene)!.WorldPosition.X==2, "unload active additive scene");
+        Check(persistent.rootCount == 2 && !b.GetRootGameObjects().Contains(runtime), "additive unload preserves persistent ownership");
+        runtime.Persistent = false;
+        Check(persistent.GetRootGameObjects().SequenceEqual([keeper]) && b.GetRootGameObjects().Contains(runtime),
+            "clearing persistence after unload returns the root to the active level");
+        var stale = SM.LoadSceneAsync("A");
+        stale.allowSceneActivation = false;
+        TickUntil(() => stale.progress >= .9f);
+        stale.Cancel();
+        var next = SM.LoadSceneAsync("C");
+        TickUntil(() => next.isDone);
+        Check(stale.error is OperationCanceledException && next.error == null && !log.Contains("B>A") &&
+            SM.GetActiveScene().name=="C", "cancelled async load does not activate or block the next scene");
+        Check(!play.Scene.Objects.Contains(runtime) && !log.Contains("destroy-Keep"), "only the released root is removed on the next load");
+        try { SM.LoadSceneAsync("../outside"); throw new Exception("bad path accepted"); }
+        catch (ArgumentException) { }
+        Check(SM.GetActiveScene().name=="C","bad path leaves current scene untouched");
         File.WriteAllBytes(Path.Combine(target,"Assets","Levels","B.cgs"),[1,2,3]);
         var bad = SM.LoadSceneAsync(1);
         TickUntil(()=>bad.isDone);
         Check(bad.error != null && SM.GetActiveScene().name=="C","decode failure rolls back");
+        CuiGuang.Debug.Sink += message =>
+        {
+            if (message == "destroy-Keep") SceneFile.WriteText(play.Scene,exitSave);
+        };
     }
+    CuiGuang.Debug.Sink = log.Add;
     Check(SM.sceneCount == 0 && !SM.GetActiveScene().IsValid(),"session teardown");
+    Check(!retained.IsActive(), "shutdown releases persistent tweens");
+    Check(!persistent.IsValid() && persistent.rootCount == 0 && !SM.GetPersistentScene().IsValid() &&
+        log.Count(s => s == "destroy-Keep") == 1, "session teardown invalidates the persistent scene and destroys its script once");
+    exitSave.Position = 0;
+    var savedOnExit = SceneFile.Read(exitSave);
+    Check(savedOnExit.Objects.Any(o => o.Name == "C") && !savedOnExit.Objects.Any(o => o.Name is "Keep" or "Child"),
+        "saving in OnDestroy excludes the persistent tree after scene handles have expired");
+    using (var remote = new PlaySession(World.Create(false)))
+    using (var host = new PlaySession(SceneFile.Load(Path.Combine(target,"Game.cgs")).Clone()))
+    {
+        var old = host.Find("A")!;
+        old.Add(new NetworkRoomComponent { Mode = NetworkMode.Menu, KeepAliveOnSceneLoad = true });
+        var template = new GameObject("Team") { Enabled=false, Components={ new NetworkTransform() } };
+        host.Scene.Objects.Add(template);
+        remote.Start();
+        host.Start(library,target);
+        var net = host.Network;
+        var peer = remote.Network;
+        net.RegisterTemplate("player",template);
+        peer.RegisterPrefab("player",()=>new GameObject("Team") { Components={ new NetworkTransform() } });
+        var transport = TcpTransport.Listen(0);
+        net.StartHost(transport,"player");
+        peer.StartClient(TcpTransport.Connect("127.0.0.1",transport.Port));
+        void WaitFor(Func<bool> ready)
+        {
+            for(int i=0;i<3000 && !ready();i++) {host.Step(.025f);remote.Step(.025f);Thread.Sleep(1);}
+            if (!ready()) throw new InvalidOperationException(net.LastError ?? peer.LastError ?? "Network timeout");
+        }
+        WaitFor(()=>peer.Objects.Count==2);
+        var player = net.LocalPlayer!;
+        var remoteId = peer.LocalPlayerId;
+        old.Position = new(7,0,0);
+        Check(host.Scene.Reparent(player.Actor,old,false),"player riding an outgoing scene object");
+        var before = player.Actor.WorldPosition;
+        SM.LoadScene("C");
+        WaitFor(()=>SM.GetActiveScene().name=="C" && peer.Objects[player.NetId].Actor.WorldPosition==before);
+        Check(net.Transport==transport && peer.LocalPlayerId==remoteId && net.LocalPlayer==player &&
+            player.Actor.Parent==null && player.Actor.WorldPosition==before && !host.Scene.Objects.Contains(old) &&
+            host.Scene.Objects.Contains(template), "Single keeps the network room and players while unloading the old platform");
+        peer.Stop();
+        WaitFor(()=>net.Room.Players.Count==1);
+        net.JoinCheckpoint = new(5,2,1);
+        peer.StartClient(TcpTransport.Connect("127.0.0.1",transport.Port));
+        WaitFor(()=>peer.Objects.Count==2 && peer.LocalPlayer!=null);
+        Check(peer.LocalPlayerId!=remoteId && peer.LocalPlayer!.Actor.WorldPosition==net.JoinCheckpoint,
+            "player template remains available for a fresh connection after a chapter switch");
+        SM.LoadScene("A",Mode.Additive);
+        host.Step(.025f);
+        var additive = SM.GetSceneByName("A");
+        var deck = host.Find("A")!;
+        deck.Position = new(10,0,0);
+        Check(host.Scene.Reparent(player.Actor,deck,false),"boarding an additive platform");
+        before = player.Actor.WorldPosition;
+        var unload = SM.UnloadSceneAsync(additive);
+        WaitFor(()=>unload.isDone && peer.Objects[player.NetId].Actor.WorldPosition==before);
+        Check(!host.Scene.Objects.Contains(deck) && player.Actor.Parent==null && player.Actor.WorldPosition==before &&
+            net.Active && peer.Active, "additive unload preserves network actors in world space");
+        net.KeepAliveOnSceneLoad = false;
+        SM.LoadScene("A");
+        host.Step(.025f);
+        Check(!net.Active && net.Objects.Count==0 && !host.Scene.Objects.Contains(player.Actor) &&
+            !host.Scene.Objects.Contains(template), "disabling retention restores ordinary Single teardown");
+    }
 }
 catch { Console.WriteLine(string.Join(" | ",log.Take(60))); throw; }
 finally { CuiGuang.Debug.Sink = null; temp.Delete(true); }
