@@ -20,10 +20,12 @@ public static class PhysicsTests
         return obj;
     }
 
-    static PlaySession Begin(Scene scene)
+    // These checks exercise the lightweight solver's exact one-step impulses and contact order.
+    static PlaySession Begin(Scene scene, bool bepu = false)
     {
         var game = new PlaySession(scene);
         game.Start();
+        game.Physics.UseBepu3D = bepu;
         return game;
     }
 
@@ -45,7 +47,8 @@ public static class PhysicsTests
         ManyStatics();
         OrderedContacts();
         CompoundContactAcrossGroups();
-        NonFiniteNeighbor();
+        NonFiniteNeighbor(bepu: false);
+        NonFiniteNeighbor(bepu: true);
         Input.Sample([]); Input.Sample([]);
     }
 
@@ -251,7 +254,7 @@ public static class PhysicsTests
         Check(entered == 1, "Correcting a compound body did not update its sensor in the next group");
     }
 
-    static void NonFiniteNeighbor()
+    static void NonFiniteNeighbor(bool bepu)
     {
         // One invalid script transform must not hide the floor in its group.
         var scene = new Scene();
@@ -260,9 +263,11 @@ public static class PhysicsTests
         for (int i = 2; i < 128; i++) Box(scene, new(100 + 2 * i, 0, 0), Vector3.One);
         var player = Box(scene, Vector3.UnitY, Vector3.One, false);
         for (int i = 0; i < 7; i++) Box(scene, new(500 + 2 * i, 0, 0), Vector3.One, false);
-        using var game = Begin(scene);
+        using var game = Begin(scene, bepu);
         game.Step(Step);
-        Check(player.Get<RigidBodyComponent>()!.Grounded && player.Position == Vector3.UnitY,
+        // Bepu resolves contacts with a spring, allowing slight compression at rest.
+        bool supported = bepu ? Vector3.Distance(player.Position, Vector3.UnitY) < .001f : player.Position == Vector3.UnitY;
+        Check(player.Get<RigidBodyComponent>()!.Grounded && supported,
             "Non-finite collider suppressed an unrelated floor contact");
     }
 }

@@ -14,6 +14,8 @@
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Remove="Effects/FxGraph.cs;Effects/FxSampler.cs" />
     <Compile Include="../../src/Shared/GameSurface.cs" Link="GameSurface.cs" />
+    <Compile Include="../../src/Shared/ColorPicker.xaml.cs" Link="ColorPicker.xaml.cs" />
+    <Page Include="../../src/Shared/ColorPicker.xaml" Link="ColorPicker.xaml" />
     <Compile Include="../../src/CuiGuang.StudioBridge/GameAudio.cs" Link="GameAudio.cs" />
     <Compile Include="../../src/CuiGuang.Editor/Creative/MaterialPreview.cs" Link="MaterialPreview.cs" />
     <PackageReference Include="BepuPhysics" Version="2.4.0" />

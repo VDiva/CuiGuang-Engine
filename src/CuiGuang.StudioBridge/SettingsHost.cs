@@ -17,6 +17,39 @@ internal static partial class SettingsHost
     [DllImport("user32.dll")] static extern bool EnableWindow(nint window, bool enable);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint window);
 
+    internal static string? PickColor(nint owner, string initial, bool alpha, Action<string> preview)
+    {
+        string? result = null;
+        var thread = new Thread(() =>
+        {
+            bool disabled = false;
+            try
+            {
+                var picker = new ColorPicker(initial, alpha, preview) { ShowInTaskbar = owner == 0 };
+                if (owner != 0)
+                {
+                    new WindowInteropHelper(picker).Owner = owner;
+                    disabled = !EnableWindow(owner, false);
+                }
+                if (picker.ShowDialog() == true) result = picker.Value;
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex.GetBaseException().Message); }
+            finally
+            {
+                if (disabled)
+                {
+                    EnableWindow(owner, true);
+                    SetForegroundWindow(owner);
+                }
+                Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+        }) { IsBackground = true, Name = "Studio color picker" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        return result;
+    }
+
     internal static string Show(nint viewport, JsonElement request, StudioDocument doc, string? root, bool editing,
         out bool sceneChanged,
         Func<string,string,string,Task<string>> build,Func<string,string,string,Task<PublishedUpdate>> exportDelta)

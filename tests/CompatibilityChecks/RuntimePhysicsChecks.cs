@@ -16,12 +16,19 @@ static class RuntimePhysicsChecks
     {
         var project = Directory.CreateDirectory(Path.Combine(folder, "simulation-project")).FullName;
         var stage = Directory.CreateDirectory(Path.Combine(folder, "simulation-stage")).FullName;
-        Check(!ProjectSettings.Load(project).UseBepu3D, "legacy settings should preserve collisions");
+        Check(ProjectSettings.Load(project).UseBepu3D, "new projects default to BepuPhysics");
+        TestContacts(project, true);
+        var legacy = Directory.CreateDirectory(Path.Combine(project, "ProjectSettings"));
+        File.WriteAllText(Path.Combine(legacy.FullName, "Player.json"), "{}");
+        Check(ProjectSettings.Load(project).UseBepu3D, "missing solver setting defaults to BepuPhysics");
+        new ProjectSettings { UseBepu3D = false }.Save(project);
+        Check(!ProjectSettings.Load(project).UseBepu3D, "explicit lightweight solver survives save and reload");
         TestContacts(project, false);
         TestCompound(project, false);
-        var legacy = Directory.CreateDirectory(Path.Combine(project, "ProjectSettings"));
-        File.WriteAllText(Path.Combine(legacy.FullName, "Player.json"), """{"UseBepu3D":false}""");
         TestLayerMatrix(project);
+        var lightweightStage = Directory.CreateDirectory(Path.Combine(folder, "lightweight-stage")).FullName;
+        RuntimeAssets.ExportGameData(World.Create(empty: true), project, lightweightStage, null);
+        TestContacts(lightweightStage, false);
         var settings = new ProjectSettings
         {
             PhysicsLayers = new PhysicsLayers
@@ -30,9 +37,9 @@ static class RuntimePhysicsChecks
                 DisabledCollisions = [new(3, 31), new(31, 31)]
             }
         };
-        settings.Save(project);
+        (settings with { UseBepu3D = false }).Save(project);
         TestLayerMatrix(project, settings.PhysicsLayers);
-        (settings with { UseBepu3D = true }).Save(project);
+        settings.Save(project);
         var exportScene = World.Create(empty: true);
         var agent = new GameObject("agent") { Layer = 31 };
         agent.Add(new NavAgentComponent { SmoothPath = false, CrowdAvoidance = false, AvoidanceRadius = .7f });
@@ -244,6 +251,14 @@ static class RuntimePhysicsChecks
         {
             Check(session.Physics.BepuBackend?.BodyCount == 2, "stale body");
             Check(!session.Physics.TryGetBepuBody(body, out _), "disabled handle");
+            volume.Position = new(float.NaN, 0, 0);
+            Tick();
+            Check(!session.Physics.TryGetBepuBody(volume, out _), "invalid transform drops cached collider");
+            volume.Position = body.Position;
+            body.Enabled = true;
+            Tick();
+            Check(session.Physics.TryGetBepuBody(volume, out _) && events[^1] == "enter",
+                "restoring a valid transform restores contacts");
             Check(session.Physics.TryGetBepuBody(child, out var handle), "scene body lookup");
             session.Physics.BepuBackend!.ApplyImpulse(handle, Vector3.UnitY);
             Tick();

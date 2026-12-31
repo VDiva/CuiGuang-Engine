@@ -1,8 +1,47 @@
 using System.Numerics;
+using System.Text.Json.Serialization;
 
 namespace CuiGuang.Core;
 
-public enum SurfaceNodeKind { Color, Checker, Stripe, Gradient, Noise, Add, Multiply, Mix, Scalar }
+// Graphs in material assets and scenes store these numeric values. Append new kinds.
+public enum SurfaceNodeKind
+{
+    Color, Checker, Stripe, Gradient, Noise, Add, Multiply, Mix, Scalar,
+    Radial, Rings, Dots, Bricks, Clouds,
+    Subtract, Divide, Minimum, Maximum, Difference, Power, Threshold,
+    Invert, Grayscale, Saturation, Contrast, Posterize, Hue,
+    Screen, Overlay, Red, Green, Blue
+}
+
+public static class SurfaceNodeKinds
+{
+    public static int InputCount(this SurfaceNodeKind kind) => kind switch
+    {
+        SurfaceNodeKind.Color or SurfaceNodeKind.Scalar => 0,
+        SurfaceNodeKind.Power or SurfaceNodeKind.Threshold or SurfaceNodeKind.Invert or SurfaceNodeKind.Grayscale
+            or SurfaceNodeKind.Saturation or SurfaceNodeKind.Contrast or SurfaceNodeKind.Posterize or SurfaceNodeKind.Hue
+            or SurfaceNodeKind.Red or SurfaceNodeKind.Green or SurfaceNodeKind.Blue => 1,
+        SurfaceNodeKind.Mix => 3, // Optional mask substitutes for the mix slider.
+        _ => 2
+    };
+
+    public static bool IsPattern(this SurfaceNodeKind kind) => kind is SurfaceNodeKind.Checker or SurfaceNodeKind.Stripe
+        or SurfaceNodeKind.Gradient or SurfaceNodeKind.Noise or SurfaceNodeKind.Radial or SurfaceNodeKind.Rings
+        or SurfaceNodeKind.Dots or SurfaceNodeKind.Bricks or SurfaceNodeKind.Clouds;
+
+    public static (float Min, float Max, float Default, bool Whole)? ValueRange(this SurfaceNodeKind kind) => kind switch
+    {
+        SurfaceNodeKind.Scalar => (0, 16, .5f, false),
+        SurfaceNodeKind.Dots => (0, 1, .7f, false),
+        SurfaceNodeKind.Bricks => (0, .5f, .06f, false),
+        SurfaceNodeKind.Power => (.05f, 8, 2, false),
+        SurfaceNodeKind.Threshold => (0, 1, .5f, false),
+        SurfaceNodeKind.Saturation or SurfaceNodeKind.Contrast => (0, 3, 1.5f, false),
+        SurfaceNodeKind.Posterize => (2, 32, 5, true),
+        SurfaceNodeKind.Hue => (-180, 180, 45, true),
+        _ => null
+    };
+}
 
 public sealed class SurfaceNode
 {
@@ -15,6 +54,8 @@ public sealed class SurfaceNode
     public float Weight { get; set; } = .5f;
     public int A { get; set; }
     public int B { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Mask { get; set; }
     public SurfaceNode Copy() => (SurfaceNode)MemberwiseClone();
 }
 
@@ -77,6 +118,7 @@ public sealed class SurfaceGraph
         {
             if (node.A == id) node.A = 0;
             if (node.B == id) node.B = 0;
+            if (node.Mask == id) node.Mask = 0;
         }
         if (Output == id) Output = 0;
         if (MetallicInput == id) MetallicInput = 0;
@@ -84,7 +126,7 @@ public sealed class SurfaceGraph
         if (EmissionInput == id) EmissionInput = 0;
     }
 
-    readonly record struct Op(SurfaceNodeKind Kind, int A, int B, Vector3 Color, float Frequency, float Weight,
+    readonly record struct Op(SurfaceNodeKind Kind, int A, int B, int Mask, Vector3 Color, float Frequency, float Weight, float Value,
         bool Spatial, bool HasScalar);
     sealed record Plan(Op[] Ops, int Color, int Metal, int Rough, int Glow);
 
@@ -121,20 +163,30 @@ public sealed class SurfaceGraph
             if (!float.IsFinite(n.Frequency) || !float.IsFinite(n.Weight) || !float.IsFinite(n.Value))
                 throw NodeError(id,"材质节点参数无效。");
             visited[id] = -1;
-            int a = 0, b = 0;
-            bool spatial = false, hasScalar = n.Kind == SurfaceNodeKind.Scalar;
-            if (n.Kind is not (SurfaceNodeKind.Color or SurfaceNodeKind.Scalar))
+            int count = n.Kind.InputCount();
+            int a = count >= 1 ? Visit(n.A, id, " A ") : 0;
+            int b = count >= 2 ? Visit(n.B, id, " B ") : a;
+            int mask = count == 3 && n.Mask != 0 ? Visit(n.Mask, id, "遮罩") : -1;
+            bool spatial = n.Kind.IsPattern() || count > 0 && (ops[a].Spatial || ops[b].Spatial)
+                || mask >= 0 && ops[mask].Spatial;
+            bool hasScalar = n.Kind == SurfaceNodeKind.Scalar || count > 0 && (ops[a].HasScalar || ops[b].HasScalar);
+            float value = n.Value;
+            if (n.Kind.ValueRange() is { } range)
             {
-                a = Visit(n.A,id," A "); b = Visit(n.B,id," B ");
-                spatial = n.Kind is SurfaceNodeKind.Checker or SurfaceNodeKind.Stripe or SurfaceNodeKind.Gradient or SurfaceNodeKind.Noise
-                    || ops[a].Spatial || ops[b].Spatial;
-                hasScalar = ops[a].HasScalar || ops[b].HasScalar;
+                value = Math.Clamp(value, range.Min, range.Max);
+                if (range.Whole) value = MathF.Round(value);
             }
-            var color = n.Kind == SurfaceNodeKind.Scalar ? new Vector3(Math.Clamp(n.Value, 0, 16))
+            var color = n.Kind == SurfaceNodeKind.Scalar ? new Vector3(value)
                 : new Vector3((n.Rgb >> 16) & 255, (n.Rgb >> 8) & 255, n.Rgb & 255) / 255f;
-            var op = new Op(n.Kind, a, b, color, Math.Clamp(n.Frequency, 1, 128), Math.Clamp(n.Weight, 0, 1), spatial, hasScalar);
-            if (!spatial && n.Kind is not (SurfaceNodeKind.Color or SurfaceNodeKind.Scalar))
-                op = op with { Color = Evaluate(op, ops[a].Color, ops[b].Color, 0, 0) };
+            float weight = n.Weight;
+            if (mask >= 0 && !ops[mask].Spatial)
+            {
+                weight = Luminance(ops[mask].Color);
+                mask = -1;
+            }
+            var op = new Op(n.Kind, a, b, mask, color, Math.Clamp(n.Frequency, 1, 128), Math.Clamp(weight, 0, 1), value, spatial, hasScalar);
+            if (!spatial && count > 0)
+                op = op with { Color = Evaluate(op, ops[a].Color, ops[b].Color, op.Weight, 0, 0) };
             ops.Add(op);
             return visited[id] = ops.Count - 1;
         }
@@ -165,22 +217,88 @@ public sealed class SurfaceGraph
                     fy * ((1 - fx) * Hash(x, y + 1) + fx * Hash(x + 1, y + 1));
     }
 
-    static Vector3 Evaluate(in Op op, Vector3 a, Vector3 b, float u, float v)
+    static float Clouds(float x, float y, int n) =>
+        (8 * Noise(x, y, n) + 4 * Noise(2 * x, 2 * y, 2 * n)
+        + 2 * Noise(4 * x, 4 * y, 4 * n) + Noise(8 * x, 8 * y, 8 * n)) / 15;
+
+    static float CellRadius(float x, float y)
+    {
+        float dx = (x % 1) * 2 - 1, dy = (y % 1) * 2 - 1;
+        return MathF.Sqrt(dx * dx + dy * dy);
+    }
+
+    static bool InsideBrick(float x, float y, float gap)
+    {
+        // Two rows per repeat keep the stagger seamless. The mortar has equal width on both axes.
+        float row = y * 2;
+        float dx = MathF.Abs(((x + ((int)row & 1) * .5f) % 1) * 2 - 1);
+        float dy = MathF.Abs((row % 1) * 2 - 1);
+        return dx < 1 - gap * .5f && dy < 1 - gap;
+    }
+
+    static Vector3 RotateHue(Vector3 c, float degrees)
+    {
+        float high = Math.Max(c.X, Math.Max(c.Y, c.Z)), low = Math.Min(c.X, Math.Min(c.Y, c.Z));
+        float delta = high - low;
+        if (delta == 0 || degrees == 0) return c;
+        float hue = high == c.X ? (c.Y - c.Z) / delta : high == c.Y ? 2 + (c.Z - c.X) / delta : 4 + (c.X - c.Y) / delta;
+        hue = (hue + degrees / 60 + 6) % 6;
+        float middle = low + delta * (1 - MathF.Abs(hue % 2 - 1));
+        return (int)hue switch
+        {
+            0 => new(high, middle, low), 1 => new(middle, high, low),
+            2 => new(low, high, middle), 3 => new(low, middle, high),
+            4 => new(middle, low, high), _ => new(high, low, middle)
+        };
+    }
+
+    static Vector3 Unit(Vector3 c) => Vector3.Clamp(c, Vector3.Zero, Vector3.One);
+    static float Divide(float a, float b) => b == 0 ? 0 : Math.Min(float.MaxValue, a / b);
+    static float Overlay(float a, float b) => a < .5f ? 2 * a * b : 1 - 2 * (1 - a) * (1 - b);
+
+    static Vector3 Evaluate(in Op op, Vector3 a, Vector3 b, float weight, float u, float v)
     {
         float f = op.Frequency;
+        float value = op.Value;
         return op.Kind switch
         {
             SurfaceNodeKind.Checker => (((int)(u * f) + (int)(v * f)) & 1) == 0 ? a : b,
             SurfaceNodeKind.Stripe => (u * f) % 1 < .5f ? a : b,
             SurfaceNodeKind.Gradient => Vector3.Lerp(a, b, (u * f) % 1),
             SurfaceNodeKind.Noise => Vector3.Lerp(a, b, Noise(u * f, v * f, (int)f)),
+            SurfaceNodeKind.Radial => Vector3.Lerp(a, b, Math.Min(1, CellRadius(u * f, v * f))),
+            SurfaceNodeKind.Rings => Vector3.Lerp(a, b, .5f - .5f * MathF.Cos(CellRadius(u, v) * f * MathF.Tau)),
+            SurfaceNodeKind.Dots => CellRadius(u * f, v * f) < value ? a : b,
+            SurfaceNodeKind.Bricks => InsideBrick(u * f, v * f, value) ? a : b,
+            SurfaceNodeKind.Clouds => Vector3.Lerp(a, b, Clouds(u * f, v * f, (int)f)),
             // Keep the old saturating color add. Clamp HDR arithmetic to the
             // destination range only at output, allowing e.g. (8 × 4) × 0.25.
             SurfaceNodeKind.Add => Vector3.Min(a + b, op.HasScalar ? new Vector3(float.MaxValue) : Vector3.One),
             SurfaceNodeKind.Multiply => Vector3.Min(a * b, new Vector3(float.MaxValue)),
-            SurfaceNodeKind.Mix => Vector3.Lerp(a, b, op.Weight),
-            _ => op.Color
+            SurfaceNodeKind.Mix => Vector3.Lerp(a, b, weight),
+            SurfaceNodeKind.Subtract => Vector3.Max(Vector3.Zero, a - b),
+            SurfaceNodeKind.Divide => new(Divide(a.X, b.X), Divide(a.Y, b.Y), Divide(a.Z, b.Z)),
+            SurfaceNodeKind.Minimum => Vector3.Min(a, b),
+            SurfaceNodeKind.Maximum => Vector3.Max(a, b),
+            SurfaceNodeKind.Difference => Vector3.Abs(a - b),
+            SurfaceNodeKind.Power => Vector3.Min(new Vector3(float.MaxValue),
+                new(MathF.Pow(a.X, value), MathF.Pow(a.Y, value), MathF.Pow(a.Z, value))),
+            SurfaceNodeKind.Threshold => Luminance(a) >= value ? Vector3.One : Vector3.Zero,
+            SurfaceNodeKind.Invert => Vector3.One - Unit(a),
+            SurfaceNodeKind.Grayscale => new(Luminance(a)),
+            SurfaceNodeKind.Saturation => Unit(Vector3.Lerp(new Vector3(Luminance(Unit(a))), Unit(a), value)),
+            SurfaceNodeKind.Contrast => Unit((Unit(a) - new Vector3(.5f)) * value + new Vector3(.5f)),
+            SurfaceNodeKind.Posterize => Vector3.Round(Unit(a) * (value - 1)) / (value - 1),
+            SurfaceNodeKind.Hue => RotateHue(Unit(a), value),
+            SurfaceNodeKind.Screen => Vector3.One - (Vector3.One - Unit(a)) * (Vector3.One - Unit(b)),
+            SurfaceNodeKind.Overlay => OverlayColor(Unit(a), Unit(b)),
+            SurfaceNodeKind.Red => new(a.X),
+            SurfaceNodeKind.Green => new(a.Y),
+            SurfaceNodeKind.Blue => new(a.Z),
+            _ => throw new InvalidDataException("无效的材质运算。")
         };
+
+        static Vector3 OverlayColor(Vector3 x, Vector3 y) => new(Overlay(x.X, y.X), Overlay(x.Y, y.Y), Overlay(x.Z, y.Z));
     }
 
     static float Luminance(Vector3 c) => c.X == c.Y && c.X == c.Z
@@ -207,7 +325,9 @@ public sealed class SurfaceGraph
             for (int i = 0; i < plan.Ops.Length; i++)
             {
                 ref readonly var op = ref plan.Ops[i];
-                values[i] = op.Spatial ? Evaluate(op, values[op.A], values[op.B], u, v) : op.Color;
+                if (!op.Spatial) { values[i] = op.Color; continue; }
+                float weight = op.Mask >= 0 ? Math.Clamp(Luminance(values[op.Mask]), 0, 1) : op.Weight;
+                values[i] = Evaluate(op, values[op.A], values[op.B], weight, u, v);
             }
             if (bgra != null)
             {

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.IO;
 using System.Numerics;
 using System.Windows;
@@ -239,7 +238,21 @@ partial class Studio
             return;
         }
         var tint = slot.Tint ?? obj.Tint;
-        ColorField(body, "颜色", new(tint.X, tint.Y, tint.Z), c => slot.Tint = new Vector4(c, (slot.Tint ?? obj.Tint).W));
+        var tintField = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        void RefreshTint()
+        {
+            var originalTint = slot.Tint;
+            var current = originalTint ?? obj.Tint;
+            var initial = ColorPicker.Hex(current, current.W != 1);
+            tintField.Content = ColorPicker.Field(initial, true, hex =>
+            {
+                Remember();
+                slot.Tint = UiRichText.SceneColor(hex);
+                RebuildInspector();
+            }, hex => slot.Tint = hex == initial ? originalTint : UiRichText.SceneColor(hex));
+        }
+        RefreshTint();
+        Property(body, "颜色", tintField);
         Field(body, "表面模型", slot.Surface?.Model ?? SurfaceModel.Inherit, value =>
             slot.Surface = (SurfaceModel)value == SurfaceModel.Inherit ? null : new() { Model = (SurfaceModel)value });
         if (slot.Surface is { } settings)
@@ -263,7 +276,11 @@ partial class Studio
         }
         Field(body, "透明模式", slot.AlphaMode, value => slot.AlphaMode = (MaterialAlphaMode)value);
         if (slot.AlphaMode != MaterialAlphaMode.Opaque)
-            Range(body, "不透明度", tint.W, 0, 1, v => slot.Tint = (slot.Tint ?? obj.Tint) with { W = v });
+            Range(body, "不透明度", tint.W, 0, 1, v =>
+            {
+                slot.Tint = (slot.Tint ?? obj.Tint) with { W = v };
+                RefreshTint();
+            });
         if (slot.AlphaMode == MaterialAlphaMode.Mask)
             Range(body, "裁剪阈值", slot.AlphaCutoff, 0, 1, v => slot.AlphaCutoff = v);
         var faces = Btn((slot.DoubleSided switch { true => "双面", false => "单面", null => "自动" }) + "   ▾", "背面剔除", () => { });
@@ -295,36 +312,18 @@ partial class Studio
 
     void ColorField(StackPanel panel, string label, Vector3 value, Action<Vector3> change)
     {
-        static byte Byte(float v) => (byte)Math.Clamp((int)MathF.Round(v * 255), 0, 255);
-        var color = Color.FromRgb(Byte(value.X), Byte(value.Y), Byte(value.Z));
-        var field = new TextBox { Text = $"#{color.R:X2}{color.G:X2}{color.B:X2}", Width = 76, Height = 24 };
-        void SetColor(string text)
+        var original = ColorPicker.Hex(new(value, 1), false);
+        Vector3 Read(string hex)
         {
-            if (text.TrimStart('#') is { Length: 6 } hex && uint.TryParse(hex, NumberStyles.HexNumber,
-                CultureInfo.InvariantCulture, out uint rgb))
-            {
-                Remember();
-                change(new Vector3(rgb >> 16, (rgb >> 8) & 255, rgb & 255) / 255f);
-            }
-            RebuildInspector();
+            var rgb = UiRichText.SceneColor(hex);
+            return hex == original ? value : new(rgb.X, rgb.Y, rgb.Z);
         }
-        Commit(field, SetColor);
-        var swatch = Btn("", "选择颜色", () => { });
-        swatch.Background = new SolidColorBrush(color);
-        swatch.Height = 22;
-        swatch.Click += (_, _) =>
+        Property(panel, label, ColorPicker.Field(original, false, hex =>
         {
-            var menu = new ContextMenu { PlacementTarget = swatch };
-            foreach (string hex in new[] { "#FFFFFF", "#FFBE7F", "#FF643E", "#F2DE9C", "#86DFAB", "#5CB8FF", "#B08BFF", "#EB6CAD", "#808080" })
-            {
-                var chip = new Border { Background = B(hex), Width = 24, Height = 15 };
-                var item = new MenuItem { Header = Row(chip, Text(hex).Margin(9)) };
-                item.Click += (_, _) => SetColor(hex);
-                menu.Items.Add(item);
-            }
-            menu.IsOpen = true;
-        };
-        Property(panel, label, Docked(null, field.Margin(6, 0, 0), swatch));
+            Remember();
+            change(Read(hex));
+            RebuildInspector();
+        }, hex => change(Read(hex))));
     }
 
     void MapField(StackPanel body, string label, TextureMap? map, Action<TextureMap?> change, bool sky = false,

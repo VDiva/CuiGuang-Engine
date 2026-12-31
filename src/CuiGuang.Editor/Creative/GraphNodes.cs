@@ -13,7 +13,7 @@ namespace CuiGuang.Editor;
 
 sealed partial class GraphPanel
 {
-    const double PortA = 56, PortB = 91, OutPort = 104;
+    const double PortA = 50, OutPort = 104;
     const string Pin = "#86DCC1", Gold = "#F3BE79";
     readonly Dictionary<int, ImageSource> thumbnails = [];
     readonly Wire pending = new() { Stroke = B(Blue), StrokeThickness = 2, IsHitTestVisible = false };
@@ -22,11 +22,41 @@ sealed partial class GraphPanel
     readonly List<(Wire path, Wire hit, SurfaceNode source, SurfaceNode? target, Port port)> wires = [];
     bool dragLink;
 
-    static string Category(SurfaceNodeKind kind) => kind switch
+    static (string Group, string Name, string Hint) Info(SurfaceNodeKind kind) => kind switch
     {
-        SurfaceNodeKind.Color or SurfaceNodeKind.Scalar => "输入",
-        SurfaceNodeKind.Add or SurfaceNodeKind.Multiply or SurfaceNodeKind.Mix => "运算",
-        _ => "图案"
+        SurfaceNodeKind.Color => ("输入", "颜色", "设置固定颜色。"),
+        SurfaceNodeKind.Scalar => ("输入", "标量", "向所有通道输出相同数值，可驱动自发光。"),
+        SurfaceNodeKind.Checker => ("图案", "棋盘格", "交替排列 A 和 B。"),
+        SurfaceNodeKind.Stripe => ("图案", "条纹", "沿 U 轴交替排列 A 和 B。"),
+        SurfaceNodeKind.Gradient => ("图案", "渐变", "沿 U 轴从 A 渐变到 B。"),
+        SurfaceNodeKind.Noise => ("图案", "噪声", "用可平铺的噪声混合 A 和 B。"),
+        SurfaceNodeKind.Radial => ("图案", "径向渐变", "从圆心 A 渐变到边缘 B。"),
+        SurfaceNodeKind.Rings => ("图案", "同心环", "围绕贴图中心循环混合 A 和 B。"),
+        SurfaceNodeKind.Dots => ("图案", "圆点", "用 A 绘制圆点，B 填充背景。"),
+        SurfaceNodeKind.Bricks => ("图案", "砖墙", "用 A 铺砖，B 填充砖缝。"),
+        SurfaceNodeKind.Clouds => ("图案", "云纹", "叠加四层不同尺度的噪声来混合 A 和 B。"),
+        SurfaceNodeKind.Add => ("运算", "相加", "逐通道相加，纯颜色相加时上限为 1。"),
+        SurfaceNodeKind.Multiply => ("运算", "相乘", "逐通道相乘，可用标量改变亮度。"),
+        SurfaceNodeKind.Subtract => ("运算", "相减", "从 A 中减去 B，负值取 0。"),
+        SurfaceNodeKind.Divide => ("运算", "相除", "A 除以 B，除数为 0 的通道输出 0。"),
+        SurfaceNodeKind.Minimum => ("运算", "最小值", "逐通道取 A 和 B 中较小的值。"),
+        SurfaceNodeKind.Maximum => ("运算", "最大值", "逐通道取 A 和 B 中较大的值。"),
+        SurfaceNodeKind.Difference => ("运算", "差值", "逐通道输出 A 和 B 之差的绝对值。"),
+        SurfaceNodeKind.Power => ("运算", "幂运算", "对 A 的每个通道取指定次幂。"),
+        SurfaceNodeKind.Threshold => ("运算", "阈值", "亮度达到阈值的区域输出白色，其余为黑色。"),
+        SurfaceNodeKind.Mix => ("混合", "混合", "可连接遮罩代替混合系数。黑色取 A，白色取 B。"),
+        SurfaceNodeKind.Screen => ("混合", "滤色", "叠加两层光，黑色保持原色。"),
+        SurfaceNodeKind.Overlay => ("混合", "叠加", "以 A 为底色，用 B 增强明暗对比。"),
+        SurfaceNodeKind.Invert => ("调色", "反相", "逐通道反转明暗，黑白互换。"),
+        SurfaceNodeKind.Grayscale => ("调色", "灰度", "按亮度转换为灰度图。"),
+        SurfaceNodeKind.Saturation => ("调色", "饱和度", "0 为灰度，1 保持原色。"),
+        SurfaceNodeKind.Contrast => ("调色", "对比度", "以中灰为中心调整明暗，1 保持原色。"),
+        SurfaceNodeKind.Posterize => ("调色", "色阶分离", "限制每个颜色通道的色阶数。"),
+        SurfaceNodeKind.Hue => ("调色", "色相偏移", "旋转色相，保持饱和度和明度。"),
+        SurfaceNodeKind.Red => ("通道", "红通道", "将红通道提取为灰度图。"),
+        SurfaceNodeKind.Green => ("通道", "绿通道", "将绿通道提取为灰度图。"),
+        SurfaceNodeKind.Blue => ("通道", "蓝通道", "将蓝通道提取为灰度图。"),
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
     static FrameworkElement NodeIcon(SurfaceNodeKind kind)
@@ -38,9 +68,19 @@ sealed partial class GraphPanel
             SurfaceNodeKind.Checker => ("M1,1H8V8H1Z M8,8H15V15H8Z", Blue),
             SurfaceNodeKind.Stripe => ("M1,2H4V14H1Z M6,2H9V14H6Z M11,2H14V14H11Z", Blue),
             SurfaceNodeKind.Gradient => ("M1,1H15V15H1Z", Blue),
-            SurfaceNodeKind.Noise => ("M1,2H6V6H1Z M9,1H12V4H9Z M7,6H10V9H7Z M2,10H5V14H2Z M11,10H15V15H11Z", Blue),
+            SurfaceNodeKind.Noise or SurfaceNodeKind.Clouds => ("M1,2H6V6H1Z M9,1H12V4H9Z M7,6H10V9H7Z M2,10H5V14H2Z M11,10H15V15H11Z", Blue),
+            SurfaceNodeKind.Radial or SurfaceNodeKind.Rings => ("M8,1A7,7 0 1 0 8,15A7,7 0 1 0 8,1 M8,3A5,5 0 1 0 8,13A5,5 0 1 0 8,3 M8,5A3,3 0 1 0 8,11A3,3 0 1 0 8,5", Blue),
+            SurfaceNodeKind.Dots => ("M4,2A2,2 0 1 0 4,6A2,2 0 1 0 4,2 M12,2A2,2 0 1 0 12,6A2,2 0 1 0 12,2 M4,10A2,2 0 1 0 4,14A2,2 0 1 0 4,10 M12,10A2,2 0 1 0 12,14A2,2 0 1 0 12,10", Blue),
+            SurfaceNodeKind.Bricks => ("M1,1H7V5H1Z M9,1H15V5H9Z M1,6H4V10H1Z M5,6H11V10H5Z M12,6H15V10H12Z M1,11H7V15H1Z M9,11H15V15H9Z", Blue),
             SurfaceNodeKind.Add => ("M7,2H9V7H14V9H9V14H7V9H2V7H7Z", "#D1ABFA"),
+            SurfaceNodeKind.Subtract => ("M2,7H14V9H2Z", "#D1ABFA"),
+            SurfaceNodeKind.Divide => ("M2,7H14V9H2Z M6,2H10V5H6Z M6,11H10V14H6Z", "#D1ABFA"),
             SurfaceNodeKind.Multiply => ("M4,2L8,6 12,2 14,4 10,8 14,12 12,14 8,10 4,14 2,12 6,8 2,4Z", "#D1ABFA"),
+            SurfaceNodeKind.Red => ("M2,2H14V14H2Z", "#F88B81"),
+            SurfaceNodeKind.Green => ("M2,2H14V14H2Z", "#79DBA3"),
+            SurfaceNodeKind.Blue => ("M2,2H14V14H2Z", "#84BBFF"),
+            _ when Info(kind).Group == "调色" => ("M8,1A7,7 0 1 0 8,15A7,7 0 1 0 8,1 M8,3V13A5,5 0 0 0 8,3", "#FFB591"),
+            _ when Info(kind).Group == "运算" => ("M1,12L6,7 9,10 15,3V6L9,13 6,10 1,15Z", "#D1ABFA"),
             _ => ("M1,8L6,2 11,8 6,14Z M6,8L11,2 16,8 11,14Z", "#D1ABFA")
         };
         Brush fill = kind == SurfaceNodeKind.Gradient
@@ -54,12 +94,14 @@ sealed partial class GraphPanel
         // Evaluate intermediate outputs on a copy. Panning and selection reuse the baked images.
         thumbnails.Clear();
         var copy = IsolatedGraph();
-        foreach (var node in copy.Nodes.Where(n => HasInputs(n.Kind)))
+        foreach (var node in copy.Nodes.Where(n => n.Kind.InputCount() > 0))
         {
             copy.Output = node.Id;
             try
             {
-                var map = copy.Bake(48);
+                // Supersample thin details such as mortar. Avoid sampling the same phase
+                // of every tile when the repeat count divides the thumbnail size.
+                var map = copy.Bake(copy.Nodes.Count <= 16 ? 131 : 67);
                 var bitmap = BitmapSource.Create(map.Width, map.Height, 96, 96, PixelFormats.Bgra32, null, map.Bgra, map.Width * 4);
                 bitmap.Freeze();
                 thumbnails[node.Id] = bitmap;
@@ -100,7 +142,7 @@ sealed partial class GraphPanel
         var path = new Wire { Data = Curve(source, Endpoint(target, PortY(port))), Stroke = color,
             StrokeThickness = selected == source ? 2.7 : 2, IsHitTestVisible = false };
         var hit = new Wire { Data = path.Data, Stroke = Brushes.Transparent, StrokeThickness = 12, Cursor = Cursors.Hand,
-            ToolTip = $"{Kinds[(int)source.Kind]} #{source.Id} → {PortLabel(port)}    Alt + 单击断开" };
+            ToolTip = $"{Info(source.Kind).Name} #{source.Id} → {PortLabel(port)}    Alt + 单击断开" };
         hit.MouseEnter += (_, _) => path.Stroke = B(Blue);
         hit.MouseLeave += (_, _) => path.Stroke = color;
         hit.MouseLeftButtonDown += (_, e) =>
@@ -136,11 +178,12 @@ sealed partial class GraphPanel
     {
         int source = SourceOf(node, port);
         string label = PortLabel(port);
-        bool optional = port is Port.Metallic or Port.Roughness or Port.Emission;
+        bool optional = port is Port.Metallic or Port.Roughness or Port.Emission or Port.Mask;
         var caption = Row(Socket(source != 0, linking != 0), Text(label, Fg, 12.5, true).Margin(9, 0, 8));
         if (!optional || source != 0)
             caption.Children.Add(Text(source == 0 ? "未连接" : $"#{source}", source == 0 ? Gold : Soft, 11.5));
         var tip = port == Port.Emission ? "自发光强度 0–16，只接受常量" :
+            port == Port.Mask ? "可选。使用遮罩亮度混合，黑色取 A，白色取 B" :
             optional ? "图案按亮度取值，范围 0–1" : "连接到" + label;
         var button = Btn(caption, tip + (source == 0 ? "" : "。单击选中来源，Alt + 单击断线"), () => Input(node, port));
         button.Cursor = Cursors.Hand;
@@ -235,11 +278,7 @@ sealed partial class GraphPanel
         cards.Clear();
         wires.Clear();
         foreach (var node in graph.Nodes)
-        {
-            if (!HasInputs(node.Kind)) continue;
-            DrawWire(node.A, node, Port.A);
-            DrawWire(node.B, node, Port.B);
-        }
+            foreach (var port in Ports(node)) DrawWire(SourceOf(node, port), node, port);
         foreach (var port in Channels) DrawWire(SourceOf(null, port), null, port);
         DrawResult();
         foreach (var node in graph.Nodes.OrderBy(n => selected == n)) DrawNode(node);
@@ -284,14 +323,29 @@ sealed partial class GraphPanel
 
     void DrawNode(SurfaceNode node)
     {
-        string tint = Category(node.Kind) switch { "输入" => "#25443F", "图案" => "#273F59", _ => "#473957" };
-        var header = Docked(Row(NodeIcon(node.Kind), Text(Kinds[(int)node.Kind], Fg, 13, true).Margin(8)),
+        var (group, name, _) = Info(node.Kind);
+        string tint = group switch
+        {
+            "输入" or "通道" => "#25443F", "图案" => "#273F59", "调色" => "#5A3C32", _ => "#473957"
+        };
+        var header = Docked(Row(NodeIcon(node.Kind), Text(name, Fg, 13, true).Margin(8)),
             Row(solo == node ? Icon("eye", Pin, 15).Margin(6) : new Border(),
                 Text($"#{node.Id}", "#BCC9D9", 11.5)), new Border()).Margin(10);
         var card = Card(node.Position.X, node.Position.Y, CardWidth, CardHeight, header, tint, node);
         if (node.Kind == SurfaceNodeKind.Color)
         {
             var swatch = new Border { Background = ColorBrush($"#{node.Rgb:X6}"), CornerRadius = new(3), Width = CardWidth - 24, Height = 44 };
+            swatch.Cursor = Cursors.Hand;
+            swatch.ToolTip = "单击调色";
+            swatch.MouseLeftButtonDown += (_, e) =>
+            {
+                e.Handled = true;
+                selected = node;
+                linking = 0;
+                Rebuild();
+                if (ColorPicker.Pick(this, $"#{node.Rgb:X6}", false, hex => PreviewColor(node, hex)) is { } next)
+                    SetColor(node, next);
+            };
             At(card, swatch, 12, 42);
             At(card, Text($"#{node.Rgb:X6}", Soft, 12), 12, 95);
         }
@@ -305,16 +359,17 @@ sealed partial class GraphPanel
         }
         else
         {
-            InputPort(card, node, Port.A);
-            InputPort(card, node, Port.B);
+            foreach (var port in Ports(node)) InputPort(card, node, port);
             if (thumbnails.TryGetValue(node.Id, out var bitmap))
             {
                 var sample = new Image { Source = bitmap, Width = 44, Height = 44, ToolTip = "当前节点输出" };
                 RenderOptions.SetBitmapScalingMode(sample, BitmapScalingMode.HighQuality);
                 At(card, sample, 125, 40);
             }
-            if (node.Kind is not (SurfaceNodeKind.Add or SurfaceNodeKind.Multiply))
-                At(card, Text(node.Kind == SurfaceNodeKind.Mix ? $"{node.Weight:P0}" : "× " + F(node.Frequency), Soft, 11.5), 79, 50);
+            if (node.Kind.IsPattern()) At(card, Text("× " + F(node.Frequency), Soft, 11.5), 78, 44);
+            else if (node.Kind == SurfaceNodeKind.Mix && node.Mask == 0)
+                At(card, Text($"{node.Weight:P0}", Soft, 11.5), 78, 44);
+            else if (node.Kind.ValueRange() != null) At(card, Text(F(node.Value), Soft, 11.5), 12, 75);
         }
         OutputPort(card, node);
     }

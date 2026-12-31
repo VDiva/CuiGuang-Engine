@@ -356,6 +356,10 @@ static partial class Program
             Rows(2)["Shape"].GetProperty("optionLabels")[1].GetString() == "圆形", "2D translated fields");
         Edit2D(0, "AtlasColumns", "3");
         Edit2D(0, "FrameSequence", "0:0.1,2:0.4,1");
+        Edit2D(0, "Tint", "#401FA4C6");
+        Require(Rows(0)["Tint"].GetProperty("type").GetString() == "argb" &&
+            doc.Object.Get<SpriteRendererComponent>()!.Tint == UiRichText.SceneColor("#401FA4C6"),
+            "2D swatch sets all four channels");
         Edit2D(0, "Tint.A", "0.4");
         Edit2D(1, "Velocity.X", "-2.5");
         Edit2D(3, "Trigger", "true");
@@ -378,6 +382,34 @@ static partial class Program
             saved2D.Objects[mapObject].Get<TilemapComponent>() is { Width:2, Height:2, Layers:2, SolidLayer:1 } map2D &&
             map2D.GetTile(0, 0, 1) == 3 && map2D.GetTile(1, 1) == -1, "2D inspector persistence");
         Console.WriteLine("PASS 2D component inspector, validation, labels, multiple colliders and scene reload");
+
+        doc.Open("", true);
+        int cube = Create("cube"), sphere = Create("sphere");
+        var originalTint = doc.Object.Tint;
+        var preview = new InspectorColors.Preview(doc.Object,-1,"Tint","#5112CAFC");
+        using (preview.Show(doc.Object))
+            Require(doc.Object.Tint == UiRichText.SceneColor("#5112CAFC"), "temporary material preview");
+        Require(doc.Object.Tint == originalTint && preview.Show(doc.Scene.Objects[cube]) == null, "preview scope and target guard");
+        Change("property",new { ids=new[] {sphere,cube}, index=-1, name="Tint", value="#804734DD" });
+        Require(doc.Object.Tint == UiRichText.SceneColor("#804734DD") && doc.Object.Tint == doc.Scene.Objects[cube].Tint,
+            "mesh color supports group edit without renderer components");
+        doc.History(false);
+        Require(doc.Object.Tint == Vector4.One && doc.Scene.Objects[cube].Tint == Vector4.One, "single mesh color undo");
+        doc.Object.MaterialSlots[0] = new MaterialSlot { Tint = Vector4.One };
+        var tintFields = Inspector().GetProperty("nodes")[sphere].GetProperty("meshTints");
+        Require(tintFields.GetArrayLength() == 1 && tintFields[0].GetProperty("name").GetString() == "Tint.0",
+            "slot overrides replace unused object tint");
+        Reject(() => Change("property",new { index=-1, name="Tint", value="#123456" }));
+        Change("property",new { index=-1, name="Tint.0", value="#993311" });
+        Require(doc.Object.MaterialSlots[0].Tint == UiRichText.SceneColor("#993311") && doc.Object.Tint == Vector4.One,
+            "slot color independent of inherited tint");
+        Create("light");
+        Require(Rows(0)["Color"].GetProperty("type").GetString() == "rgb" && Rows(0).ContainsKey("Color.X"),
+            "RGB swatch preserves numeric channels");
+        Reject(() => Change("property",new { index=0, name="Color", value="#80CCAA44" }));
+        Change("property",new { index=0, name="Color", value="#FF0080" });
+        Require(doc.Object.Get<PointLightComponent>()!.Color == new Vector3(1,0,128 / 255f), "light RGB conversion");
+        Console.WriteLine("PASS inspector mesh and slot tints, color multi-edit, undo, sprite alpha and RGB lights");
 
         doc.CreateProject(Path.Combine(output,"PictureTest"));
         string folder = Directory.CreateDirectory(Path.Combine(doc.ProjectRoot,"Assets","Sprites")).FullName;
@@ -403,11 +435,19 @@ static partial class Program
         Set("Picture","无");
         Require(doc.Object.Get<HudComponent>()!.Widget!.Picture == null,"image cleared");
         doc.History(false);
+        Require(Rows(1)["Color"].GetProperty("type").GetString() == "argb", "RawImage color swatch");
+        var imageColor = doc.Object.Get<HudComponent>()!.Color;
+        using (new InspectorColors.Preview(doc.Object,1,"Color","#4511CD88").Show(doc.Object))
+            Require(doc.Object.Get<HudComponent>()!.Color == "#4511CD88", "temporary image preview");
+        Require(doc.Object.Get<HudComponent>()!.Color == imageColor, "cancel restores image color");
+        Set("Color","#801234AB");
+        Reject(() => Set("Color","#QQ1234AB"));
         string saved = Path.Combine(output,"picture.cgs");
         doc.Save(saved,false);
         doc.Open(saved);
         var restored = doc.Scene.Objects[image].Get<HudComponent>()!.Widget!;
-        Require(restored.PictureName == "Sprites/图标.bmp" && restored.Picture!.SequenceEqual(pixel), "embedded UI image");
+        Require(restored.PictureName == "Sprites/图标.bmp" && restored.Picture!.SequenceEqual(pixel) &&
+            doc.Scene.Objects[image].Get<HudComponent>()!.Color == "#801234AB", "embedded UI image and tint");
         Console.WriteLine("PASS UI texture choices, embedded bytes, project boundary, malformed image, size rejection, clear and undo");
 
         doc.Open("",true);
@@ -558,7 +598,8 @@ static partial class Program
         Require(doc.Object.Get<HudComponent>()!.Typography is { Italic:true, Bold:true } &&
             !UiTextStyle.Button.Italic,"editing button leaves shared defaults intact");
         Create("image");
-        Require(!Rows(1).ContainsKey("Typography.FontFamily"),"image has no typography");
+        Require(!Rows(1).ContainsKey("Typography.FontFamily") && Rows(1)["Color"].GetProperty("type").GetString() == "argb",
+            "Image has a color swatch and no typography");
         Reject(()=>Set("Typography.Bold","true"));
         int tmp = Create("tmpText");
         Require(doc.Object.Get<HudComponent>() is { Kind:HudKind.Label, FontSize:36, Typography.Alignment:UiTextAlignment.Center } &&
@@ -578,6 +619,10 @@ static partial class Program
         Set("Typography.ShadowOffset.Y","-3");
         Set("Typography.Gradient","true");
         Set("Typography.GradientColor","#55AACC");
+        var beforePreview = doc.Object.Get<HudComponent>()!.Typography;
+        using (new InspectorColors.Preview(doc.Object,1,"Typography.GradientColor","#657812DD").Show(doc.Object))
+            Require(doc.Object.Get<HudComponent>()!.Typography!.GradientColor == "#657812DD", "typography preview");
+        Require(ReferenceEquals(doc.Object.Get<HudComponent>()!.Typography,beforePreview), "preview restores original style");
         Set("Typography.GlowWidth","2");
         Reject(()=>Set("Typography.MaxSize","9"));
         Reject(()=>Set("Typography.OutlineWidth","-1"));

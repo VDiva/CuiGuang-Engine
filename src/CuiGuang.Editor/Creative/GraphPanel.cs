@@ -1,5 +1,4 @@
 using System.IO;
-using System.Globalization;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
@@ -12,7 +11,6 @@ namespace CuiGuang.Editor;
 
 sealed partial class GraphPanel : MaterialWorkspace
 {
-    static readonly string[] Kinds = ["颜色", "棋盘格", "条纹", "渐变", "噪声", "相加", "相乘", "混合", "标量"];
     readonly Canvas board = new() { Width = 854, Height = 510 };
     readonly GameObject? target;
     MaterialAsset source;
@@ -54,7 +52,8 @@ sealed partial class GraphPanel : MaterialWorkspace
         var preset = Btn(Caption("rotate", "预设"), "替换当前槽的草稿，可撤销", () => { });
         preset.Click += (_, _) => Menu(preset,
             ("重置为棋盘格", "", () => ReplaceGraph(SurfaceGraph.Create())),
-            ("铜绿斑驳", "多通道", () => ReplaceGraph(Patina())));
+            ("铜绿斑驳", "多通道", () => ReplaceGraph(Patina())),
+            ("釉面砖", "遮罩混合", () => ReplaceGraph(GlazedBricks())));
         Tools.Children.Add(preset);
         BuildWorkspace();
         board.MouseMove += (_, e) =>
@@ -94,6 +93,20 @@ sealed partial class GraphPanel : MaterialWorkspace
         Output = 3, MetallicInput = 3, RoughnessInput = 4, EmissionInput = 5
     };
 
+    internal static SurfaceGraph GlazedBricks() => new()
+    {
+        Nodes =
+        [
+            new() { Id = 1, Position = new(224, 8), Rgb = 0x095154 },
+            new() { Id = 2, Position = new(224, 154), Rgb = 0xFCF2D9 },
+            new() { Id = 3, Position = new(8, 220), Kind = SurfaceNodeKind.Scalar, Value = .12f },
+            new() { Id = 4, Position = new(8, 366), Kind = SurfaceNodeKind.Scalar, Value = .94f },
+            new() { Id = 5, Position = new(224, 300), Kind = SurfaceNodeKind.Bricks, A = 3, B = 4, Frequency = 4, Value = .08f },
+            new() { Id = 6, Position = new(440, 126), Kind = SurfaceNodeKind.Mix, A = 1, B = 2, Mask = 5 }
+        ],
+        Output = 6, RoughnessInput = 5, Metallic = 0
+    };
+
     void Switch(int id)
     {
         slots = originalSlots.Union(changed).Order().ToArray();
@@ -125,10 +138,12 @@ sealed partial class GraphPanel : MaterialWorkspace
         var node = duplicate?.Copy() ?? new SurfaceNode { Kind = kind };
         node.Id = next;
         node.Position = Vector2.Clamp(position ?? FreePosition(), new(-10000), new(10000));
-        if (HasInputs(kind) && duplicate == null)
+        if (duplicate == null)
         {
-            node.A = a;
-            node.B = graph.Nodes.FirstOrDefault(n => n.Id != a)?.Id ?? a;
+            if (kind.ValueRange() is { } range) node.Value = range.Default;
+            if (kind == SurfaceNodeKind.Radial) node.Frequency = 1;
+            if (kind.InputCount() >= 1) node.A = a;
+            if (kind.InputCount() >= 2) node.B = graph.Nodes.FirstOrDefault(n => n.Id != a)?.Id ?? a;
         }
         graph.Nodes.Add(node); selected = node; linking = 0;
         Update();
@@ -160,6 +175,30 @@ sealed partial class GraphPanel : MaterialWorkspace
         Rebuild(refreshSurface: true);
     }
 
+    void PreviewColor(SurfaceNode node, string hex)
+    {
+        uint prior = node.Rgb;
+        bool temporary = changed.Add(slot);
+        try
+        {
+            node.Rgb = Convert.ToUInt32(hex[1..], 16);
+            RefreshPreview(source.Slots.GetValueOrDefault(slot));
+        }
+        finally
+        {
+            node.Rgb = prior;
+            if (temporary) changed.Remove(slot);
+        }
+    }
+
+    void SetColor(SurfaceNode node, string hex)
+    {
+        uint rgb = Convert.ToUInt32(hex[1..], 16);
+        if (rgb == node.Rgb) return;
+        node.Rgb = rgb;
+        Update();
+    }
+
     string? graphError;
 
     void Rebuild(bool refreshSurface = false)
@@ -179,19 +218,14 @@ sealed partial class GraphPanel : MaterialWorkspace
         graphStats.ToolTip = graphError;
         graphStats.Cursor = graphError == null ? Cursors.Arrow : Cursors.Hand;
         graphStats.Foreground = B(graphError == null ? Soft : "#FFAE89");
-        context.Text = selected == null ? "材质输出" : $"{Kinds[(int)selected.Kind]}   #{selected.Id}";
+        context.Text = selected == null ? "材质输出" : $"{Info(selected.Kind).Name}   #{selected.Id}";
         if (selected is { } n)
         {
             var node = Group("节点参数");
             if (n.Kind == SurfaceNodeKind.Color)
             {
-                Property(node, "颜色", Entry($"#{n.Rgb:X6}", value =>
-                {
-                    string hex = value.Trim().TrimStart('#');
-                    if (hex.Length == 6 && uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb))
-                    { n.Rgb = rgb; Update(); }
-                    else { Rebuild(); Error("请输入 #RRGGBB 格式的颜色。"); }
-                }));
+                Property(node, "颜色", ColorEntry($"#{n.Rgb:X6}", false,
+                    hex => SetColor(n, hex), hex => PreviewColor(n, hex)));
                 var palette = Row();
                 foreach (uint color in new uint[] { 0xF9EBC7, 0xDE934F, 0xA9433A, 0x22646C, 0x516FA0, 0x233142, 0x10171F })
                 {
@@ -201,10 +235,31 @@ sealed partial class GraphPanel : MaterialWorkspace
                 }
                 node.Children.Add(palette);
             }
-            else if (n.Kind == SurfaceNodeKind.Scalar) Property(node, "数值", LiveNumber(n.Value, v => n.Value=v, 0, 16));
-            else if (n.Kind == SurfaceNodeKind.Mix) Property(node, "混合系数", LiveNumber(n.Weight, v => n.Weight=v, 0, 1));
-            else if (n.Kind is not (SurfaceNodeKind.Add or SurfaceNodeKind.Multiply))
-                Property(node, "重复次数", LiveNumber(n.Frequency, v => n.Frequency=v, 1, 128,true));
+            if (n.Kind.IsPattern())
+                Property(node, "重复次数", LiveNumber(n.Frequency, v => n.Frequency = v, 1, 128, true));
+            if (n.Kind.ValueRange() is { } range)
+            {
+                var label = n.Kind switch
+                {
+                    SurfaceNodeKind.Scalar => "数值", SurfaceNodeKind.Dots => "直径占比",
+                    SurfaceNodeKind.Bricks => "砖缝宽度", SurfaceNodeKind.Power => "指数",
+                    SurfaceNodeKind.Posterize => "色阶数", SurfaceNodeKind.Hue => "色相 (°)",
+                    _ => Info(n.Kind).Name
+                };
+                Property(node, label, LiveNumber(n.Value, v => n.Value = v, range.Min, range.Max, range.Whole));
+            }
+            if (n.Kind == SurfaceNodeKind.Mix)
+            {
+                if (n.Mask == 0) Property(node, "混合系数", LiveNumber(n.Weight, v => n.Weight = v, 0, 1));
+                else Property(node, "遮罩", Btn($"节点 #{n.Mask}", "选中遮罩节点", () => Input(n, Port.Mask)),
+                    Tool("close", "断开遮罩并恢复混合系数", () => SetSource(n, Port.Mask, 0), 25));
+            }
+            if (n.Kind.InputCount() > 0)
+            {
+                var hint = Text(Info(n.Kind).Hint, Soft, 11.5);
+                hint.TextWrapping = TextWrapping.Wrap;
+                node.Children.Add(hint.Margin(0, 4));
+            }
             var connect = Btn(Caption("tree", "连接到", Blue), "将此节点连接到材质输出", () => { });
             connect.Click += (_, _) => Menu(connect, Channels.Select(p =>
                 (PortLabel(p), SourceOf(null, p) == n.Id ? "已连接" : "", (Action)(() => Connect(n, p)))).ToArray());
@@ -242,10 +297,10 @@ sealed partial class GraphPanel : MaterialWorkspace
         if (target == null)
         {
             var defaults = Group("未覆盖槽的默认参数", false);
-            Property(defaults, "基础色", Entry(Hex(source.Tint), text =>
+            Property(defaults, "基础色", ColorEntry(ColorPicker.Hex(source.Tint, source.Tint.W != 1), true, text =>
             {
-                if (ParseColor(text, source.Tint.W) is { } color) Defaults(source with { Tint = color });
-                else { Rebuild(); Error("颜色格式应为 #RRGGBB。"); }
+                Defaults(source with { Tint = UiRichText.SceneColor(text) });
+                Checkpoint();
             }));
             Property(defaults, "金属度", Number(Math.Max(0, source.Metallic), v => Defaults(source with { Metallic = v }), 0, 1));
             Property(defaults, "粗糙度", Number(source.Roughness < 0 ? .65f : source.Roughness,
@@ -406,6 +461,29 @@ sealed partial class GraphPanel : MaterialWorkspace
         if (graph.Nodes.Count != count + 1 || selected == originalNode || selected!.A != originalNode.A ||
             selected.Kind != originalNode.Kind || selected.Id == originalNode.Id || selected.Position == originalNode.Position)
             throw new InvalidOperationException("复制材质节点失败。");
+        graph.Validate();
+
+        ReplaceGraph(GlazedBricks());
+        var mix = selected!;
+        int mask = mix.Mask;
+        if (!wires.Any(w => w.target == mix && w.port == Port.Mask && w.source.Id == mask) ||
+            BuildSlot(slot).Orm?.Valid != true || !thumbnails.ContainsKey(mix.Id))
+            throw new InvalidOperationException("釉面砖预设的混合遮罩未生效。");
+        search.Text = "调色 hue";
+        library.Children.OfType<StackPanel>().Single().Children.OfType<Button>().Single()
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        var hue = selected!;
+        if (hue.Kind != SurfaceNodeKind.Hue || hue.A != mix.Id || hue.B != 0 ||
+            inputs.Values.Count(input => input.node == hue) != 1 || !thumbnails.ContainsKey(hue.Id))
+            throw new InvalidOperationException("单输入调色节点的搜索、连接或预览异常。");
+        linking = hue.Id;
+        Input(mix, Port.Mask);
+        if (mix.Mask != mask || linking != 0) throw new InvalidOperationException("遮罩允许了循环连接。");
+        SetSource(mix, Port.Mask, 0);
+        linking = mask;
+        inputs.Single(pair => pair.Value == (mix, Port.Mask)).Key.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if (mix.Mask != mask) throw new InvalidOperationException("未能重新连接混合遮罩。");
+        Connect(hue, Port.BaseColor);
         graph.Validate();
     }
 }

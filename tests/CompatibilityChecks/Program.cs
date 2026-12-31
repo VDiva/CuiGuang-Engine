@@ -168,7 +168,8 @@ try
         game.Step(dt);
         Check(logs.Contains("exit-area") && logs.Contains("finished"),"Trigger exit and predicate");
         shape.Trigger=false;
-        target.Position=new(0,-2,0);
+        // Give both solvers a small overlap instead of relying on exact face contact at rest.
+        target.Position=new(0,-1.99f,0);
         game.Step(dt); game.Step(dt);
         target.Position=new(0,-4,0);
         game.Step(dt);

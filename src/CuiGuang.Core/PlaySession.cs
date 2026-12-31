@@ -90,7 +90,7 @@ public sealed partial class PlaySession : IDisposable
         Settings = ProjectSettings.Load(projectRoot);
         foreach (var pair in Settings.PhysicsLayers.DisabledCollisions)
             physics.SetLayerCollision(pair.First, pair.Second, false);
-        if (Settings.UseBepu3D) physics.EnableBepu3D();
+        physics.UseBepu3D = Settings.UseBepu3D;
         Current = this;
         try
         {

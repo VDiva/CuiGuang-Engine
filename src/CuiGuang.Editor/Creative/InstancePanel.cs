@@ -78,12 +78,14 @@ sealed class InstancePanel : MaterialWorkspace
             return b;
         }
         var tint = surface?.Tint ?? resolved.Tint;
-        var swatch = new Border { Background = ColorBrush(Hex(tint)), CornerRadius = new(2), Width = 25, Height = 23 };
-        Property(fields, "底色", Docked(swatch.Margin(0, 0, 5), null, Entry(Hex(tint), text =>
-        {
-            if (ParseColor(text, tint.W) is { } color) Change(draft with { Tint = color });
-            else { Refresh(); Error("颜色格式应为 #RRGGBB。"); }
-        })), Inherit(draft.Tint != null, () => Change(draft with { Tint = null })));
+        var sample = surface?.Clone() ?? new MaterialSlot();
+        var original = ColorPicker.Hex(tint, tint.W != 1);
+        Property(fields, "底色", ColorEntry(original, true, text =>
+            Change(draft with { Tint = UiRichText.SceneColor(text) }), text =>
+            {
+                sample.Tint = UiRichText.SceneColor(text);
+                preview.Show(resolved, text == original ? surface : sample);
+            }), Inherit(draft.Tint != null, () => Change(draft with { Tint = null })));
         Property(fields, "金属度", Number(surface is { Metallic: >= 0 } ? surface.Metallic : Math.Max(0, resolved.Metallic),
             v => Change(draft with { Metallic = v }), 0, 1), Inherit(draft.Metallic != null, () => Change(draft with { Metallic = null })));
         Property(fields, "粗糙度", Number(surface is { Roughness: >= 0 } ? surface.Roughness : resolved.Roughness >= 0 ? resolved.Roughness : .65f,

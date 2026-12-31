@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Numerics;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -131,6 +130,15 @@ abstract class CreativePanel : DockPanel, IDisposable
     }
 
     protected static string F(float n) => n.ToString("0.###", CultureInfo.InvariantCulture);
+    protected FrameworkElement ColorEntry(string value, bool alpha, Action<string> commit, Action<string>? preview = null)
+    {
+        return ColorPicker.Field(value, alpha, commit, preview, box =>
+        {
+            box.GotKeyboardFocus += (_, _) => { input = box; beforeInput = box.Text; };
+            box.LostKeyboardFocus += (_, _) => { if (input == box) input = null; };
+        });
+    }
+
     protected TextBox Entry(string value, Action<string> accept)
     {
         var box = new TextBox { Text = value };
@@ -179,16 +187,6 @@ abstract class CreativePanel : DockPanel, IDisposable
             CultureInfo.InvariantCulture, out var rgb))
             return new(Color.FromArgb(text.Length == 7 ? (byte)255 : (byte)(rgb >> 24), (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
         return new(Colors.White);
-    }
-
-    protected static string Hex(Vector4 color) => "#" + string.Concat(Enumerable.Range(0, 3)
-        .Select(i => ((byte)MathF.Round(Math.Clamp(color[i], 0, 1) * 255)).ToString("X2")));
-
-    protected static Vector4? ParseColor(string text, float alpha)
-    {
-        string rgb = text.Trim().TrimStart('#');
-        return rgb.Length == 6 && uint.TryParse(rgb, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint value)
-            ? new((value >> 16) / 255f, (value >> 8 & 255) / 255f, (value & 255) / 255f, alpha) : null;
     }
 
     protected Button Toggle(string text, bool active, Action<bool> changed)

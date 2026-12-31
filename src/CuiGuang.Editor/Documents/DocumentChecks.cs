@@ -81,7 +81,9 @@ partial class Studio
         var popup = projectBody.ContextMenu;
         var menu = (MenuItem)popup.Items[0];
         var options = menu.Items.OfType<MenuItem>().SelectMany(m => m.HasItems ? m.Items.OfType<MenuItem>() : new[] { m }).ToList();
-        Require(options.Select(m => m.InputGestureText).Order().SequenceEqual(assetKinds.Append(uiPrefab).Select(k => k.Extension).Order()), "Missing creation menu entries");
+        var expected = assetKinds.Append(uiPrefab).Select(k => k.Extension);
+        if (ModelStudioAvailable) expected = expected.Append(".fbx");
+        Require(options.Select(m => m.InputGestureText).Order().SequenceEqual(expected.Order()), "Missing creation menu entries");
         popup.PlacementTarget = projectBody;
         popup.Placement = System.Windows.Controls.Primitives.PlacementMode.Top;
         popup.IsOpen = true; popup.UpdateLayout();
@@ -156,6 +158,10 @@ partial class Studio
                 await Capture("patina");
                 doc.Page.Undo!();
                 Require(!doc.Page.Dirty(), "Undo multi-channel preset");
+                material.ReplaceGraph(GraphPanel.GlazedBricks());
+                await Capture("glazed-bricks");
+                doc.Page.Undo!();
+                Require(!doc.Page.Dirty(), "Undo masked material preset");
             }
             if (doc.Page.Content is PlayViewport { Child: ContentControl { Content: PlayKit.Effects.EffectsPanel effect } })
             {
@@ -164,6 +170,10 @@ partial class Studio
                 await Capture("helix");
                 doc.Page.Undo!();
                 Require(!doc.Page.Dirty(), "Undo motion module preset");
+                effect.ShowPreset(7);
+                await Capture("fountain");
+                doc.Page.Undo!();
+                Require(!doc.Page.Dirty(), "Undo fountain preset");
             }
             Trace("save " + file.Name);
             Require(SaveDocument(doc) && !doc.Page.Dirty(), "Save " + file.Name);

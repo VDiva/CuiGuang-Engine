@@ -30,12 +30,58 @@ public static class EffectsChecks
             Require(first.Length>0 && first.All(p=>float.IsFinite(p.Position().Length()) && p.T>=0 && p.T<=1),"预设采样");
             Require(first.SequenceEqual(FxSampler.At(graph,.61f)),"可重复采样");
             Require(!FxSampler.At(graph,graph.Duration+1).Any(),"超时停止");
+            var emitter=new Core.GameObject("粒子");
+            emitter.Add(new Core.ParticlesComponent{Graph=graph});
+            var world=Core.World.Create(true);
+            world.AddObject(emitter);
+            using var stream=new MemoryStream();
+            Core.SceneFile.Write(world,stream);
+            stream.Position=0;
+            var loaded=Core.SceneFile.Read(stream);
+            var scene=new Core.SceneParticles();
+            scene.Step(loaded,.61f);
+            Require(scene.Items.Count==first.Length && !first.Where((p,index)=>
+                p.Position()!=scene.Items[index].Position || p.Opacity!=scene.Items[index].Opacity ||
+                p.Output.Style==FxStyle.Streak && p.Position(p.Output.Tail)!=scene.Items[index].Tail).Any(),
+                "预设重载后的场景与预览一致");
         }
         var legacy=FxGraph.Restore("""{"Version":1,"Layers":[{"Emit":{"Shape":"Point","Rate":0,"Burst":1,"X":2,"Speed":0},"Move":{"Gravity":0,"Curl":0}}]}"""u8.ToArray());
         legacy.Validate();
         var updates=legacy.Layers[0].Move.Updates;
         Vector3 Sample()=>FxSampler.At(legacy,.25f).First().Position();
         Require(updates.Count==0 && Sample()==new Vector3(2,0,0),"旧版资产不隐式添加更新模块");
+        void CheckUpdate(FxUpdate update,Vector3 expected)
+        {
+            updates.Add(update);
+            legacy.Validate();
+            Require(Vector3.Distance(Sample(),expected)<1e-5f,update.Kind+" 轨迹");
+            Require(FxSampler.At(legacy,.5f).Single().Position(.25f)==Sample(),update.Kind+" 拖尾");
+            update.Enabled=false;
+            Require(Sample()==new Vector3(2,0,0),update.Kind+" 停用");
+            updates.Clear();
+        }
+        CheckUpdate(new(){Kind=FxUpdateKind.Repulsion,Strength=2},new(2.5f,0,0));
+        CheckUpdate(new(){Kind=FxUpdateKind.Drift,Y=2,Z=-1},new(2,.5f,-.25f));
+        CheckUpdate(new(){Kind=FxUpdateKind.Acceleration,Y=-8},new(2,-.25f,0));
+        CheckUpdate(new(){Kind=FxUpdateKind.Sway,Z=2},new(2,0,2));
+        CheckUpdate(new(){Kind=FxUpdateKind.Turbulence,X=1},new(2.5f,0,0));
+        CheckUpdate(new(){Kind=FxUpdateKind.Helix,X=1,Y=2,Z=1,Strength=-1},new(1,.5f,-1));
+        CheckUpdate(new(){Kind=FxUpdateKind.PlaneReflect,Y=1,Strength=.5f},new(2,1.5f,0));
+        CheckUpdate(new(){Kind=FxUpdateKind.PlaneReflect,Y=1,Strength=0},new(2,1,0));
+        CheckUpdate(new(){Kind=FxUpdateKind.SphereLimit,Strength=.5f},new(.5f,0,0));
+        updates.Add(new(){Kind=FxUpdateKind.SphereLimit,Strength=0});
+        Reject(legacy.Validate,"零半径约束");
+        updates[0]=new(){Kind=FxUpdateKind.PlaneReflect,Strength=1.01f};
+        Reject(legacy.Validate,"反射比例越界");
+        updates.Clear();
+        var fountain=FxPresets.Create(7);
+        foreach(var particle in FxSampler.At(fountain,.61f))
+        {
+            var source=fountain.Layers[particle.Layer].Emit;
+            var p=particle.Origin;
+            Require(p.Y==0 && (source.Shape==FxShape.Ring?Math.Abs(p.Length()-source.Radius)<1e-5f:
+                p.Z==0 && Math.Abs(p.X)<=source.Radius),"圆环和线段的出生位置");
+        }
         var vortex=new FxUpdate{Kind=FxUpdateKind.Vortex};
         var attract=new FxUpdate{Kind=FxUpdateKind.Attraction,Strength=4*MathF.Log(2),X=2};
         updates.Add(vortex);
@@ -81,6 +127,8 @@ public static class EffectsChecks
             var copy=FxGraph.Load(file);
             Require(copy.Layers[0].Move.Updates is [{Kind:FxUpdateKind.Attraction,X:2},{Kind:FxUpdateKind.Vortex,Enabled:false}]
                 && FxSampler.At(copy,.25f).First().Position()==Sample(),"保存更新顺序、参数和停用状态");
+            fountain.Save(file);
+            Require(FxGraph.Load(file).Snapshot().SequenceEqual(fountain.Snapshot()),"新发射形状和运动节点文件往返");
             File.Delete(file);
             EffectsPanel.CreateAsset(file);
             Require(FxGraph.Load(file).Layers.Count>0,"创建独立资产");
@@ -143,6 +191,15 @@ public static class EffectsChecks
                 Require(preview.Graph==original && !panel.IsDirty,"恢复全部渲染输出");
                 Click("＋ 更新模块");
                 Require(!panel.IsDirty,"进入更新模块不修改资产");
+                Require(Walk(panel).OfType<Button>().Count(b=>b.Content is "＋ 节点")==original.Layers.Count,
+                    "节点图的每个运动节点都有添加入口");
+                foreach(var label in new[]{"点排斥","定向漂移","定向加速","正弦摆动","湍流","螺旋偏移","平面反射","球形约束"})
+                    Click("＋ "+label);
+                Require(original.Layers[0].Move.Updates.Select(u=>u.Kind).SequenceEqual(Enum.GetValues<FxUpdateKind>().Skip(2))
+                    && !Walk(panel).OfType<Button>().Single(b=>b.Content is "＋ 涡旋").IsEnabled,"添加新节点并遵守数量上限");
+                original.Validate();
+                for(int i=0;i<FxMotion.MaxUpdates;i++)Click("×");
+                Require(!panel.IsDirty,"移除新节点后恢复原图");
                 Click("＋ 涡旋"); Click("＋ 点吸引");
                 var modules=original.Layers[0].Move.Updates;
                 Require(modules.Count==2 && original.Layers[1].Move.Updates.Count==0 && panel.IsDirty,"只向选中发射器添加更新模块");

@@ -59,6 +59,12 @@ partial class Studio
                 return;
             }
             var dir = Path.GetFullPath("work/check"); Directory.CreateDirectory(dir);
+            if (args.Contains("--colors"))
+            {
+                CheckColors(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args.Contains("--sample-assets"))
             {
                 CreateResourceSample(dir);

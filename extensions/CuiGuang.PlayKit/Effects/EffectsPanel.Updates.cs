@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 
 namespace CuiGuang.PlayKit.Effects;
 
@@ -7,20 +9,76 @@ public sealed partial class EffectsPanel
 {
     const string UpdateSection="updates";
     int updateIndex;
-    static string UpdateName(FxUpdateKind kind)=>kind==FxUpdateKind.Vortex?"涡旋":"点吸引";
-
-    void AddUpdate(FxUpdateKind kind)
+    readonly record struct UpdateSpec(string Name,string Tip,string Strength,string? X,string? Y,string? Z);
+    static UpdateSpec Describe(FxUpdateKind kind)=>kind switch
     {
-        var motion=graph.Layers[row].Move;
+        FxUpdateKind.Vortex=>new("涡旋","绕局部 Y 轴旋转，负转速反向。","转速 (圈/s)","轴心 X",null,"轴心 Z"),
+        FxUpdateKind.Attraction=>new("点吸引","随粒子年龄增大向目标位置收拢。","吸引强度","目标 X","目标 Y","目标 Z"),
+        FxUpdateKind.Repulsion=>new("点排斥","从中心沿径向向外推开粒子。","排斥速度","中心 X","中心 Y","中心 Z"),
+        FxUpdateKind.Drift=>new("定向漂移","在现有轨迹上叠加恒定速度。","速度倍率","速度 X","速度 Y","速度 Z"),
+        FxUpdateKind.Acceleration=>new("定向加速","沿指定方向持续加速，位移随时间平方增长。","加速度倍率","加速度 X","加速度 Y","加速度 Z"),
+        FxUpdateKind.Sway=>new("正弦摆动","沿指定方向周期往返，同龄粒子同步运动。","频率 (Hz)","振幅 X","振幅 Y","振幅 Z"),
+        FxUpdateKind.Turbulence=>new("湍流","每个粒子以不同相位在三轴上连续扰动。","频率 (Hz)","振幅 X","振幅 Y","振幅 Z"),
+        FxUpdateKind.Helix=>new("螺旋偏移","沿原轨迹叠加螺旋位移，负转速反向，负螺距下降。","转速 (圈/s)","半径 X","每圈升高","半径 Z"),
+        FxUpdateKind.PlaneReflect=>new("平面反射","将低于水平面的轨迹向上翻折。反射比例为 0 时贴住平面。","反射比例",null,"平面 Y",null),
+        FxUpdateKind.SphereLimit=>new("球形约束","将超出球体的粒子限制在球面上。","半径","球心 X","球心 Y","球心 Z"),
+        _=>throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+    static string UpdateName(FxUpdateKind kind)=>Describe(kind).Name;
+
+    void AddUpdate(int layer,FxUpdateKind kind)
+    {
+        var motion=graph.Layers[layer].Move;
         if(motion.Updates.Count>=FxMotion.MaxUpdates)return;
         var source=graph.Layers[motion.From].Emit;
+        FxUpdate update=kind switch
+        {
+            FxUpdateKind.Vortex=>new(){Strength=.6f,X=source.X,Z=source.Z},
+            FxUpdateKind.Attraction=>new(){Strength=1.5f,X=source.X,Y=Math.Min(10,source.Y+1.5f),Z=source.Z},
+            FxUpdateKind.Repulsion=>new(){Strength=2,X=source.X,Y=source.Y,Z=source.Z},
+            FxUpdateKind.Drift=>new(){X=1},
+            FxUpdateKind.Acceleration=>new(){Y=-4},
+            FxUpdateKind.Sway=>new(){Strength=1.5f,X=.45f},
+            FxUpdateKind.Turbulence=>new(){Strength=2,X=.6f,Y=.3f,Z=.6f},
+            FxUpdateKind.Helix=>new(){X=.35f,Y=.5f,Z=.35f},
+            FxUpdateKind.PlaneReflect=>new(){Strength=.6f,Y=source.Y},
+            FxUpdateKind.SphereLimit=>new(){Strength=.9f,X=source.X,Y=source.Y,Z=source.Z},
+            _=>throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        update.Kind=kind;
         BeforeEdit();
+        row=layer; column=1;
+        folded.Remove(UpdateSection);
         updateIndex=motion.Updates.Count;
-        motion.Updates.Add(new FxUpdate{
-            Kind=kind,Strength=kind==FxUpdateKind.Vortex?.6f:1.5f,
-            X=source.X,Y=kind==FxUpdateKind.Attraction?Math.Min(10,source.Y+1.5f):0,Z=source.Z
-        });
-        Refresh();
+        motion.Updates.Add(update);
+        Refresh(); Reveal();
+    }
+
+    UniformGrid UpdateButtons(int layer,Action? close=null)
+    {
+        var buttons=new UniformGrid{Columns=2};
+        bool available=graph.Layers[layer].Move.Updates.Count<FxMotion.MaxUpdates;
+        foreach(var kind in Enum.GetValues<FxUpdateKind>())
+        {
+            var info=Describe(kind);
+            var button=Act("＋ "+info.Name,()=>{close?.Invoke();AddUpdate(layer,kind);},true);
+            button.ToolTip=info.Tip;
+            button.IsEnabled=available;
+            Put(buttons,button);
+        }
+        return buttons;
+    }
+
+    void OpenUpdatePicker(int layer,Button anchor)
+    {
+        var popup=new Popup{PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false};
+        var body=new StackPanel{Width=240,Background=Pane};
+        Put(body,Label($"   {graph.Layers[layer].Name}   /   添加更新节点",Mint));
+        Put(body,UpdateButtons(layer,()=>popup.IsOpen=false));
+        body.PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Escape){popup.IsOpen=false;e.Handled=true;}};
+        popup.Child=new Border{Child=body,BorderBrush=Edge,BorderThickness=new Thickness(1)};
+        popup.Opened+=(_,_)=>body.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+        popup.IsOpen=true;
     }
 
     DockPanel UpdateRow(int layer,int index,bool details)

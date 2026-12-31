@@ -31,6 +31,7 @@ static partial class Program
         Renderer.WindowOutput? chain;
         Renderer.ViewHandles? handles;
         readonly SceneParticles particles = new();
+        InspectorColors.Preview? colorPreview;
         GameObject? previewEmitter;
         double lastPreview;
         string tool = "move";
@@ -216,6 +217,7 @@ static partial class Program
 
         void Bind(Scene value)
         {
+            colorPreview = null;
             CancelPlacement();
             marquee = null;
             particles.Reset();
@@ -413,6 +415,16 @@ static partial class Program
         public void Handle(JsonElement data,double received,ulong? reqId = null)
         {
             string op = data.GetProperty("op").GetString()!;
+            if (op == "colorPreview")
+            {
+                dirty = auxDirty = true;
+                if (colorPreview?.EmitsParticles == true && !data.TryGetProperty("value",out _)) particles.Reset();
+                colorPreview = null;
+                if (scene != null && session == null && multi == null &&
+                    data.TryGetProperty("value", out var value) && Int("id") == doc.Selected)
+                    colorPreview = new(doc.Object, Int("index"), data.GetProperty("name").GetString()!, value.GetString()!);
+                return;
+            }
             if (transforming != null && op == "backup" && Bool("auto")) return;
             if (transforming != null && op is not ("transformDrag" or "flight" or "mediaPreview" or "size" or "auxViews"))
                 FinishTransform(false);
@@ -995,6 +1007,7 @@ static partial class Program
             double simulated = profiling ? time.Elapsed.TotalSeconds : 0;
             if (session != null) animationTime = session.Elapsed;
             else if (live) animationTime = (float)now;
+            using var colorScope = session == null && multi == null ? colorPreview?.Show(doc.Object) : null;
             // Navigation changes the editor camera only. Bind already resolved
             // scene cameras and lights, but scripts can switch them at any time.
             if (session != null || viewDirty) SelectView(session == null ? scene : VisibleScene);

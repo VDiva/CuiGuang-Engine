@@ -201,7 +201,7 @@ static class WaterFlowChecks
         var floater = new GameObject("浮球") { Position = probe };
         floater.Add(new ColliderComponent { Shape = CollisionShape.Sphere, Size = new(.16f) });
         var body = floater.Add(new RigidBodyComponent { Gravity=false, Drag=0 });
-        string backend = bepu ? "Bepu" : "默认物理";
+        string backend = bepu ? "Bepu" : "轻量物理";
         using var game = new PlaySession(scene);
         game.Start();
         game.Physics.UseBepu3D = bepu;
@@ -297,7 +297,7 @@ static class WaterFlowChecks
         var batched = Run(4);
         check(single.Y < -.15f && single.Level < -.2f && Math.Abs(single.Level - batched.Level) < .0001f &&
             Math.Abs(single.Y - batched.Y) < .0001f && Math.Abs(single.Speed - batched.Speed) < .0001f,
-            $"{(bepu ? "Bepu" : "默认物理")} 浮块随浪升降，合并帧仍按各物理子步采样");
+            $"{(bepu ? "Bepu" : "轻量物理")} 浮块随浪升降，合并帧仍按各物理子步采样");
     }
 
     static void Bodies(Action<bool,string> check, bool bepu)
@@ -327,7 +327,7 @@ static class WaterFlowChecks
         game.Start();
         game.Physics.UseBepu3D = bepu;
         game.Step(Time.fixedDeltaTime);
-        string backend = bepu ? "Bepu" : "默认物理";
+        string backend = bepu ? "Bepu" : "轻量物理";
         check(submerged.Velocity.X is > 0 and < 1 && submerged.Velocity.Y > 0 &&
             submerged.Velocity.Z > partial.Velocity.Z && partial.Velocity.Z > 0 &&
             partial.Velocity.Y > outside.Velocity.Y, $"{backend} 水阻、浮力和按浸没程度施加的推力");
@@ -364,7 +364,7 @@ static class WaterFlowChecks
         game.Step(Time.fixedDeltaTime);
         float fraction(RigidBodyComponent b) => 1 - b.Velocity.Y / (game.Physics.Gravity.Y * Time.fixedDeltaTime);
         check(Math.Abs(fraction(cap) - 5f/32) < .001f && Math.Abs(fraction(half) - .5f) < .001f &&
-            Math.Abs(fraction(band) - 11f/16) < .001f, $"{(bepu ? "Bepu" : "默认物理")} 浮球按水面与水底间的排水体积计算浮力");
+            Math.Abs(fraction(band) - 11f/16) < .001f, $"{(bepu ? "Bepu" : "轻量物理")} 浮球按水面与水底间的排水体积计算浮力");
     }
 
     static void Drift(Action<bool,string> check, bool bepu)
@@ -390,7 +390,7 @@ static class WaterFlowChecks
         game.Start();
         game.Physics.UseBepu3D = bepu;
         for (int i = 0; i < 360; i++) game.Step(Time.fixedDeltaTime);
-        string backend = bepu ? "Bepu" : "默认物理";
+        string backend = bepu ? "Bepu" : "轻量物理";
         check(Math.Abs(box.Position.Y) < .02f && Math.Abs(body.Velocity.Y) < .02f &&
             box.Position.Z < -10 && Math.Abs(body.Velocity.Z + 2) < .02f,
             $"{backend} 重叠水域只受最高水面作用，半浸没稳定漂浮并随负流速前进");

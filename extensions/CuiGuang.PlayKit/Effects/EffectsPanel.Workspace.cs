@@ -250,7 +250,7 @@ public sealed partial class EffectsPanel
                 addUpdate.Margin=new Thickness(6,2,6,0);
                 addUpdate.Padding=new Thickness(2);
                 addUpdate.Foreground=Mint;
-                addUpdate.ToolTip="在运动细节中添加涡旋或点吸引";
+                addUpdate.ToolTip="选择运动节点，添加力、轨迹或位置约束";
                 Put(emitter,addUpdate);
             }
             Put(stack,new Border{Child=emitter,BorderBrush=selected?Selected:Edge,BorderThickness=new Thickness(1),

@@ -62,10 +62,15 @@ internal sealed partial class StudioDocument
     void SetProperty(GameObject target, IReadOnlyList<GameObject> group, JsonElement data, PlayInspector? play = null)
     {
         int slot = data.GetProperty("index").GetInt32();
-        if ((uint)slot >= target.Components.Count) throw new InvalidOperationException("组件已不存在。");
-        var source = target.Components[slot];
         string name = data.GetProperty("name").GetString() ?? "";
         string value = data.GetProperty("value").ToString();
+        if (slot == -1)
+        {
+            InspectorColors.SetMesh(group,name,value);
+            return;
+        }
+        if ((uint)slot >= target.Components.Count) throw new InvalidOperationException("组件已不存在。");
+        var source = target.Components[slot];
         // Match repeated components by their occurrence, even when other
         // components occupy different slots in the selected objects.
         bool Same(GameObject owner, Component component) =>

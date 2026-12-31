@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -209,12 +208,9 @@ sealed class HudPanel : CreativePanel
         Field("横向 %", Number(spec.X, v => { spec.X = v; Draw(); }, 0, 100));
         Field("纵向 %", Number(spec.Y, v => { spec.Y = v; Draw(); }, 0, 100));
         Field("字号", Number(spec.FontSize, v => { spec.FontSize = v; Draw(); }, 10, 140));
-        Field("颜色", Entry(spec.Color, s =>
-        {
-            if (s.Length is 7 or 9 && s[0] == '#' && uint.TryParse(s.AsSpan(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
-            { spec.Color = s; Draw(); Status(); }
-            else { Refresh(); Error("颜色格式应为 #RRGGBB 或 #AARRGGBB。"); }
-        }));
+        Field("颜色", ColorEntry(spec.Color, true,
+            s => { spec.Color = s; Checkpoint(); Draw(); Status(); },
+            s => { spec.Color = s; Draw(); }));
         if (spec.Kind == HudKind.Button)
         {
             Field("点击动作", Choice(Actions, (int)spec.Click, i => { spec.Click = (GameAction)i; Draw(); }));

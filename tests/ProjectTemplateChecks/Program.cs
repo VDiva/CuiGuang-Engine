@@ -72,6 +72,7 @@ try
     }
     string manifest3D=Create(true,spatial,"3d");
     var db3D=ProjectDatabase.Open(manifest3D);
+    Check(ProjectSettings.Load(spatial).UseBepu3D, "3D template defaults to BepuPhysics");
     Check(ProjectSettings.Load(flat).RenderPipeline.Preset==RenderPipelinePreset.BuiltIn &&
         ProjectSettings.Load(spatial).RenderPipeline.Preset==RenderPipelinePreset.BuiltIn &&
         !File.Exists(Path.Combine(flat,"ProjectSettings","Player.json")) &&

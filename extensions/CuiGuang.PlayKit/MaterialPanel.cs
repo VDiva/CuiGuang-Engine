@@ -89,6 +89,25 @@ internal sealed class MaterialPanel : UserControl
 
         var details=new DockPanel{Background=Ui.Ink("#24272D")};
         colorHeader=Header("基础色",Ui.Line(hex,swatch));
+        swatch.Cursor=Cursors.Hand;
+        swatch.ToolTip="单击调色";
+        swatch.MouseLeftButtonDown+=(_,e)=>
+        {
+            e.Handled=true;
+            var tint=Tint;
+            var initial=ColorPicker.Hex(tint,false);
+            var sample=Slot?.Clone()??new MaterialSlot();
+            var result=ColorPicker.Pick(swatch,initial,false,s=>
+            {
+                sample.Tint=UiRichText.SceneColor(s) with {W=tint.W};
+                preview.Show(material,s==initial?Slot:sample);
+            });
+            if(result==null || result==initial)return;
+            var color=UiRichText.SceneColor(result) with {W=tint.W};
+            if(Slot is {} slot) slot.Tint=color;
+            else material=material with {Tint=color};
+            Inspect();
+        };
         var restore=ButtonFor("还原已保存版本",()=>{material=Clone(saved);Select(current);});
         Ui.Dock(details,Header("材质参数",restore),Dock.Top);
         var add=ButtonFor("新增覆盖槽",()=>{

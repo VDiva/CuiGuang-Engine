@@ -17,21 +17,63 @@ public readonly record struct FxParticle(int Layer, int Id, float Age, float T, 
         if(Motion.Curl!=0)
             position+=new Vector3(MathF.Sin(Id+4*t),0,MathF.Cos(Id-4*t))*Math.Min(1,t*3)*Motion.Curl;
         // Evaluate at the requested age, including trail samples, without integrating previous frames.
-        if(t==0 || Motion.Updates.Count==0)return position;
+        if(Motion.Updates.Count==0)return position;
         foreach(var update in Motion.Updates)
         {
-            if(!update.Enabled || update.Strength==0)continue;
+            if(!update.Enabled || (update.Strength==0 && update.Kind!=FxUpdateKind.PlaneReflect))continue;
+            var vector=new Vector3(update.X,update.Y,update.Z);
+            float amount=update.Strength*t;
             switch(update.Kind)
             {
                 case FxUpdateKind.Vortex:
+                    if(t==0)break;
                     var (sin,cos)=MathF.SinCos(MathF.Tau*update.Strength*t);
                     float x=position.X-update.X, z=position.Z-update.Z;
                     position.X=update.X+x*cos+z*sin;
                     position.Z=update.Z-x*sin+z*cos;
                     break;
                 case FxUpdateKind.Attraction:
-                    var center=new Vector3(update.X,update.Y,update.Z);
-                    position=center+(position-center)*MathF.Exp(-update.Strength*t);
+                    if(t>0)position=vector+(position-vector)*MathF.Exp(-amount);
+                    break;
+                case FxUpdateKind.Repulsion:
+                    var delta=position-vector;
+                    float distance=delta.Length();
+                    if(distance>1e-6f)position+=delta*(amount/distance);
+                    else
+                    {
+                        // At the center, spread coincident burst particles around the Y axis.
+                        var (dx,dz)=MathF.SinCos(Id*2.3999632f);
+                        position+=new Vector3(dx,0,dz)*amount;
+                    }
+                    break;
+                case FxUpdateKind.Drift:
+                    position+=vector*amount;
+                    break;
+                case FxUpdateKind.Acceleration:
+                    position+=vector*(.5f*amount*t);
+                    break;
+                case FxUpdateKind.Sway:
+                    position+=vector*MathF.Sin(MathF.Tau*amount);
+                    break;
+                case FxUpdateKind.Turbulence:
+                    // Different phases per particle, with zero displacement at birth.
+                    float phase=Id*2.3999632f;
+                    float angle=MathF.Tau*amount;
+                    static float Wave(float start,float change)=>.5f*(MathF.Sin(start+change)-MathF.Sin(start));
+                    position+=vector*new Vector3(Wave(phase,angle),Wave(phase+2,angle*1.37f),Wave(phase+4,angle*.83f));
+                    break;
+                case FxUpdateKind.Helix:
+                    var (hx,hz)=MathF.SinCos(MathF.Tau*amount);
+                    position+=vector*new Vector3(hx,MathF.Abs(amount),hz-1);
+                    break;
+                case FxUpdateKind.PlaneReflect:
+                    // Reflect the sampled path, including a zero-gain clamp to the plane.
+                    if(position.Y<update.Y)position.Y=update.Y+(update.Y-position.Y)*update.Strength;
+                    break;
+                case FxUpdateKind.SphereLimit:
+                    var offset=position-vector;
+                    if(offset.LengthSquared()>update.Strength*update.Strength)
+                        position=vector+Vector3.Normalize(offset)*update.Strength;
                     break;
             }
         }
@@ -80,6 +122,8 @@ public static class FxSampler
                     FxShape.Box=>new(2*Unit()-1,2*Unit()-1,2*Unit()-1),
                     FxShape.Cone=>new Vector3(ct,0,st)*MathF.Sqrt(Unit()),
                     FxShape.Mesh=>mesh!.Sample(Unit(),Unit(),Unit()),
+                    FxShape.Ring=>new(ct,0,st),
+                    FxShape.Line=>new(2*Unit()-1,0,0),
                     _=>Vector3.Zero
                 };
                 float phase=birth*5;
@@ -106,7 +150,7 @@ public static class FxSampler
 
 public static class FxPresets
 {
-    public static IReadOnlyList<string> Names { get; } = ["焰心与余烬","冲击爆破","月弧刀光","霜印法阵","晶体溶解","星尘环流","螺旋汇聚"];
+    public static IReadOnlyList<string> Names { get; } = ["焰心与余烬","冲击爆破","月弧刀光","霜印法阵","晶体溶解","星尘环流","螺旋汇聚","流光喷泉"];
     public static FxGraph Create(int index)
     {
         var graph=new FxGraph();
@@ -185,6 +229,20 @@ public static class FxPresets
                     helix.Move.Updates.Add(new(){Kind=FxUpdateKind.Vortex,Strength=.72f});
                     helix.Move.Updates.Add(new(){Kind=FxUpdateKind.Attraction,Strength=.85f,Y=2.7f});
                 }
+                break;
+            case 7:
+                var fountain=Make("环形水束",FxStyle.Streak,"#D3FFFF","#378BFF",130,1.75f,.035f,3.8f);
+                fountain.Emit.Shape=FxShape.Ring; fountain.Emit.Radius=.45f; fountain.Emit.Spread=7;
+                fountain.Move.Gravity=fountain.Move.Curl=fountain.Move.Drag=0;
+                fountain.Move.Updates.Add(new(){Kind=FxUpdateKind.Repulsion,Strength=.55f});
+                fountain.Move.Updates.Add(new(){Kind=FxUpdateKind.Acceleration,Y=-5.6f});
+                fountain.Move.Updates.Add(new(){Kind=FxUpdateKind.PlaneReflect,Strength=.22f});
+                fountain.Draw.Tail=.082f;
+                var mist=Make("漂浮微光",FxStyle.Spark,"#FFFAEB","#74EFFF",52,2,.062f,.55f);
+                mist.Emit.Shape=FxShape.Line; mist.Emit.Radius=1.2f; mist.Emit.Spread=20;
+                mist.Move.Gravity=mist.Move.Curl=0;
+                mist.Move.Updates.Add(new(){Kind=FxUpdateKind.Helix,X=.28f,Y=.48f,Z=.28f,Strength=.65f});
+                mist.Move.Updates.Add(new(){Kind=FxUpdateKind.Turbulence,X=.3f,Y=.25f,Z=.3f,Strength=1.22f});
                 break;
             default: throw new ArgumentOutOfRangeException(nameof(index));
         }

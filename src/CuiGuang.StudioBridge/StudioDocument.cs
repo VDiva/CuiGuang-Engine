@@ -436,6 +436,7 @@ internal sealed partial class StudioDocument
                 node.AssetLinks.GetValueOrDefault(".cganim") ?? (node.AssetId.Length > 0 ? node.AssetId : null),
             canEditAnchors = UiLayout.CanEditAnchors(node),
             source = node.Source, enabled = node.Enabled, meshes = node.Meshes.Count,
+            meshTints = InspectorColors.MeshFields(node).ToArray(),
             triangles = node.Meshes.Sum(mesh => (long)mesh.Indices.Length / 3),
             components = node.Components.Select(c => ComponentName(node, c)),
             properties = node.Components.Select(Description).ToArray(),

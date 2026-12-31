@@ -111,7 +111,7 @@ impl Studio {
                     // Do not split one undoable gesture into two or replace a
                     // component while a field editor still points at its index.
                     if studio.loading || studio.saving || s.busy || s.playing || s.placing_asset
-                        || s.gesture.is_some() || s.slider.is_some() || studio.scrub.is_some()
+                        || s.gesture.is_some() || s.slider.is_some() || s.color_dialog || studio.scrub.is_some()
                         || s.world.drawing() || s.world.draft() || s.world.tracking() || !s.tiles.points.is_empty()
                         || studio.entry.is_some() || s.text.is_some() || studio.drag.is_some() {
                         return true;

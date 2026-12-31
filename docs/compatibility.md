@@ -179,10 +179,10 @@ public sealed class PanelSwitch : Behaviour
 
 给移动物体添加 `RigidBodyComponent` 和 `ColliderComponent`，给地面添加启用 `Static` 的碰撞体。勾选 `Trigger` 可接收重叠事件。回调可写成 `void OnTriggerEnter(GameObject other)` 或 `void OnCollisionEnter(Collision hit)`，对应的持续和结束阶段为 `Stay`、`Exit`。
 
-- 同一对象可挂多个实体碰撞体与触发器，分别设置中心偏移。刚体带动所有形状一起运动。静态实体碰撞体会固定整个对象。需要精确模拟胶囊、圆柱、凸包或静态三角网格时，请启用 BepuPhysics。凸包与三角网格采用对象自身的网格数据。轻量求解器对这些形状使用包围盒近似。
+- 同一对象可挂多个实体碰撞体与触发器，分别设置中心偏移。刚体带动所有形状一起运动。静态实体碰撞体会固定整个对象。默认的 BepuPhysics 支持精确模拟胶囊、圆柱、凸包和静态三角网格。凸包与三角网格采用对象自身的网格数据。轻量求解器对这些形状使用包围盒近似。
 - XY 平面玩法使用独立的 [2D 精灵、瓦片与碰撞组件](2d-components.md)，对应的脚本回调以 `2D` 结尾。
 - 从对象发射向下的射线可调用 `Physics.Raycast(gameObject.WorldPosition, -Vector3.UnitY, out var hit, 10)`。频繁查询附近物体时，给 `Physics.OverlapSphere` 传入可复用的 `PhysicsHit[]`，按返回的数量读取结果。`PhysicsHit` 位于 `CuiGuang.Core.PhysicsEngine`。
-- 项目设置中的“三维物理”可启用 BepuPhysics。预览和导出游戏在启动时读取 `ProjectSettings/Player.json` 的 `UseBepu3D`，默认关闭。切换后请重新验证碰撞、移动手感与回放。运行中可用 `PlaySession.Current.Physics.EnableBepu3D()` 切换。在第一次物理步进后，`TryGetBepuBody` 可获取对象的原生句柄。切换后端或重建碰撞体后要重新获取。
+- 预览和导出游戏在启动时读取 `ProjectSettings/Player.json` 的 `UseBepu3D`。新项目和缺少该字段的旧项目默认启用 BepuPhysics。旧版保存时可能省略关闭值，若需沿用轻量求解器，请在「项目设置 → 物理模拟 → 三维物理」取消勾选「使用 BepuPhysics」并保存，配置会保留 `false`。切换后请重新验证碰撞、移动手感与回放。运行中可用 `PlaySession.Current.Physics.EnableBepu3D()` 切换。在第一次物理步进后，`TryGetBepuBody` 可获取对象的原生句柄。切换后端或重建碰撞体后要重新获取。
 - `NavAgentComponent.Target` 指定目标对象名。多层场景可用 `CuiGuang.Core.Navigation.RuntimeNavMesh.BakeScene(scene)` 烘焙静态表面，用 `AddOffMeshLink` 连接上下层，再赋给代理的 `NavMesh`。保存场景时会写入显式指定的导航网格，重载后自动恢复节点、连线、权重和通行状态。
 - 也可启用代理的 `AutoBakeNavMesh`，在场景中放置 `NavLinkComponent` 并设置起终点偏移、连接类型、代价倍率和通行方向。未显式指定网格的代理在运行时共享场景烘焙结果。清空 `NavMesh` 即可从手工网格切回自动烘焙。
 

@@ -21,6 +21,8 @@
     <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
     <Compile Include="../Shared/UiTextInspector.cs" Link="UiTextInspector.cs" />
+    <Compile Include="../Shared/ColorPicker.xaml.cs" Link="ColorPicker.xaml.cs" />
+    <Page Include="../Shared/ColorPicker.xaml" Link="ColorPicker.xaml" />
     <Compile Include="../Shared/WaterFlowField.cs" Link="WaterFlowField.cs" />
     <Compile Include="../Shared/SceneComponentField.cs" Link="SceneComponentField.cs" />
     <Compile Include="../Shared/ParticleAsset.cs" Link="ParticleAsset.cs" />

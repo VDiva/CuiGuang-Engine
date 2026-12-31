@@ -1,4 +1,5 @@
 use super::*;
+mod color;
 pub mod picker;
 mod rect_transform;
 mod sky;
@@ -2052,7 +2053,7 @@ impl Studio {
             content = content.child(values);
         }
 
-        if node.meshes > 0 && query.matches(&["网格 Mesh 三角形 Triangles"]) {
+        if node.meshes > 0 && query.matches(&["网格 Mesh 三角形 Triangles 材质 颜色 叠加 Material Tint Color"]) {
             found = true;
             let folded = self.inspector_folded(1);
             content = content
@@ -2068,7 +2069,7 @@ impl Studio {
                             .child(divider())
                             .child(label("三角形", SOFT))
                             .child(label(node.triangles.to_string(), TEXT)),
-                    )
+                    ).children(self.mesh_tint_rows(cx))
                 });
         }
         for (i, component) in node.components.iter().enumerate() {
@@ -2294,15 +2295,7 @@ impl Studio {
                     let labels = prop.option_labels.clone();
                     let system_font = prop.kind == "font:system";
                     let multiline = prop.kind == "uiText";
-                    let swatch = text
-                        .strip_prefix('#')
-                        .filter(|hex| {
-                            prop.caption.is_some()
-                                && prop.name.ends_with("Color")
-                                && matches!(hex.len(), 6 | 8)
-                        })
-                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                        .map(|ink| ink & 0xffffff);
+                    let swatch = matches!(prop.kind.as_str(), "rgb" | "argb");
                     let enum_field = options.is_some()
                         || prop.kind.starts_with("ref:")
                         || prop.kind.starts_with("asset:");
@@ -2370,7 +2363,7 @@ impl Studio {
                             .when(limits.is_some(),|b|b.w(px(62.)).flex_none())
                             .when(limits.is_none(),|b|b.flex_1())
                             .when(!boolean,|b|b.bg(rgb(if enum_field && !object_field { 0x363636 } else { 0x191919 })).border_1().border_color(rgb(if editable{ACTIVE}else{EDGE})).rounded(px(2.)).px_1().hover(|b|b.border_color(rgb(SOFT))))
-                            .when_some(swatch,|b,color|b.child(div().size(px(13.)).mr_1().rounded(px(2.)).bg(rgb(color))))
+                            .when(swatch,|b|b.child(color::swatch(Some(i),j,prop,mixed,cx)))
                             .cursor_pointer().child(value)
                             .when(enum_field,|b|b.child(icon(if object_field { "focus" } else { "down" },TEXT,11.)))
                             .when(system_font,|b|b.child(

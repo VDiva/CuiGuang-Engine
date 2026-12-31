@@ -19,7 +19,7 @@ public sealed partial class EffectsPanel : UserControl
         Selected=Ink(255,193,90), Blue=Ink(47,128,215);
     static readonly Brush[] Accents=[Ink(241,181,92),Ink(106,185,249),Ink(134,213,164),Ink(196,151,245)];
     static readonly string[] Stages=["发射器","运动","生命周期","渲染"];
-    static readonly string[] Shapes=["点","球面","圆锥","立方体","网格表面"];
+    static readonly string[] Shapes=["点","球面","圆锥","立方体","网格表面","圆环","线段"];
     static readonly string[] Paths=["固定","环绕","挥砍"];
     static readonly string[] Styles=["辉光","烟雾","速度拖尾","连续飘带","地面贴花","冲击波","晶体溶解","星芒"];
     readonly FxView view=new();
@@ -418,13 +418,36 @@ public sealed partial class EffectsPanel : UserControl
         {
             int r=i,col=c;
             var layer=graph.Layers[i]; bool chosen=row==i && column==c;
-            var caption=c switch {0=>layer.Name,1=>$"重力 {layer.Move.Gravity:0.0}",2=>$"{layer.Life.Start}",_=>layer.Draw.Enabled?Styles[(int)layer.Draw.Style]:"已关闭"};
+            var updates=layer.Move.Updates;
+            var caption=c switch
+            {
+                0=>layer.Name,
+                1 when updates.Count>0=>UpdateName(updates[0].Kind)+(updates.Count>1?$" +{updates.Count-1}":""),
+                1=>$"重力 {layer.Move.Gravity:0.0}",
+                2=>layer.Life.Start,
+                _=>layer.Draw.Enabled?Styles[(int)layer.Draw.Style]:"已关闭"
+            };
             var text=new StackPanel{Margin=new Thickness(12,0,10,0),VerticalAlignment=VerticalAlignment.Center};
             var name=Label($"{i+1:00}   {Stages[c]}",Accents[c],11); name.Margin=new Thickness(0); text.Children.Add(name);
             var val=Label(caption,White,12); val.Margin=new Thickness(0,2,0,0);text.Children.Add(val);
+            var content=new DockPanel();
+            if(c==1)
+            {
+                var plus=Act("＋ 节点",accent:true);
+                plus.Padding=new Thickness(5,4,5,4);
+                plus.Margin=new Thickness(0,0,11,0);
+                plus.VerticalAlignment=VerticalAlignment.Center;
+                plus.IsEnabled=updates.Count<FxMotion.MaxUpdates;
+                plus.ToolTip="添加粒子更新节点";
+                plus.Click+=(_,_)=>OpenUpdatePicker(r,plus);
+                DockItem(content,plus,Dock.Right);
+            }
+            DockItem(content,text);
             var card=new Border { Width=NodePitch-48,Height=50,Background=chosen?Active:Pane,
-                BorderBrush=chosen?Selected:Edge, BorderThickness=new Thickness(chosen?2:1),CornerRadius=new CornerRadius(5),Child=text,Cursor=Cursors.Hand };
+                BorderBrush=chosen?Selected:Edge, BorderThickness=new Thickness(chosen?2:1),CornerRadius=new CornerRadius(5),Child=content,Cursor=Cursors.Hand };
             card.ToolTip=c==0?layer.Name:$"{layer.Name}    输入来自 {graph.Layers[layer.Source(c)].Name}    Alt + 单击恢复本行输入";
+            if(c==1 && updates.Count>0)
+                card.ToolTip+="\n"+string.Join(" → ",updates.Select(u=>UpdateName(u.Kind)+(u.Enabled?"":"（已停用）")));
             card.MouseLeftButtonDown+=(_,e)=>{
                 if(col>0 && Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))ConnectInput(r,col,r);
                 else Choose(r,col);
@@ -599,7 +622,7 @@ public sealed partial class EffectsPanel : UserControl
             Heading("粒子初始状态");
             Number("粒子寿命 (s)",e.Lifetime,.05,10,n=>e.Lifetime=n);
             Number("初速度",e.Speed,0,20,n=>e.Speed=n);
-            Number(e.Shape==FxShape.Mesh?"网格缩放":"半径",e.Radius,0,6,n=>e.Radius=n);
+            Number(e.Shape switch {FxShape.Mesh=>"网格缩放",FxShape.Line=>"半长 (X)",_=>"半径"},e.Radius,0,6,n=>e.Radius=n);
             Number("扩散角 (°)",e.Spread,0,180,n=>e.Spread=n);
             Heading("发射位置");
             Number("位置 X",e.X,-10,10,n=>e.X=n); Number("位置 Y",e.Y,-10,10,n=>e.Y=n); Number("位置 Z",e.Z,-10,10,n=>e.Z=n);
@@ -607,29 +630,23 @@ public sealed partial class EffectsPanel : UserControl
         if(column==1)
         {
             var m=item.Move;
-            Heading("粒子更新",UpdateSection);
-            var buttons=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};
-            foreach(var kind in Enum.GetValues<FxUpdateKind>())
-            {
-                var button=Act("＋ "+UpdateName(kind),()=>AddUpdate(kind),true);
-                button.ToolTip=kind==FxUpdateKind.Vortex?"绕局部 Y 轴旋转，负转速反向":"随粒子年龄增大向目标位置收拢";
-                button.IsEnabled=m.Updates.Count<FxMotion.MaxUpdates;
-                Put(buttons,button);
-            }
-            Add(buttons);
+            Heading($"粒子更新    {m.Updates.Count} / {FxMotion.MaxUpdates}",UpdateSection);
+            Add(UpdateButtons(row));
             if(m.Updates.Count==0)Add(Label("按列表顺序处理运动轨迹",Dim,11));
             else
             {
                 updateIndex=Math.Clamp(updateIndex,0,m.Updates.Count-1);
-                for(int i=0;i<m.Updates.Count;i++)Add(UpdateRow(row,i,true));
                 var update=m.Updates[updateIndex];
-                bool vortex=update.Kind==FxUpdateKind.Vortex;
-                Add(Label($"{updateIndex+1:00}   {UpdateName(update.Kind)}"+(update.Enabled?"":"   已停用"),Mint));
-                if(vortex)Number("转速 (圈/s)",update.Strength,-5,5,n=>update.Strength=n);
-                else Number("吸引强度",update.Strength,0,10,n=>update.Strength=n);
-                Number(vortex?"轴心 X":"目标 X",update.X,-10,10,n=>update.X=n);
-                if(!vortex)Number("目标 Y",update.Y,-10,10,n=>update.Y=n);
-                Number(vortex?"轴心 Z":"目标 Z",update.Z,-10,10,n=>update.Z=n);
+                var info=Describe(update.Kind);
+                var (min,max)=FxUpdate.StrengthRange(update.Kind);
+                Add(Label($"{updateIndex+1:00}   {info.Name}"+(update.Enabled?"":"   已停用"),Mint));
+                var tip=Label(info.Tip,Dim,11); tip.TextWrapping=TextWrapping.Wrap; Add(tip);
+                Number(info.Strength,update.Strength,min,max,n=>update.Strength=n);
+                if(info.X!=null)Number(info.X,update.X,-10,10,n=>update.X=n);
+                if(info.Y!=null)Number(info.Y,update.Y,-10,10,n=>update.Y=n);
+                if(info.Z!=null)Number(info.Z,update.Z,-10,10,n=>update.Z=n);
+                Add(Label("执行顺序",Dim,11));
+                for(int i=0;i<m.Updates.Count;i++)Add(UpdateRow(row,i,true));
             }
             Heading("作用力");
             Number("重力",m.Gravity,-30,30,n=>m.Gravity=n); Number("空气阻力",m.Drag,0,10,n=>m.Drag=n);
@@ -643,9 +660,18 @@ public sealed partial class EffectsPanel : UserControl
             {
                 var bar=new DockPanel {Margin=new Thickness(0,6,0,4)};
                 DockItem(bar,Label(label+"  ",Dim));
-                var sample=new Border{Width=26,Height=26,Margin=new Thickness(5,0,0,0)};
-                DockItem(bar,sample,Dock.Right);
                 var field=new TextBox{Text=hex, MaxLength=7, Padding=new Thickness(4)};
+                var sample=new Border{Width=26,Height=26,Margin=new Thickness(5,0,0,0)};
+                sample.Cursor=Cursors.Hand;
+                sample.ToolTip="单击调色";
+                sample.MouseLeftButtonDown+=(_,e)=>
+                {
+                    e.Handled=true;
+                    var initial=label=="起始色"?l.Start:l.End;
+                    if(Editor.ColorPicker.Pick(sample,initial,false,s=>{assign(s);Preview();}) is {} chosen)
+                        field.Text=chosen;
+                };
+                DockItem(bar,sample,Dock.Right);
                 void Change()
                 {
                     string s=field.Text;

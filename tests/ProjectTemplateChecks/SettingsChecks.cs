@@ -128,6 +128,7 @@ static class SettingsChecks
                                     Find<TextBox>("触屏文字 Jump").Text=="起跳","reopen jump and touch mappings");
                                 SelectSection("音频混音");
                                 Require(Find<TextBox>("音乐").Text=="0","reopen muted music");
+                                Require(Find<CheckBox>("三维物理").IsChecked==false,"reopen with BepuPhysics disabled");
                                 Find<ListBoxItem>("渲染管线").IsSelected=true;
                                 Require(Find<ComboBox>("管线预设").SelectedIndex==(int)RenderPipelinePreset.URP &&
                                     Find<ComboBox>("渲染路径").SelectedIndex==(int)RenderPath.Deferred &&
@@ -138,6 +139,7 @@ static class SettingsChecks
                                     Find<CheckBox>("层碰撞 31,31").IsChecked==false, "reopen saved collision matrix through search");
                                 Click("恢复默认值");
                                 window.UpdateLayout();
+                                Require(Find<CheckBox>("三维物理").IsChecked==true,"restore BepuPhysics by default");
                                 Require(Find<TextBox>("应用标识").Text == "" && Find<TextBox>("构建号").Text == "1" &&
                                     Find<CheckBox>("单实例").IsChecked == false && Find<CheckBox>("后台运行").IsChecked == true &&
                                     Find<CheckBox>("开发构建").IsChecked == false && Find<TextBox>("脚本宏定义").Text == "",
@@ -161,6 +163,11 @@ static class SettingsChecks
                             Capture(explicitProject ? "BuildProject.png" : page+".png");
                             if (page == SettingsPage.Project)
                             {
+                                SelectSection("物理模拟");
+                                var bepu = Find<CheckBox>("三维物理");
+                                Require(bepu.IsVisible && bepu.IsChecked==true,"BepuPhysics checked on new projects");
+                                Capture("Physics.png");
+                                bepu.IsChecked=false;
                                 SelectSection("光照烘焙");
                                 Require(Find<ComboBox>("探针网格").SelectedIndex==2 && Find<TextBox>("最长秒数").Text=="120",
                                     "baking defaults and probe grid");

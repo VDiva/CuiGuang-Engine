@@ -10,23 +10,25 @@ namespace CuiGuang.Editor;
 
 sealed partial class GraphPanel
 {
-    enum Port { A, B, BaseColor, Metallic, Roughness, Emission }
+    enum Port { A, B, Mask, BaseColor, Metallic, Roughness, Emission }
     static readonly Port[] Channels = [Port.BaseColor, Port.Metallic, Port.Roughness, Port.Emission];
-    static bool HasInputs(SurfaceNodeKind kind) => kind is not (SurfaceNodeKind.Color or SurfaceNodeKind.Scalar);
+    static readonly Port[] NodeInputs = [Port.A, Port.B, Port.Mask];
+    static ReadOnlySpan<Port> Ports(SurfaceNode node) => NodeInputs.AsSpan(0, node.Kind.InputCount());
     static string PortLabel(Port port) => port switch
     {
         Port.BaseColor => "底色", Port.Metallic => "金属度", Port.Roughness => "粗糙度",
-        Port.Emission => "自发光", _ => port.ToString()
+        Port.Emission => "自发光", Port.Mask => "遮罩", _ => port.ToString()
     };
     static double PortY(Port port) => port switch
     {
-        Port.A or Port.BaseColor => PortA, Port.B => PortB, Port.Metallic => 91, Port.Roughness => 124,
+        Port.A => PortA, Port.B => 78, Port.Mask => 106,
+        Port.BaseColor => 56, Port.Metallic => 91, Port.Roughness => 124,
         Port.Emission => 157, _ => throw new ArgumentOutOfRangeException(nameof(port))
     };
 
     int SourceOf(SurfaceNode? node, Port port) => port switch
     {
-        Port.A => node!.A, Port.B => node!.B, Port.BaseColor => graph.Output,
+        Port.A => node!.A, Port.B => node!.B, Port.Mask => node!.Mask, Port.BaseColor => graph.Output,
         Port.Metallic => graph.MetallicInput, Port.Roughness => graph.RoughnessInput,
         Port.Emission => graph.EmissionInput, _ => throw new ArgumentOutOfRangeException(nameof(port))
     };
@@ -37,6 +39,7 @@ sealed partial class GraphPanel
         {
             case Port.A: node!.A = id; break;
             case Port.B: node!.B = id; break;
+            case Port.Mask: node!.Mask = id; break;
             case Port.BaseColor: graph.Output = id; break;
             case Port.Metallic: graph.MetallicInput = id; break;
             case Port.Roughness: graph.RoughnessInput = id; break;
@@ -78,8 +81,10 @@ sealed partial class GraphPanel
             bool ReachesTarget(int id)
             {
                 if (id == destination.Id) return true;
-                if (!seen.Add(id) || graph.Nodes.Find(n => n.Id == id) is not { } n || !HasInputs(n.Kind)) return false;
-                return ReachesTarget(n.A) || ReachesTarget(n.B);
+                if (!seen.Add(id) || graph.Nodes.Find(n => n.Id == id) is not { } n) return false;
+                foreach (var input in Ports(n))
+                    if (ReachesTarget(SourceOf(n, input))) return true;
+                return false;
             }
             if (ReachesTarget(linking)) reason = "连接会形成循环，请选择其他输入。";
         }
@@ -146,7 +151,7 @@ sealed partial class GraphPanel
             Property(group, label, LiveNumber(value,set,0,port == Port.Emission ? 16 : 1));
             return;
         }
-        var linked = Btn(Text($"{Kinds[(int)node.Kind]}  #{id}", Pin, 12), "选中输入节点", () => Input(null, port));
+        var linked = Btn(Text($"{Info(node.Kind).Name}  #{id}", Pin, 12), "选中输入节点", () => Input(null, port));
         linked.Background = B("#1B3433");
         Property(group, label, linked, Tool("close", $"断开{label}并恢复原值", () => SetSource(null, port, 0), 25));
     }
@@ -197,7 +202,7 @@ sealed partial class GraphPanel
             MaterialSlot? surface;
             if (solo != null)
             {
-                stopSolo.Content = Row(Icon("eye", Fg, 14), Text($"预览  {Kinds[(int)solo.Kind]}  #{solo.Id}", Fg, 12).Margin(7),
+                stopSolo.Content = Row(Icon("eye", Fg, 14), Text($"预览  {Info(solo.Kind).Name}  #{solo.Id}", Fg, 12).Margin(7),
                     Icon("close", Fg, 13));
                 var copy = IsolatedGraph();
                 copy.Output = solo.Id;

@@ -292,7 +292,7 @@ internal sealed partial class ScriptProperties
             && p.GetIndexParameters().Length==0 && p.Name is not ("AssetPath" or "ClassName" or "GraphLayout" or "CameraId" or "ScriptId")
             && (p.PropertyType==typeof(int) || p.PropertyType==typeof(float) || p.PropertyType==typeof(bool)
                 || p.PropertyType==typeof(string) || p.PropertyType==typeof(Vector3) || p.PropertyType==typeof(Vector2)
-                || p.PropertyType == typeof(Vector4) && (c is Graphic2DComponent ||
+                || p.PropertyType == typeof(Vector4) && (c is Graphic2DComponent or RopeComponent ||
                     c is UiControllerComponent && p.Name == nameof(UiControllerComponent.Padding))
                 || p.PropertyType.IsEnum)).ToArray();
     }
@@ -335,13 +335,21 @@ internal sealed partial class ScriptProperties
         {
             var color = cameraView.ClearColor;
             static int Byte(float channel) => (int)MathF.Round(channel * 255);
-            yield return new("ClearColor",$"#{Byte(color.X):X2}{Byte(color.Y):X2}{Byte(color.Z):X2}","string")
+            yield return new("ClearColor",$"#{Byte(color.X):X2}{Byte(color.Y):X2}{Byte(color.Z):X2}","rgb")
                 { caption="背景色", tooltip="输入 #RRGGBB 设置纯色背景，关闭「纯色背景」可恢复天空。" };
         }
         var rich = c is HudComponent hud && anchored && hud.HasCanvasText() ? hud : null;
         foreach (var property in Native(c))
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored,owner)) continue;
+            if (property.Name == "Color" && c is HudComponent or ParticlesComponent)
+            {
+                yield return new(property.Name, (string?)property.GetValue(c) ?? "", "argb")
+                    { caption = rich != null ? "文字颜色" : "颜色", tooltip = UiTextInspector.ColorHint };
+                continue;
+            }
+            if (InspectorColors.ColorField(c, property.Name) is { } colorField)
+                yield return colorField;
             if (SceneComponentField.Describe(c, property.Name) is { } field)
             {
                 bool padding = c is UiControllerComponent && property.Name == nameof(UiControllerComponent.Padding);
@@ -371,11 +379,10 @@ internal sealed partial class ScriptProperties
                     { caption="文本",tooltip="按 Shift+Enter 或输入 \\n 换行，按 Enter 提交。反斜杠写作 \\\\。" };
                 continue;
             }
-            if (rich != null && property.Name is "FontSize" or "Color")
+            if (rich != null && property.Name == "FontSize")
             {
                 foreach (var row in Rows(property.Name,property.PropertyType,property.GetValue(c)))
-                    yield return row with { caption=property.Name == "Color" ? "文字颜色" : "字号",
-                        tooltip=property.Name == "Color" ? UiTextInspector.ColorHint : "启用自动字号后使用最小和最大字号。" };
+                    yield return row with { caption="字号", tooltip="启用自动字号后使用最小和最大字号。" };
                 continue;
             }
             if (c is CanvasComponent canvas)
@@ -484,6 +491,7 @@ internal sealed partial class ScriptProperties
             foreach (var row in Rows(name,field.Property.PropertyType,field.Property.GetValue(style)))
                 yield return row with
                 {
+                    type=field.Name.EndsWith("Color",StringComparison.Ordinal) ? "argb" : row.type,
                     header=field.Header,
                     caption=field.Caption + (row.name == name ? "" : " " + row.name[^1]),
                     optionLabels=row.options?.Select(UiTextInspector.Option).ToArray(),
@@ -600,7 +608,14 @@ internal sealed partial class ScriptProperties
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,false))
                 throw new InvalidDataException("该 UI 组件不支持此属性。");
             bool padding = c is UiControllerComponent && property.Name == nameof(UiControllerComponent.Padding);
-            var next = Parse(property.PropertyType,property.GetValue(c),axis,text,padding ? "XYZW" : "RGBA");
+            var next = axis == "" && InspectorColors.ColorField(c, name) is { } colorField
+                ? InspectorColors.Parse(text, colorField.type == "argb")
+                : Parse(property.PropertyType,property.GetValue(c),axis,text,padding ? "XYZW" : "RGBA");
+            if (name == "Color" && c is HudComponent or ParticlesComponent)
+            {
+                InspectorColors.Parse(text, true);
+                next = "#" + text.Trim().TrimStart('#');
+            }
             if (SceneComponentField.Describe(c, property.Name) != null) next = SceneComponentField.Validate(c,property,next);
             if (c is ClimateComponent climate && property.Name == nameof(Component.Enabled) && next is true &&
                 SceneComponentField.WeatherConflict(scene,climate) is { } conflict)

@@ -24,11 +24,14 @@ sealed partial class GraphPanel
     readonly TextBox search = new();
     readonly StackPanel library = new();
 
+    NodePicker.Item EntryFor(SurfaceNodeKind kind, Vector2? location = null) =>
+        new(Info(kind).Group, Info(kind).Name, kind.ToString(), () => NodeIcon(kind),
+            () => { viewport.Focus(); Add(kind, location); });
+
     void OpenPicker(Vector2? location, bool connected = false, FrameworkElement? anchor = null)
     {
-        var kinds = Enum.GetValues<SurfaceNodeKind>().Where(k => !connected || HasInputs(k));
-        var choices = kinds.Select(kind => new NodePicker.Item(Category(kind), Kinds[(int)kind], kind.ToString(),
-            () => NodeIcon(kind), () => { viewport.Focus(); Add(kind, location); }));
+        var kinds = Enum.GetValues<SurfaceNodeKind>().Where(k => !connected || k.InputCount() > 0);
+        var choices = kinds.Select(kind => EntryFor(kind, location));
         NodePicker.Open(anchor ?? viewport, choices, connected ? $"连接节点 #{selected?.Id} 到输入 A" : "添加材质节点",
             anchor != null ? PlacementMode.Bottom : location == null ? PlacementMode.Center : PlacementMode.MousePoint);
     }
@@ -289,10 +292,9 @@ sealed partial class GraphPanel
         {
             library.Children.Clear();
             string query = search.Text.Trim();
-            foreach (var group in Enum.GetValues<SurfaceNodeKind>().GroupBy(Category))
+            var entries = Enum.GetValues<SurfaceNodeKind>().Select(kind => (kind, item: EntryFor(kind)));
+            foreach (var group in entries.Where(pair => NodePicker.Matches(pair.item, query)).GroupBy(pair => pair.item.Group))
             {
-                var matches = group.Where(k => (group.Key + Kinds[(int)k] + k).Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (matches.Count == 0) continue;
                 var items = new StackPanel();
                 var header = Btn("", "", () => { });
                 header.Height = 26;
@@ -300,7 +302,7 @@ sealed partial class GraphPanel
                 header.HorizontalContentAlignment = HorizontalAlignment.Stretch;
                 void CaptionGroup() => header.Content = Docked(
                     Row(Icon(items.Visibility == Visibility.Visible ? "down" : "right", Soft, 13), Text(group.Key, Fg, 12, true).Margin(6)),
-                    Text(matches.Count.ToString(), Soft, 11).Margin(6), new Border());
+                    Text(group.Count().ToString(), Soft, 11).Margin(6), new Border());
                 CaptionGroup();
                 header.Click += (_, _) =>
                 {
@@ -309,12 +311,11 @@ sealed partial class GraphPanel
                 };
                 library.Children.Add(header.Margin(0, 3, 0, 0));
                 library.Children.Add(items);
-                foreach (var kind in matches)
+                foreach (var (kind, item) in group)
                 {
-                    var name = Kinds[(int)kind];
-                    var label = Row(NodeIcon(kind), Text(name, Fg, 12.5).Margin(10, 0, 8));
-                    var button = Btn(Docked(label, Icon("plus", Muted, 14), Text(kind.ToString(), Muted, 11)),
-                        $"单击添加{name}，或拖入材质图", () => { viewport.Focus(); Add(kind); });
+                    var label = Row(item.Symbol(), Text(item.Title, Fg, 12.5).Margin(10, 0, 8));
+                    var button = Btn(Docked(label, Icon("plus", Muted, 14), Text(item.Key, Muted, 11)),
+                        $"{Info(kind).Hint}\n单击添加{item.Title}，或拖入材质图", item.Add);
                     button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
                     button.Height = 32;
                     button.Cursor = Cursors.Hand;
@@ -386,9 +387,7 @@ sealed partial class GraphPanel
             if (column > graph.Nodes.Count || graph.Nodes.Find(n => n.Id == id) is not { } node ||
                 depth.GetValueOrDefault(node) >= column) return;
             depth[node] = column;
-            if (!HasInputs(node.Kind)) return;
-            Rank(node.A, column + 1);
-            Rank(node.B, column + 1);
+            foreach (var port in Ports(node)) Rank(SourceOf(node, port), column + 1);
         }
         foreach (var port in Channels) Rank(SourceOf(null, port), 1);
         float center = EndY + OutputHeight / 2;

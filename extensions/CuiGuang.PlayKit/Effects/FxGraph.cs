@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 
 namespace CuiGuang.PlayKit.Effects;
 
-public enum FxShape { Point, Sphere, Cone, Box, Mesh }
+public enum FxShape { Point, Sphere, Cone, Box, Mesh, Ring, Line }
 public enum FxStyle { Glow, Smoke, Streak, Ribbon, Decal, Shockwave, Dissolve, Spark }
 public enum FxPath { Fixed, Orbit, Slash }
 
@@ -29,9 +29,12 @@ public sealed class FxEmitter
     public float[]? Triangles { get; set; }
 }
 
-public enum FxUpdateKind { Vortex, Attraction }
+public enum FxUpdateKind
+{
+    Vortex, Attraction, Repulsion, Drift, Acceleration, Sway, Turbulence, Helix, PlaneReflect, SphereLimit
+}
 
-/// <summary>One ordered, emitter-local trajectory modifier. Strength is turns/s or an attraction rate in 1/s.</summary>
+/// <summary>One ordered, emitter-local trajectory modifier. XYZ is a target, vector or amplitude depending on Kind.</summary>
 public sealed class FxUpdate
 {
     public FxUpdateKind Kind { get; set; }
@@ -40,6 +43,14 @@ public sealed class FxUpdate
     public float X { get; set; }
     public float Y { get; set; }
     public float Z { get; set; }
+
+    internal static (float Min,float Max) StrengthRange(FxUpdateKind kind)=>kind switch
+    {
+        FxUpdateKind.Vortex or FxUpdateKind.Helix => (-5,5),
+        FxUpdateKind.PlaneReflect => (0,1),
+        FxUpdateKind.SphereLimit => (.01f,10),
+        _ => (0,10)
+    };
 }
 
 public sealed class FxMotion
@@ -181,8 +192,12 @@ public sealed class FxGraph
             Require(Range(m.Wind,-10,10) && Range(m.Drag,0,10) && Range(m.Gravity,-30,30) && Range(m.Curl,0,4),"运动");
             if(m.Updates is not {Count: <=FxMotion.MaxUpdates})throw new InvalidDataException("更新模块数量无效。");
             foreach(var u in m.Updates)
-                Require(u!=null && Enum.IsDefined(u.Kind) && Range(u.X,-10,10) && Range(u.Y,-10,10) && Range(u.Z,-10,10)
-                    && (u.Kind==FxUpdateKind.Vortex ? Range(u.Strength,-5,5) : Range(u.Strength,0,10)),"粒子更新模块");
+            {
+                if(u==null || !Enum.IsDefined(u.Kind))throw new InvalidDataException("粒子更新模块类型无效。");
+                var (min,max)=FxUpdate.StrengthRange(u.Kind);
+                Require(Range(u.X,-10,10) && Range(u.Y,-10,10) && Range(u.Z,-10,10)
+                    && Range(u.Strength,min,max),"粒子更新模块");
+            }
             Require(Color(l.Start) && Color(l.End) && l.Opacity is {Length:5} && l.Opacity.All(k=>Range(k,0,1))
                 && l.ColorMix is {Length:5} && l.ColorMix.All(k=>Range(k,0,1))
                 && l.Speed is {Length:5} && l.Speed.All(k=>Range(k,0,2))

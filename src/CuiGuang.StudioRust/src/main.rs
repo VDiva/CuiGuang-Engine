@@ -319,6 +319,7 @@ struct Session {
     local_axes: bool,
     gesture: Option<Gesture>,
     slider: Option<slider::Drag>,
+    color_dialog: bool,
     drawer_closed: bool,
     layout: layout::Layout,
     docking: Option<layout::Drag>,

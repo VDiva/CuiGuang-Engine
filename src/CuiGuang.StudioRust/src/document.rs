@@ -59,6 +59,8 @@ pub struct Node {
     pub source: String,
     pub triangles: u64,
     pub meshes: usize,
+    #[serde(default, rename = "meshTints")]
+    pub mesh_tints: Vec<Property>,
     pub components: Vec<String>,
     #[serde(default)]
     pub properties: Vec<ComponentInfo>,
@@ -467,6 +469,7 @@ mod tests {
                 components: vec![],
                 properties: vec![],
                 meshes: 0,
+                mesh_tints: vec![],
                 triangles: 0,
                 state: Transform {
                     values: [0.; 9],
@@ -553,6 +556,7 @@ mod tests {
             components: vec![],
             properties: vec![],
             meshes: 0,
+            mesh_tints: vec![],
             triangles: 0,
             state: Transform {
                 values: [0.; 9],

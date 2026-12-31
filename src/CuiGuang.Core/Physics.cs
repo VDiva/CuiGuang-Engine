@@ -100,7 +100,7 @@ public sealed partial class Physics : IDisposable
     readonly Dictionary<GameObject, BepuBinding> bepuHandles = [];
     readonly HashSet<GameObject> liveObjects = [];
     readonly List<(GameObject Owner, RigidBodyComponent Body, BepuBinding Binding)> actors = [];
-    bool useBepu3D;
+    bool useBepu3D = ProjectSettings.DefaultUseBepu3D;
     double accumulated;
 
     // Elapsed already includes the full frame. Subtract whole and fractional
@@ -430,10 +430,14 @@ public sealed partial class Physics : IDisposable
                 }
                 continue;
             }
-            liveObjects.Add(obj);
-
             ExtractColliderTransform(obj, col, out var center, out var half, out _, out _);
             var rot = obj.WorldRotation;
+            // Invalid script transforms can corrupt Bepu's broad phase. Leave the body out
+            // of liveObjects so a cached collider is removed until the values recover.
+            if (!float.IsFinite(center.LengthSquared()) || !float.IsFinite(half.LengthSquared()) ||
+                !float.IsFinite(rot.LengthSquared()) || rb != null && !float.IsFinite(rb.Velocity.LengthSquared()))
+                continue;
+            liveObjects.Add(obj);
             var config = new BepuConfig(col, rb, ShapeRevision(obj), obj.Layer, rb?.Mass ?? 1,
                 rb?.Gravity ?? false, rb?.Drag ?? .04f, actor != null);
             // Recreate the shape only if its size or simulation properties changed.

@@ -28,9 +28,9 @@ public sealed record ProjectSettings
     public RenderPipelineAsset RenderPipeline { get; init; } = new();
     public int RenderHeight { get; init; } = 1080;
     public int FrameRate { get; init; }
-    /// <summary>Opt in per project. Existing projects keep their original collision and replay behaviour.</summary>
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    public bool UseBepu3D { get; init; }
+    internal const bool DefaultUseBepu3D = true;
+    /// <summary>Missing settings use BepuPhysics. Persist false to keep an explicit lightweight solver selection.</summary>
+    public bool UseBepu3D { get; init; } = DefaultUseBepu3D;
     public PhysicsLayers PhysicsLayers { get; init; } = new();
     public InputProfile Input { get; init; } = new();
     public AudioMix AudioMix { get; init; } = new();

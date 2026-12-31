@@ -111,6 +111,12 @@ sealed class MaterialPreview : Image
         if (material == null) return;
         var slot = surface;
         var tint = slot?.Tint ?? material.Tint;
+        var opacity = slot?.AlphaMode switch
+        {
+            MaterialAlphaMode.Opaque => 1,
+            MaterialAlphaMode.Mask => tint.W < slot.AlphaCutoff ? 0 : 1,
+            _ => Math.Clamp(tint.W, 0, 1)
+        };
         Vector3 baseColor = new(tint.X, tint.Y, tint.Z);
         float metallic = Math.Clamp(slot is { Metallic: >= 0 } ? slot.Metallic : material.Metallic, 0, 1);
         float roughness = slot is { Roughness: >= 0 } ? slot.Roughness : material.Roughness >= 0 ? material.Roughness : .65f;
@@ -137,7 +143,7 @@ sealed class MaterialPreview : Image
                         MathF.Acos(Math.Clamp(Vector3.Dot(normal, up), -1, 1)) / MathF.PI);
                 if (slot != null) uv = uv * slot.Tiling + slot.Offset;
                 var color = slot?.Albedo == null ? baseColor : baseColor * Sample(slot.Albedo, uv, flat);
-                if (flat) { pixels[index] = Rgb(color); continue; }
+                if (flat) { pixels[index] = Rgb(color, opacity); continue; }
                 if (slot?.Normal != null)
                 {
                     var local = Sample(slot.Normal, uv) * 2 - Vector3.One;
@@ -171,7 +177,7 @@ sealed class MaterialPreview : Image
                 var result = color * ((1 - metal) * (ambient + nl * 1.1f) + emission)
                     + f0 * (nl * specular * 2.1f) + fresnel * (studio * orm.X);
                 float coverage = MathF.Min(1, depth * size * Radius * .5f);
-                pixels[index] = Rgb(new(Tone(result.X), Tone(result.Y), Tone(result.Z)), coverage);
+                pixels[index] = Rgb(new(Tone(result.X), Tone(result.Y), Tone(result.Z)), coverage * opacity);
             }
         });
         bitmap.WritePixels(new Int32Rect(0, 0, size, size), pixels, size * 4, 0);

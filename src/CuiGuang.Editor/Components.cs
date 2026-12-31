@@ -351,7 +351,7 @@ partial class Studio
         "AimDistance"=>"瞄准距离","Shoulder"=>"肩侧偏移","Aiming"=>"瞄准",
         "Speed"=>"速度","Shape"=>"形状","Size"=>"尺寸","Center"=>"中心","Trigger"=>"触发器","Static"=>"静态","Bounce"=>"弹性",
         "Target"=>"目标名称","Offset"=>"偏移","Smoothing"=>"平滑度","Points"=>"分值","Collector"=>"收集者","Kind"=>"类型",
-        "Color"=>"颜色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号","File"=>"音频文件",
+        "Color"=>"颜色","ClearColor"=>"背景色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号","File"=>"音频文件",
         "Volume"=>"音量","Loop"=>"循环","PlayOnStart"=>"启动播放","Rate"=>"每秒发射","Lifetime"=>"生命周期","Interval"=>"间隔",
         "VideoFile"=>"视频文件","PlaybackRate"=>"播放倍速","Mute"=>"静音","WidthPercent"=>"宽度 %","HeightPercent"=>"高度 %",
         "Action"=>"动作","Event"=>"事件","Key"=>"按键","CellSize"=>"网格大小","Radius"=>"半径","StopDistance"=>"停止距离",
@@ -402,9 +402,30 @@ partial class Studio
                 .Select(v => (Title(v), "", (Action)(() => Apply(v)))).ToArray());
             Property(body,label,button); return;
         }
+        bool isColor = label.EndsWith("颜色", StringComparison.Ordinal) || name is "ClearColor" or "FogTint" or "透光 RGB";
+        if (isColor && value is string color)
+        {
+            Property(body, label, ColorPicker.Field(color, true, Apply, prepare == null ? save : null));
+            return;
+        }
         if (value is Vector2 or Vector3 or Vector4)
         {
             int length = value is Vector2 ? 2 : value is Vector3 ? 3 : 4;
+            if (isColor && length >= 3)
+            {
+                var tint = value is Vector3 v3 ? new Vector4(v3, 1) : (Vector4)value;
+                bool alpha = length == 4 && name != "ClearColor";
+                var initial = ColorPicker.Hex(tint, alpha);
+                object Read(string hex)
+                {
+                    if (hex == initial) return value;
+                    var c = UiRichText.SceneColor(hex);
+                    return length == 3 ? new Vector3(c.X, c.Y, c.Z) : c;
+                }
+                Property(body, label, ColorPicker.Field(initial, alpha, s => Apply(Read(s)),
+                    prepare == null && name != "ClearColor" && name != "透光 RGB" ? s => save(Read(s)) : null));
+                label = alpha ? "RGBA" : "RGB";
+            }
             var xyz = new UniformGrid { Rows=1, Columns=length };
             for (int k=0; k<length; k++)
             {
@@ -436,16 +457,6 @@ partial class Studio
             else if (value is float && float.TryParse(s,NumberStyles.Float,CultureInfo.InvariantCulture,out var x) && float.IsFinite(x) && (!positive || x > 0)) Apply(x);
             else input.Text=value.ToString();
         });
-        if (name.EndsWith("颜色",StringComparison.Ordinal) && value is string color)
-        {
-            input.ToolTip = UiTextInspector.ColorHint;
-            if (color.StartsWith('#') && color.Length is 4 or 5 or 7 or 9 && color.Skip(1).All(char.IsAsciiHexDigit))
-            {
-                var chip = new Border { Width=18, Height=18, Background=B(color), Margin=new(0,0,5,0) };
-                Property(body,label,Docked(chip,null,input));
-                return;
-            }
-        }
         Property(body,label,input);
     }
 

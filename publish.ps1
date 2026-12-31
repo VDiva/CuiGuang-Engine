@@ -64,7 +64,9 @@ try {
     Copy-Item -LiteralPath 'tools\CuiGuang.Studio2D\README.md' -Destination "$release\tools\CuiGuang.Studio2D"
     if(Test-Path -LiteralPath 'docs\editor.png') {
         New-Item -ItemType Directory -Force -Path "$release\docs" | Out-Null
-        Copy-Item -LiteralPath 'docs\editor.png' -Destination "$release\docs"
+        Copy-Item -LiteralPath 'docs\editor.png','docs\water-bay.png','docs\water-bay-editor.jpg' -Destination "$release\docs"
+        $screenshots = New-Item -ItemType Directory -Force -Path "$release\docs\screenshots"
+        Get-ChildItem -LiteralPath 'docs\screenshots' -File | Where-Object { $_.Extension -in '.jpg', '.png' } | Copy-Item -Destination $screenshots.FullName
         if (Test-Path -LiteralPath 'docs\model-studio.png') { Copy-Item -LiteralPath 'docs\model-studio.png' -Destination "$release\docs" }
         if (Test-Path -LiteralPath 'docs\model-project-fbx.png') { Copy-Item -LiteralPath 'docs\model-project-fbx.png' -Destination "$release\docs" }
         Copy-Item -LiteralPath 'docs\level-editor.jpg','docs\animation-controller.png','docs\event-graph.png','docs\material-graph.png','docs\particle-graph.png' -Destination "$release\docs"

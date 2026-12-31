@@ -263,27 +263,14 @@ partial class Studio
             Property(mesh, "三角形", Text(obj.Meshes.Sum(m => m.Indices.Length / 3).ToString("N0")));
             Property(mesh, "材质槽", Text(string.Join("  /  ", obj.Meshes.Select(m => m.Material.Name).Distinct()), Fg, 11.5));
             var mat = Section("material", "材质", "PBR", () => { Remember(); obj.Roughness = obj.Metallic = -1; obj.Tint = Vector4.One; RebuildInspector(); });
-            var panel = new Border
+            var tint = obj.Tint;
+            var original = ColorPicker.Hex(tint, true);
+            Property(mat, "颜色叠加", ColorPicker.Field(original, true, hex =>
             {
-                Height = 20,
-                CornerRadius = new(3),
-                BorderThickness = new(1),
-                BorderBrush = B("#62656B"),
-                Background = new SolidColorBrush(Color.FromRgb((byte)(255 * obj.Tint.X), (byte)(255 * obj.Tint.Y), (byte)(255 * obj.Tint.Z)))
-            };
-            var text = new TextBox { Text = $"#{(byte)(255 * obj.Tint.X):X2}{(byte)(255 * obj.Tint.Y):X2}{(byte)(255 * obj.Tint.Z):X2}", Width = 74, Height = 24 };
-            Commit(text, s =>
-            {
-                if (s.Length == 7 && s.StartsWith('#') && uint.TryParse(s[1..], NumberStyles.HexNumber, null, out var c))
-                {
-                    Remember(); obj.Tint = new(((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f, 1);
-                }
+                Remember();
+                obj.Tint = UiRichText.SceneColor(hex);
                 RebuildInspector();
-            });
-            panel.Cursor = Cursors.Hand;
-            panel.ToolTip = "单击选取颜色，或输入 #RRGGBB";
-            panel.MouseLeftButtonDown += (_, _) => PickColor(panel, obj);
-            Property(mat, "颜色叠加", Docked(null, text.Margin(7, 0, 0), panel));
+            }, hex => obj.Tint = hex == original ? tint : UiRichText.SceneColor(hex)));
             var m = obj.Meshes[0].Material;
             Range(mat, "金属度", obj.Metallic < 0 ? m.Metallic : obj.Metallic, 0, 1, v => obj.Metallic = v);
             Range(mat, "粗糙度", obj.Roughness < 0 ? m.Roughness : obj.Roughness, 0, 1, v => obj.Roughness = v);
@@ -307,26 +294,6 @@ partial class Studio
     }
 
     void Attach(Component component) => RegisterComponent(selected, component);
-
-    void PickColor(FrameworkElement anchor, GameObject obj)
-    {
-        var p = new Popup { Placement = PlacementMode.Bottom, PlacementTarget = anchor, StaysOpen = false, AllowsTransparency = true };
-        var colors = new UniformGrid { Columns = 6 };
-        foreach (var c in new[]{"FFFFFF","CECED2","888A8E","5B5961","3C4149","1D2229",
-            "FFCFAD","FF9E6B","FF644D","F03222","B95630","782B2A",
-            "FFF1A1","FFD164","F9B545","DBD26B","78BC93","40BDA2",
-            "A4DAFC","64BAE9","488BCA","576DD6","B381E1","E889A7"})
-        {
-            var btn = Btn(new Border { Width = 22, Height = 22, Background = B("#" + c), CornerRadius = new(3) }, c, () =>
-            {
-                var v = (SolidColorBrush)B("#" + c);
-                Remember(); obj.Tint = new(v.Color.R / 255f, v.Color.G / 255f, v.Color.B / 255f, 1);
-                p.IsOpen = false; RebuildInspector();
-            }, 27);
-            btn.Padding = new(1); colors.Children.Add(btn);
-        }
-        p.Child = Box(colors.Margin(6), Dark); p.IsOpen = true;
-    }
 
     static Button Tick(bool on, Action action)
     {

@@ -107,6 +107,10 @@ static void Cameras()
 
 static void MaterialGraphs()
 {
+    SurfaceNodeKind[] legacy = [SurfaceNodeKind.Color, SurfaceNodeKind.Checker, SurfaceNodeKind.Stripe,
+        SurfaceNodeKind.Gradient, SurfaceNodeKind.Noise, SurfaceNodeKind.Add, SurfaceNodeKind.Multiply,
+        SurfaceNodeKind.Mix, SurfaceNodeKind.Scalar];
+    Check(legacy.Select(k => (int)k).SequenceEqual(Enumerable.Range(0, legacy.Length)), "legacy material ordinals");
     var graph = SurfaceGraph.Create();
     graph.Nodes[2].Frequency = 2;
     var map = graph.Bake(2);
@@ -118,6 +122,8 @@ static void MaterialGraphs()
         copy.Nodes[2].Kind = kind;
         var a = copy.Bake(32);
         Check(a.Valid && a.Bgra.SequenceEqual(copy.Bake(32).Bgra), "deterministic " + kind);
+        if (kind.IsPattern())
+            Check(!copy.CanDriveEmission(3) && a.Bgra.Where((_, i) => i % 4 == 2).Distinct().Count() > 1, "pattern varies " + kind);
     }
     Check(graph.Nodes[2].Kind == SurfaceNodeKind.Checker, "graph copy");
     copy.Nodes[2].Kind = SurfaceNodeKind.Checker;
@@ -131,6 +137,78 @@ static void MaterialGraphs()
     Check(slot.Tint == Vector4.One && prior.Tint == Vector4.Zero && slot.Normal == map && slot.Albedo?.Width == 256,
         "preserve normal and old slot");
     Console.WriteLine("PASS  Material graph, BGRA bake, topology, safety");
+}
+
+static void MaterialOperations(ProjectDatabase project)
+{
+    var graph = SurfaceGraph.Create();
+    var a = graph.Nodes[0]; var b = graph.Nodes[1]; var result = graph.Nodes[2];
+    a.Rgb = 0xFF0000; b.Rgb = 0x00FF00;
+    void Color(SurfaceNodeKind kind, float value, uint rgb)
+    {
+        result.Kind = kind;
+        result.Value = value;
+        result.B = kind.InputCount() > 1 ? 2 : 0;
+        var pixel = graph.Bake(1).Bgra;
+        Check((uint)(pixel[2] << 16 | pixel[1] << 8 | pixel[0]) == rgb, "color operation " + kind);
+    }
+    Color(SurfaceNodeKind.Hue, 120, 0x00FF00);
+    Color(SurfaceNodeKind.Hue, -120, 0x0000FF);
+    Color(SurfaceNodeKind.Invert, 0, 0x00FFFF);
+    Color(SurfaceNodeKind.Grayscale, 0, 0x363636);
+    Color(SurfaceNodeKind.Saturation, 0, 0x363636);
+    Color(SurfaceNodeKind.Contrast, 0, 0x808080);
+    Color(SurfaceNodeKind.Red, 0, 0xFFFFFF);
+    Color(SurfaceNodeKind.Green, 0, 0);
+    Color(SurfaceNodeKind.Blue, 0, 0);
+    Color(SurfaceNodeKind.Screen, 0, 0xFFFF00);
+    Color(SurfaceNodeKind.Overlay, 0, 0xFF0000);
+    a.Rgb = 0x8040F0;
+    Color(SurfaceNodeKind.Posterize, 2, 0xFF00FF);
+    Color(SurfaceNodeKind.Threshold, .5f, 0);
+
+    a.Kind = b.Kind = SurfaceNodeKind.Scalar;
+    a.Value = .75f; b.Value = .25f;
+    Color(SurfaceNodeKind.Subtract, 0, 0x808080);
+    Color(SurfaceNodeKind.Maximum, 0, 0xBFBFBF);
+    Color(SurfaceNodeKind.Minimum, 0, 0x404040);
+    Color(SurfaceNodeKind.Difference, 0, 0x808080);
+    Color(SurfaceNodeKind.Power, 2, 0x8F8F8F);
+    result.A = result.Id;
+    Reject<InvalidDataException>(graph.Validate, "cycle in unary node");
+    result.A = 1;
+    graph.EmissionInput = result.Id;
+    result.Kind = SurfaceNodeKind.Divide; result.B = 2;
+    Near(graph.BuildSlot(null).Emission, 3, "HDR division");
+    b.Value = 0;
+    Near(graph.BuildSlot(null).Emission, 0, "safe division by zero");
+
+    a.Value = 1;
+    result.Kind = SurfaceNodeKind.Mix;
+    result.Weight = .25f;
+    result.Mask = 1;
+    Near(graph.BuildSlot(null).Emission, 0, "constant mask replaces mix weight");
+    graph.EmissionInput = 0;
+    graph.Nodes.Add(new() { Id = 4, Kind = SurfaceNodeKind.Stripe, Frequency = 1, A = 1, B = 2 });
+    graph.Nodes.Add(new() { Id = 5, Kind = SurfaceNodeKind.Invert, A = 4 });
+    result.Mask = 5;
+    graph.RoughnessInput = 3;
+    var map = graph.Bake(2).Bgra;
+    Check(map[0] == 255 && map[4] == 0 && !graph.CanDriveEmission(3), "mix uses per-pixel mask through unary operation");
+    var material = new MaterialAsset(Vector4.One, 0, 1, new() { [0] = graph.BuildSlot(null) }) { Graphs = new() { [0] = graph } };
+    string path = Path.Combine(project.AssetRoot, "遮罩混合.cgmat");
+    material.Save(path);
+    var loaded = MaterialAsset.Load(path);
+    var saved = loaded.Graphs[0];
+    Check(saved.Nodes[2].Mask == 5 && saved.Bake(2).Bgra.SequenceEqual(map)
+        && loaded.Slots[0].Orm!.Bgra[1] == 255 && loaded.Slots[0].Orm!.Bgra[^3] == 0, "mask and ORM round trip");
+    result.Mask = 3;
+    Reject<InvalidDataException>(graph.Validate, "cycle via optional mask");
+    result.Mask = 99;
+    Reject<InvalidDataException>(graph.Validate, "invalid mask source");
+    saved.Remove(5);
+    Check(saved.Nodes[2].Mask == 0 && saved.CanDriveEmission(3) && saved.Bake(1).Bgra[0] == 191, "restore slider after mask removal");
+    Console.WriteLine("PASS  Material patterns, channel math, color grading, mask links and persistence");
 }
 
 static void MaterialChannels(ProjectDatabase project)
@@ -364,6 +442,7 @@ static void Assets()
         Check(target.Get<MaterialGraphComponent>() == null, "remove stale graph when switching materials");
         Console.WriteLine("PASS  Timeline, HUD, material source and material instance resources");
         MaterialChannels(project);
+        MaterialOperations(project);
     }
     finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
 }

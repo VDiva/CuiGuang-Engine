@@ -37,6 +37,13 @@ static partial class Program
 
     static int Main(string[] args)
     {
+        if (args is ["--pick-color", var handle, var initial, "rgb" or "argb"] &&
+            nint.TryParse(handle, CultureInfo.InvariantCulture, out var owner))
+        {
+            var color = SettingsHost.PickColor(owner, initial, args[3] == "argb", preview => Reply(new { preview }));
+            Reply(color == null ? new { ok = false } : new { ok = true, color });
+            return 0;
+        }
         if (args is ["--mcp"]) return McpServer.RunAsync().GetAwaiter().GetResult();
         if (args is ["--model-studio", ..] or ["--check-model-studio", ..] or ["--create-fbx", ..] or ["--mcp-workbench",_,_,_])
             return Modeling.ModelStudio.Run(args);
