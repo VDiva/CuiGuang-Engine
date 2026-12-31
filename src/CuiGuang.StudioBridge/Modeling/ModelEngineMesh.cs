@@ -11,10 +11,15 @@ internal sealed class ModelEngineMesh
 {
     public GameObject Actor { get; } = new("模型预览") { Source = "model" };
 
-    sealed record Batch(int Slot, int[] Sources, int[] Indices);
+    sealed record Batch(int Slot, int[] Sources, int[] Indices)
+    {
+        public byte[]? HeadWeights { get; set; }
+    }
     static readonly Material Surface = new("模型材质");
     readonly List<Batch> batches = [];
     int[] topology = [], assignments = [];
+    ModelBone[] bones = [];
+    ModelWeight[]? weights;
     Vector3[] positions = [];
     Vector2[] coords = [];
     bool smoothed;
@@ -42,7 +47,10 @@ internal sealed class ModelEngineMesh
             !CollectionsMarshal.AsSpan(doc.Indices).SequenceEqual(topology) ||
             !CollectionsMarshal.AsSpan(doc.FaceMaterials).SequenceEqual(assignments);
         if (rebuild) BuildBatches(doc, smooth);
-        if (rebuild || !vertices.AsSpan().SequenceEqual(positions) || !CollectionsMarshal.AsSpan(doc.UV).SequenceEqual(coords))
+        bool rebind = rebuild || !CollectionsMarshal.AsSpan(doc.Bones).SequenceEqual(bones) ||
+            weights != null && !CollectionsMarshal.AsSpan(doc.Weights).SequenceEqual(weights);
+        if (rebind) UpdateHeadWeights(doc);
+        if (rebind || !vertices.AsSpan().SequenceEqual(positions) || !CollectionsMarshal.AsSpan(doc.UV).SequenceEqual(coords))
         {
             if (positions.Length != vertices.Length) positions = new Vector3[vertices.Length];
             if (coords.Length != doc.UV.Count) coords = new Vector2[doc.UV.Count];
@@ -67,10 +75,31 @@ internal sealed class ModelEngineMesh
                     }
                     data[i] = new Vertex(vertices[id], normals?[id] ?? flat, Vector4.One, coords[id]);
                 }
-                Actor.Meshes.Add(new Mesh(data, batch.Indices, Surface));
+                Actor.Meshes.Add(new Mesh(data, batch.Indices, Surface) { ToonHeadWeights = batch.HeadWeights });
             }
         }
         RefreshMaterials(doc.Materials);
+    }
+
+    // Cache by binding, independent of pose and material. Switching a slot to
+    // skin should work immediately even when the batch was built as generic.
+    void UpdateHeadWeights(ModelDocument doc)
+    {
+        bones = doc.Bones.ToArray();
+        var heads = Array.ConvertAll(bones, b => ToonSettings.IsHead(b.Name));
+        weights = heads.Contains(true) ? doc.Weights.ToArray() : null;
+        foreach (var batch in batches)
+        {
+            batch.HeadWeights = null;
+            if (weights == null) continue;
+            for (int i = 0; i < batch.Sources.Length; i++)
+            {
+                var w = weights[batch.Sources[i]];
+                float head = (heads[w.Joint0] ? w.Weight0 : 0) + (heads[w.Joint1] ? w.Weight1 : 0);
+                byte value = (byte)MathF.Round(head * 255);
+                if (value != 0) (batch.HeadWeights ??= new byte[batch.Sources.Length])[i] = value;
+            }
+        }
     }
 
     void BuildBatches(ModelDocument doc, bool smooth)
@@ -169,6 +198,10 @@ internal sealed class ModelEngineMesh
             slot.Metallic = m.Metallic;
             slot.Roughness = m.Roughness;
             slot.Emission = m.Emission;
+            var toon = m.Toon ?? ToonSettings.ForName(m.Name);
+            var kind = toon.Resolve(m.Name);
+            slot.Toon = m.Toon == null && kind == ToonMaterialKind.Generic ? null :
+                toon.Kind == kind ? toon : toon with { Kind = kind };
             slot.AlphaMode = m.Alpha switch
             {
                 AlphaMode.BLEND => MaterialAlphaMode.Blend,

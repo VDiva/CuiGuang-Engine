@@ -32,6 +32,8 @@ internal static partial class ModelFiles
         Require(copy.Fps == 30 && copy.Keys.Keys.SequenceEqual(model.Keys.Keys), "帧率和关键帧");
         var actor = ModelLoader.Load(glb, out var report);
         Require(report.Animations == 1, "引擎识别动画");
+        Require(copy.Materials[0].Toon == null && actor.MaterialSlots[0].Toon == null,
+            "未指定二次元参数的旧材质保持自动模式");
         var animator = actor.Get<AnimatorComponent>() ?? throw new InvalidDataException("模型缺少动画组件。");
         animator.Loop = false;
         animator.Start(actor);
@@ -42,12 +44,64 @@ internal static partial class ModelFiles
             Require(Vector3.Distance(expected[i], reopened[i]) < 1e-5f &&
                 Vector3.Distance(expected[i], actor.Meshes[0].Vertices[i].Position) < 1e-5f, "关键帧之间的蒙皮采样");
 
+        var head = model.Clone();
+        head.Bones[1] = head.Bones[1] with { Name = "Head" };
+        var preview = new ModelEngineMesh();
+        preview.Update(head, head.Vertices.ToArray(), true);
+        var previewMesh = preview.Actor.Meshes[0];
+        Require(preview.Actor.MaterialSlots[0].Toon == null && previewMesh.ToonHeadWeights is [0, 191, 255],
+            "默认通用材质预存头部权重");
+        head.Materials[0] = head.Materials[0] with { Name = "肤色与面容" };
+        preview.RefreshMaterials(head.Materials);
+        Require(preview.Actor.MaterialSlots[0].Toon?.Kind == ToonMaterialKind.Skin &&
+            ReferenceEquals(previewMesh, preview.Actor.Meshes[0]), "材质改名即时识别皮肤，无需重建网格");
+        string skinPath = Path.Combine(root, "头部.glb");
+        Save(head, skinPath);
+        var skinActor = ModelLoader.Load(skinPath);
+        var mask = skinActor.Meshes[0].ToonHeadWeights;
+        Require(mask is [0, 191, 255], "glTF 蒙皮材质还原混合头部权重");
+        var stage = World.Create(true);
+        stage.Objects.Add(skinActor);
+        var palette = new ToonSettings(ToonMaterialKind.Skin, Step: .65f, ShadeColor: "#FFC7BA");
+        skinActor.MaterialSlots[0].Toon = palette;
+        var scenePath = Path.Combine(root, "头部材质.cgs");
+        SceneFile.SaveText(stage,scenePath);
+        var saved = SceneFile.Load(scenePath).Objects[^1];
+        Require(saved.Meshes[0].ToonHeadWeights is [0,191,255] && saved.MaterialSlots[0].Toon == palette,
+            "文本场景保留面部蒙皮遮罩与配色");
+        using var binary = new MemoryStream();
+        SceneFile.Write(stage,binary);
+        binary.Position = 0;
+        saved = SceneFile.Read(binary).Objects[^1];
+        Require(saved.Meshes[0].ToonHeadWeights is [0,191,255] && saved.MaterialSlots[0].Toon == palette,
+            "二进制场景保留面部蒙皮遮罩与配色");
+        var skinAnimator = skinActor.Get<AnimatorComponent>()!;
+        skinAnimator.Start(skinActor);
+        skinAnimator.Update(skinActor, .5f);
+        preview.Update(head, expected, true);
+        Require(ReferenceEquals(mask, skinActor.Meshes[0].ToonHeadWeights) &&
+            ReferenceEquals(previewMesh.ToonHeadWeights, preview.Actor.Meshes[0].ToonHeadWeights),
+            "运行时与工作台动画复用头部权重");
+        head.Materials[0] = head.Materials[0] with { Toon = new(ToonMaterialKind.Generic) };
+        preview.RefreshMaterials(head.Materials);
+        string genericPath = Path.Combine(root, "通用.glb");
+        Save(head, genericPath);
+        Require(preview.Actor.MaterialSlots[0].Toon?.Kind == ToonMaterialKind.Generic &&
+            ModelLoader.Load(genericPath).Meshes[0].ToonHeadWeights == null, "手动指定通用材质覆盖皮肤名称");
+        head.Weights[1] = ModelWeight.Rigid(0);
+        preview.Update(head, expected, true);
+        Require(preview.Actor.Meshes[0].ToonHeadWeights is [0, 0, 255], "同姿态编辑顶点权重刷新遮罩");
+        head.Bones[1] = model.Bones[1];
+        preview.Update(head, expected, true);
+        Require(preview.Actor.Meshes[0].ToonHeadWeights == null, "骨骼重命名后清除失效遮罩");
+
         var painted = model.Clone();
         int face = painted.AddPrimitive("cube", new Vector3(3, 0, 0));
         var pixel = new ModelTexture("浅蓝", Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY2ho+P8fAAaCAv+ce/dzAAAAAElFTkSuQmCC"));
+        var toon = new ToonSettings(ToonMaterialKind.Metal, .32f, .65f, .82f, "#AABBDD", "#334466");
         var finish = new ModelMaterial("蓝釉", new(.3f, .5f, .8f, .9f), .7f, .25f, pixel, pixel, pixel, pixel,
-            true, SharpGLTF.Schema2.AlphaMode.MASK, .4f, .8f, .6f, 2.5f);
+            true, SharpGLTF.Schema2.AlphaMode.MASK, .4f, .8f, .6f, 2.5f, toon);
         painted.Materials.Add(finish);
         painted.Materials.Add(new("备用", Vector4.One));
         painted.FaceMaterials[face] = painted.FaceMaterials[face+1] = 1;
@@ -70,6 +124,13 @@ internal static partial class ModelFiles
             rendered.MaterialSlots[1] is { DoubleSided: true, AlphaMode: MaterialAlphaMode.Mask, Normal: not null, Orm: not null },
             "引擎读取按材质分组的紧凑网格、贴图和动画");
         var staticCopy = LoadStatic(paintedPath);
+        Require(surface.Toon == toon && rendered.MaterialSlots[1].Toon == toon && staticCopy.Materials[1].Toon == toon,
+            "二次元参数与自发光共存，工作台、引擎与静态副本一致");
+        string assetPath = Path.Combine(root, "蓝釉.cgmat");
+        var asset = MaterialAsset.Create();
+        asset.Slots[0].Toon = toon;
+        asset.Save(assetPath);
+        Require(ModelMaterial.FromAsset(assetPath, null).Toon == toon, "项目材质导入保留二次元参数");
         Require(staticCopy.FaceMaterials.SequenceEqual(painted.FaceMaterials) && staticCopy.Vertices.SequenceEqual(painted.Vertices),
             "提取静态网格保留分面材质");
 
@@ -117,6 +178,8 @@ internal static partial class ModelFiles
         }
 
         string gltf = Path.Combine(root,"网格.gltf");
+        var hair = new ToonSettings(ToonMaterialKind.Hair, Highlight: .74f);
+        mesh.Materials[0] = mesh.Materials[0] with { Toon = hair };
         var positioned = BuildGlb(mesh);
         var transform = Matrix4x4.CreateScale(-1,1,1) * Matrix4x4.CreateTranslation(2,3,4);
         positioned.LogicalNodes[0].LocalMatrix = transform;
@@ -124,6 +187,7 @@ internal static partial class ModelFiles
         var expectedPositions = mesh.Vertices.Select(v => Vector3.Transform(v,transform));
         Require(Load(gltf).Vertices.SequenceEqual(expectedPositions), "glTF 外部缓冲区");
         var transformed = LoadStatic(gltf);
+        Require(transformed.Materials[0].Toon == hair, "glTF 无自发光材质保留高光参数及自动阴影色");
         Require(transformed.Vertices.SequenceEqual(expectedPositions) && transformed.Indices.SequenceEqual([0,2,1]),
             "静态副本保留节点变换和绕序");
         string nested = Directory.CreateDirectory(Path.Combine(root,"child")).FullName;

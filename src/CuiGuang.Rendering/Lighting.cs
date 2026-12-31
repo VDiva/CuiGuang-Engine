@@ -319,6 +319,19 @@ public sealed partial class Renderer
             MetalFactor(obj, item.Index, slot),
             slot is { Emission: >= 0 } ? slot.Emission : material.Emission, (float)model);
         var surface = slot?.Surface;
+        if (_maskFormat == ToonMaskFormat && model != SurfaceModel.Water && item.Graphic == null)
+        {
+            var settings = slot?.Toon is { } custom && custom.IsValid() ? custom : ToonSettings.Default;
+            var kind = settings.Resolve(material.Name);
+            if (kind != ToonMaterialKind.Generic || settings != ToonSettings.Default)
+            {
+                data.Toon = new((float)kind, settings.Step, settings.Feather, settings.Highlight);
+                data.Shade = ToonSettings.Color(settings.ShadeColor);
+                data.DeepShade = ToonSettings.Color(settings.DeepShadeColor);
+                if (kind == ToonMaterialKind.Skin && obj.Meshes[item.Index].ToonHeadWeights is { } weights)
+                    gpu.PrepareHeadWeights(weights);
+            }
+        }
         // Water bypasses surfaceDetail. Its flow parameters share the same
         // constant and batch key, so different currents never instance together.
         float breaking = 0;

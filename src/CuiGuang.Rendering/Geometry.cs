@@ -28,7 +28,7 @@ public sealed partial class Renderer
             var old = stream.Source!;
             if (ReferenceEquals(old.Skin?.Attributes, mesh.Skin?.Attributes) && old.Skin?.Source == mesh.Skin?.Source &&
                 old.Skin?.Bones.Length == mesh.Skin?.Bones.Length &&
-                old.Indices == mesh.Indices && old.VertexCount == mesh.VertexCount &&
+                old.Indices == mesh.Indices && old.VertexCount == mesh.VertexCount && old.ToonHeadWeights == mesh.ToonHeadWeights &&
                 old.BaseColorBgra == mesh.BaseColorBgra && old.TextureWidth == mesh.TextureWidth &&
                 old.TextureHeight == mesh.TextureHeight && old.Material == mesh.Material)
             {
@@ -71,7 +71,8 @@ public sealed partial class Renderer
         bool DoubleSided, ID3D11ShaderResourceView? Albedo,
         ID3D11ShaderResourceView? Normal, ID3D11ShaderResourceView? Orm, ID3D11ShaderResourceView? Disturbance,
         ID3D11ShaderResourceView? NearShore, ID3D11ShaderResourceView? Lightmap, ID3D11ShaderResourceView? Probe,
-        Vector4 BakeOrigin, Vector4 BakeScale, Vector4 ProbeAmbient);
+        Vector4 BakeOrigin, Vector4 BakeScale, Vector4 ProbeAmbient,
+        Vector4 Toon, Vector4 Shade, Vector4 DeepShade);
 
     private readonly Dictionary<BatchKey, int> _heads = new();
     private readonly Dictionary<(GpuMesh, IndexSet, float, ShadowMask), int> _shadowHeads = new();
@@ -156,7 +157,8 @@ public sealed partial class Renderer
             draw.Data.Material.W != (float)SurfaceModel.Water ? default : draw.Data.Tint,
         draw.Data.ObjectFlags, draw.Data.Uv, draw.Data.RenderFlags, draw.Data.Grain, draw.Data.Transmission, draw.Data.Swell, draw.DoubleSided,
         draw.Albedo, draw.Normal, draw.Orm, draw.Disturbance, draw.NearShore, draw.Lightmap, draw.Probe,
-        draw.Data.BakeOrigin, draw.Data.BakeScale, draw.Data.ProbeAmbient);
+        draw.Data.BakeOrigin, draw.Data.BakeScale, draw.Data.ProbeAmbient,
+        draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade);
 
     // Build index chains backwards so the earliest (nearest) occurrence determines draw order.
     // Shaders read the same material, rasterizer state and textures for every pose in a batch.

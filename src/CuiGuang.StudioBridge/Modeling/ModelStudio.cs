@@ -348,6 +348,10 @@ internal sealed partial class ModelStudio : Window
             }
             if(File.GetLastWriteTimeUtc(file)!=previous) throw new IOException("模型已被其他程序修改，请重新打开。");
             incoming.Validate();
+            // A hard light ramp makes individual triangles conspicuous on
+            // skinned characters. The preview's smooth switch stays editable.
+            if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon)
+                smooth = incoming.Bones.Count > 0;
             Replace(incoming,Path.GetFileNameWithoutExtension(file)+(direct?"":"-编辑"));
             if(direct)
             {

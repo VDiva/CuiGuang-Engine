@@ -19,6 +19,10 @@ internal static class PipelineChecks
             CheckViewModes(renderer);
             CheckRenderer(renderer);
             CheckPresets(renderer);
+            CheckToonEdges(renderer);
+            CheckToonLights(renderer);
+            CheckToonMaterials(renderer);
+            CheckToonHairShadow(renderer);
             CheckWaveShading(renderer);
             CheckSky(renderer);
             Console.WriteLine($"PASS pipeline, {renderer.DeviceName}, {renderer.Samples}x MSAA");
@@ -185,6 +189,147 @@ internal static class PipelineChecks
         CheckNear(toon, Draw(cel with { Path = RenderPath.Deferred }), "Toon path override");
         Check(builtIn.SequenceEqual(Draw(RenderPipelineAsset.ForPreset(RenderPipelinePreset.BuiltIn))),
             "Preset switch left the built-in pipeline modified");
+    }
+
+    static void CheckToonEdges(Renderer gpu)
+    {
+        const int size = 64, left = size / 4;
+        var scene = World.Create(true);
+        // Offset the horizontal edges by half a pixel for MSAA. The vertical
+        // edges stay pixel-aligned so the two sides can be checked separately.
+        SceneObjectFactory.Create(scene, "quad").Position = new(0, 1f / size, 0);
+        var cel = RenderPipelineAsset.ForPreset(RenderPipelinePreset.Toon);
+        var eye = new Vector3(0, 0, 5);
+        var frame = new RenderFrame(size, size, Matrix4x4.CreateLookAt(eye, Vector3.Zero, Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(2, 2, .01f, 24), eye, Vector3.UnitZ, 1, 0, false, false, false, null)
+            { Pipeline = cel, TransparentBackground = true };
+        var source = gpu.Render(scene, frame with { Pipeline = cel with { PostProcessing = false } }).ToArray();
+        var outlined = gpu.Render(scene, frame);
+        Check(source[3] == 0 && source[(size * size / 2 + left) * 4 + 3] == 255, "Expected opaque quad on transparent sky");
+        int partialPixels = 0;
+        for (int i = 0; i < source.Length; i += 4)
+        {
+            Check(outlined[i+3] == source[i+3], "Toon outline changed background coverage");
+            if (source[i+3] is 0 or 255) continue;
+            partialPixels++;
+            Check(source[i+1] - outlined[i+1] > 50, "Missing toon ink on a partially covered edge");
+        }
+        Check(gpu.Samples == 1 || partialPixels > 0, "Missing multisample edge coverage");
+
+        var back = SceneObjectFactory.Create(scene, "quad");
+        back.Scale = new(2);
+        back.Position = -Vector3.UnitZ;
+        var layered = gpu.Render(scene, frame);
+        int Green(int x) => layered[4 * (size * size / 2 + x) + 1];
+        Check(Green(left + 8) - Green(left) > 35, "Missing toon line on the foreground object");
+        Check(Green(left - 8) > 100 && Math.Abs(Green(left - 8) - Green(left - 1)) < 8,
+            "Toon line spilled onto the rear object");
+        int adjacent = Green(left + 1);
+        layered = gpu.Render(scene, frame with { ToonOutlineWidth = 2 });
+        Check(adjacent - Green(left + 1) > 35 && Math.Abs(adjacent - Green(left + 2)) < 8,
+            "Supersampled toon outline width");
+        layered = gpu.Render(scene, frame with { Projection = Matrix4x4.CreateOrthographic(2,2,.01f,10_000) });
+        Check(Green(left + 8) - Green(left) > 35, "Ortho clip range changed toon edge detection");
+    }
+
+    static void CheckToonLights(Renderer gpu)
+    {
+        // A neutral fill on dark paint should retain its hue even at close
+        // range. Polishing the same surface should add a distinct glint.
+        const int size = 65, center = size * size / 2 * 4;
+        var scene = World.Create(true);
+        var quad = SceneObjectFactory.Create(scene, "quad");
+        quad.Tint = new(.52f,.2f,.13f,1);
+        quad.Roughness = 1;
+        var eye = new Vector3(0,0,5);
+        var cel = RenderPipelineAsset.ForPreset(RenderPipelinePreset.Toon) with { PostProcessing = false };
+        var frame = new RenderFrame(size, size, Matrix4x4.CreateLookAt(eye, Vector3.Zero, Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(2,2,.1f,30), eye, Vector3.UnitZ, 0, 0, false, false, false, null)
+            { Pipeline = cel };
+        var ambient = gpu.Render(scene, frame)[center+2];
+        var lamp = SceneObjectFactory.Create(scene, "empty");
+        lamp.Position = new(0,0,.45f);
+        lamp.Add(new PointLightComponent { Color = Vector3.One, Intensity = 18, Range = 3 });
+        var matte = gpu.Render(scene, frame).ToArray();
+        Check(matte[center+2] > ambient+15 && matte[center+2] > matte[center+1]+40,
+            "Toon fill lost painted color");
+        quad.Roughness = .15f;
+        var polished = gpu.Render(scene, frame).ToArray();
+        Check(polished[center+1] > matte[center+1]+30, "Missing toon glint");
+        var deferred = cel with { Path = RenderPath.Deferred, LightTiles = false };
+        CheckNear(polished, gpu.Render(scene, frame with { Pipeline = deferred }), "Toon local light paths");
+
+        scene.Objects.Remove(lamp);
+        quad.Metallic = 1;
+        int front = gpu.Render(scene, frame)[center+2];
+        eye.Y = -1.7f;
+        var oblique = frame with { View = Matrix4x4.CreateLookAt(eye, Vector3.Zero, Vector3.UnitY), CameraPosition = eye };
+        Check(gpu.Render(scene, oblique)[center+2] > front+30, "Missing view-dependent toon metal reflection");
+    }
+
+    static void CheckToonMaterials(Renderer gpu)
+    {
+        // A backlit matte surface isolates the shade palette from the light bands.
+        const int size = 33, center = size * size / 2 * 4;
+        var scene = World.Create(true);
+        var quad = SceneObjectFactory.Create(scene, "quad");
+        quad.Scale = new(2);
+        var slot = quad.MaterialSlots[0] = new MaterialSlot { Roughness = 1 };
+        var eye = new Vector3(0,0,5);
+        var frame = new RenderFrame(size, size, Matrix4x4.CreateLookAt(eye, Vector3.Zero, Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(2,2,.1f,30), eye, new(0,.8f,-.6f), 1, 0, false, false, false, null);
+        var cel = RenderPipelineAsset.ForPreset(RenderPipelinePreset.Toon) with { PostProcessing = false };
+        byte[] Draw(RenderPipelineAsset pipeline, ToonSettings? settings)
+        {
+            slot.Toon = settings;
+            return gpu.Render(scene, frame with { Pipeline = pipeline }).ToArray();
+        }
+
+        var generic = new ToonSettings(ToonMaterialKind.Generic);
+        var shade = Draw(cel, generic);
+        var face = Draw(cel, new ToonSettings(ToonMaterialKind.Face));
+        Check(face[center+1] > shade[center+1] + 5, "Toon face lost shadow brightness");
+        var warm = generic with { ShadeColor = "#FF4030", DeepShadeColor = "#CE2010" };
+        var tinted = Draw(cel, warm);
+        Check(tinted[center+2] > tinted[center] + 20 && tinted[center] < shade[center] - 10,
+            "Toon shade color override ignored");
+        CheckNear(tinted, Draw(cel with { Path = RenderPath.Deferred }, warm), "Toon material paths");
+        var standard = new RenderPipelineAsset { PostProcessing = false };
+        Check(Draw(standard, null).SequenceEqual(Draw(standard, warm)), "Toon material changed built-in shading");
+
+        frame = frame with { SunDirection = Vector3.UnitY };
+        int a = Draw(cel, generic with { Step = 0 })[center+1];
+        int b = Draw(cel, generic with { Step = 1 })[center+1];
+        Check(Math.Abs(a - b) > 10, "Toon shadow threshold ignored at grazing incidence");
+    }
+
+    static void CheckToonHairShadow(Renderer gpu)
+    {
+        // The strand covers columns 28..35, 1.5 pixels in front of the face.
+        // Only sample the face, beyond the strand's physical shadow.
+        const int size = 64;
+        const float pixel = 2f / size;
+        var scene = World.Create(true);
+        var face = SceneObjectFactory.Create(scene, "quad");
+        face.Scale = new(2);
+        face.MaterialSlots[0] = new() { Toon = new(ToonMaterialKind.Face) };
+        var strand = SceneObjectFactory.Create(scene, "quad");
+        strand.Scale = new(8 * pixel, 1, 1);
+        strand.Position = new(0, 0, 1.5f * pixel);
+        var eye = new Vector3(0,0,5);
+        var frame = new RenderFrame(size, size, Matrix4x4.CreateLookAt(eye, Vector3.Zero, Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(2,2,.1f,30), eye, new(-.6f,0,.8f), 1, 0, true, false, false, null)
+            { Pipeline = RenderPipelineAsset.ForPreset(RenderPipelinePreset.Toon) };
+        foreach (bool shadows in new[] { true, false })
+        {
+            strand.MaterialSlots[0] = new() { Toon = new(ToonMaterialKind.Generic) };
+            var plain = gpu.Render(scene, frame with { Shadows = shadows }).ToArray();
+            strand.MaterialSlots[0].Toon = new(ToonMaterialKind.Hair);
+            var hair = gpu.Render(scene, frame with { Shadows = shadows });
+            int Delta(int x) => plain[(size * size / 2 + x) * 4 + 1] - hair[(size * size / 2 + x) * 4 + 1];
+            Check(shadows ? Delta(38) > 12 : Math.Abs(Delta(38)) <= 2, $"Toon hair shadow with shadows={shadows}");
+            Check(Math.Abs(Delta(25)) <= 2 && Math.Abs(Delta(45)) <= 2, "Toon hair shadow extended beyond the fringe");
+        }
     }
 
     static void CheckRenderer(Renderer gpu)

@@ -36,7 +36,8 @@ internal sealed record ModelTexture(string Name, byte[] Data)
 internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metallic = 0, float Roughness = .65f,
     ModelTexture? Albedo = null, ModelTexture? Normal = null, ModelTexture? MetallicRoughness = null,
     ModelTexture? Occlusion = null, bool DoubleSided = false, AlphaMode Alpha = AlphaMode.OPAQUE,
-    float AlphaCutoff = .5f, float NormalScale = 1, float OcclusionStrength = 1, float Emission = 0)
+    float AlphaCutoff = .5f, float NormalScale = 1, float OcclusionStrength = 1, float Emission = 0,
+    Core.ToonSettings? Toon = null)
 {
     public static ModelMaterial Default { get; } = new("默认材质", new(.48f, .55f, .62f, 1));
 
@@ -75,7 +76,7 @@ internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metal
             slot.Roughness >= 0 ? slot.Roughness : asset.Roughness >= 0 ? asset.Roughness : .65f,
             ModelTexture.Encode(slot.Albedo), ModelTexture.Encode(slot.Normal), orm, orm,
             slot.DoubleSided == true, alpha, slot.AlphaCutoff, slot.NormalStrength,
-            Emission: Math.Clamp(slot.Emission, 0, 16));
+            Emission: Math.Clamp(slot.Emission, 0, 16), Toon: slot.Toon);
     }
 
     public IEnumerable<ModelTexture> Textures()
@@ -92,7 +93,7 @@ internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metal
         if (string.IsNullOrWhiteSpace(Name) || !Unit(Metallic) || !Unit(Roughness) || !Unit(OcclusionStrength)
             || !Unit(BaseColor.X) || !Unit(BaseColor.Y) || !Unit(BaseColor.Z) || !Unit(BaseColor.W)
             || !float.IsFinite(NormalScale) || !float.IsFinite(AlphaCutoff) || AlphaCutoff < 0
-            || !(Emission is >= 0 and <= 16) || !Enum.IsDefined(Alpha))
+            || !(Emission is >= 0 and <= 16) || !Enum.IsDefined(Alpha) || Toon?.IsValid() == false)
             throw new InvalidDataException("材质名称、颜色或表面参数无效。");
     }
 }

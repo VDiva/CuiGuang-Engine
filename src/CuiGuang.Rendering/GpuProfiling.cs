@@ -147,10 +147,10 @@ public sealed partial class Renderer
 
     private sealed partial class GpuMesh
     {
-        public long BufferBytes => Skin is { } skin
+        public long BufferBytes => HeadWeightBytes + (Skin is { } skin
             ? (skin.Binding.Key.Bones + 1L) * 64
             : Indices == null ? 0 : Vertices.Description.ByteWidth + (long)Indices.Description.ByteWidth +
-                LodBytes(Indices, _medium) + LodBytes(Indices, _distant);
+                LodBytes(Indices, _medium) + LodBytes(Indices, _distant));
     }
 
     /// <summary>Call on the render thread. DXGI reports process-local usage and budget where
@@ -186,7 +186,8 @@ public sealed partial class Renderer
             textures += map.Compression == TextureCompression.None
                 ? MipBytes(map.Width, map.Height, map.Radiance ? 8 : 4) : map.StoredByteCount;
         // HDR + selection/SSR + depth, their optional resolves, BGRA output, and shadow arrays.
-        long targets = (long)_width * _height * (14 * Samples + (Samples > 1 ? 14 : 0) + 4);
+        long sceneBytes = _maskFormat == ToonMaskFormat ? 16 : 14;
+        long targets = (long)_width * _height * (sceneBytes * (Samples + (Samples > 1 ? 1 : 0)) + 4);
         targets += _clusterDepthBytes + DeferredTargetBytes;
         targets += _near.TargetBytes + _farDepth.TargetBytes + (_farReflective?.TargetBytes ?? 0);
         if (_localShadowView != null) targets += 4L * MaxLocalShadowFaces * LocalShadowSize * LocalShadowSize;

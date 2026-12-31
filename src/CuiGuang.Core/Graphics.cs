@@ -101,6 +101,8 @@ public sealed record SurfaceSettings
 public sealed class MaterialSlot
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ToonSettings? Toon { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SurfaceSettings? Surface { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public MaterialAlphaMode AlphaMode { get; set; }
@@ -144,6 +146,7 @@ public sealed class MaterialSlot
     // original map. Going through the Orm setter would treat this as an edit.
     internal void CopySnapshotState(MaterialSlot source)
     {
+        Toon = source.Toon;
         Surface = source.Surface;
         AlphaMode = source.AlphaMode;
         alphaCutoff = source.alphaCutoff;

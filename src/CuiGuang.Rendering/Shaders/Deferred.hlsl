@@ -5,7 +5,7 @@ struct GBuffer
     float4 BaseRoughness : SV_TARGET0;
     float4 NormalMaterial : SV_TARGET1;
     float4 TransmissionEmission : SV_TARGET2;
-    float2 Mask : SV_TARGET3;
+    float4 Mask : SV_TARGET3;
 };
 
 GBuffer PSGBuffer(Surface s)
@@ -13,7 +13,8 @@ GBuffer PSGBuffer(Surface s)
     GBuffer result = (GBuffer)0;
     // Unlit sprites and explicitly opaque water need the original interpolants.
     // Zero roughness is reserved for a finished forward color.
-    [branch] if (ViewMode.x > .5 || RenderFlags.z > .5 || surfaceIsWater() || BakeOrigin.w > 0 || ProbeAmbient.w > 0)
+    // Per-material palettes and bone weights are not stored in the G-buffer.
+    [branch] if (ViewMode.x > .5 || RenderFlags.z > .5 || surfaceIsWater() || BakeOrigin.w > 0 || ProbeAmbient.w > 0 || Toon.x > 0)
     {
         SceneOutput forward = PSMain(s);
         result.BaseRoughness = float4(forward.Color.rgb,0);
@@ -30,7 +31,7 @@ GBuffer PSGBuffer(Surface s)
     // Unit-wide gaps between surface IDs keep AO=1 distinct from the next ID.
     result.NormalMaterial = float4(oct.z < 0 ? octFold(oct.xy) : oct.xy,m.Metallic,2*m.Kind + m.AO);
     result.TransmissionEmission = float4(m.Transmission,m.Emission);
-    result.Mask = float2(m.Selected ? 1 : 0,saturate(surfaceReflection(m.Roughness,m.Metallic)));
+    result.Mask = float4(m.Selected ? 1 : 0,saturate(surfaceReflection(m.Roughness,m.Metallic)),0,0);
     return result;
 }
 

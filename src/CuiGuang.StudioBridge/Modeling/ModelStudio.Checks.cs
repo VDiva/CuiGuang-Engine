@@ -128,6 +128,20 @@ internal sealed partial class ModelStudio
             w.ChangeMaterial(gold with { Metallic=.3f });
             w.History(false);
             Require(w.CurrentMaterial==gold && view.Face==picked,"material change undoes independently");
+            var pipeline = view.Pipeline;
+            view.Configure(Core.RenderPipelineAsset.ForPreset(Core.RenderPipelinePreset.Toon));
+            w.RefreshPanel();
+            var savedGold = w.CenterPixel();
+            var cloth = gold with { Toon = new(Core.ToonMaterialKind.Cloth, Step: 1,
+                ShadeColor: "#A8A4CA", DeepShadeColor: "#7B70A3") };
+            w.PreviewMaterial(cloth);
+            Require(w.CenterPixel()!=savedGold && w.CurrentMaterial==gold,"toon controls preview without commit");
+            w.ChangeMaterial(cloth);
+            Image("toon-material");
+            w.History(false);
+            Require(w.CurrentMaterial==gold && w.CenterPixel()==savedGold,"toon material undo restores GPU output");
+            view.Configure(pipeline);
+            w.RefreshPanel();
             string projectSurface=Path.Combine(folder,"项目材质.cgmat");
             Core.MaterialAsset.Create().Save(projectSurface);
             ModelMaterial.FromAsset(projectSurface,scene.ProjectRoot).Validate();

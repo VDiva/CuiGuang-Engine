@@ -36,13 +36,16 @@ internal static partial class ModelFiles
             mr.SetFactor("RoughnessFactor", source.Roughness);
             if (source.Normal != null) Channel("Normal", source.Normal).SetFactor("NormalScale", source.NormalScale);
             if (source.Occlusion != null) Channel("Occlusion", source.Occlusion).SetFactor("OcclusionStrength", source.OcclusionStrength);
+            var extras = new JsonObject();
             if (source.Emission > 0)
             {
                 var emission = Channel("Emissive", source.Albedo);
                 emission.Color = source.BaseColor * Math.Min(1, source.Emission);
                 if (source.Emission > 1) emission.SetFactor("EmissiveStrength", source.Emission);
-                material.Extras = new JsonObject { ["cuiguangEmission"] = source.Emission };
+                extras["cuiguangEmission"] = source.Emission;
             }
+            if (source.Toon != null) extras["cuiguangToon"] = source.Toon.ToJson();
+            if (extras.Count != 0) material.Extras = extras;
         }
     }
 
@@ -86,7 +89,7 @@ internal static partial class ModelFiles
                 mr?.GetFactor("MetallicFactor") ?? 0, mr?.GetFactor("RoughnessFactor") ?? .65f,
                 Read(color), Read(normal), Read(mr), Read(ao), source.DoubleSided, source.Alpha, source.AlphaCutoff,
                 normal?.GetFactor("NormalScale") ?? 1, ao?.GetFactor("OcclusionStrength") ?? 1,
-                CuiGuang.Core.ModelLoader.ReadEmission(source, tint)));
+                CuiGuang.Core.ModelLoader.ReadEmission(source, tint), CuiGuang.Core.ModelLoader.ReadToon(source)));
         }
         if (needsDefault) doc.Materials.Add(fallback);
         return uvSets;

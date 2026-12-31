@@ -8,6 +8,7 @@ using CuiGuang.Editor;
 using Microsoft.Win32;
 using static CuiGuang.Editor.Kit;
 using AlphaMode = SharpGLTF.Schema2.AlphaMode;
+using ToonKind = CuiGuang.Core.ToonMaterialKind;
 
 namespace CuiGuang.StudioBridge.Modeling;
 
@@ -146,13 +147,62 @@ internal sealed partial class ModelStudio
             var rgb = ModelMaterial.ParseColor(value);
             return m with { BaseColor = rgb with { W = m.BaseColor.W } };
         }
+        PickMaterialColor("#" + hex[3..], Recolor);
+    }
+
+    void PickMaterialColor(string initial, Func<string,ModelMaterial> recolor)
+    {
         try
         {
             adjustingMaterial = true;
-            if (ColorPicker.Pick(this, "#" + hex[3..], false, value => PreviewMaterial(Recolor(value))) is {} chosen)
-                ChangeMaterial(Recolor(chosen));
+            if (ColorPicker.Pick(this, initial, false, value => PreviewMaterial(recolor(value))) is {} chosen)
+                ChangeMaterial(recolor(chosen));
         }
         finally { adjustingMaterial = false; view.RefreshMaterials(); }
+    }
+
+    void ToonPanel(ModelMaterial m)
+    {
+        var defaults = Core.ToonSettings.Default;
+        var toon = m.Toon ?? defaults;
+        ModelMaterial Update(Core.ToonSettings settings) => m with { Toon = settings == defaults ? null : settings };
+        static string Label(ToonKind kind) => kind switch
+        {
+            ToonKind.Skin => "皮肤", ToonKind.Face => "面部", ToonKind.Hair => "头发",
+            ToonKind.Cloth => "布料", ToonKind.Metal => "金属", _ => "通用"
+        };
+        Section(inspector, "二次元着色");
+        var kinds = Enum.GetValues<ToonKind>();
+        var type = new ComboBox
+        {
+            ItemsSource = kinds.Select(k => k == ToonKind.Auto ? "自动 · " + Label(defaults.Resolve(m.Name)) : Label(k)),
+            SelectedIndex = Array.IndexOf(kinds, toon.Kind), Height = 30, Margin = new(2),
+            ToolTip = "自动模式根据当前材质名称选择类型。手动指定后，改名会保留所选类型。"
+        };
+        type.SelectionChanged += (_,_) =>
+        {
+            if (type.SelectedIndex >= 0)
+                Guard(() => ChangeMaterial(Update(toon with { Kind = kinds[type.SelectedIndex] })));
+        };
+        var reset = Command("重置", "", () => ChangeMaterial(m with { Toon = null }), tip:"恢复此材质的自动类型、明暗和高光");
+        reset.IsEnabled = m.Toon != null;
+        inspector.Children.Add(Docked(Text("类型",Soft).Margin(4,0,9,0),reset,type));
+        MaterialSlider("阴影位置",toon.Step,v => Update(toon with { Step = v }));
+        MaterialSlider("边界羽化",toon.Feather,v => Update(toon with { Feather = v }));
+        MaterialSlider("高光强度",toon.Highlight,v => Update(toon with { Highlight = v }));
+
+        void Shade(string title, string? color, string initial, Func<string?,ModelMaterial> change)
+        {
+            var choose = Wrap("自动", () => PickMaterialColor(color ?? initial, value => change(value)));
+            if (color != null)
+                choose.Content = Row(Chip(ModelMaterial.ParseColor(color),14),Text(color,Fg,12).Margin(6,0,0,0));
+            choose.ToolTip = "点击自定义阴影色。自动时随材质类型和底色变化。";
+            var clear = Tool("close", "恢复自动" + title, () => Guard(() => ChangeMaterial(change(null))),23);
+            clear.IsEnabled = color != null;
+            inspector.Children.Add(Docked(Text(title,Soft).Margin(4,0,9,0),clear,choose));
+        }
+        Shade("一阶阴影",toon.ShadeColor,"#D8CBE6",value => Update(toon with { ShadeColor = value }));
+        Shade("二阶阴影",toon.DeepShadeColor,"#A797BA",value => Update(toon with { DeepShadeColor = value }));
     }
 
     void TextureField(string label, ModelTexture? map, Func<ModelTexture?,ModelMaterial> change, string tip)
@@ -197,7 +247,7 @@ internal sealed partial class ModelStudio
         var presets = new UniformGrid { Columns = 2 };
         foreach (var preset in RobotModel.Finishes)
         {
-            var button = Wrap("", () => ChangeMaterial(preset with { Name = m.Name }));
+            var button = Wrap("", () => ChangeMaterial(preset with { Name = m.Name, Toon = m.Toon }));
             button.Content = Row(Chip(preset.BaseColor,12),Text(preset.Name,Fg,12).Margin(4,0,0,0));
             button.ToolTip = "替换当前槽的参数与贴图";
             presets.Children.Add(button);
@@ -249,6 +299,7 @@ internal sealed partial class ModelStudio
         name.KeyDown += (_,e) => { if (e.Key == Key.Enter) { e.Handled = true; Guard(Rename); } };
         inspector.Children.Add(Docked(null, Wrap("改名",Rename), name));
 
+        if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon) ToonPanel(m);
         Section(inspector, "表面");
         var swatch = Wrap("",PickColor);
         swatch.Content = Row(Chip(m.BaseColor,18), Text("#"+ModelMaterial.Hex(m.BaseColor)[3..]).Margin(9,0,0,0));

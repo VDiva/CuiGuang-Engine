@@ -23,6 +23,7 @@ public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
         Pose = pose;
         current = stream;
         borrowed = stream != null;
+        ToonHeadWeights = pose.Source.ToonHeadWeights;
         BaseColorBgra = pose.Source.BaseColorBgra;
         TextureWidth = pose.Source.TextureWidth;
         TextureHeight = pose.Source.TextureHeight;
@@ -61,6 +62,8 @@ public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
     }
     public int[] Indices { get; } = indices;
     public Material Material { get; } = material;
+    // Optional per-vertex head influence (UNORM8), unchanged by skeletal poses.
+    internal byte[]? ToonHeadWeights { get; init; }
     public byte[]? BaseColorBgra { get; init; }
     public int TextureWidth { get; init; }
     public int TextureHeight { get; init; }
@@ -716,6 +719,8 @@ public sealed record RenderFrame(int Width, int Height, Matrix4x4 View, Matrix4x
     /// <summary>Return straight-alpha BGRA for compositing over an editor background.
     /// The environment still contributes light and reflections.</summary>
     public bool TransparentBackground { get; init; }
+    /// <summary>Toon stroke radius in render-target pixels (1 to 4). Scale with supersampling.</summary>
+    public int ToonOutlineWidth { get; init; } = 1;
     public IReadOnlyCollection<GameObject>? Selection { get; init; }
     /// <summary>Use this lens's background settings when previewing a specific scene camera.</summary>
     public GameObject? CameraOverride { get; init; }

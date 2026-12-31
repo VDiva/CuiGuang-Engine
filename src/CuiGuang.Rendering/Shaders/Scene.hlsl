@@ -34,7 +34,7 @@ cbuffer Frame : register(b0)
     float4 TileScale;
     uint4 TileLights[72];
     float4 PipelineStyle; // x: lightweight shadows, y: filmic, z: cel shading, w: cel wave depth
-    float4 ViewMode;      // x: SceneViewMode (0 lit, 1 unlit, 2 world normals), y: composite over external background
+    float4 ViewMode;      // x: SceneViewMode (0 lit, 1 unlit, 2 world normals), y: external background, z: ink radius in pixels
 };
 cbuffer ObjectData : register(b1)
 {
@@ -53,7 +53,12 @@ cbuffer ObjectData : register(b1)
     float4 Contact;      // first cell in world XZ, cell spacing, response
     float4 OuterContact; // wide grid origin, spacing (zero if inactive), bed map enabled
     float4 BakeOrigin, BakeScale, ProbeAmbient;
+    float4 Toon; // material kind, shadow threshold, feather, highlight
+    float4 ToonShade, ToonDeepShade; // sRGB multipliers, w: use custom color
 };
+// Mirrors ToonMaterialKind. Zero selects the unmodified generic path.
+static const float TOON_SKIN = 2, TOON_FACE = 3, TOON_HAIR = 4, TOON_CLOTH = 5, TOON_METAL = 6;
+Buffer<float> HeadWeights : register(t27);
 struct Pose
 {
     row_major float4x4 World;
@@ -95,12 +100,13 @@ struct Surface
     float3 LocalPos : TEXCOORD2;
     float2 UV : TEXCOORD3;
     float Compression : TEXCOORD4;
+    float FaceWeight : TEXCOORD5;
     float WaterClip : SV_ClipDistance0;
 };
 struct SceneOutput
 {
     float4 Color : SV_TARGET0;
-    float2 Mask : SV_TARGET1; // r: selection mask, g: SSR reflection weight
+    float4 Mask : SV_TARGET1; // selection, SSR, hair coverage, face coverage
 };
 struct SkyVertex
 {
@@ -263,6 +269,11 @@ float3 sunset(float3 r)
     return saturate(sky);
 }
 
+float3 encodeSRGB(float3 c)
+{
+    return lerp(12.92*c,1.055*pow(c,1/2.4)-.055,step(.0031308,c));
+}
+
 // CG_STILL_FUNCTIONS
 float3 toneMap(float3 c)
 {
@@ -277,7 +288,18 @@ float3 toneMap(float3 c)
         // linear segment of sRGB keeps low radiance from clipping to black.
         float3 toe = lerp(.09,.03,smoothstep(0,.12,x));
         float3 linearColor = saturate((x*(2.51*x+toe))/(x*(2.43*x+.59)+.14));
-        return lerp(12.92*linearColor,1.055*pow(linearColor,1/2.4)-.055,step(.0031308,linearColor));
+        return encodeSRGB(linearColor);
+    }
+    [branch] if (PipelineStyle.z > .5)
+    {
+        // Compress the brightest channel and scale the other two with it.
+        // Independent shoulders turn warm painted highlights chalk white.
+        c = max(c,0);
+        float peak = max(c.r,max(c.g,c.b));
+        float excess = max(peak-.72,0);
+        float mapped = min(peak,.72) + excess/(1+excess/.28);
+        c *= mapped/max(peak,1e-6);
+        return encodeSRGB(c);
     }
     return display(c);
 #endif
@@ -288,7 +310,7 @@ float3 toneMap(float3 c)
 SceneOutput PSSky(SkyVertex input)
 {
     SceneOutput output;
-    output.Mask = float2(0, 0);
+    output.Mask = 0;
     if (ViewMode.y > .5)
     {
         output.Color = 0;
@@ -403,9 +425,12 @@ ShadowVertex VSFarShadowBatch(Vertex v, uint id : SV_InstanceID)
     return shadowVertex(v,Instances[id].World,FarLightViewProjection);
 }
 
-Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instanceTint)
+Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instanceTint, uint vertexId)
 {
     Surface o;
+    // Skin with no associated skeleton reads zero from the unbound D3D11 SRV.
+    o.FaceWeight = Toon.x == TOON_FACE ? 1 : 0;
+    [branch] if (Toon.x == TOON_SKIN) o.FaceWeight = HeadWeights[vertexId];
     o.Compression=0;
     float spacing=0;
     [branch] if (Swell.w > 0) spacing=oceanCoordinates(v,world);
@@ -444,10 +469,10 @@ Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instance
     return o;
 }
 
-Surface VSMain(Vertex v) { return vertexSurface(v,World,NormalMatrix,Tint); }
-Surface VSBatch(Vertex v, uint id : SV_InstanceID)
+Surface VSMain(Vertex v, uint vertexId : SV_VertexID) { return vertexSurface(v,World,NormalMatrix,Tint,vertexId); }
+Surface VSBatch(Vertex v, uint id : SV_InstanceID, uint vertexId : SV_VertexID)
 {
-    return vertexSurface(v,Instances[id].World,Instances[id].Normal,Instances[id].Tint);
+    return vertexSurface(v,Instances[id].World,Instances[id].Normal,Instances[id].Tint,vertexId);
 }
 
 // Immutable per-vertex data and a streamed palette. Separate entry points
@@ -474,7 +499,7 @@ Vertex skinVertex(Vertex v, uint id)
 }
 Surface VSSkin(Vertex v, uint id : SV_VertexID)
 {
-    return vertexSurface(skinVertex(v,id),World,NormalMatrix,Tint);
+    return vertexSurface(skinVertex(v,id),World,NormalMatrix,Tint,id);
 }
 ShadowVertex VSSkinShadow(Vertex v, uint id : SV_VertexID)
 {
@@ -652,8 +677,46 @@ float localVisibility(LocalLight source, float3 p, float3 d, float nl)
                  LocalShadowMap.SampleCmpLevelZero(ShadowSampler,float3(uv-stepUV,slice),z));
 }
 
-float3 localLighting(float3 p, float3 n, float3 v, float3 diffuse, float3 f0, float rough, float2 pixel)
+// Only material evaluation reads the object constant buffer. Lighting must also
+// work on a full-screen triangle, where the last bound object is unrelated.
+struct SurfaceMaterial
 {
+    float4 Cel;
+    float4 Shade, DeepShade;
+    float Face;
+    float4 StaticAmbient;
+    float4 LocalReflection;
+    float3 Base;
+    float3 Normal;
+    float Roughness;
+    float Metallic;
+    float AO;
+    float3 Transmission;
+    float Emission;
+    float Kind;
+    bool Selected;
+};
+
+// A narrow, tinted glint for polished surfaces. Fade it out on matte paint
+// and cloth so neither the key nor a nearby point light stamps a white disc.
+float3 celGlint(SurfaceMaterial m, float3 v, float3 l)
+{
+    float3 h = v + l;
+    float nh = saturate(dot(m.Normal,h)*rsqrt(max(dot(h,h),1e-6)));
+    float gloss = 1 - m.Roughness;
+    float cutoff = lerp(.96,.996,gloss);
+    float mask = smoothstep(cutoff-.006,cutoff+.004,nh);
+    float3 tint = lerp(.32 + .14*m.Base, m.Base*1.3, m.Metallic);
+    float intensity = m.Cel.x > 0 ? 2*m.Cel.w : 1;
+    if (m.Cel.x == TOON_CLOTH) intensity *= .22;
+    return tint * (mask * gloss * smoothstep(.12,.78,gloss) * intensity * (1-m.Face));
+}
+
+float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
+{
+    float3 n = m.Normal;
+    float3 diffuse = m.Base*(1-m.Metallic), f0 = lerp(.04,m.Base,m.Metallic);
+    bool cel = PipelineStyle.z > .5 && m.Kind != MODEL_WATER;
     float3 sum = 0;
     bool tiled = TileScale.z > 0 && WaterMirror.y >= 0;
     uint2 bits=uint2(0,0);
@@ -687,28 +750,21 @@ float3 localLighting(float3 p, float3 n, float3 v, float3 diffuse, float3 f0, fl
                 att *= smoothstep(source.AxisOuter.w,source.RadianceInner.w,dot(-l,source.AxisOuter.xyz));
             [branch] if (source.Shadow.x > 0 && att > 0)
                 att *= localVisibility(source,p,d,dot(l,n));
-            sum += directBRDF(diffuse,f0,rough,n,v,l) * source.RadianceInner.rgb * att;
+            [branch] if (cel)
+            {
+                // Keep the lamp's hue and distance falloff, with a soft limit
+                // near the bulb so a fill light doesn't erase the shadow band.
+                float3 light = source.RadianceInner.rgb * att;
+                float peak = max(light.r,max(light.g,light.b));
+                float facing = smoothstep(.02,.35,dot(n,l));
+                sum += (m.Base + celGlint(m,v,l)) * light * (.23*facing*(1-.48*m.Face)/(1+.44*peak));
+            }
+            else
+                sum += directBRDF(diffuse,f0,m.Roughness,n,v,l) * source.RadianceInner.rgb * att;
         }
     }
     return sum;
 }
-
-// Only material evaluation reads the object constant buffer. Lighting must also
-// work on a full-screen triangle, where the last bound object is unrelated.
-struct SurfaceMaterial
-{
-    float4 StaticAmbient;
-    float4 LocalReflection;
-    float3 Base;
-    float3 Normal;
-    float Roughness;
-    float Metallic;
-    float AO;
-    float3 Transmission;
-    float Emission;
-    float Kind;
-    bool Selected;
-};
 
 SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
 {
@@ -782,27 +838,92 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
     result.Emission = Material.z;
     result.Kind = Material.w;
     result.Selected = ObjectFlags.x > .5;
+    result.Cel = Toon;
+    result.Face = smoothstep(.3,.85,s.FaceWeight);
+    result.Shade = ToonShade;
+    result.DeepShade = ToonDeepShade;
     return result;
 }
 
-// Three diffuse bands with cool shadows, a cut specular highlight and a rim
-// on the lit side. Both forward and deferred paths reach this function.
+// A camera-relative band follows the curved hair surface even with only UV0.
+// Keep it subtle on pale, painted hair. No texture coordinates are repurposed.
+float3 hairSheen(float3 base, float3 n, float3 v, float3 l, float sunlit)
+{
+    float3 up = normalize(InverseViewProjection[1].xyz);
+    float facing = saturate(dot(n,v));
+    float arch = dot(n,up) - .12*(1-facing) - .28*dot(l,up);
+    float aa = clamp(fwidth(arch),.024,.12);
+    float band = 1-smoothstep(.055,.095+aa,abs(arch));
+    band *= smoothstep(.35,.83,facing)*smoothstep(-.25,.48,dot(n,l));
+    float3 tint = lerp(base,float3(1,.91,.97),.38);
+    return tint * (.34*band*lerp(.46,1,sunlit));
+}
+
 float3 celLighting(SurfaceMaterial m, float3 v, float vis)
 {
     float3 n = m.Normal, l = SunIntensity.xyz;
     float nl = dot(n,l);
-    float sunlit = smoothstep(.34,.52,vis);
-    float mid = smoothstep(.06,.105,nl) * sunlit;
-    float high = smoothstep(.65,.70,nl) * sunlit;
-    float3 shade = float3(.35,.36,.53)*Sky.w*m.AO;
+    float kind = m.Cel.x;
+    bool hair = kind == TOON_HAIR, cloth = kind == TOON_CLOTH;
+    bool skin = kind == TOON_SKIN || kind == TOON_FACE;
+    float3 sliders = kind > 0 ? m.Cel.yzw : .5;
+    float highlight = 2*sliders.z;
+    float stepOffset = (sliders.x-.5)*1.2;
+    float feather = skin ? .12 : (hair ? .105 : (cloth ? .045 : .075));
+    float width = max(min(.65*fwidth(nl),.19),.004+(feather-.004)*4*sliders.y*sliders.y);
+    float key = nl-stepOffset;
+    float mid = smoothstep(-.045-width,-.045+width,key);
+    float high = smoothstep(.57-width,.57+width,key);
+    float sunlit = lerp(vis,smoothstep(.15,.83,vis),.55);
+    float3 deep = float3(.36,.29,.46) + saturate(m.Base)*float3(.15,.13,.065);
+    if (cloth) deep *= float3(.79,.77,.92);
+    if (hair) deep *= float3(.81,.86,1.06);
+    if (skin)
+    {
+        // Gentle warm shadows on skin. Suppress nose and socket gradients
+        // without flattening the limbs sharing the exact same material.
+        deep = lerp(float3(.58,.38,.45),float3(.74,.60,.63),m.Face);
+        mid = lerp(mid,smoothstep(-.54-width,-.54+width,key),m.Face);
+        high = lerp(high,smoothstep(.08-width,.08+width,key),m.Face);
+    }
+    [branch] if (SceneFlags.x > 0)
+        deep *= lerp(1,clamp(environment(n,1)*Sky.z,.35,1.65),.12);
+    float3 shade = lerp(deep,m.StaticAmbient.rgb,m.StaticAmbient.a) * (Sky.w*m.AO);
     float3 sun = SunColor.rgb * (.235*SunIntensity.w);
-    float3 band = shade + sun * (.47*mid + .33*high);
-    float3 h = v + l;
-    float nh = saturate(dot(n,h)*rsqrt(max(dot(h,h),1e-6)));
-    float spec = smoothstep(.98,.995,nh) * mid * (1-.85*m.Roughness);
-    float rim = (1-smoothstep(.18,.27,dot(n,v))) * mid;
-    float3 gleam = lerp(float3(.42,.41,.38),m.Base,m.Metallic) * spec;
-    return m.Base * (band + m.Emission) + sun * (gleam + rim * float3(.23,.21,.17));
+    float3 lit = shade + sun*(skin ? .55-.37*m.Face : (hair ? .56 : .68));
+    float3 first = shade + sun*(skin ? .40-.26*m.Face : (cloth ? .36 : (hair ? .31 : .51)));
+    // A custom shadow multiplier never recolors the lit band or emission.
+    float3 indirect = Sky.w*m.AO;
+    first = lerp(first,fromSRGB(m.Shade.rgb)*(indirect*.60+sun*.45),m.Shade.w);
+    float3 second = lerp(shade,fromSRGB(m.DeepShade.rgb)*indirect,m.DeepShade.w);
+    float3 band = lerp(second,lerp(lerp(second,first,mid),lit,high),sunlit);
+    float rim = (1-smoothstep(.21,.37,dot(n,v))) * smoothstep(.02,.55,nl);
+    float3 edge = rim * (.085 + .38*m.Base) * (1-m.Face) * (cloth ? .6 : 1);
+    float3 glint = celGlint(m,v,l) * smoothstep(.05,.3,nl);
+    float3 color = m.Base * (band + m.Emission) + sun * sunlit * (glint + edge);
+    [branch] if (hair) color += sun * hairSheen(m.Base,n,v,l,sunlit) * highlight;
+    [branch] if (cloth)
+    {
+        // Broad fabric highlight, tinted by the dyed fibers. Matte cloth
+        // stays subtle, even on the curved part of a sleeve or hat brim.
+        float3 h = l+v;
+        float nh = dot(n,h)*rsqrt(max(1e-6,dot(h,h)));
+        float sheen = smoothstep(.87,.96,nh)*(.36-.28*m.Roughness);
+        color += (.55*m.Base+.45*sqrt(max(m.Base,0)))*sun*(sunlit*highlight*sheen);
+    }
+    // Break up polished metal with a sky/ground split and a reflected
+    // strip of light. This stays visible in shade and tracks the view.
+    float polish = m.Metallic*(1-m.Roughness);
+    if (kind == TOON_METAL) polish = max(polish,.62-.24*m.Roughness);
+    polish *= highlight;
+    [branch] if (polish > 0)
+    {
+        float elevation = reflect(-v,n).y;
+        float sky = smoothstep(-.12,.12,elevation);
+        float strip = 1-smoothstep(.05,.17,abs(elevation-.32));
+        color += polish * (m.Base * shade * (sky-.68) + strip*(m.Base+.42)*(Sky.w*m.AO));
+    }
+    return color;
 }
 
 float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float vis,
@@ -854,7 +975,7 @@ float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float 
         color = surfaceLighting(color,base,n,v,l,p,rough,vis,m.Kind,m.Transmission) + base * m.Emission;
     }
     [branch] if (SceneFlags.y > 0)
-        color += localLighting(p,n,v,base*(1-metal),lerp(.04,base,metal),rough,pixel);
+        color += localLighting(m,p,v,pixel);
     color = surfaceAtmosphere(color,base,p,v,l,m.Kind,m.Emission,flow);
     color = weatherHaze(color,p);
     if (m.Selected)
@@ -877,7 +998,7 @@ SceneOutput PSMain(Surface s)
         if (Flags.z > .5 && RenderFlags.z < .5 && m.Normal.y > .625)
             rgb = grid(rgb, p.xz);
         output.Color = float4(rgb, RenderFlags.x > .5 || RenderFlags.z > .5 ? alpha : 1);
-        output.Mask = float2(ObjectFlags.x,0);
+        output.Mask = float4(ObjectFlags.x,0,0,0);
         return output;
     }
     float vis = visibility(p,nl);
@@ -906,7 +1027,9 @@ SceneOutput PSMain(Surface s)
         water = surfaceWater(p,v,vis,m.Base,s.LocalPos,s.Position.xy,s.Compression,m.Normal);
     float3 color = shadeMaterial(m,p,v,s.Position.xy,vis,water,Grain.w);
     output.Color = float4(color, RenderFlags.x > .5 ? alpha : 1.0);
-    output.Mask = float2(m.Selected ? 1.0 : 0.0, saturate(surfaceReflection(m.Roughness,m.Metallic)));
+    float cover = RenderFlags.x > .5 ? alpha : 1;
+    output.Mask = float4(m.Selected ? 1.0 : 0.0, saturate(surfaceReflection(m.Roughness,m.Metallic)),
+                         m.Cel.x == TOON_HAIR ? cover : 0, m.Face*cover);
     return output;
 }
 
@@ -928,7 +1051,7 @@ float PSDepth(SkyVertex s) : SV_TARGET
 #else
 Texture2D<float> OpaqueDepth : register(t9);
 #endif
-Texture2D<float2> PostMask : register(t10);
+Texture2D<float4> PostMask : register(t10);
 
 float3 reconstruct(float2 pixel, float2 texel)
 {
@@ -1035,30 +1158,88 @@ float outline(float2 uv, float2 texel, float sel)
     return smoothstep(.18,.59,hi-sel) + .48*smoothstep(.28,.78,sel-lo);
 }
 
-// Second differences cancel the depth gradient of a tilted plane. Draw the
-// stroke on geometry only, leaving the sky and the following HUD pass alone.
-float celOutline(float2 pixel, float2 texel)
+float inkDepth(int2 pixel, int id)
 {
-    float center = PostDepth.Load(int3(pixel,0));
-    if (center >= 1) return 0;
-    // Folded water belongs in the post depth for focus and AO, but it is
-    // not a solid silhouette. Match the exact sample used by PSDepth.
+#if SAMPLES > 1
+    return MultisampleDepth.Load(pixel,id);
+#else
+    return PostDepth.Load(int3(pixel,0));
+#endif
+}
+
+float celOutline(int2 pixel, int2 size, float coverage)
+{
+    // Post depth follows the wave surface for focus. Discard ink on crests
+    // and on submerged geometry by comparing the sample used in PSDepth.
     [branch] if (PipelineStyle.w > .5)
     {
 #if SAMPLES > 1
-        float opaque = MultisampleDepth.Load(int2(pixel),0);
+        float opaque = inkDepth(pixel,0);
 #else
         float opaque = OpaqueDepth.Load(int3(pixel,0));
 #endif
-        if (center < opaque) return 0;
+        if (PostDepth.Load(int3(pixel,0)) < opaque) return 0;
     }
-    float2 last = 1/texel-.5;
-    float2 x = float2(1,0), y = x.yx;
-    float2 curvature = float2(
-        PostDepth.Load(int3(max(pixel-x,.5),0)) + PostDepth.Load(int3(min(pixel+x,last),0)),
-        PostDepth.Load(int3(max(pixel-y,.5),0)) + PostDepth.Load(int3(min(pixel+y,last),0))) - 2*center;
-    float threshold = EyeAxis.w > .5 ? .00016 : max(.000002,(1-center)*.012);
-    return smoothstep(threshold,2.5*threshold,max(abs(curvature.x),abs(curvature.y)));
+    int radius = (int)ViewMode.z;
+    int2 lo = max(pixel-radius,0), hi = min(pixel+radius,size-1);
+    // Device-depth change over one pixel of view-space distance. Scale the
+    // threshold with zoom and projection instead of the camera's clip range.
+    float span = 2*radius*length(InverseViewProjection[1].xyz)/size.y;
+    float ortho = span/max(length(InverseViewProjection[2].xyz),1e-6);
+    float farZ = -InverseViewProjection[3].w/min(InverseViewProjection[2].w,-1e-6);
+    float ink = 0;
+    [unroll] for (int id=0; id<SAMPLES; ++id)
+    {
+        float center = inkDepth(pixel,id);
+        if (center >= 1) continue;
+        float4 d = float4(inkDepth(int2(lo.x,pixel.y),id),inkDepth(int2(hi.x,pixel.y),id),
+                          inkDepth(int2(pixel.x,lo.y),id),inkDepth(int2(pixel.x,hi.y),id));
+        // Positive curvature marks only the near side of a depth jump.
+        // A sloping plane cancels out, and overlapping parts get a finer line.
+        float jump = max(d.x+d.y,d.z+d.w) - 2*center;
+        float unit = max(2e-7, EyeAxis.w > .5 ? ortho : span*abs(farZ-center));
+        float inner = smoothstep(1.25*unit,3.5*unit,jump);
+        ink += any(d >= 1) ? 1 : inner * lerp(.53,.85,smoothstep(6*unit,30*unit,jump));
+    }
+    // PSPost returns straight alpha. The compositor applies coverage once.
+    return saturate(ink/max(1,coverage*SAMPLES));
+}
+
+// Sample toward the projected key light. Both widths are in display pixels
+// and follow the same supersampling scale as the ink pass.
+float3 celContact(float3 color, float2 at, float2 texel, float3 p, float2 masks)
+{
+    float3 l = SunIntensity.xyz;
+    float2 sun = float2(dot(normalize(InverseViewProjection[0].xyz),l),
+                       -dot(normalize(InverseViewProjection[1].xyz),l));
+    float strength = saturate(length(sun)*2) * saturate(SunIntensity.w) * saturate(max(SunColor.r,max(SunColor.g,SunColor.b)));
+    float2 offset = sun * (ViewMode.z/max(length(sun),.35));
+    float depth = PostDepth.Load(int3(at,0));
+    [branch] if (strength > 0 && depth < 1)
+    {
+        // Only add a thin rim on the near side of a silhouette. A small
+        // depth discontinuity inside the model should not split the paint.
+        float2 tap = clamp(at + 3.1*offset,.5,1/texel-.5);
+        float pitch = 2*texel.y*length(InverseViewProjection[1].xyz);
+        if (EyeAxis.w < .5) pitch *= abs(dot(CameraTime.xyz-p,EyeAxis.xyz));
+        float pixelSpan = max(1e-6,pitch*ViewMode.z);
+        float behind = dot(p-reconstruct(floor(tap)+.5,texel),EyeAxis.xyz);
+        float background = PostDepth.Load(int3(tap,0)) >= 1 ? 1 : smoothstep(45,95,behind/pixelSpan);
+        float3 rim = float3(1,.83,.74) * (.22+.32*color);
+        color += rim * (strength*background*(1-masks.y));
+        [branch] if (masks.y > 0 && Flags.y > .5)
+        {
+            // Project visible bangs onto the face only. Reject hair behind
+            // the cheek or far in front of the character.
+            float2 fringe = clamp(at+6*offset,.5,1/texel-.5);
+            float hair = PostMask.SampleLevel(PostSampler,fringe*texel,0).b;
+            float gap = dot(reconstruct(floor(fringe)+.5,texel)-p,EyeAxis.xyz);
+            float distancePx = gap / pixelSpan;
+            float contact = smoothstep(-1,1,distancePx)*(1-smoothstep(85,155,distancePx));
+            color *= 1 - float3(.19,.36,.33)*(strength*hair*contact*masks.y*(1-masks.x));
+        }
+    }
+    return color;
 }
 
 float4 PSPost(SkyVertex s) : SV_TARGET
@@ -1072,7 +1253,7 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     // Undo coverage before nonlinear tone mapping for a straight-alpha bitmap.
     float coverage = ViewMode.y > .5 ? saturate(sample.a) : 1;
     if (coverage <= 0) return 0;
-    float2 maskSample = PostMask.Load(int3(s.Position.xy,0));
+    float4 maskSample = PostMask.Load(int3(s.Position.xy,0));
     float3 color = max(sample.rgb, 0) / coverage;
     if (CameraTime.w < -5 && ViewMode.x < .5) return float4(toneMap(color * Effects.x), coverage);
     float edge = 0;
@@ -1083,12 +1264,13 @@ float4 PSPost(SkyVertex s) : SV_TARGET
         // Base color is linear in the scene buffer. Encoded normal components
         // already represent display values. Preserve the editor outline in both.
         color = saturate(color);
-        if (ViewMode.x == 1)
-            color = lerp(12.92*color,1.055*pow(color,1/2.4)-.055,step(.0031308,color));
+        if (ViewMode.x == 1) color = encodeSRGB(color);
         return float4(lerp(color,selectionColor,edge), coverage);
     }
     if (Lens.z > .5) return float4(lerp(toneMap(color * Effects.x), selectionColor, edge), coverage);
     float3 p = reconstruct(s.Position.xy,texel);
+    [branch] if (PipelineStyle.z > .5)
+        color = celContact(color,s.Position.xy,texel,p,maskSample.ba);
     float range = length(p-CameraTime.xyz);
     [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
     float reflection = maskSample.g * Grade.w;
@@ -1187,6 +1369,7 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     color = lerp(dot(color,float3(.2126,.7152,.0722)),color,Grade.x);
     color = (color-.5)*Grade.y+.5;
     [branch] if (PipelineStyle.z > .5)
-        color = lerp(color,color*.11+float3(.03,.022,.06),celOutline(s.Position.xy,texel));
+        color = lerp(color,color*float3(.21,.14,.25)+float3(.022,.014,.04),
+                     celOutline(int2(s.Position.xy),int2(width,height),coverage));
     return float4(lerp(saturate(color),selectionColor,edge),coverage);
 }

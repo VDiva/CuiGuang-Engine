@@ -39,6 +39,18 @@ public static class ModelLoader
         return obj;
     }
 
+    internal static ToonSettings? ReadToon(SharpGLTF.Schema2.Material? material)
+    {
+        if (material?.Extras is not System.Text.Json.Nodes.JsonObject extras ||
+            extras["cuiguangToon"] is not System.Text.Json.Nodes.JsonObject node) return null;
+        try
+        {
+            var settings = System.Text.Json.JsonSerializer.Deserialize<ToonSettings>(node);
+            return settings?.IsValid() == true ? settings : null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+
     // The engine modulates albedo by a scalar emission. Recover that scalar
     // exactly for our own files and approximate a separately tinted glTF glow.
     internal static float ReadEmission(SharpGLTF.Schema2.Material? material, Vector4 baseColor)
@@ -143,10 +155,12 @@ public static class ModelLoader
                     if (!packedMaps.TryGetValue(key, out orm))
                         packedMaps[key] = orm = CombineOrm(mrMap, aoMap, strength);
                 }
+                var toon = ReadToon(prim.Material);
                 if (prim.Material is { } imported)
                 {
                     obj.MaterialSlots[obj.Meshes.Count] = new()
                     {
+                        Toon = toon,
                         Normal = normalMap, NormalStrength = Factor(normal), Orm = orm,
                         AlphaMode = imported.Alpha switch
                         {
@@ -160,6 +174,9 @@ public static class ModelLoader
                 }
                 obj.Meshes.Add(new(vertices, indices.ToArray(), material)
                 {
+                    ToonHeadWeights = node.Skin is { } skin &&
+                        (toon ?? ToonSettings.Default).Resolve(material.Name) == ToonMaterialKind.Skin
+                        ? ReadHeadWeights(skin, prim, vertices.Length) : null,
                     BaseColorBgra = albedoMap?.Bgra,
                     TextureWidth = albedoMap?.Width ?? 0,
                     TextureHeight = albedoMap?.Height ?? 0
@@ -167,6 +184,30 @@ public static class ModelLoader
             }
         }
         missing = images.Values.Count(map => map == null);
+    }
+
+    static byte[]? ReadHeadWeights(Skin skin, MeshPrimitive prim, int count)
+    {
+        var heads = skin.Joints.Select(j => ToonSettings.IsHead(j.Name)).ToArray();
+        if (!heads.Contains(true)) return null;
+        var joints = prim.GetVertexAccessor("JOINTS_0")?.AsVector4Array();
+        var weights = prim.GetVertexAccessor("WEIGHTS_0")?.AsVector4Array();
+        if (joints == null || weights == null || joints.Count != count || weights.Count != count) return null;
+        byte[]? mask = null;
+        for (int i = 0; i < count; i++)
+        {
+            var ids = joints[i];
+            var w = weights[i];
+            float head = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                int id = (int)ids[k];
+                if ((uint)id < heads.Length && heads[id]) head += w[k];
+            }
+            byte value = (byte)MathF.Round(Math.Clamp(head, 0, 1) * 255);
+            if (value != 0) (mask ??= new byte[count])[i] = value;
+        }
+        return mask;
     }
 
     // glTF stores metallic in blue and roughness in green. Occlusion can use

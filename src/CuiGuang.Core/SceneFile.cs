@@ -51,6 +51,7 @@ public static partial class SceneFile
     const int Magic = 0x31534743;
     const string FormatCgs2 = "CGS2";
     const string FormatCgp1 = "CGP1";
+    const string HeadWeightsField = "toonHeadWeightsBase64";
     const long MaxBytes = 512L * 1024 * 1024;
     const int MaxInlineMeshes = 10_000;
 
@@ -118,6 +119,17 @@ public static partial class SceneFile
         return result;
     }
 
+    static void CheckInlineMesh(Mesh mesh, ref long budget)
+    {
+        if (mesh.ToonHeadWeights is { } weights && weights.Length != mesh.VertexCount)
+            throw new InvalidDataException("头部权重数量与网格顶点数量不一致，未覆盖原文件。");
+        budget -= (long)mesh.VertexCount * Marshal.SizeOf<Vertex>() + mesh.Indices.Length * 4L +
+            (mesh.BaseColorBgra?.LongLength ?? 0) + (mesh.ToonHeadWeights?.LongLength ?? 0);
+        if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB，未覆盖原文件。");
+        if (mesh.VertexCount > 8_000_000 || mesh.Indices.Length > 24_000_000 || mesh.TextureWidth > 8192 || mesh.TextureHeight > 8192)
+            throw new InvalidDataException("单个模型或贴图过大，未覆盖原文件。");
+    }
+
     public static void Write(Scene scene, Stream file)
     {
         scene = SceneDocument(scene);
@@ -154,11 +166,15 @@ public static partial class SceneFile
                     // A repeated mesh stores its table index instead of another material/buffer block.
                     if (unique.TryGetValue(m, out int id)) { writer.Write("@" + id); continue; }
                     unique.Add(m, unique.Count);
-                    budget -= (long)m.Vertices.Length * Marshal.SizeOf<Vertex>() + m.Indices.Length * 4L + (m.BaseColorBgra?.LongLength ?? 0);
-                    if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB，未覆盖原文件。");
-                    if (m.Vertices.Length > 8_000_000 || m.Indices.Length > 24_000_000 || m.TextureWidth > 8192 || m.TextureHeight > 8192)
-                        throw new InvalidDataException("单个模型或贴图过大，未覆盖原文件。");
-                    writer.Write(JsonSerializer.Serialize(m.Material, options));
+                    CheckInlineMesh(m, ref budget);
+                    // CGS1 has no extension block. Older readers ignore extra material JSON properties.
+                    if (m.ToonHeadWeights is { } weights)
+                    {
+                        var material = JsonSerializer.SerializeToNode(m.Material, options)!.AsObject();
+                        material[HeadWeightsField] = JsonValue.Create(weights);
+                        writer.Write(material.ToJsonString(options));
+                    }
+                    else writer.Write(JsonSerializer.Serialize(m.Material, options));
                     writer.Write(m.Vertices.Length);
                     writer.Write(MemoryMarshal.AsBytes(m.Vertices.AsSpan()));
                     writer.Write(m.Indices.Length);
@@ -206,7 +222,8 @@ public static partial class SceneFile
         var primitiveIds = new Dictionary<Mesh,int>();
         bool IsUnmodifiedPrimitive(GameObject item)
         {
-            if (!IsPrimitiveShape(item.Source) || item.Meshes.Count != 1 || item.Meshes[0].BaseColorBgra != null) return false;
+            if (!IsPrimitiveShape(item.Source) || item.Meshes.Count != 1 ||
+                item.Meshes[0].BaseColorBgra != null || item.Meshes[0].ToonHeadWeights != null) return false;
             if (!primitives.TryGetValue(item.Source, out var original))
                 primitives[item.Source] = original = World.Primitive(item.Source).Meshes[0];
             var mesh = item.Meshes[0];
@@ -297,10 +314,7 @@ public static partial class SceneFile
                             throw new InvalidDataException($"独立内嵌网格超过 {MaxInlineMeshes} 个，未覆盖原文件。请拆分场景或复用模型资源。");
                         id = uniqueMeshes.Count;
                         uniqueMeshes.Add(m, id);
-                        budget -= (long)m.Vertices.Length * Marshal.SizeOf<Vertex>() + m.Indices.Length * 4L + (m.BaseColorBgra?.LongLength ?? 0);
-                        if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB，未覆盖原文件。");
-                        if (m.Vertices.Length > 8_000_000 || m.Indices.Length > 24_000_000 || m.TextureWidth > 8192 || m.TextureHeight > 8192)
-                            throw new InvalidDataException("单个模型或贴图过大，未覆盖原文件。");
+                        CheckInlineMesh(m, ref budget);
                         var meshObj = new JsonObject
                         {
                             ["material"] = JsonSerializer.SerializeToNode(m.Material, options),
@@ -313,6 +327,8 @@ public static partial class SceneFile
                         };
                         if (m.BaseColorBgra != null)
                             meshObj["baseColorBgraBase64"] = Convert.ToBase64String(m.BaseColorBgra);
+                        if (m.ToonHeadWeights is { } weights)
+                            meshObj[HeadWeightsField] = JsonValue.Create(weights);
                         inlineMeshes.Add(meshObj);
                     }
                     meshIndices.Add(id);
@@ -428,13 +444,18 @@ public static partial class SceneFile
                     if (!int.TryParse(entry.AsSpan(1), out int index) || (uint)index >= unique.Count) throw new InvalidDataException();
                     o.Meshes.Add(unique[index]); continue;
                 }
-                var mat = JsonSerializer.Deserialize<Material>(entry, options) ?? throw new InvalidDataException();
+                // Keep the direct deserializer for ordinary meshes without a weight map.
+                using var extra = entry.Contains(HeadWeightsField, StringComparison.Ordinal) ? JsonDocument.Parse(entry) : null;
+                var mat = (extra == null ? JsonSerializer.Deserialize<Material>(entry, options)
+                    : extra.RootElement.Deserialize<Material>(options)) ?? throw new InvalidDataException();
                 var v = Buffer<Vertex>(Count(8_000_000));
+                var weights = extra == null ? null : ReadHeadWeights(extra.RootElement, v.Length, ref budget);
                 var t = Buffer<int>(Count(24_000_000));
                 if (t.Length == 0 || t.Length % 3 != 0 || t.Any(k => (uint)k >= v.Length)) throw new InvalidDataException();
                 int w = Count(8192), h = Count(8192);
                 if ((w == 0) != (h == 0)) throw new InvalidDataException();
-                o.Meshes.Add(new(v, t, mat) { TextureWidth = w, TextureHeight = h, BaseColorBgra = w == 0 ? null : Buffer<byte>(w * h * 4) });
+                o.Meshes.Add(new(v, t, mat) { TextureWidth = w, TextureHeight = h,
+                    BaseColorBgra = w == 0 ? null : Buffer<byte>(w * h * 4), ToonHeadWeights = weights });
                 unique.Add(o.Meshes[^1]);
             }
             scene.Objects.Add(o);
@@ -448,6 +469,8 @@ public static partial class SceneFile
 
     static bool SameMesh(Mesh a, Mesh b) => a.Material == b.Material &&
         a.TextureWidth == b.TextureWidth && a.TextureHeight == b.TextureHeight &&
+        (a.ToonHeadWeights == b.ToonHeadWeights || a.ToonHeadWeights != null && b.ToonHeadWeights != null &&
+            a.ToonHeadWeights.AsSpan().SequenceEqual(b.ToonHeadWeights)) &&
         a.BaseColorBgra.AsSpan().SequenceEqual(b.BaseColorBgra) &&
         a.Vertices.AsSpan().SequenceEqual(b.Vertices) && a.Indices.AsSpan().SequenceEqual(b.Indices);
 
@@ -608,6 +631,18 @@ public static partial class SceneFile
         }
     }
 
+    static byte[]? ReadHeadWeights(JsonElement elem, int vertexCount, ref long budget)
+    {
+        if (!elem.TryGetProperty(HeadWeightsField, out var field)) return null;
+        budget -= vertexCount;
+        if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB。");
+        var weights = new byte[vertexCount];
+        if (field.ValueKind != JsonValueKind.String ||
+            !Convert.TryFromBase64String(field.GetString()!, weights, out int count) || count != vertexCount)
+            throw new InvalidDataException("场景网格头部权重缓冲区无效。");
+        return weights;
+    }
+
     static Mesh ReadJsonMesh(JsonElement elem, JsonSerializerOptions options, ref long budget)
     {
         try
@@ -627,6 +662,7 @@ public static partial class SceneFile
             long texBytes = (long)w * h * 4L;
             budget -= vertexBytes + indexBytes + texBytes;
             if (budget < 0) throw new InvalidDataException("场景资源超过 512 MB。");
+            var weights = ReadHeadWeights(elem, vertexCount, ref budget);
 
             byte[] rawVertices = Convert.FromBase64String(elem.GetProperty("verticesBase64").GetString() ?? "");
             byte[] rawIndices = Convert.FromBase64String(elem.GetProperty("indicesBase64").GetString() ?? "");
@@ -644,7 +680,8 @@ public static partial class SceneFile
                 bgra = Convert.FromBase64String(elem.GetProperty("baseColorBgraBase64").GetString() ?? "");
                 if (bgra.Length != texBytes) throw new InvalidDataException("场景贴图缓冲区长度无效。");
             }
-            return new Mesh(vertices, indices, mat) { TextureWidth = w, TextureHeight = h, BaseColorBgra = bgra };
+            return new Mesh(vertices, indices, mat) { TextureWidth = w, TextureHeight = h,
+                BaseColorBgra = bgra, ToonHeadWeights = weights };
         }
         catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
         {

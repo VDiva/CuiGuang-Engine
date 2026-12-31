@@ -11,11 +11,34 @@
 | 内置渲染管线 | 前向 | 沿用原有的材质、阴影、水面和后处理 |
 | URP 通用渲染管线 | 前向 | 简化主光源阴影采样，关闭平面倒影，默认使用单级阴影、较弱泛光并关闭环境光遮蔽 |
 | HDRP 高清渲染管线 | 延迟 | 使用电影式色调映射，默认开启间接光和屏幕空间反射，保留水面倒影 |
-| 二次元渲染管线 | 前向 | 三段明暗、硬边高光、轮廓光和基于深度的描边。关闭后处理会去掉描边，分层着色仍然保留 |
+| 二次元渲染管线 | 前向 | 三段明暗、带底色的阴影、材质高光、受光侧轮廓光和单侧描边。关闭后处理会去掉描边，分层着色仍然保留 |
 
 URP 和 HDRP 是淬光自带的 D3D11 预设，不依赖 Unity，无法直接加载 Unity 管线资产。场景中显式设置的环境组件优先于预设的环境参数。主视口、辅助视口和 Windows 播放器共用 `ProjectSettings/Player.json` 中的 `RenderPipeline` 配置。缺少 `Preset` 的旧项目保留已选的路径和开关。Web 播放器有独立的 WebGL 2 渲染器。
 
 命令行创建也支持第四个可选参数，如 `CuiGuang.StudioBridge.exe --create-project "D:\Projects\MyGame" 3d Toon`。可选值为 `BuiltIn`、`URP`、`HDRP`、`Toon`。省略时选用内置管线。C# 宿主可用 `RenderPipelineAsset.ForPreset(RenderPipelinePreset.Toon)` 获取同一套默认值。
+
+### 二次元材质与描边
+
+在二次元管线项目的模型工作台中，打开 **材质 → 二次元着色**。旧模型默认按槽名识别，自动选项会显示识别结果。材质名称没有部位信息时，可手动指定类型。主光控制大块明暗，点光和聚光灯可以补亮暗部。可切换「基础色」检查原图，再回到「引擎渲染」对照受光效果。
+
+| 类型 | 适用范围 |
+| --- | --- |
+| 通用 | 使用默认三段明暗，也可用来关闭对该槽的自动识别 |
+| 皮肤 | 脸和身体共用的材质。对带有 Head、头部或頭等头骨的模型，按顶点权重平滑过渡到面部光照 |
+| 面部 | 独立的脸部材质。减弱鼻梁、眼窝的暗块和镜面高光，保留主光投影 |
+| 头发 | 根据观察方向和法线生成带状高光。手绘贴图上已有亮带时，可降低高光强度 |
+| 布料 | 明暗边界较清晰，高光较宽且带有布料底色 |
+| 金属 | 强调随视角变化的反光带，适合服装饰件 |
+
+「阴影位置」越高，进入阴影的范围越大。「边界羽化」控制色阶过渡的宽度。「高光强度」控制额外高光和反光带。三个滑块的 0.5 对应各类型的默认值。一阶和二阶阴影色分别乘到中间色和暗部，点击颜色旁的清除按钮可单独恢复自动配色。「重置」只重置当前槽的二次元参数。
+
+设置随工作台导出的 GLB / glTF 保存到材质的 `extras.cuiguangToon`，C# 可设置 `MaterialSlot.Toon`。Windows 渲染器的前向和延迟路径均支持这些参数。延迟路径中的专用材质在几何阶段完成着色。其他管线预设保留参数，继续使用原有光照。
+
+- 布料和皮肤可从 0.8 左右的粗糙度开始，保留贴图中的手绘细节。想让饰品出现窄高光，可降低粗糙度。提高金属度会加强随视角变化的反光带。
+- 开启后处理后，受光侧增加窄轮廓光。若同时开启阴影，可见的头发会沿主光反方向在邻近面部投下短阴影。该效果依赖屏幕内可见的头发和面部遮罩，帽檐等大范围投影仍由阴影贴图产生。
+- 描边沿深度突变处的前景绘制，内部重叠处的线条较浅。4× MSAA 下按各个样本计算描边，透明背景保留原有覆盖率。使用 C# 自定义视口时，`RenderFrame.ToonOutlineWidth` 控制渲染目标上的线宽，也用于缩放轮廓光与刘海投影。默认 1 像素，支持 1 至 4 像素。以双倍分辨率渲染再缩小时可设为 2。
+
+着色思路参考 [VRM MToon 的明暗边界和环境光均衡](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_materials_mtoon-1.0/README.md)、[Unity-Chan Toon Shader 2 的两级阴影和头发高光](https://github.com/unity3d-jp/UnityChanToonShaderVer2_Project/blob/release/legacy/2.0/Manual/UTS2_Manual_en.md) 和 [NiloCat 教学版的面部光照与局部补光](https://github.com/ColinLeung-NiloCat/UnityURPToonLitShaderExample/blob/master/SimpleURPToonLitOutlineExample_LightingEquation.hlsl)。淬光在 D3D11 着色器中实现这些效果，无需额外贴图或插件。
 
 ### 渲染路径
 

@@ -57,14 +57,17 @@ internal sealed partial class ModelView
     public void Configure(RenderPipelineAsset? pipeline)
     {
         Pipeline = pipeline ?? new();
+        bool toon = Pipeline.Preset == RenderPipelinePreset.Toon;
         key.Components.Clear();
         lighting = EnvironmentComponent.ForPreset(Pipeline.Preset);
-        lighting.SunRadiance = new(3.55f,3.2f,2.91f);
+        lighting.SunRadiance = toon ? new(4.48f,4.18f,3.95f) : new(3.55f,3.2f,2.91f);
         lighting.FogDensity = 0;
         lighting.Cascades = false;
         lighting.Vignette = .1f;
-        lighting.Ambient = .73f;
-        lighting.Bloom *= .13f;
+        lighting.Ambient = toon ? .92f : .73f;
+        lighting.Bloom = toon ? .33f : lighting.Bloom*.13f;
+        rim.Get<PointLightComponent>()!.Intensity = toon ? 74 : 32;
+        fill.Get<PointLightComponent>()!.Intensity = toon ? 65 : 115;
         key.Add(lighting);
         RequestFrame();
     }
@@ -197,17 +200,22 @@ internal sealed partial class ModelView
         var delta = (Center-pivot)*scale;
         var target = delta - eye*Vector3.Dot(delta,eye);
         var camera = target + eye*7;
-        var sun = Vector3.Normalize(-.54f*right + .82f*up + .68f*eye);
+        // A lower key leaves the eyes and the lower fringe visible under hats.
+        bool toon = Pipeline.Preset == RenderPipelinePreset.Toon;
+        var sun = Vector3.Normalize(toon ? -.76f*right + .44f*up + .80f*eye :
+            -.54f*right + .82f*up + .68f*eye);
         rim.Position = 4*right + 3*up - 2*eye;
         fill.Position = 3*right - up + 7*eye;
-        lighting.Exposure = Exposure - .28f;
+        // Keep the painted palette neutral under the built-in studio lights.
+        lighting.Exposure = Exposure - (toon ? .05f : .28f);
         lighting.Panorama = Sky.LightingMap;
         lighting.SkyBrightness = Sky.BuiltIn ? 4.5f : 1;
-        lighting.Temperature = Sky.BuiltIn ? .55f : 0;
+        lighting.Temperature = Sky.BuiltIn ? (toon ? .04f : .55f) : 0;
         return new RenderFrame(width,height,Matrix4x4.CreateLookAt(camera,target,up),
             Matrix4x4.CreateOrthographic(span,span*(float)(ActualHeight/ActualWidth),.01f,24),
             camera,sun,1,0,Shadows,false,false,null)
-            { Pipeline=Pipeline, TransparentBackground=true, ViewMode=Shading };
+            { Pipeline=Pipeline, TransparentBackground=true, ViewMode=Shading,
+              ToonOutlineWidth=Math.Max(1,(int)Math.Round(pixels)) };
     }
 
     // Test the displayed triangles directly. This avoids keeping a duplicate
