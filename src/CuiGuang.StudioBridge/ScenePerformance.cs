@@ -24,7 +24,35 @@ static partial class Program
         catch(InvalidOperationException) {}
         doc.History(false);
         if(doc.Scene.Objects[row.id].Get<LodGroupComponent>()!=null) throw new InvalidDataException("Undo LOD");
-        Console.WriteLine("PASS  Scene performance inspection / LOD / stale targets / undo");
+        doc.History(true);
+        if(doc.Scene.Objects[row.id].Get<LodGroupComponent>()==null) throw new InvalidDataException("Redo LOD");
+        doc.History(false);
+        for(int i=0;i<12;i++) doc.Scene.AddObject(doc.Scene.Objects[row.id].Clone());
+        var winners=doc.InspectPerformance().findings.Where(f=>f.lod).ToArray();
+        if(winners.Length!=10 || winners[0].id!=row.id || !winners.Select(f=>f.id).SequenceEqual(winners.Select(f=>f.id).Order()))
+            throw new InvalidDataException("Unstable inspection ranking");
+        doc.Scene.Objects[row.id].Enabled=false;
+        try { doc.AddInspectedLod(request,new FlyCamera()); throw new InvalidDataException("Disabled target accepted"); }
+        catch(InvalidOperationException) {}
+        Console.WriteLine("PASS  Scene performance inspection / ranking / LOD / stale targets / undo and redo");
+        var scene=new Scene();
+        for(int i=0;i<41;i++)
+        {
+            var node=new GameObject($"Agent {i}");
+            node.Add(new NavAgentComponent());
+            node.Add(new SpriteRendererComponent {Texture="a.png",NormalTexture="A.png"});
+            scene.AddObject(node);
+        }
+        Renderer.AtlasStats[] cache=[new("a.png",128,128,65536,25,true,false,null)];
+        var atlas=doc.Diagnostics(scene,"textures",0,null,cache).rows.Single();
+        var refs=doc.Diagnostics(scene,"references",100,atlas.address,cache);
+        if(atlas.address!="a.png" || refs.page!=1 || refs.pages!=2 || refs.rows.Single().id!=40)
+            throw new InvalidDataException("Atlas diagnostics or duplicate references");
+        var agent=doc.Diagnostics(scene,"navigation",1,null,[]).rows.Single();
+        if(doc.ResolveAgent(scene,40,agent.key!.Value)!=scene.Objects[40]) throw new InvalidDataException("Invalid nav identity");
+        try { doc.ResolveAgent(scene,39,agent.key.Value); throw new InvalidDataException("Stale agent accepted"); }
+        catch(InvalidOperationException) {}
+        Console.WriteLine("PASS  Atlas references / navigation diagnostics / pagination and stale agents");
     }
 }
 
@@ -32,6 +60,43 @@ internal sealed partial class StudioDocument
 {
     internal sealed record Finding(int id,long key,string name,string group,string detail,bool lod=false);
     internal sealed record Inspection(string kind,long revision,string summary,Finding[] findings);
+    enum Category { Geometry, Materials, Animation, Particles, Shadows, Textures, Batching }
+    readonly record struct Candidate(int Id,long Cost,int Count=0,float Rate=0);
+
+    static bool CanAddLod(GameObject node) => node.ActiveInHierarchy && node.GetComponent<LodGroupComponent>()==null &&
+        node.Get<AnimatorComponent>()==null && node.Get<WaterFlowComponent>()==null && node.Meshes.Any(m=>m.Indices.Length>=900);
+
+    Finding Describe(Category group,Candidate item)
+    {
+        var node=Scene.Objects[item.Id];
+        var level=node.GetComponent<LodGroupComponent>();
+        Finding Row(string label,string detail,bool lod=false) =>
+            new(item.Id,InspectorKey(node),node.Name,label,detail,lod);
+        switch(group)
+        {
+            case Category.Geometry:
+                var state=level==null ? "无 LOD" : !level.Enabled ? "LOD 已停用" :
+                    level.VirtualGeometry ? "虚拟几何" : $"LOD {level.MediumDistance:g} / {level.FarDistance:g} m";
+                return Row("几何",$"{item.Cost:N0} 三角形 · {node.Meshes.Count} 个子网格 · {state}",CanAddLod(node));
+            case Category.Materials:
+                return Row("材质",$"{item.Cost} 个子网格，检查材质槽和可合并的网格");
+            case Category.Animation:
+                string rate=node.Get<AnimatorComponent>()!.FullRatePose ? "已强制全速姿态" : level is {Enabled:true} ?
+                    $"可降频 · {level.MediumDistance:g} m 后 24 Hz，{level.FarDistance:g} m 后 12 Hz，约束可能要求全速" :
+                    "无距离降频，检查 LOD 与骨骼约束";
+                return Row("动画",$"{node.Meshes.Sum(m=>(long)m.VertexCount):N0} 顶点 · {rate}");
+            case Category.Particles:
+                return Row("粒子",item.Rate>0 ? $"基础发射器稳定时约 {item.Rate:N0} 粒子，检查发射率和寿命" :
+                    "粒子图，检查发射器层数和拖尾");
+            case Category.Shadows:
+                return Row("阴影",$"请求 {item.Cost} 个局部阴影面，检查范围和投影开关");
+            case Category.Textures:
+                return Row("贴图",$"{item.Cost/1048576d:N2} MiB · {item.Count} 份贴图数据，检查分辨率和压缩");
+            case Category.Batching:
+                return Row("合批",$"同网格 {item.Count} 处引用中有 {item.Cost} 处贴图或材质参数不同，可能拆批");
+            default: throw new ArgumentOutOfRangeException(nameof(group));
+        }
+    }
 
     // A command-line check must not open a project database, sync scripts or update recent scenes.
     internal static Inspection InspectFile(string path)
@@ -45,8 +110,22 @@ internal sealed partial class StudioDocument
     // can decompress an entire mip chain just to display its dimensions.
     internal Inspection InspectPerformance()
     {
-        var rows=new List<(int priority,long cost,Finding finding)>();
+        // Keep the first ten ties in scene order. Only winners need labels or view IDs.
+        var rows=new List<Candidate>?[(int)Category.Batching+1];
+        void Offer(Category group,Candidate item)
+        {
+            var best=rows[(int)group]??=new(10);
+            if(best.Count==10)
+            {
+                if(item.Cost<=best[9].Cost) return;
+                best.RemoveAt(9);
+            }
+            int pos=best.Count;
+            while(pos>0 && best[pos-1].Cost<item.Cost) pos--;
+            best.Insert(pos,item);
+        }
         var textures=new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var local=new HashSet<object>(ReferenceEqualityComparer.Instance);
         var shared=new Dictionary<Mesh,(int id, MaterialSlot? slot, int count, int changed)>();
         long triangles=0, textureBytes=0;
         int lights=0, faces=0, agents=0, active=0, animated=0;
@@ -56,7 +135,7 @@ internal sealed partial class StudioDocument
             if (!node.ActiveInHierarchy) continue;
             active++;
             long localBytes=0;
-            var local=new HashSet<object>(ReferenceEqualityComparer.Instance);
+            if(local.Count>0) local.Clear();
             void AddTexture(object? data,long size)
             {
                 if (data==null || !local.Add(data)) return;
@@ -67,10 +146,7 @@ internal sealed partial class StudioDocument
             {
                 if (map!=null) AddTexture(map.Pixels ?? (object)map,map.StoredByteCount);
             }
-            void Row(int priority,long cost,string group,string detail,bool lod=false) =>
-                rows.Add((priority,cost,new(i,InspectorKey(node),node.Name,group,detail,lod)));
             var animator=node.Get<AnimatorComponent>();
-            var level=node.GetComponent<LodGroupComponent>();
             long tris=0;
             for(int j=0;j<node.Meshes.Count;j++)
             {
@@ -96,20 +172,13 @@ internal sealed partial class StudioDocument
             triangles+=tris;
             if(tris>0)
             {
-                bool allow=level==null && animator==null && node.Meshes.Any(m=>m.Indices.Length>=900) &&
-                    node.Get<WaterFlowComponent>()==null;
-                var state=level==null ? "无 LOD" : !level.Enabled ? "LOD 已停用" :
-                    level.VirtualGeometry ? "虚拟几何" : $"LOD {level.MediumDistance:g} / {level.FarDistance:g} m";
-                Row(0,tris,"几何",$"{tris:N0} 三角形 · {node.Meshes.Count} 个子网格 · {state}",allow);
-                if(node.Meshes.Count>8) Row(1,node.Meshes.Count,"材质",$"{node.Meshes.Count} 个子网格，检查材质槽和可合并的网格");
+                Offer(Category.Geometry,new(i,tris));
+                if(node.Meshes.Count>8) Offer(Category.Materials,new(i,node.Meshes.Count));
             }
             if(animator!=null)
             {
                 animated++;
-                string rate=animator.FullRatePose ? "已强制全速姿态" : level is {Enabled:true} ?
-                    $"可降频 · {level.MediumDistance:g} m 后 24 Hz，{level.FarDistance:g} m 后 12 Hz，约束可能要求全速" :
-                    "无距离降频，检查 LOD 与骨骼约束";
-                Row(2,tris,"动画",$"{node.Meshes.Sum(m=>(long)m.VertexCount):N0} 顶点 · {rate}");
+                Offer(Category.Animation,new(i,tris));
             }
             foreach(var c in node.Components)
             {
@@ -126,8 +195,8 @@ internal sealed partial class StudioDocument
                     case ParticlesComponent fx:
                         float count=fx.Rate*fx.Lifetime;
                         if(fx.Graph==null && float.IsFinite(count) && count>0)
-                            Row(3,(long)count,"粒子",$"基础发射器稳定时约 {count:N0} 粒子，检查发射率和寿命");
-                        else if(fx.Graph!=null) Row(3,0,"粒子","粒子图，检查发射器层数和拖尾");
+                            Offer(Category.Particles,new(i,(long)count,Rate:count));
+                        else if(fx.Graph!=null) Offer(Category.Particles,new(i,0));
                         break;
                 }
             }
@@ -137,20 +206,18 @@ internal sealed partial class StudioDocument
                 if (!shadow) return;
                 int cost=point ? 6 : 1;
                 faces+=cost;
-                Row(4,cost,"阴影",$"请求 {cost} 个局部阴影面，检查范围和投影开关");
+                Offer(Category.Shadows,new(i,cost));
             }
-            if(localBytes>0) Row(5,localBytes,"贴图",$"{localBytes/1048576d:N2} MiB · {local.Count} 份贴图数据，检查分辨率和压缩");
+            if(localBytes>0) Offer(Category.Textures,new(i,localBytes,local.Count));
         }
         foreach (var (id,_,count,changed) in shared.Values)
-            if(changed>0)
-            {
-                var node=Scene.Objects[id];
-                rows.Add((6,changed,new(id,InspectorKey(node),node.Name,"合批",
-                    $"同网格 {count} 处引用中有 {changed} 处贴图或材质参数不同，可能拆批")));
-            }
+            if(changed>0) Offer(Category.Batching,new(id,changed,count));
         string summary=$"激活 {active} · 源三角形 {triangles:N0} · 贴图去重 {textureBytes/1048576d:N2} MiB · 动画 {animated} · 导航 {agents} · 局部灯 {lights} · 请求阴影面 {faces} / {Renderer.MaxLocalShadowFaces}";
-        return new("scenePerformance",revision,summary,rows.GroupBy(x=>x.priority).OrderBy(g=>g.Key)
-            .SelectMany(g=>g.OrderByDescending(x=>x.cost).Take(10)).Select(x=>x.finding).ToArray());
+        var findings=new List<Finding>();
+        for(int group=0;group<rows.Length;group++)
+            if(rows[group] is {} best)
+                foreach(var item in best) findings.Add(Describe((Category)group,item));
+        return new("scenePerformance",revision,summary,findings.ToArray());
     }
 
     internal void AddInspectedLod(JsonElement data,FlyCamera camera)
@@ -158,7 +225,7 @@ internal sealed partial class StudioDocument
         int index=data.GetProperty("id").GetInt32();
         long key=data.GetProperty("key").GetInt64();
         if (data.GetProperty("revision").GetInt64()!=revision ||
-            !InspectPerformance().findings.Any(f=>f.id==index && f.key==key && f.lod))
+            (uint)index>=(uint)Scene.Objects.Count || InspectorKey(Scene.Objects[index])!=key || !CanAddLod(Scene.Objects[index]))
             throw new InvalidOperationException("场景或检查项已变化，请重新体检。");
         Change("addComponent",JsonSerializer.SerializeToElement(new {id=index,type="LODGroup"}),camera);
     }

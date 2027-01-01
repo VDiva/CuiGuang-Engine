@@ -1,6 +1,7 @@
 using System.Numerics;
 using CuiGuang;
 using CuiGuang.Core;
+using CuiGuang.Core.PhysicsEngine;
 
 public static class PhysicsTests
 {
@@ -50,9 +51,343 @@ public static class PhysicsTests
         TilemapRuns();
         OrderedContacts();
         CompoundContactAcrossGroups();
+        MeshRayBlocks();
+        BatchRays();
+        BatchSweeps();
+        BatchBoxCasts();
+        SweepTrajectory();
         NonFiniteNeighbor(bepu: false);
         NonFiniteNeighbor(bepu: true);
         Input.Sample([]); Input.Sample([]);
+    }
+
+    static void MeshRayBlocks()
+    {
+        var scene = new Scene();
+        var surface = new GameObject("strip") { Position = new(7,2,3), Scale = new(-2,1,3) };
+        var collider = surface.Add(new ColliderComponent { Static = true, Shape = CollisionShape.StaticMesh });
+        scene.AddObject(surface);
+        Mesh Strip(float offset)
+        {
+            // Include a partial last block and gaps inside the overall bounds.
+            var vertices = new Vertex[133 * 3];
+            for (int i = 0; i < vertices.Length; i += 3)
+            {
+                var p = new Vector3(i + offset,0,0);
+                vertices[i] = new(p,Vector3.UnitY,Vector4.One,default);
+                vertices[i+1] = new(p + Vector3.UnitZ,Vector3.UnitY,Vector4.One,default);
+                vertices[i+2] = new(p + Vector3.UnitX,Vector3.UnitY,Vector4.One,default);
+            }
+            return new Mesh(vertices, Enumerable.Range(0,vertices.Length).ToArray(), new Material("strip"));
+        }
+        surface.Meshes.Add(Strip(0));
+        foreach (var i in new[] { 0, 31, 32, 64, 127, 128, 132 })
+        {
+            var center = Vector3.Transform(new Vector3(i*3+.25f,0,.25f),surface.World);
+            var top = center + Vector3.UnitY * 4;
+            Check(Physics.Raycast(scene,top,-Vector3.UnitY,out var hit,4) && hit.Collider == collider &&
+                hit.Distance == 4 && hit.Point == center && MathF.Abs(hit.Normal.Y) == 1, "Mesh ray at block boundary");
+            Check(Physics.RaycastAll(scene,center-Vector3.UnitY,Vector3.UnitY,2).Length == 1 &&
+                !Physics.Raycast(scene,top-Vector3.UnitX*3,-Vector3.UnitY,out _), "Mesh backface or gap");
+        }
+        surface.Meshes[0] = Strip(1);
+        var moved = Vector3.Transform(new Vector3(1.25f,3,.25f),surface.World);
+        Check(Physics.Raycast(scene,moved,-Vector3.UnitY,out _) &&
+            !Physics.Raycast(scene,moved+2*Vector3.UnitX,-Vector3.UnitY,out _), "Replace mesh in place");
+        // At a grazing edge, division in a block test and the triangle test
+        // can round to different distances when the ray starts far away.
+        surface.Position = default;
+        surface.Scale = Vector3.One;
+        var repeated = Enumerable.Repeat(new[] { 0, 1, 2 }, 128).SelectMany(t => t).ToArray();
+        surface.Meshes[0] = new Mesh([
+            new(Vector3.Zero,Vector3.UnitY,Vector4.One,default),
+            new(Vector3.UnitX,Vector3.UnitY,Vector4.One,default),
+            new(Vector3.UnitZ,Vector3.UnitY,Vector4.One,default)
+        ], repeated, new Material("edge"));
+        var origin = new Vector3(-301.9127f,296.66095f,.25f);
+        Check(Physics.Raycast(scene,origin,new(301.9127f,-296.66095f,0),out _), "Distant mesh edge");
+    }
+
+    static void BatchRays()
+    {
+        var scene = new Scene();
+        var parent = new GameObject("parent");
+        scene.AddObject(parent);
+        var a = Box(scene, Vector3.Zero, Vector3.One);
+        var b = Box(scene, Vector3.Zero, Vector3.One);
+        b.Layer = 31;
+        b.Parent = parent;
+        var last = b.Add(new ColliderComponent { Size = Vector3.One });
+        var top = new Vector3(0, 5, 0);
+        var down = -Vector3.UnitY;
+        var rays = new List<RaycastRequest>
+        {
+            new(top, down, 4.5f), new(top, down, 4.4999f), new(top, down * 3),
+            new(top, down, 10, 1), new(top, down, 10, int.MinValue, false),
+            new(top, down, 10, Ignore: parent), new(Vector3.Zero, down, 0),
+            new(top, default), new(top, new(float.NaN)), new(top, down, float.NaN),
+            new(top, down, -1), new(top, down, 5, 0), new(top, down, Ignore: b),
+            new(new(.5f, 5, .5f), down, 4.5f), new(new(100000,.5f,0), -Vector3.UnitX, 100000)
+        };
+        var hits = new PhysicsHit[512];
+        var sweeps = new SphereCastRequest[hits.Length];
+        var boxCasts = new BoxCastRequest[hits.Length];
+        var contacts = new PhysicsHit[hits.Length];
+        void Compare()
+        {
+            var requests = rays.ToArray();
+            int count = Physics.RaycastBatch(scene,requests,hits);
+            for (int i = 0; i < requests.Length; i++)
+            {
+                var q = requests[i];
+                if (Physics.RaycastIgnoring(scene,q.Origin,q.Direction,out var hit,
+                    q.MaxDistance,q.LayerMask,q.HitTriggers,q.Ignore)) count--;
+                Check(hits[i] == hit, $"Batch differs from scalar at {i}: {q}");
+                sweeps[i] = new(q.Origin, i % 5 * .25f, q.Direction, q.MaxDistance, q.LayerMask, q.HitTriggers, q.Ignore);
+                var rotation = i % 3 == 0 ? default : Quaternion.CreateFromYawPitchRoll(.7f*i,.16f*i,-.3f*i) * 2;
+                boxCasts[i] = new(q.Origin, new(.2f,-.3f,i % 7 * .15f), rotation, q.Direction,
+                    q.MaxDistance, q.LayerMask, q.HitTriggers, q.Ignore);
+            }
+            Check(count == 0, "Batch hit count");
+            CheckSweeps(scene, sweeps.AsSpan(0, requests.Length), contacts);
+            CheckBoxCasts(scene, boxCasts.AsSpan(0, requests.Length), contacts);
+        }
+        Compare();
+        Check(hits[0].Collider == last && hits[5].Object == a && hits[6].Distance == 0, "Tie, ignore, inside");
+        var saved = hits[0];
+        Check(Physics.RaycastBatch(scene,[],hits) == 0 && hits[0] == saved, "Empty batch");
+        Check(Physics.RaycastBatch([rays[0]],hits) == 0 && hits[0] == default && hits[2] == saved, "No active scene");
+        hits[0] = saved;
+        Check(Physics.RaycastBatch(scene,[rays[1]],hits) == 0 && hits[0] == default && hits[2] == saved,
+            "Single ray and unused output");
+        try { Physics.RaycastBatch(scene,[rays[0]],[]); throw new InvalidOperationException("Short output"); }
+        catch (ArgumentException) { }
+        scene.Objects.Reverse();
+        Compare();
+        Check(hits[0].Object == a, "Scene order changed");
+        scene.Objects.Reverse();
+        last.Trigger = true;
+        Compare();
+        Check(hits[4].Collider == b.Components[0], "Trigger disabled per ray");
+        last.Enabled = false;
+        parent.Enabled = false;
+        Compare();
+        parent.Enabled = true;
+        b.Components[0] = new ColliderComponent { Center = new(0,1,0), Size = new(1,2,1) };
+        Compare();
+        parent.Position = new(4,2,-1);
+        parent.Scale = new(-3, .5f, 2);
+        parent.Rotation = new(15, -28, 7);
+        b.Rotation = new(-49, 18, 23);
+        rays.Add(new(Vector3.Transform(Vector3.UnitY,b.World), down, 0, int.MinValue));
+        scene.Objects.Remove(a);
+        Compare();
+        Check(hits[rays.Count-1].Object == b, "Transformed box under a non-uniform parent");
+
+        foreach (var shape in Enum.GetValues<CollisionShape>())
+        {
+            int x = 8 + (int)shape * 4;
+            var obj = Box(scene, new(x,0,0), Vector3.One);
+            var col = obj.Get<ColliderComponent>()!;
+            col.Shape = shape;
+            if (shape is CollisionShape.ConvexHull or CollisionShape.StaticMesh)
+            {
+                // Geometry outside declared Size must still be queried.
+                obj.Meshes.Add(new Mesh([
+                    new(new(0,0,2),Vector3.UnitY,Vector4.One,default),
+                    new(new(1,0,2),Vector3.UnitY,Vector4.One,default),
+                    new(new(0,0,3),Vector3.UnitY,Vector4.One,default),
+                    new(new(0,1,2),Vector3.UnitY,Vector4.One,default)
+                ], [0,1,2, 0,2,3, 0,3,1, 1,3,2], new Material("tetrahedron")));
+            }
+            rays.Add(new(new(x+.1f,5,obj.Meshes.Count==0 ? .1f : 2.1f),down,10));
+            Compare();
+            Check(hits[rays.Count-1].Collider == col, $"Expected {shape} hit");
+        }
+        var random = new Random(17);
+        Vector3 Next() => new(random.NextSingle()-.5f,random.NextSingle()-.5f,random.NextSingle()-.5f);
+        for (int i = 0; i < 48; i++)
+        {
+            var obj = Box(scene, Next()*20, Next()*4);
+            obj.Rotation = Next()*360;
+            obj.Scale = Next()*5;
+            if (i%3 == 0) obj.Parent = parent;
+            var pos = obj.WorldPosition;
+            var offset = Next()*40;
+            rays.Add(new(pos+offset, -offset, offset.Length()));
+            rays.Add(new(pos+offset, -offset));
+            rays.Add(new(Next()*10, Next(), random.NextSingle()*30));
+        }
+        Compare();
+        parent.Scale = new(0, .5f, 3);
+        parent.Position = new(-1, 2, 7);
+        Compare();
+        var simple = new Scene();
+        var floor = Box(simple,Vector3.Zero,Vector3.One);
+        using var game = Begin(simple);
+        Check(Physics.RaycastBatch([rays[0],rays[1]],hits) == 1 && hits[0].Object == floor &&
+            hits[1] == default, "Batch uses current play session");
+        floor.Position = new(20, 0, 0);
+        Check(!Physics.Raycast(simple, top, down, out _), "Scalar query after batch sees current transform");
+    }
+
+    static void CheckSweeps(Scene scene, ReadOnlySpan<SphereCastRequest> requests, Span<PhysicsHit> hits)
+    {
+        int remaining = Physics.SphereCastBatch(scene, requests, hits);
+        for (int i = 0; i < requests.Length; i++)
+        {
+            ref readonly var q = ref requests[i];
+            if (Physics.SphereCast(scene, q.Origin, q.Radius, q.Direction, out var hit,
+                q.MaxDistance, q.LayerMask, q.HitTriggers, q.Ignore)) remaining--;
+            Check(hits[i] == hit, $"Batch sweep differs from scalar at {i}: {q}");
+        }
+        Check(remaining == 0, "Sweep count");
+    }
+
+    static void BatchSweeps()
+    {
+        var scene = new Scene();
+        var tiny = Box(scene, Vector3.Zero, new(.002f));
+        tiny.Rotation = new(0,45,0);
+        var sphere = Box(scene, new(5,0,0), Vector3.One);
+        var collider = sphere.Get<ColliderComponent>()!;
+        collider.Shape = CollisionShape.Sphere;
+        var top = new Vector3(5,4,0);
+        var down = -Vector3.UnitY;
+        SphereCastRequest[] queries = [
+            new(new(1.3f,3,0),1,down,5), // Rotated local expansion exceeds one world-space radius.
+            new(top,.25f,down,3.25f), new(top,.25f,down,3.249f), new(top,0,down,4),
+            new(top,-.1f,down), new(top,float.NaN,down), new(top,float.PositiveInfinity,down),
+            new(sphere.Position,.25f,down,0), new(top+new Vector3(.75f,0,0),.25f,down),
+            new(top,.25f,down,Ignore:sphere), new(top,1,new(float.PositiveInfinity))
+        ];
+        var hits = new PhysicsHit[queries.Length+1];
+        CheckSweeps(scene,queries,hits);
+        Check(hits[0].Object == tiny && hits[1].Collider == collider && hits[1].Point == new Vector3(5,.5f,0) &&
+            hits[2] == default && hits[7].Distance == 0 && hits[8].Object == sphere, "Sweep edge, contact, overlap, tangent");
+        var saved = hits[1];
+        hits[^1] = saved;
+        Check(Physics.SphereCastBatch(scene,[],hits) == 0 && hits[1] == saved, "Empty sweep batch");
+        Check(Physics.SphereCastBatch(queries,hits) == 0 && hits[1] == default && hits[^1] == saved, "No current sweep scene");
+        try { Physics.SphereCastBatch(scene,queries,hits.AsSpan(0,1)); throw new InvalidOperationException("Short sweep output"); }
+        catch (ArgumentException) { }
+        using var game = Begin(scene);
+        Check(Physics.SphereCastBatch([queries[1]],hits) == 1 && hits[0] == saved, "Active sweep scene");
+        collider.Shape = CollisionShape.Capsule;
+        collider.Size = new(2,1,2);
+        collider.Center = new(0,2,0);
+        CheckSweeps(scene,queries,hits);
+        Check(hits[1].Distance == 1.25f && hits[^1] == saved, "Direct sweep shape edit and trailing output");
+        collider.Trigger = true;
+        queries[1] = queries[1] with { HitTriggers = false };
+        CheckSweeps(scene,queries,hits);
+        Check(hits[1] == default, "Live trigger edit");
+    }
+
+    static void CheckBoxCasts(Scene scene, ReadOnlySpan<BoxCastRequest> requests, Span<PhysicsHit> hits)
+    {
+        int remaining = Physics.BoxCastBatch(scene, requests, hits);
+        for (int i = 0; i < requests.Length; i++)
+        {
+            ref readonly var q = ref requests[i];
+            var source = scene;
+            if (q.Ignore != null)
+            {
+                // Compare the optional exclusion against a physically filtered
+                // view of the scene, without calling the batch's filter.
+                source = new Scene();
+                foreach (var obj in scene.Objects)
+                {
+                    GameObject? node = obj;
+                    while (node != null && node != q.Ignore) node = node.Parent;
+                    if (node == null) source.Objects.Add(obj);
+                }
+            }
+            if (Physics.BoxCast(source,q.Center,q.HalfExtents,q.Orientation,q.Direction,out var hit,
+                q.MaxDistance,q.LayerMask,q.HitTriggers)) remaining--;
+            Check(hits[i] == hit, $"Box cast differs from scalar at {i}: {q}");
+        }
+        Check(remaining == 0, "Box cast count");
+    }
+
+    static void BatchBoxCasts()
+    {
+        var scene = new Scene();
+        var tiny = Box(scene, Vector3.Zero, new(.002f));
+        tiny.Rotation = new(0,45,0);
+        var sphere = Box(scene, new(5,0,0), Vector3.One);
+        var collider = sphere.Get<ColliderComponent>()!;
+        collider.Shape = CollisionShape.Sphere;
+        var top = new Vector3(5,4,0);
+        var down = -Vector3.UnitY;
+        var id = Quaternion.Identity;
+        BoxCastRequest[] queries = [
+            // Projecting into the target basis and rotating back can exceed
+            // even the query half-diagonal on a single world axis.
+            new(new(1.85f,3,0),new(1,.01f,1),id,down,5),
+            new(top,new(.5f,.25f,.4f),id,down,3.25f),
+            new(top,new(.5f,-.25f,.4f),default,down,3.249f),
+            new(top,new(.5f,.25f,.4f),new Quaternion(0,0,0,3),down),
+            new(sphere.Position,Vector3.Zero,id,down,0),
+            new(top,new(1,.25f,.25f),Quaternion.CreateFromAxisAngle(Vector3.UnitZ,MathF.PI/2),down,3),
+            new(top,new(.5f),id,down,Ignore:sphere), new(top,new(.25f),id,default),
+            new(top,new(float.PositiveInfinity),id,down), new(top,new(float.NaN),id,down),
+            new(new(999,5,1),new(.2f),new(float.MaxValue,0,0,float.MaxValue),down,4),
+            new(top,new(1),new(0,0,0,float.NaN),down,4)
+        ];
+        var hits = new PhysicsHit[queries.Length+1];
+        CheckBoxCasts(scene,queries,hits);
+        Check(hits[0].Object == tiny && hits[1].Collider == collider && hits[1].Point == new Vector3(5,.75f,0)
+            && hits[1].Normal == Vector3.UnitY && hits[1].Distance == 3.25f && hits[2] == default && hits[3] == hits[1]
+            && hits[4].Object == sphere && hits[4].Distance == 0 && Math.Abs(hits[5].Distance - 2.5f) < 1e-5f
+            && hits[6] == default, "Rotated projection, hit center, time limit and initial overlap");
+        var saved = hits[1];
+        hits[^1] = saved;
+        Check(Physics.BoxCastBatch(scene,[],hits) == 0 && hits[1] == saved, "Empty box cast batch");
+        Check(Physics.BoxCastBatch(queries,hits) == 0 && hits[1] == default && hits[^1] == saved, "No box cast scene");
+        try { Physics.BoxCastBatch(scene,queries,hits.AsSpan(0,1)); throw new InvalidOperationException("Short box output"); }
+        catch (ArgumentException) { }
+        using var game = Begin(scene);
+        Check(Physics.BoxCastBatch([queries[1]],hits) == 1 && hits[0] == saved, "Active box cast scene");
+        collider.Shape = CollisionShape.Cylinder;
+        collider.Center = new(0,2,0);
+        collider.Size = new(2,1,2);
+        CheckBoxCasts(scene,queries,hits);
+        Check(hits[1].Distance == 1.25f && hits[^1] == saved, "Live edits and trailing box output");
+        collider.Trigger = true;
+        queries[1] = queries[1] with { HitTriggers = false };
+        CheckBoxCasts(scene,queries,hits);
+        Check(hits[1] == default, "Live box trigger edit");
+    }
+
+    static void SweepTrajectory()
+    {
+        var scene = new Scene();
+        var owner = Box(scene, new(0,2,0), Vector3.One, false);
+        var body = owner.Get<RigidBodyComponent>()!;
+        body.Gravity = false;
+        var rope = owner.Add(new RopeComponent { LaunchSpeed = 12 });
+        var wall = Box(scene, new(8,2,0), new(1,3,3));
+        var ignored = Box(scene, new(2,2,0), Vector3.One);
+        ignored.Layer = 3;
+        var trigger = Box(scene, new(4,2,0), Vector3.One);
+        trigger.Get<ColliderComponent>()!.Trigger = true;
+        using var game = Begin(scene);
+        game.Physics.SetLayerCollision(0,3,false);
+        var points = new Vector3[73];
+        var marker = new Vector3(-99);
+        foreach (int step in new[]{1,15,16,17,31,32,33,72,100})
+        {
+            float distance = (step-.5f) * rope.LaunchSpeed * Step;
+            wall.Position = new(distance+.75f,2,0);
+            Array.Fill(points,marker);
+            int count = rope.PreviewLaunch(game,owner,Vector3.UnitX,points,out var hit,.25f);
+            Check(count == Math.Min(step+1,points.Length) && points[0] == owner.WorldPosition &&
+                (step>=points.Length ? hit == default : hit.Object == wall && MathF.Abs(points[count-1].X-distance)<1e-5f),
+                $"Trajectory window hit at {step}");
+            for (int i=count;i<points.Length;i++) Check(points[i] == marker, "Trajectory wrote beyond first obstruction");
+        }
+        Check(rope.Attached && body.Velocity == Vector3.Zero, "Preview is read-only");
     }
 
     static void FixedRate()

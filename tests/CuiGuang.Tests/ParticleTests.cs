@@ -49,7 +49,60 @@ internal static class ParticleTests
         Console.WriteLine("PASS  Graph particle colors / live edits / mixed emitters / ribbon tails");
         CheckLayerSampling();
         CheckSimulation();
+        CheckCollisionCandidates();
         CheckOutput();
+    }
+
+    static void CheckCollisionCandidates()
+    {
+        var graph = new FxGraph();
+        var layer = graph.Add("contact",FxStyle.Glow);
+        layer.Emit = new FxEmitter { Shape=FxShape.Point, Y=2, Speed=0, Rate=0, Burst=8, Lifetime=2 };
+        layer.Move.Curl = layer.Move.Drag = 0;
+        layer.Move.Gravity = -10;
+        layer.Move.Collision = FxCollision.Stick;
+        var scene = new Scene();
+        var parent = new GameObject("root") { Position = new(12,0,0), Scale = new(2,1,3), Rotation = new(0,30,0) };
+        scene.AddObject(parent);
+        for (int i=0; i<64; i++)
+        {
+            var far = new GameObject("remote") { Position=new(50+i,0,0) };
+            far.Add(new ColliderComponent());
+            scene.AddObject(far);
+        }
+        var plate = new GameObject("plate") { Position = new(40,0,0), Layer = 1 };
+        plate.Add(new ColliderComponent { Trigger = true });
+        var solid = plate.Add(new ColliderComponent { Center = new(-40,0,0), Size = new(1,.5f,1) });
+        scene.AddObject(plate);
+        scene.Reparent(plate,parent,false);
+        var lower = World.Primitive("立方体");
+        lower.Position = new(0,-.5f,0);
+        scene.AddObject(lower);
+        var particles = new SceneParticles();
+        void Height(float expected, string label)
+        {
+            particles.Preview(graph,.8f,scene:scene);
+            Check(particles.Items.Count == 8 && particles.Items.All(p => Math.Abs(p.Position.Y-expected)<.005f),
+                $"{label}: {particles.Items.FirstOrDefault().Position.Y} vs {expected}");
+        }
+        Height(0,"Remote compound confused mesh contact");
+        parent.Position = Vector3.Zero;
+        Height(.25f,"Parent motion with offset compound skipped the upper contact");
+        layer.Move.CollisionMask = 1;
+        Height(0,"Sticky candidates leaked across masks");
+        layer.Move.CollisionMask = -1;
+        solid.Enabled = false;
+        Height(0,"Disabled solid or trigger stopped a particle");
+        solid.Enabled = true;
+        solid.Center = Vector3.Zero;
+        Height(0,"Stale collider center");
+        // Keep the surface between trace endpoints, clear of the near-plane tolerance.
+        lower.Position = new(0,.23f,0);
+        lower.Add(new ColliderComponent { Center = new(20,0,0) });
+        Height(.73f,"Off-center solid hid a nearer visual surface");
+        particles.Preview(graph,.8f,scene:scene,owner:lower);
+        Check(particles.Items.Count == 8 && particles.Items.All(p => p.Position.Y < 0),"Emitter hit its own geometry");
+        Console.WriteLine("PASS  Particle candidates / hierarchy / compound / scene edits / mask / mesh / owner");
     }
 
     static void CheckLayerSampling()

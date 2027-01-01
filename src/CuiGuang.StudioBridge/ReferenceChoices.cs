@@ -18,11 +18,11 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
 
     readonly Dictionary<string,Dictionary<string,string>> labels = [];
     public Dictionary<string,string[]> Options { get; } = [];
-    // Avoid reading every .meta and data asset for a simple file list. Only legacy
-    // references and 2D GUIDs need the runtime address index.
-    internal sealed class AssetFiles(string root)
+    // Edit-mode choices last for one reply. Play mode retains its runtime index.
+    internal sealed class AssetFiles(string root,bool editing = true)
     {
         readonly Lazy<Runtime.AssetIndex> index = new(() => new(root));
+        readonly Lazy<IReadOnlyDictionary<string,string>?> guids = new(() => SceneGuidIndex.RuntimePaths(root));
         readonly Dictionary<(string Kind,string Value),string> addresses = [];
         readonly Dictionary<string,string[]> choices = [];
         string[]? files;
@@ -34,7 +34,7 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
             {
                 string assets = Path.Combine(root,"Assets");
                 if (Directory.Exists(assets) && Runtime.RuntimeAssets.LocalRoot(assets))
-                    return Runtime.RuntimeAssets.Files(assets).Select(path=>Path.GetRelativePath(root,path).Replace('\\','/'))
+                    return SceneAssetField.PickerFiles(assets).Select(path=>Path.GetRelativePath(root,path).Replace('\\','/'))
                         .Order(StringComparer.OrdinalIgnoreCase).ToArray();
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
@@ -53,8 +53,22 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
             if (string.IsNullOrWhiteSpace(raw)) return None;
             var address = (field.Kind,raw);
             if (!addresses.TryGetValue(address,out var path))
-                addresses[address] = path = field.Resolve(raw,root,index);
+                addresses[address] = path = Resolve(field,raw);
             return path;
+        }
+
+        string Resolve(SceneAssetField field,string raw)
+        {
+            // Only a unique, visible GUID of the requested type outranks every
+            // alias. In particular, a missing GUID may still be a valid filename.
+            if (editing && !index.IsValueCreated && field.Kind is "Skeleton2D" or "Stage2D" &&
+                Guid.TryParse(raw,out var guid) && guids.Value?.GetValueOrDefault(guid.ToString("N")) is {} relative)
+            {
+                var options = Choices(field);
+                int i = Array.BinarySearch(options,1,options.Length-1,relative,StringComparer.OrdinalIgnoreCase);
+                if (i >= 0 && options[i] == relative) return relative;
+            }
+            return field.Resolve(raw,root,index);
         }
     }
 
@@ -63,7 +77,7 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
     public InspectorProperty Asset(SceneAssetField field, string? raw, string root)
     {
         string key = "asset:" + field.Kind;
-        files ??= play == null ? new(root) : play.AssetFiles ??= new(root);
+        files ??= play == null ? new(root) : play.AssetFiles ??= new(root,editing:false);
         Options.TryAdd(key,files.Choices(field));
         return new(field.Name,files.Label(field,raw),key)
         {

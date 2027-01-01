@@ -101,10 +101,11 @@ public sealed partial class Renderer
     private void CollectDraws(Scene scene, RenderFrame input, bool waterReflections, ref FrameData frame)
     {
         Classify(frame, input.CameraPosition);
-        _groupOrder.Clear();
-        _spriteGroups.Clear();
+        if (graphicRequests.Count > 0) BindVisibleGraphics();
+        BeginSpriteSort();
         _opaqueOrder.Clear();
         int shared = -1;
+        TextureMap? sharedAlbedo = null;
         bool shareMaterials = _instancing && !_trackRigidMotion && !MaterialHeatmap && _maskFormat != ToonMaskFormat;
         int lamps = 0;
         float mirrorPriority = 0;
@@ -113,6 +114,7 @@ public sealed partial class Renderer
             int mask = _masks[i];
             if (mask == 128) continue;
             ref readonly var item = ref _items[i];
+            if ((mask & 7) == 0 && item.Model != SurfaceModel.Lamp) continue;
             var gpu = item.Mesh;
             ref readonly var world = ref _bounds[i].World;
             var worldCenter = Vector3.Transform(gpu.Center, world);
@@ -130,17 +132,35 @@ public sealed partial class Renderer
                     if (item.Selected) frame.SceneFlags.Z = 1;
                     QueueClusters(item, world, frame.ViewProjection, -Vector3.Transform(worldCenter, input.View).Z);
                 }
-                if ((mask & 2) != 0) ClusterShadow(item, world, frame.LightViewProjection, _near);
-                if ((mask & 4) != 0) ClusterShadow(item, world, frame.FarLightViewProjection, _far);
+                if ((mask & 6) != 0)
+                {
+                    var start = StartMeasure();
+                    if ((mask & 2) != 0) ClusterShadow(item, world, frame.LightViewProjection, _near);
+                    if ((mask & 4) != 0) ClusterShadow(item, world, frame.FarLightViewProjection, _far);
+                    shadowCandidates += BitOperations.PopCount((uint)mask & 6);
+                    candidateTicks += Elapsed(start);
+                }
                 continue;
             }
             // Ocean detail is camera-relative. Never simplify the grid against the source quad.
             var geometry = gpu.Geometry(item.Swell > 0 ? 0 : mask >> 3);
             if ((mask & 6) != 0)
             {
-                var cutout = CasterMask(item.Owner, item.Index, gpu, _near.Reflective);
-                if ((mask & 2) != 0) _near.Add(gpu, geometry, world, (int)item.Model, cutout);
-                if ((mask & 4) != 0) _far.Add(gpu, geometry, world, (int)item.Model, cutout);
+                var start = StartMeasure();
+                if (!_near.Reflective && item.Slot == null && !gpu.HasVertexAlpha &&
+                    gpu.Source.BaseColorBgra == null && item.Owner.Tint.W >= 1)
+                {
+                    if ((mask & 2) != 0) _near.AddDepth(gpu, geometry, world, (int)item.Model);
+                    if ((mask & 4) != 0) _far.AddDepth(gpu, geometry, world, (int)item.Model);
+                }
+                else
+                {
+                    var cutout = CasterMask(item.Owner, item.Index, gpu, _near.Reflective);
+                    if ((mask & 2) != 0) _near.Add(gpu, geometry, world, (int)item.Model, cutout);
+                    if ((mask & 4) != 0) _far.Add(gpu, geometry, world, (int)item.Model, cutout);
+                }
+                shadowCandidates += BitOperations.PopCount((uint)mask & 6);
+                candidateTicks += Elapsed(start);
             }
             if ((mask & 1) == 0) continue;
             // Sort on view-space depth, not radial distance. A wide or
@@ -150,7 +170,8 @@ public sealed partial class Renderer
             float depth = -Vector3.Transform(sortCenter, input.View).Z;
             if (item.Selected) frame.SceneFlags.Z = 1;
             bool simple = shareMaterials && IsPlainInstance(item);
-            if (simple && shared >= 0 && MatchesPlainInstance(CollectionsMarshal.AsSpan(_draws)[shared], item, geometry, world))
+            if (simple && shared >= 0 && ReferenceEquals(sharedAlbedo, item.Slot?.Albedo) &&
+                MatchesPlainInstance(CollectionsMarshal.AsSpan(_draws)[shared], item, geometry, world))
             {
                 _opaqueOrder.Add(new(shared, depth, i, item.Owner.Tint));
                 VisibleTriangleCount += (int)(geometry.Count / 3);
@@ -161,10 +182,14 @@ public sealed partial class Renderer
                 data.Swell = new(_hasMasks ? graphic.SortingOrder : 0, graphic.Unlit ? 1 : 0,
                     graphic is WorldGraphic ? 1 : 0, 0);
             if (item.Selected) data.ObjectFlags.X = 1;
-            var draw = MakeDraw(item, geometry, data, depth);
+            var draw = item.Graphic is SpriteRendererComponent sprite
+                ? MakeSpriteDraw(item, sprite, geometry, data, depth)
+                : MakeDraw(item, geometry, data, depth);
+            // The command now holds GPU views. Never keep decoded arrays alive
+            // through the style of an inactive sprite after cache eviction.
+            if (item.SpriteOwner != null && item.Slot is { } proxySlot)
+                proxySlot.Albedo = proxySlot.Normal = null;
             if (_trackRigidMotion) TrackRigidMotion(item,draw);
-            if (item.SpriteOwner != null && _hasGroups)
-                AddSpriteGroup(item.SpriteOwner,_transparent.Count,input.View);
             if (item.Model == SurfaceModel.Water && draw.Data.Grain.W != 0 && !input.Wireframe)
             {
                 // The cel pass compares the front wave to the opaque depth at the same sample.
@@ -176,26 +201,45 @@ public sealed partial class Renderer
                 if (waterReflections) SelectWaterMirror(ref frame, draw, worldCenter, ref mirrorPriority);
             }
             VisibleTriangleCount += (int)(draw.Geometry.Count / 3);
-            if (draw.Data.RenderFlags.X > .5f) _transparent.Add(draw);
+            if (draw.Data.RenderFlags.X > .5f)
+            {
+                int index = _transparent.Count;
+                int parent = _hasGroups && item.SpriteOwner != null ? SpriteGroupFor(item.SpriteOwner,index,input.View) : 0;
+                _drawOrder.Add(new(draw.SortingOrder,draw.Depth,index,parent));
+                _transparent.Add(draw);
+            }
             else
             {
-                if (simple) shared = _draws.Count;
+                if (simple)
+                {
+                    shared = _draws.Count;
+                    sharedAlbedo = item.Slot?.Albedo;
+                }
                 _opaqueOrder.Add(new(_draws.Count, depth));
                 _draws.Add(draw);
             }
         }
         if (frame.WaterMirror.Y > 0) CollectWaterReflection(ref frame);
-        CollectionsMarshal.AsSpan(_opaqueOrder).Sort(static (a, b) => a.Depth.CompareTo(b.Depth));
+        var sorting = StartMeasure();
+        SortOpaque();
         SortTransparent();
+        sortTicks += Elapsed(sorting);
     }
 
-    // Only share the immutable mesh material within this frame. Components that
-    // can override lighting, baked data or surfaces stay on the full path.
+    // A default slot may specify the same immutable albedo on thousands of
+    // clones. Check its mutable settings every frame before sharing a command.
     private static bool IsPlainInstance(in Item item)
     {
-        if (item.Slot != null || item.Graphic != null || item.SpriteOwner != null || item.Model == SurfaceModel.Water ||
+        if (item.Graphic != null || item.SpriteOwner != null || item.Model == SurfaceModel.Water ||
             item.Mesh.Revision != 0 || item.Owner.Tint.W < .999f || item.Owner.Meshes[item.Index] != item.Mesh.Source)
             return false;
+        if (item.Slot is { } slot && (slot.AlphaMode is not (MaterialAlphaMode.Auto or MaterialAlphaMode.Opaque) ||
+            slot.AlphaCutoff != .5f || slot.Tint != null || slot.DoubleSided != null ||
+            slot.Metallic != -1 || slot.Roughness != -1 || slot.Emission != -1 ||
+            slot.Tiling != Vector2.One || slot.Offset != Vector2.Zero || slot.Shader != null ||
+            slot.SecondaryUV != null || slot.Animation != null || slot.Toon != null ||
+            slot.Surface != null || slot.Finish != null || slot.Normal != null ||
+            slot.EmissionMap != null || slot.Orm != null)) return false;
         foreach (var component in CollectionsMarshal.AsSpan(item.Owner.Components))
             if (component is not (MeshRendererComponent { ReceiveShadows: true } or LodGroupComponent)) return false;
         return true;
@@ -204,6 +248,7 @@ public sealed partial class Renderer
     private static bool MatchesPlainInstance(in DrawCommand draw, in Item item, in IndexSet geometry, in Matrix4x4 world)
     {
         if (draw.Mesh != item.Mesh || draw.Geometry != geometry || draw.Data.Material.W != (float)item.Model ||
+            draw.Data.RenderFlags.Y != (item.Slot?.AlphaMode == MaterialAlphaMode.Opaque ? 0 : .5f) ||
             draw.Data.ObjectFlags.X != (item.Selected ? 1 : 0)) return false;
         var obj = item.Owner;
         var material = item.Mesh.Source.Material;
@@ -216,28 +261,79 @@ public sealed partial class Renderer
     // borrows only material and geometry from the command, never its pose.
     private readonly record struct OpaqueEntry(int Command, float Depth, int Item = -1, Vector4 Tint = default);
     private readonly List<OpaqueEntry> _opaqueOrder = new();
-    private (int Index, float Depth, int Layer)[] _drawOrder = [];
+    // Depth is the only comparison key. Cache that input and the resulting
+    // index permutation, never previous-frame command indices or material data.
+    // 12 bytes per element, at most 768 KiB per camera including scratch.
+    private const int SortCacheLimit = 64 * 1024;
+    private float[] _sortDepths = [];
+    private int[] _sortPermutation = [], _sortScratch = [];
+    private int _lastSortedCount;
 
+    private sealed class DepthComparer : IComparer<OpaqueEntry>
+    {
+        public static readonly DepthComparer Instance = new();
+        public int Compare(OpaqueEntry a, OpaqueEntry b) => a.Depth.CompareTo(b.Depth);
+    }
+
+    private void SortOpaque()
+    {
+        var entries = CollectionsMarshal.AsSpan(_opaqueOrder);
+        if (entries.Length < 2) return;
+        if (!_instancing || entries.Length is < 128 or > SortCacheLimit)
+        {
+            entries.Sort(static (a, b) => a.Depth.CompareTo(b.Depth));
+            return;
+        }
+        if (_sortDepths.Length < entries.Length)
+        {
+            int capacity = Math.Min(SortCacheLimit, _opaqueOrder.Capacity);
+            _sortDepths = new float[capacity];
+            _sortPermutation = new int[capacity];
+            _sortScratch = new int[capacity];
+        }
+        var indices = _sortPermutation.AsSpan(0, entries.Length);
+        bool unchanged = _lastSortedCount == entries.Length;
+        for (int i = 0; unchanged && i < entries.Length; i++)
+            unchanged = _sortDepths[i] == entries[i].Depth;
+        if (!unchanged)
+        {
+            for (int i = 0; i < entries.Length; i++)
+            {
+                _sortDepths[i] = entries[i].Depth;
+                indices[i] = i;
+            }
+            entries.Sort(indices, DepthComparer.Instance);
+            _lastSortedCount = entries.Length;
+            return;
+        }
+
+        // Apply the cached permutation in place to current-frame records. This
+        // preserves the original tie order while allowing tint/selection edits.
+        opaqueSortReused = true;
+        indices.CopyTo(_sortScratch);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            if (_sortScratch[i] == i) continue;
+            var saved = entries[i];
+            int slot = i;
+            while (_sortScratch[slot] != i)
+            {
+                int source = _sortScratch[slot];
+                entries[slot] = entries[source];
+                _sortScratch[slot] = slot;
+                slot = source;
+            }
+            entries[slot] = saved;
+            _sortScratch[slot] = slot;
+        }
+    }
     private void SortTransparent()
     {
         var draws = _transparent;
         if (draws.Count < 2) return;
-        if (_drawOrder.Length < draws.Count)
-            _drawOrder = new (int, float, int)[draws.Capacity];
+        var order = CollectionsMarshal.AsSpan(_drawOrder);
+        if (!SortSpriteKeys(order)) return;
         var commands = CollectionsMarshal.AsSpan(draws);
-        var order = _drawOrder.AsSpan(0, commands.Length);
-        for (int i = 0; i < commands.Length; i++)
-            order[i] = (i, commands[i].Depth, commands[i].SortingOrder);
-
-        if (_groupOrder.Count > 0) order.Sort(CompareSpriteGroups);
-        else order.Sort(static (a, b) =>
-        {
-            int layer = a.Layer.CompareTo(b.Layer);
-            if (layer != 0) return layer;
-            int depth = b.Depth.CompareTo(a.Depth);
-            // Preserve back-to-front slot submission for coincident sprites.
-            return depth != 0 ? depth : a.Index.CompareTo(b.Index);
-        });
 
         // Follow each permutation cycle. An identity index marks a finished slot.
         for (int i = 0; i < order.Length; i++)
@@ -249,11 +345,11 @@ public sealed partial class Renderer
             {
                 int source = order[slot].Index;
                 commands[slot] = commands[source];
-                order[slot].Index = slot;
+                order[slot] = new(0,0,slot);
                 slot = source;
             }
             commands[slot] = saved;
-            order[slot].Index = slot;
+            order[slot] = new(0,0,slot);
         }
     }
 }

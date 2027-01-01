@@ -52,6 +52,7 @@ internal sealed partial class StudioDocument
     public GameObject Sun => World.FindPrimaryLight(Scene) ?? fallbackSun;
     ProjectDatabase? projectDb;
     ProjectDatabase? directAssets;
+    readonly SceneGuidIndex sceneGuids = new();
     readonly Dictionary<string,(long,long,string)?> prefabVersions = [];
     int[]? affected;
     long backedRevision = -1;
@@ -174,6 +175,7 @@ internal sealed partial class StudioDocument
                 }
         }
         else if (empty) root = ProjectRoot;
+        var links = new SceneFile.ReadScope(sceneGuids.Resolve);
         Scene next;
         bool converted = false;
         if (empty) next = (database ?? projectDb)?.Template is string template && root.Length!=0
@@ -182,11 +184,11 @@ internal sealed partial class StudioDocument
         else if (path.EndsWith(".prefab",StringComparison.OrdinalIgnoreCase))
         {
             next = Blank();
-            var prefab = PrefabAsset.Load(new ProjectAsset("",path,false,0,0));
+            var prefab = PrefabAsset.Load(new ProjectAsset("",path,false,0,0),links);
             prefab.Instantiate(next);
             next.Name = prefab.Root.Name;
         }
-        else next = SceneFile.Load(path);
+        else next = SceneFile.Load(path,null,links);
         if (path.Length > 0 && !path.EndsWith(".cgs", StringComparison.OrdinalIgnoreCase))
         {
             converted = true;
@@ -205,7 +207,7 @@ internal sealed partial class StudioDocument
         ProjectRoot = root;
         ReloadSettings();
         prefabVersions.Clear();
-        RememberPrefabBaselines();
+        RememberPrefabBaselines(links);
         affected=null;
         properties.Reset();
         diskVersion = stamp;
@@ -242,7 +244,7 @@ internal sealed partial class StudioDocument
         try
         {
             if (Scene.Objects.Any(o=>o.CollaborationId!=Guid.Empty)) SceneChanges.Assign(Scene);
-            SceneFile.Save(Scene, staging);
+            SceneFile.SaveText(Scene,staging,null,sceneGuids.Resolve);
             if (replace && Stamp(path) != diskVersion)
                 throw new IOException("场景已在外部修改。请另存副本，避免覆盖其他编辑。");
             File.Move(staging, path, replace);
@@ -298,6 +300,8 @@ internal sealed partial class StudioDocument
     public void History(bool forward)
     {
         affected = null;
+        restoredGroup = null;
+        localFields = false;
         var (from, to) = forward ? (redo, undo) : (undo, redo);
         if (from.Count == 0) return;
         var entry = from[^1];
@@ -407,6 +411,28 @@ internal sealed partial class StudioDocument
         return asset.Path;
     }
 
+    // On Windows a reader opened without delete sharing can temporarily
+    // prevent an atomic rename. Recheck both identity and revision after
+    // each short wait. Never delete the original or fall back to truncation.
+    internal static void CommitPrefab(string staging, string path, Func<bool> unchanged)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (!unchanged()) throw new IOException("预制体已在外部修改，请先还原或另存新预制体。");
+            try
+            {
+                File.Move(staging, path, true);
+                return;
+            }
+            catch (Exception e) when (OperatingSystem.IsWindows() && attempt < 4 &&
+                (e is UnauthorizedAccessException || e is IOException { HResult: unchecked((int)0x80070020) }) &&
+                (File.GetAttributes(path) & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == 0)
+            {
+                Thread.Sleep(4 << attempt);
+            }
+        }
+    }
+
     GameObject UpdatePrefab(GameObject target, bool apply, bool preserveOverrides = false)
     {
         if (projectDb == null || target.PrefabId.Length==0) throw new InvalidOperationException("请打开实例所属项目。");
@@ -431,9 +457,8 @@ internal sealed partial class StudioDocument
         try
         {
             PrefabAsset.Save(Scene,target,staging);
-            if (Stamp(path)!=prefabVersions[asset.Id] || Asset(path).Id!=target.PrefabId)
-                throw new IOException("预制体已在外部修改，请先还原或另存新预制体。");
-            File.Move(staging,path,true);
+            CommitPrefab(staging,path,() => Stamp(path)==prefabVersions[asset.Id] &&
+                !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint) && Asset(path).Id==target.PrefabId);
             PrefabAsset.Load(asset).Link(target);
             prefabVersions[asset.Id]=Stamp(path);
             if (target.UiClass != null)
@@ -456,15 +481,29 @@ internal sealed partial class StudioDocument
     };
 
     object DescribeNode(GameObject node, Dictionary<GameObject, int>? indices, ReferenceChoices references,
-        PlayInspector? play = null)
+        PlayInspector? play = null, object?[]? rendererFields = null)
     {
         var runtime = play?.Session.Scripts;
-        object Description(Component c) => new
+        object Description(Component c)
         {
-            name = c is ScriptComponent script ? script.ClassName : ComponentName(node, c),
-            fields = inspectorSchema.Apply(c is ScriptComponent sc ? sc.ClassName : ComponentName(node,c),
-                c is ScriptComponent, properties.Describe(c, ProjectRoot, Asset, references, node.Get<RectTransformComponent>() != null, node, runtime))
-        };
+            // This sealed component has just three owner-independent bools.
+            // Share only within this reply, so schema and live edits stay fresh.
+            int key = -1;
+            if (rendererFields != null && c is MeshRendererComponent mesh)
+            {
+                key = (mesh.Enabled ? 1 : 0) | (mesh.CastShadows ? 2 : 0) | (mesh.ReceiveShadows ? 4 : 0);
+                if (rendererFields[key] is {} cached) return cached;
+            }
+            string name = c is ScriptComponent script ? script.ClassName : ComponentName(node,c);
+            var result = new
+            {
+                name,
+                fields = inspectorSchema.Apply(name, c is ScriptComponent,
+                    properties.Describe(c, ProjectRoot, Asset, references, node.Get<RectTransformComponent>() != null, node, runtime))
+            };
+            if (key >= 0) rendererFields![key] = result;
+            return result;
+        }
         var owner = node.Parent;
         int parent = owner == null ? -1 : play?.Id(owner) ?? indices?[owner] ?? Scene.Objects.IndexOf(owner);
         return new
@@ -503,11 +542,12 @@ internal sealed partial class StudioDocument
 
     public (int[] Updated, int[]? Selection)? TryTakeIncrementalIds(string op, JsonElement data)
     {
-        if (op is "undo" or "redo")
+        if (op is "undo" or "redo" || localFields && op is ("property" or "addComponent"))
         {
-            if (affected is not { Length: 1 } local) return null;
+            if (affected is not { Length: > 0 } local) return null;
             affected = null;
-            return (local, null);
+            localFields = false;
+            return (local, op is "undo" or "redo" ? restoredGroup : local.Length > 1 ? local : null);
         }
         if (op is "enabled" or "reset" or "layer")
         {
@@ -557,30 +597,44 @@ internal sealed partial class StudioDocument
         return ids is { Length: > 0 } ? ids : new[] { Selected };
     }
 
+    internal sealed record NodeReply(string kind, bool resetSelection, int id, int[]? ids, object[] updates,
+        Dictionary<string,string[]>? references, bool ortho, bool canUndo, bool canRedo, bool dirty,
+        bool reconcile, bool background, string? message,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        ulong? reqId = null);
+
     public object NodeUpdatedMessage(IReadOnlyList<int> updatedIds, bool reconcile = false, string? message = null,
         int[]? selectionIds = null, bool background = false, PlayInspector? play = null, bool resetSelection = false)
     {
         var references = new ReferenceChoices(play?.Session.Scene ?? Scene,play);
+        // Avoid scanning all scene objects once per selected child. Only
+        // index parents we actually need, including repeated/shared parents.
+        Dictionary<GameObject,int>? parents = null;
+        if (play == null && updatedIds.Count > 32)
+        {
+            foreach (int id in updatedIds)
+                if ((uint)id < Scene.Objects.Count && Scene.Objects[id].Parent is {} parent)
+                    (parents ??= new()).TryAdd(parent,-1);
+            if (parents != null)
+            {
+                int pending = parents.Count;
+                for (int i=0; i<Scene.Objects.Count && pending>0; i++)
+                    if (parents.ContainsKey(Scene.Objects[i]))
+                    {
+                        parents[Scene.Objects[i]] = i;
+                        pending--;
+                    }
+            }
+        }
+        object?[]? rendererFields = updatedIds.Count > 1 ? new object?[8] : null;
         var updates = updatedIds.Distinct().Where(i => (uint)i < (play?.Count ?? Scene.Objects.Count))
             .Select(i => (id:i, node:play == null ? Scene.Objects[i] : play.Inspect(i)))
             .Where(item => item.node != null)
-            .Select(item => new { item.id, node = DescribeNode(item.node!, null, references, play) }).ToArray();
-        return new
-        {
-            kind = "nodeUpdated",
-            resetSelection,
-            id = play is { Selected: >= 0 } ? play.Selected : Selected,
-            ids = selectionIds is { Length: > 1 } ? selectionIds : null,
-            updates,
-            references = references.Options.Count > 0 ? references.Options : null,
-            ortho = IsOrthographic,
-            canUndo = CanUndo,
-            canRedo = CanRedo,
-            dirty = Dirty,
-            reconcile,
-            background,
-            message
-        };
+            .Select(item => new { item.id, node = DescribeNode(item.node!, parents, references, play, rendererFields) }).ToArray();
+        return new NodeReply("nodeUpdated",resetSelection,play is { Selected: >= 0 } ? play.Selected : Selected,
+            selectionIds is { Length: > 1 } ? selectionIds : null, updates,
+            references.Options.Count > 0 ? references.Options : null,
+            IsOrthographic,CanUndo,CanRedo,Dirty,reconcile,background,message);
     }
 
     void BeginDragEdit(bool record, ReadOnlySpan<int> ids, bool ui = false)
@@ -643,7 +697,11 @@ internal sealed partial class StudioDocument
             var ids = data.GetProperty("ids").Deserialize<int[]>() ?? [];
             if ((uint)axis >= 9 || !ids.Contains(index) || ids.Any(i => (uint)i >= (play?.Count ?? Scene.Objects.Count)))
                 throw new InvalidOperationException("所选变换已改变。");
-            if (play == null) BeginDragEdit(record, ids);
+            if (play == null)
+            {
+                if (data.TryGetProperty("viewKeys",out _)) ValidateLocalIds(ids,index,data);
+                BeginDragEdit(record, ids);
+            }
             else play.Validate(ids);
             foreach (int id in ids)
             {
@@ -747,6 +805,8 @@ internal sealed partial class StudioDocument
         string Text(string k) => data.GetProperty(k).GetString() ?? "";
         int Number(string k) => data.GetProperty(k).GetInt32();
         affected=null;
+        restoredGroup=null;
+        localFields=false;
         if (op == "skySettings")
         {
             SelectSkySettings();
@@ -855,15 +915,16 @@ internal sealed partial class StudioDocument
             Selected = targetId;
             return;
         }
-        if (!multiple && op == "layer")
+        if (TryLocalEdit(op,targetId,data,ids,multiple)) return;
+        if (!multiple && op == "addComponent" && Text("type") == "LODGroup")
         {
-            var previous = new LayerState(targetId, ViewId(target), target.Layer, Selected, revision);
-            target.Layer = Number("value");
+            var previous = new LodState(targetId,ViewId(target),target.Components.Count,null,targetId,Selected,revision);
+            Add(target,"LODGroup");
             Commit(previous);
             Selected = targetId;
+            MarkLodUpdate(targetId);
             return;
         }
-        if (!multiple && op == "property" && TryEditField(targetId, target, data)) return;
         GameObject? Parent() => data.TryGetProperty("parent", out var p) && p.GetInt32() >= 0 ? Node(p.GetInt32()) : null;
         var before = Capture(true);
         try
@@ -893,9 +954,6 @@ internal sealed partial class StudioDocument
                         foreach(var obj in group) if(!Scene.Reparent(obj,destination,UiLayout.KeepWorldOnDrop(obj,destination)))
                             throw new InvalidOperationException("无法设置父级，已取消整组操作。");
                         break;
-                    case "enabled": foreach(var obj in group) obj.Enabled=data.GetProperty("value").GetBoolean(); break;
-                    case "layer": foreach(var obj in group) obj.Layer=Number("value"); break;
-                    case "reset": foreach(var obj in group) { obj.Position=obj.Rotation=Vector3.Zero; obj.Scale=Vector3.One; } break;
                     case "addComponent": foreach(var obj in group) Add(obj,Text("type")); break;
                     case "property":
                         SetProperty(target,group,data);

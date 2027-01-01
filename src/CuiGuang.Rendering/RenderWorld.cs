@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
@@ -15,6 +16,17 @@ public readonly record struct RenderEcsStats(int Entities, int TransformUpdates,
     public int InstanceUploads { get; init; }
     public long AtlasBytes { get; init; }
     public int CaptureUpdates { get; init; }
+    public double SceneSyncMs { get; init; }
+    public double VisibilityMs { get; init; }
+    public double SortMs { get; init; }
+    public double ShadowCandidatesMs { get; init; }
+    public double InstanceUploadMs { get; init; }
+    public int ShadowCandidates { get; init; }
+    public int StaticInstanceReuses { get; init; }
+    public int InstanceUploadBytes { get; init; }
+    public int ShadowInstanceUploadBytes { get; init; }
+    public bool OpaqueSortReused { get; init; }
+    public bool StaticViewReused { get; init; }
 }
 
 public sealed partial class Renderer
@@ -23,17 +35,34 @@ public sealed partial class Renderer
     // Never transfer references from a live scene to a snapshot or pin a closed scene.
     readonly ConditionalWeakTable<Scene, RenderWorld> renderWorlds = new();
     int entityCount, transformUpdates, normalUpdates;
+    long syncTicks, visibilityTicks, sortTicks, candidateTicks, instanceTicks;
+    int shadowCandidates, staticInstanceReuses, instanceUploadBytes, shadowInstanceUploadBytes;
+    bool opaqueSortReused;
+    static double Milliseconds(long ticks) => ticks * 1000d / Stopwatch.Frequency;
+    long StartMeasure() => EnableGpuProfiling ? Stopwatch.GetTimestamp() : 0;
+    static long Elapsed(long start) => start == 0 ? 0 : Stopwatch.GetTimestamp() - start;
+    RenderWorld _activeWorld = null!;
     public RenderEcsStats RenderStats => new(entityCount, transformUpdates, normalUpdates, InstancedObjects, DrawCalls)
     {
         PoseUploads = _poseUploads, PoseUploadBytes = _poseUploadBytes, LocalShadowTests = _localShadowTests,
-        InstanceUploads = _instanceUploads, AtlasBytes = _atlasCache.Bytes, CaptureUpdates = LastCaptureUpdates
+        InstanceUploads = _instanceUploads, AtlasBytes = _atlasCache.Bytes, CaptureUpdates = LastCaptureUpdates,
+        SceneSyncMs = Milliseconds(syncTicks), VisibilityMs = Milliseconds(visibilityTicks),
+        SortMs = Milliseconds(sortTicks), ShadowCandidatesMs = Milliseconds(candidateTicks),
+        InstanceUploadMs = Milliseconds(instanceTicks), ShadowCandidates = shadowCandidates,
+        StaticInstanceReuses = staticInstanceReuses, InstanceUploadBytes = instanceUploadBytes,
+        ShadowInstanceUploadBytes = shadowInstanceUploadBytes, OpaqueSortReused = opaqueSortReused,
+        StaticViewReused = staticViewReused
     };
 
     // The stable identity is the GameObject, shared with its script attachments. Row
     // indices are private to this view. Never keep GPU resources in an entity column.
     sealed class RenderWorld
     {
-        enum Role : byte { Ignore, Renderer, Animator, Lod, Extra }
+        enum Role : byte { Ignore, Renderer, Animator, Lod, Extra, Post, Quality, Capture, Display }
+
+        // Filled during the one pass that must already check mutable public component
+        // lists. View-specific features visit only owners that can contribute.
+        public readonly List<GameObject> PostOwners = [], QualityOwners = [], CaptureOwners = [], DisplayOwners = [];
 
         struct Source
         {
@@ -63,6 +92,7 @@ public sealed partial class Renderer
         int sourceCount, extraCount, count;
 
         public ReadOnlySpan<Component> Extras(in Entity entity) => extras.AsSpan(entity.First, entity.Count);
+        public ReadOnlySpan<Entity> Entities => entities.AsSpan(0,count);
         public ref readonly TransformData Transform(int index) => ref transforms[index];
 
         // Public lists allow direct index replacement, sorting and Add/Remove without
@@ -73,6 +103,10 @@ public sealed partial class Renderer
             MeshRendererComponent => Role.Renderer,
             AnimatorComponent => Role.Animator,
             LodGroupComponent => Role.Lod,
+            PostProcessVolumeComponent => Role.Post,
+            LocalFogVolumeComponent or LensFlareComponent or SkyAtmosphereComponent => Role.Quality,
+            SceneCaptureComponent => Role.Capture,
+            CaptureDisplayComponent => Role.Display,
             LocalLightComponent or LightComponent or LightVolumeComponent or RopeComponent or Graphic2DComponent or VisualComponent => Role.Extra,
             _ => Role.Ignore
         };
@@ -82,9 +116,13 @@ public sealed partial class Renderer
             if (size > array.Length) Array.Resize(ref array, Math.Max(size, Math.Max(32, array.Length * 2)));
         }
 
-        public ReadOnlySpan<Entity> Sync(Scene scene, AtlasCache cache, int mask, out int updated, out int normals)
+        public void Sync(Scene scene, AtlasCache cache, int mask, out int updated, out int normals)
         {
             updated = normals = 0;
+            PostOwners.Clear();
+            QualityOwners.Clear();
+            CaptureOwners.Clear();
+            DisplayOwners.Clear();
             int componentIndex = 0, extra = 0, index = 0;
             foreach (var owner in CollectionsMarshal.AsSpan(scene.Objects))
             {
@@ -92,6 +130,7 @@ public sealed partial class Renderer
                 var components = CollectionsMarshal.AsSpan(owner.Components);
                 Grow(ref sources, componentIndex + components.Length);
                 var entity = new Entity { Owner = owner, First = extra, CastShadows = true, DrawMesh = owner.Meshes.Count != 0 };
+                int added = 0;
                 foreach (var component in components)
                 {
                     ref var source = ref sources[componentIndex++];
@@ -103,6 +142,18 @@ public sealed partial class Renderer
                     }
                     switch (source.Role)
                     {
+                        case Role.Post:
+                            if ((added & 1) == 0) { PostOwners.Add(owner); added |= 1; }
+                            break;
+                        case Role.Quality:
+                            if ((added & 2) == 0) { QualityOwners.Add(owner); added |= 2; }
+                            break;
+                        case Role.Capture:
+                            if ((added & 4) == 0) { CaptureOwners.Add(owner); added |= 4; }
+                            break;
+                        case Role.Display:
+                            if ((added & 8) == 0) { DisplayOwners.Add(owner); added |= 8; }
+                            break;
                         case Role.Renderer:
                             entity.DrawMesh &= component.Enabled;
                             entity.CastShadows &= ((MeshRendererComponent)component).CastShadows;
@@ -154,7 +205,6 @@ public sealed partial class Renderer
             sourceCount = componentIndex;
             extraCount = extra;
             count = index;
-            return entities.AsSpan(0, count);
         }
 
         static bool SameBasis(in Matrix4x4 a, in Matrix4x4 b) =>

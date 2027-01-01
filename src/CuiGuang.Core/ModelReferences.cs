@@ -47,6 +47,47 @@ public static partial class SceneFile
         a.Compression == b.Compression && a.Radiance == b.Radiance &&
         (a.Blocks ?? a.Pixels).AsSpan().SequenceEqual(b.Blocks ?? b.Pixels);
 
+    // Compare the maps by content. Keep the serializer authoritative for
+    // every other slot property, including fields added in future versions.
+    internal static bool SameMaterialSlots(Dictionary<int,MaterialSlot> local, Dictionary<int,MaterialSlot> disk,
+        JsonSerializerOptions options, Dictionary<TextureMap,TextureMap> verified)
+    {
+        if (local.Count != disk.Count) return false;
+        foreach (var (slot,a) in local)
+        {
+            if (!disk.TryGetValue(slot,out var b) ||
+                !Same(a.Albedo,b.Albedo) || !Same(a.Normal,b.Normal) || !Same(a.Orm,b.Orm) ||
+                !Same(a.EmissionMap,b.EmissionMap) || !Same(a.Finish?.Height,b.Finish?.Height) ||
+                !Same(a.GraphNormalSource?.Original,b.GraphNormalSource?.Original) ||
+                !Same(a.GraphOrmSource?.Original,b.GraphOrmSource?.Original) ||
+                !Same(a.GraphEmissionSource?.Original,b.GraphEmissionSource?.Original)) return false;
+            if (!JsonSerializer.SerializeToUtf8Bytes(WithoutMaps(a),options).AsSpan()
+                .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(WithoutMaps(b),options))) return false;
+        }
+        return true;
+
+        bool Same(TextureMap? a, TextureMap? b)
+        {
+            if (ReferenceEquals(a,b)) return true;
+            if (a == null || b == null) return false;
+            if (verified.TryGetValue(a,out var prior) && ReferenceEquals(b,prior)) return true;
+            if (!SameMap(a,b)) return false;
+            verified[a]=b;
+            return true;
+        }
+        static MaterialSlot WithoutMaps(MaterialSlot original)
+        {
+            var slot = original.Clone();
+            slot.Albedo = slot.Normal = slot.Orm = slot.EmissionMap = null;
+            if (slot.Finish?.Height != null) slot.Finish = slot.Finish with { Height = null };
+            // A graph that originally had no texture is distinct from no graph.
+            if (original.GraphNormalSource != null) slot.GraphNormalSource = new(null);
+            if (original.GraphOrmSource != null) slot.GraphOrmSource = new(null);
+            if (original.GraphEmissionSource != null) slot.GraphEmissionSource = new(null);
+            return slot;
+        }
+    }
+
     internal static bool SameModelGraph(MaterialGraphComponent? local, MaterialGraphComponent? source, int index)
     {
         static bool Same(TextureMap? a, TextureMap? b) => ReferenceEquals(a,b) || SameMap(a,b);

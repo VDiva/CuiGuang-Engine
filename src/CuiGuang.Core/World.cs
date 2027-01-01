@@ -55,6 +55,7 @@ public static class World
         return camera ?? fallback;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     static GameObject? FindCamera(Scene scene, SceneSession.Loaded? owner, ref GameObject? fallback)
     {
         GameObject? primary = null, secondary = null, legacy = null;
@@ -62,7 +63,10 @@ public static class World
         foreach (var obj in scene.Objects)
         {
             if (obj.Source != Camera && obj.Components.Count == 0) continue;
-            var cam = obj.Components.Find(static component => component is CameraComponent) as CameraComponent;
+            // A disabled first camera still supplies the editor fallback.
+            CameraComponent? cam = null;
+            foreach (var component in obj.Components)
+                if (component is CameraComponent lens) { cam = lens; break; }
             if (cam == null && obj.Source != Camera) continue;
             if (owner != null && owner.Host.Owner(obj) != owner) continue;
             fallback ??= obj;

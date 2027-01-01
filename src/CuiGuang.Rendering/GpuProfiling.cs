@@ -217,6 +217,7 @@ public sealed partial class Renderer
             catch (SharpGen.Runtime.SharpGenException e) when (!CheckDeviceLost(e.ResultCode)) { }
         }
         long geometry = (long)BatchSize * Unsafe.SizeOf<Pose>();
+        geometry += _opaquePage.Bytes + _nearPage.Bytes + _farPage.Bytes;
         geometry += _residentBytes + (_clusterCompute?.Bytes ?? 0);
         foreach (var gpu in _uploaded.Values) geometry += gpu.BufferBytes;
         foreach (var gpu in _streams.Values) geometry += gpu.BufferBytes;

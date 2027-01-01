@@ -4,10 +4,30 @@ use serde::{Deserialize, Serialize};
 #[derive(Default)]
 pub struct Controls {
     pub inspection: Option<Inspection>,
+    pub diagnostics: Option<DiagnosticPage>,
     pub compare: Option<Baseline>,
     pub armed: Option<i32>,
     pub last_seen: Option<i32>,
     pub threshold: usize,
+}
+
+#[derive(Deserialize)]
+pub struct DiagnosticPage {
+    pub section: String,
+    pub page: usize,
+    pub pages: usize,
+    pub address: Option<String>,
+    pub summary: String,
+    pub rows: Vec<DiagnosticRow>,
+}
+
+#[derive(Deserialize)]
+pub struct DiagnosticRow {
+    pub title: String,
+    pub id: Option<usize>,
+    pub key: Option<u64>,
+    pub address: Option<String>,
+    pub pinned: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,12 +106,77 @@ pub struct StepDetail {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct DrawDetail {
+    pub scene_sync_ms: Option<f64>,
+    pub visibility_ms: f64,
+    pub sort_ms: f64,
+    pub shadow_candidates_ms: f64,
+    pub instance_upload_ms: f64,
+    pub shadow_candidates: u32,
+    pub static_instance_reuses: u32,
+    pub instance_upload_bytes: u64,
     pub pose_uploads: u32,
     pub pose_upload_bytes: u64,
     pub local_shadow_tests: u32,
     pub instance_uploads: u32,
     pub atlas_bytes: u64,
     pub capture_updates: u32,
+}
+
+impl DrawDetail {
+    pub fn render_cpu(&self) -> Option<String> {
+        Some(format!(
+            "渲染 CPU    场景同步 {:.3} ms    可见性 {:.3} ms    排序 {:.3} ms    阴影候选 {} 个 / {:.3} ms    实例写入 {} B / {:.3} ms    复用 {} 个",
+            self.scene_sync_ms?,
+            self.visibility_ms,
+            self.sort_ms,
+            self.shadow_candidates,
+            self.shadow_candidates_ms,
+            self.instance_upload_bytes,
+            self.instance_upload_ms,
+            self.static_instance_reuses
+        ))
+    }
+}
+
+impl Profile {
+    pub fn write_render_frames(&self) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "CuiGuang-render-{}.csv",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(&path)?);
+        writeln!(
+            file,
+            "frame,submission_ms,scene_sync_ms,visibility_ms,sort_ms,shadow_candidates_ms,instance_upload_ms,shadow_candidates,static_instance_reuses,instance_upload_bytes"
+        )?;
+        for frame in &self.timeline {
+            write!(file, "{},{}", frame.id, frame.submit)?;
+            if let Some(r) = &frame.render_stats
+                && let Some(sync) = r.detail.scene_sync_ms
+            {
+                let d = &r.detail;
+                writeln!(
+                    file,
+                    ",{sync},{},{},{},{},{},{},{}",
+                    d.visibility_ms,
+                    d.sort_ms,
+                    d.shadow_candidates_ms,
+                    d.instance_upload_ms,
+                    d.shadow_candidates,
+                    d.static_instance_reuses,
+                    d.instance_upload_bytes
+                )?;
+            } else {
+                writeln!(file, ",,,,,,,,")?;
+            }
+        }
+        file.flush()?;
+        Ok(path)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,6 +378,19 @@ mod tests {
         assert_eq!(p.selected, Some(1));
         assert!(c.armed.is_none());
         assert_eq!(p.timeline[0].step.detail.nav_plans, 512);
+        p.timeline[0].render_stats=Some(serde_json::from_value(json!({
+            "Entities":4,"TransformUpdates":0,"NormalUpdates":0,"InstancedObjects":4,"DrawCalls":1,
+            "SceneSyncMs":0.1,"VisibilityMs":0.5,"SortMs":0.2,"ShadowCandidatesMs":0.25,"InstanceUploadMs":0.04,
+            "ShadowCandidates":4,"StaticInstanceReuses":3,"InstanceUploadBytes":144
+        })).unwrap());
+        let path = p.write_render_frames().unwrap();
+        let csv = std::fs::read_to_string(&path).unwrap();
+        assert!(csv.lines().all(|row| row.split(',').count() == 10));
+        assert_eq!(
+            csv.lines().nth(1),
+            Some("0,4,0.1,0.5,0.2,0.25,0.04,4,3,144")
+        );
+        std::fs::remove_file(path).unwrap();
         for extended in [false, true] {
             let path = p.write_frames(extended).unwrap();
             let csv = std::fs::read_to_string(&path).unwrap();

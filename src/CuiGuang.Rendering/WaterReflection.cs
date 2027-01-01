@@ -49,7 +49,8 @@ public sealed partial class Renderer
         {
             ref readonly var item = ref _items[i];
             ref readonly var b = ref _bounds[i];
-            if (_masks[i] == 128 || item.Model == SurfaceModel.Water ||
+            // All 2D sprites are blended. Culled unit quads have no material slot.
+            if (_masks[i] == 128 || item.SpriteOwner != null || item.Model == SurfaceModel.Water ||
                 Blended(item.Slot, (item.Slot?.Tint ?? item.Owner.Tint).W, item.Model) ||
                 Vector3.Transform(b.Center, b.World).Y + VerticalExtent(b.Extents, b.World) <= level ||
                 !frustum.Intersects(b.Center, b.Extents, b.World)) continue;

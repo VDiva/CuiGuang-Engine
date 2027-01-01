@@ -5,6 +5,8 @@ using CuiGuang.Core;
 using CuiGuang.Rendering;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args is ["--native-fps", ..]) { NativeFrameBench.Run(args); return; }
+if (args is ["--thin-lines"]) { ThinLineChecks.Run(); return; }
 if (args.Contains("--quality")) { RenderQualityChecks.Run(); return; }
 if (args.Contains("--instances")) { InstanceChecks.Run(); return; }
 if (args.Contains("--all-quality"))
@@ -13,6 +15,7 @@ if (args.Contains("--all-quality"))
     FrameRateChecks.Run();
     RenderQualityChecks.Run();
     PostQualityChecks.Run();
+    ThinLineChecks.Run();
     LightQualityChecks.Run();
     VisualComponentsChecks.Run();
     PipelineChecks.Run();
@@ -70,10 +73,18 @@ Console.WriteLine($"{gpu.DeviceName} | {gpu.Samples}x MSAA | {native ?? "baselin
 const int frames = 120, warmup = 32;
 var dump = Array.IndexOf(args, "--dump");
 if (dump >= 0) Directory.CreateDirectory(args[dump + 1]);
+if (args.Contains("--ao"))
+{
+    OcclusionBench.Run(gpu, dump >= 0 ? args[dump + 1] : null);
+    return;
+}
 bool capture = args.Contains("--captures");
+bool instanceTimings = args.Contains("--instance-timings");
+if (instanceTimings) gpu.EnableGpuProfiling = true;
 if (capture && dump < 0) throw new ArgumentException("--captures requires --dump <folder>");
 var shadowDraws = typeof(Renderer).GetProperty("ShadowDrawCalls")?.GetMethod?.CreateDelegate<Func<int>>(gpu);
-var modes = args.Contains("--effects") ? new[] {"Fly", "NoAO", "NoBloom", "NoPostLights"} :
+var modes = instanceTimings ? new[] {"StaticInstances", "Instances"} :
+    args.Contains("--effects") ? new[] {"Fly", "NoAO", "NoBloom", "NoPostLights"} :
     new[] {"Fly", "Drag", "SSR+DoF", "Instances", "StaticInstances"};
 foreach (string mode in modes)
 {
@@ -104,6 +115,7 @@ foreach (string mode in modes)
         World.Sun(scene.Objects[1]), 1, 0, true, false, false, subject);
     var samples = new double[frames];
     var submit = new double[frames];
+    var timings = instanceTimings ? new InstanceTimings(frames) : null;
     var pixels = new byte[w*h*4];
     long bytes = 0;
     int updates = 0, draws = 0;
@@ -119,15 +131,18 @@ foreach (string mode in modes)
         if (!gpu.TrySubmit(scene, frame)) throw new InvalidOperationException("Frame queue full");
         long sent = Stopwatch.GetTimestamp();
         // Exactly one outstanding frame. Include GPU completion and the full CPU copy; no refresh-rate cap.
+        long ready = sent;
         while (!gpu.TryReadLatest(pixels, w*4, out _))
         {
             Thread.SpinWait(40);
             if (Stopwatch.GetElapsedTime(sent).TotalSeconds > 10) throw new TimeoutException();
+            if (instanceTimings) ready = Stopwatch.GetTimestamp();
         }
         if (i < 0) continue;
         samples[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         submit[i] = Stopwatch.GetElapsedTime(start, sent).TotalMilliseconds;
         bytes += GC.GetAllocatedBytesForCurrentThread() - alloc;
+        timings?.Record(gpu, i, submit[i], samples[i], Stopwatch.GetElapsedTime(sent, ready).TotalMilliseconds);
         updates += gpu.ShadowMapUpdates;
         draws += shadowDraws?.Invoke() ?? 0;
         if (capture && i % 15 == 0)
@@ -135,6 +150,7 @@ foreach (string mode in modes)
     }
     if (dump >= 0) File.WriteAllBytes(Path.Combine(args[dump+1], $"{mode}-{w}x{h}.bgra"), pixels);
     if (capture) { Console.WriteLine($"Captured {mode}, last frame {gpu.VisibleTriangleCount} triangles"); continue; }
+    timings?.Report(gpu, mode, dump < 0 ? null : args[dump + 1]);
     Array.Sort(samples);
     Array.Sort(submit);
     Console.WriteLine($"{mode,-16} {w}x{h} mean={samples.Average():F3} p50={samples[59]:F3} p95={samples[113]:F3} submitP50={submit[59]:F3} submitP95={submit[113]:F3} ms >25={samples.Count(x=>x>25)} B/frame={bytes/frames} mainDraws={gpu.DrawCalls} shadowUpdates={updates} shadowDraws={(shadowDraws == null ? "n/a" : draws.ToString())} tris={gpu.VisibleTriangleCount}");

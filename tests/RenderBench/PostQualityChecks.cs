@@ -150,12 +150,56 @@ internal static class PostQualityChecks
                         $"{mode} motion blur during and after a camera pan");
                 }
                 cube.MaterialSlots.Remove(0);
+                CheckHdrDetail(gpu);
                 CheckRigidMotion(gpu,stripes);
                 Console.WriteLine($"PASS camera motion blur, film grain, chromatic aberration and tonal ranges, {gpu.DeviceName}");
                 Console.WriteLine($"PASS post volumes, LUT, exposure, bloom, AO, FXAA, temporal history, {gpu.DeviceName}");
             }
         }
         finally { temp.Delete(true); }
+    }
+
+    static void CheckHdrDetail(Renderer gpu)
+    {
+        const int size = 96;
+        var scene = World.Create(true);
+        var cube = SceneObjectFactory.Create(scene,"cube");
+        cube.Tint = Vector4.One;
+        var texels = new byte[16*16*4];
+        for (int i=0;i<texels.Length;i+=4)
+        {
+            texels[i] = texels[i+1] = texels[i+2] = (byte)((i/4%2)==0 ? 105 : 147);
+            texels[i+3] = 255;
+        }
+        cube.MaterialSlots[0] = new MaterialSlot { Albedo=new TextureMap("Detail",16,16,texels),
+            AlphaMode=MaterialAlphaMode.Opaque, Roughness=1, Metallic=0 };
+        var look=cube.Add(new PostProcessVolumeComponent { Bloom=0, Vignette=0, AmbientOcclusion=0, FogDensity=0 });
+        var eye=new Vector3(0,0,4);
+        var frame=new RenderFrame(size,size,Matrix4x4.CreateLookAt(eye,Vector3.Zero,Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(1,1,.1f,20),eye,Vector3.UnitZ,1,0,false,false,false,null)
+            { Pipeline=new RenderPipelineAsset(RenderPipelinePreset.HDRP) };
+        byte[] Draw(float strength)
+        {
+            look.Sharpen=strength;
+            return gpu.Render(scene,frame).ToArray();
+        }
+        var neutral=Draw(0);
+        var detailed=Draw(.45f);
+        long Variation(byte[] image)
+        {
+            long total=0;
+            for (int y=8;y<size-8;y++)
+            for (int x=8;x<size-8;x++)
+            {
+                int i=(y*size+x)*4+1;
+                total+=Math.Abs(image[i]-image[i+4])+Math.Abs(image[i]-image[i+4*size]);
+            }
+            return total;
+        }
+        Check(Variation(detailed)>Variation(neutral),"HDRP sharpening did not restore stripe contrast");
+        for (int i=0;i<neutral.Length;i++)
+            Check(Math.Abs(detailed[i]-neutral[i]) <= (i%4==3 ? 0 : 10),"HDRP sharpening exceeded its amplitude bound");
+        Check(Draw(0).SequenceEqual(neutral),"HDRP sharpening persisted after disabling it");
     }
 
     static void CheckRigidMotion(Renderer gpu, byte[] stripes)

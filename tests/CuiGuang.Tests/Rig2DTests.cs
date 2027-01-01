@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 
 internal static class Rig2DTests
 {
@@ -128,6 +129,90 @@ internal static class Rig2DTests
             !Directory.EnumerateFiles(root, "星灯.cgrig2d.*.tmp").Any(), "Conflicts preserve disk state without leftovers");
     }
 
+    static void SceneLinks(string folder)
+    {
+        string root = Path.GetFullPath(Path.Combine(folder,"ActorA")), other = Path.GetFullPath(Path.Combine(folder,"ActorB"));
+        const string path = "Assets/演员.CGRIG2D", moved = "Assets/Resources/演员.cgrig2d";
+        string id = Guid.NewGuid().ToString("N"), changed = Guid.NewGuid().ToString("N");
+        static string Write(string project,string relative,string clip,string? guid)
+        {
+            var file = Path.Combine(project,relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            var rig = Rig2D.Blank();
+            rig.Clips[0].Name = clip;
+            rig.Save(file);
+            if (guid != null) File.WriteAllText(file+".meta",JsonSerializer.Serialize(new { Guid = guid }));
+            return file;
+        }
+        static void Read(string project,string reference,string? expected)
+        {
+            var scene = new Scene();
+            var camera = new GameObject("camera");
+            camera.Add(new CameraComponent());
+            scene.AddObject(camera);
+            for (int i=0;i<2;i++)
+            {
+                var actor = new GameObject($"actor{i}");
+                actor.Add(new Skeleton2DComponent { Asset = reference });
+                scene.AddObject(actor);
+            }
+            using var data = new MemoryStream();
+            SceneFile.WriteText(scene,data);
+            data.Position = 0;
+            var actors = SceneFile.Read(data,null,project).Objects.Select(obj => obj.Get<Skeleton2DComponent>()).OfType<Skeleton2DComponent>().ToArray();
+            Check(actors.Length == 2 && actors.All(a => a.Asset == reference && a.ClipNames.FirstOrDefault() == expected),
+                $"Scene rig {reference} expected {expected ?? "missing"}");
+            if (expected == null) return;
+            actors[0].Seek(.25f);
+            Check(ReferenceEquals(actors[0].Clips,actors[1].Clips) && actors[0].CurrentTime == .25f && actors[1].CurrentTime == 0,
+                "Scene rig data shared, clocks independent");
+        }
+
+        var file = Write(root,path,"First",id);
+        Write(other,moved,"Other",id);
+        Read(root,id.ToUpperInvariant(),"First");
+        Read(other,id,"Other");
+        Read(root,@"assets\演员.cgrig2d","First");
+        Write(root,path,"Fresh",null);
+        Read(root,id,"Fresh");
+        var stamp = File.GetLastWriteTimeUtc(file+".meta");
+        Write(root,path,"Fresh",changed);
+        File.SetLastWriteTimeUtc(file+".meta",stamp);
+        Read(root,id,null);
+        Read(root,changed,"Fresh");
+        Write(root,moved,"Moved",changed);
+        Read(root,changed,null); // two equally ranked byte[] GUIDs
+        Read(root,"演员",null);
+        File.Delete(file);
+        Read(root,changed,"Moved");
+        Read(root,"演员","Moved");
+        Write(root,"Assets/Editor/隐藏.cgrig2d","Editor",id);
+        Read(root,id,null);
+        Read(root,"Assets/Editor/隐藏.cgrig2d",null);
+        Write(root,$"Assets/{id}.cgrig2d","Alias",null);
+        Read(root,id,"Alias");
+        var dashed = Guid.Parse(changed).ToString("D");
+        Write(root,$"Assets/{dashed}.cgrig2d","Dashed",null);
+        Read(root,dashed,"Dashed");
+        Write(root,"Assets/wrong.cg2d","Wrong extension",id);
+        Read(root,id,null); // runtime byte[] GUID outranks the filename but is not a rig
+        Read(root,"Assets/wrong.cg2d",null);
+
+        using (var writer = new GameArchive.Writer(other))
+        using (var input = File.OpenRead(Path.Combine(root,moved)))
+        {
+            writer.Add(new("Game.cgs","",null,1),new MemoryStream([1]));
+            writer.Add(new(moved,id,null,input.Length),input);
+            writer.Finish();
+        }
+        using (GameFiles.Mount(other))
+        {
+            Read(other,id,"Moved");
+            Read(other,moved,"Moved");
+        }
+        Read(other,id,"Other");
+    }
+
     internal static void Run(string root)
     {
         Transforms();
@@ -135,5 +220,7 @@ internal static class Rig2DTests
         InvalidData();
         Storage(root);
         Console.WriteLine("PASS  2D skeletal poses / slot transforms / curves / validation / revision conflicts");
+        SceneLinks(root);
+        Console.WriteLine("PASS  2D scene rigs / independent clocks / project roots / live edits / conflicts / aliases / packed assets");
     }
 }

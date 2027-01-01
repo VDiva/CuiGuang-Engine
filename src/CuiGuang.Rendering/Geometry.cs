@@ -100,18 +100,22 @@ public sealed partial class Renderer
         head = index;
     }
 
-    private static (GpuMesh Mesh, IndexSet Geometry, float Kind, ShadowMask Mask) ShadowKeyFor(in DrawCommand draw) =>
-        (draw.Mesh, draw.Geometry, draw.Data.Material.W,
-            new ShadowMask(draw.Data.RenderFlags.Y, draw.Data.Tint, draw.Data.Uv,
-                draw.Albedo, draw.Data.Material.Y, draw.Orm, draw.Data.Motion));
+    private static (GpuMesh Mesh, IndexSet Geometry, float Kind, ShadowMask Mask) ShadowKeyFor(
+        ShadowCascade cascade, in ShadowCaster caster) =>
+        (caster.Mesh, caster.Geometry, caster.Kind, cascade.Mask(caster));
 
     // Only reflective shadow maps need the full tint of opaque casters.
-    private void DrawShadowBatches(List<DrawCommand> draws, ID3D11VertexShader single, ID3D11VertexShader instanced, bool reflective)
+    private void DrawShadowBatches(ShadowCascade cascade, ID3D11VertexShader single, ID3D11VertexShader instanced)
     {
+        bool reflective = cascade.Reflective;
         bool cutout = false;
         ID3D11ShaderResourceView? texture = null, orm = null;
-        void Submit(in DrawCommand command, int count, uint first = 0)
+        void Submit(in ShadowCaster caster, int count, uint first = 0)
         {
+            // Preserve batch order. An instanced batch may straddle the
+            // repair rectangle even when its first instance lies outside.
+            if (count == 1 && cascade.Region.Valid && !cascade.Intersects(caster)) return;
+            var command = cascade.Command(caster);
             if (!reflective && cutout != (command.Data.RenderFlags.Y > 0 || command.Data.Motion.W > 0))
             {
                 cutout = !cutout;
@@ -120,28 +124,44 @@ public sealed partial class Renderer
             if (texture != command.Albedo) _context.PSSetShaderResource(1, (texture = command.Albedo)!);
             if (orm != command.Orm) _context.PSSetShaderResource(5, (orm = command.Orm)!);
             Draw(command, count, single, firstInstance: first);
+            ShadowDrawCalls++;
         }
-        var commands = CollectionsMarshal.AsSpan(draws);
+        var commands = CollectionsMarshal.AsSpan(cascade.Draws);
         if (!_instancing || commands.Length < 2)
         {
             foreach (ref readonly var draw in commands) Submit(draw, 1);
-            ShadowDrawCalls += commands.Length;
             return;
         }
         if (_links.Length < commands.Length) Array.Resize(ref _links, Math.Max(_links.Length * 2, commands.Length));
-        _shadowHeads.Clear();
-        for (int i = commands.Length - 1; i >= 0;)
+        bool sun = cascade == _near || cascade == _far;
+        bool cache = sun && commands.Length is >= 128 and <= BatchSize * 2;
+        if (cache && cascade.LinksValid)
+            cascade.Links.AsSpan(0, commands.Length).CopyTo(_links);
+        else
         {
-            var key = ShadowKeyFor(commands[i]);
-            ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(_shadowHeads, key, out bool found);
-            do
+            _shadowHeads.Clear();
+            for (int i = commands.Length - 1; i >= 0;)
             {
-                LinkInstance(i, ref head, found);
-                found = true;
-                i--;
+                var key = ShadowKeyFor(cascade, commands[i]);
+                ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(_shadowHeads, key, out bool found);
+                do
+                {
+                    LinkInstance(i, ref head, found);
+                    found = true;
+                    i--;
+                }
+                while (i >= 0 && commands[i].Mesh == key.Mesh && ShadowKeyFor(cascade, commands[i]).Equals(key));
             }
-            while (i >= 0 && commands[i].Mesh == key.Mesh && ShadowKeyFor(commands[i]).Equals(key));
+            if (cache)
+            {
+                if (cascade.Links.Length < commands.Length)
+                    cascade.Links = new (int, int)[Math.Min(BatchSize * 2, Math.Max(commands.Length, cascade.Links.Length * 2))];
+                _links.AsSpan(0, commands.Length).CopyTo(cascade.Links);
+                cascade.LinksValid = true;
+            }
         }
+        var retained = sun && commands.Length >= 128 ? LargestPage(commands.Length) : (Start: -1, Count: 0);
+        InstancePage? page = null;
         bool batch = false;
         int pageEnd = 0;
         uint offset = 0;
@@ -156,12 +176,18 @@ public sealed partial class Renderer
             }
             if (batch && i >= pageEnd)
             {
-                pageEnd = UploadPage(commands, i);
+                page = i != retained.Start ? null : cascade == _near ? _nearPage : _farPage;
+                pageEnd = UploadPage(default, i, default, page, retained.Count, cascade);
                 offset = 0;
             }
-            Submit(commands[i], count, batch ? offset : 0);
+            if (batch && page != null)
+            {
+                _context.VSSetShaderResource(11, page.Input);
+                try { Submit(commands[i], count, offset); }
+                finally { _context.VSSetShaderResource(11, _instanceView); }
+            }
+            else Submit(commands[i], count, batch ? offset : 0);
             if (batch) offset += (uint)count;
-            ShadowDrawCalls++;
         }
     }
 
@@ -187,7 +213,10 @@ public sealed partial class Renderer
         var commands = CollectionsMarshal.AsSpan(draws);
         if (commands.IsEmpty) return;
         int length = order.IsEmpty ? commands.Length : order.Length;
-        if (_instancing)
+        // The main view can share one command for many identical meshes. Its
+        // sorted span already provides the exact batch order, without links.
+        bool shared = _instancing && commands.Length == 1 && order.Length >= 128;
+        if (_instancing && !shared)
         {
             if (_links.Length < length) Array.Resize(ref _links, Math.Max(_links.Length * 2, length));
             for (int i = length - 1; i >= 0;)
@@ -207,6 +236,9 @@ public sealed partial class Renderer
                 }
             }
         }
+        var retained = _instancing && !shared && order.Length >= 128
+            ? LargestPage(order.Length) : (Start: -1, Count: 0);
+        bool cachedPage = false;
         bool batch = false;
         int pageEnd = 0;
         uint offset = 0;
@@ -214,7 +246,8 @@ public sealed partial class Renderer
         ID3D11ShaderResourceView? albedo = null, normal = null, orm = null;
         for (int i = 0; i < length; i++)
         {
-            int count = _instancing ? _links[i].Count : 1;
+            int count = shared ? (i == 0 ? (length - 1) % BatchSize + 1 : BatchSize)
+                : _instancing ? _links[i].Count : 1;
             if (count == 0) continue;
             ref readonly var draw = ref commands[CommandAt(order, i)];
             if (!wireframe && doubleSided != draw.DoubleSided)
@@ -229,9 +262,15 @@ public sealed partial class Renderer
             }
             if (batch)
             {
-                if (i >= pageEnd)
+                if (shared)
                 {
-                    pageEnd = UploadPage(commands, i, order);
+                    UploadShared(commands, order.Slice(i, count), i + count == length);
+                    offset = 0;
+                }
+                else if (i >= pageEnd)
+                {
+                    cachedPage = i == retained.Start;
+                    pageEnd = UploadPage(commands, i, order, cachedPage ? _opaquePage : null, retained.Count);
                     offset = 0;
                 }
                 InstancedObjects += count;
@@ -242,8 +281,15 @@ public sealed partial class Renderer
             // A split at BatchSize can leave one shared instance on its own.
             // The non-instanced shader takes its pose from the object constants.
             if (!batch && !order.IsEmpty && order[i].Item >= 0) DrawSharedSingle(draw, order[i]);
+            else if (batch && (cachedPage || shared && i + count == length))
+            {
+                _context.VSSetShaderResource(11, _opaquePage.Input);
+                try { Draw(draw, count, firstInstance: offset); }
+                finally { _context.VSSetShaderResource(11, _instanceView); }
+            }
             else Draw(draw, count, firstInstance: batch ? offset : 0);
             if (batch) offset += (uint)count;
+            if (shared) i += count - 1;
             DrawCalls++;
         }
     }
@@ -260,7 +306,8 @@ public sealed partial class Renderer
     // Preserve strict back-to-front order for transparent draws; batch only consecutive identical keys.
     private void DrawTransparentBatches(bool wireframe, ID3D11DepthStencilView? waves = null, bool depthOnly = false)
     {
-        bool batch = false, testingWaves = false;
+        var activeShader = _mainVS;
+        bool testingWaves = false;
         bool? doubleSided = null;
         ID3D11ShaderResourceView? albedo = null, normal = null, orm = null;
         var commands = CollectionsMarshal.AsSpan(_transparent);
@@ -282,25 +329,31 @@ public sealed partial class Renderer
                 _context.OMSetDepthStencilState(testingWaves ? _skyDepth : _transparentDepth);
             }
             int count = 1;
+            bool sprite = _instancing && IsAtlasSprite(draw);
             if (_instancing)
             {
-                var key = KeyFor(draw);
-                while (i + count < commands.Length && count < BatchSize && KeyFor(commands[i + count]) == key)
+                var key = TransparentKey(draw, sprite);
+                while (i + count < commands.Length && count < BatchSize)
+                {
+                    ref readonly var next = ref commands[i + count];
+                    if (IsAtlasSprite(next) != sprite || TransparentKey(next, sprite) != key) break;
                     count++;
+                }
             }
             if (!wireframe && doubleSided != draw.DoubleSided)
             {
                 doubleSided = draw.DoubleSided;
                 _context.RSSetState(draw.DoubleSided ? _doubleSided : _solid);
             }
-            if (batch != (count > 1))
+            var shader = count == 1 ? _mainVS : sprite ? SpriteBatchShader() : _batchVS;
+            if (activeShader != shader)
             {
-                batch = count > 1;
-                _context.VSSetShader(batch ? _batchVS : _mainVS);
+                activeShader = shader;
+                _context.VSSetShader(shader);
             }
-            if (batch)
+            if (count > 1)
             {
-                UploadConsecutiveInstances(commands, i, count);
+                UploadConsecutiveInstances(commands, i, count, sprite);
                 if (!depthOnly) InstancedObjects += count;
             }
             if (!depthOnly)
@@ -315,8 +368,9 @@ public sealed partial class Renderer
         }
     }
 
-    private unsafe void UploadConsecutiveInstances(ReadOnlySpan<DrawCommand> draws, int start, int count)
+    private unsafe void UploadConsecutiveInstances(ReadOnlySpan<DrawCommand> draws, int start, int count, bool sprite)
     {
+        var clock = StartMeasure();
         _instanceUploads++;
         var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
         try
@@ -325,49 +379,73 @@ public sealed partial class Renderer
             for (int i = 0; i < count; i++)
             {
                 ref readonly var draw = ref draws[start + i];
-                poses[i] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
+                var normal = draw.Data.NormalMatrix;
+                if (sprite) PackSpriteUV(ref normal, draw.Data.Uv);
+                poses[i] = new Pose { World = draw.Data.World, Normal = normal, Tint = draw.Data.Tint };
             }
         }
         finally { _context.Unmap(_instanceBuffer, 0); }
+        instanceUploadBytes += count * Unsafe.SizeOf<Pose>();
+        instanceTicks += Elapsed(clock);
     }
 
-    // Pack complete batches, in draw order, into the existing dynamic buffer.
-    // Singletons read object constants and never consume a page slot.
-    private unsafe int UploadPage(ReadOnlySpan<DrawCommand> draws, int start,
-        ReadOnlySpan<OpaqueEntry> order = default)
+    // Pack complete batches in submission order. For a retained page, the
+    // exact pose sequence determines the update range independently of cached
+    // group membership, light projection, material or scene identity.
+    private unsafe int UploadPage(ReadOnlySpan<DrawCommand> draws, int start, ReadOnlySpan<OpaqueEntry> order,
+        InstancePage? page, int capacity, ShadowCascade? shadow = null)
     {
-        _instanceUploads++;
-        int end = order.IsEmpty ? draws.Length : order.Length;
-        var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
+        var clock = StartMeasure();
+        int used = 0;
+        var casters = shadow == null ? default : CollectionsMarshal.AsSpan(shadow.Draws);
+        int end = shadow != null ? casters.Length : order.IsEmpty ? draws.Length : order.Length;
+        int head = start;
+        Span<Pose> poses = default;
+        if (page != null) page.Begin(this, capacity);
+        else
+        {
+            var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
+            poses = new Span<Pose>(mapped.DataPointer.ToPointer(), BatchSize);
+        }
         try
         {
-            var poses = new Span<Pose>(mapped.DataPointer.ToPointer(), BatchSize);
-            int used = 0;
-            for (int head = start; head < end; head++)
+            for (; head < end; head++)
             {
                 int count = _links[head].Count;
                 if (count < 2) continue;
-                if (used + count > poses.Length) return head;
+                if (used + count > BatchSize) break;
                 for (int index = head; index >= 0; index = _links[index].Next)
                 {
-                    if (!order.IsEmpty && order[index].Item >= 0)
+                    Pose pose;
+                    if (shadow != null)
                     {
-                        int item = order[index].Item;
-                        poses[used++] = new Pose { World = _bounds[item].World, Normal = _items[item].Normal, Tint = order[index].Tint };
+                        ref readonly var caster = ref casters[index];
+                        pose = new Pose { World = caster.World, Tint = shadow.Mask(caster).Tint };
                     }
+                    else if (!order.IsEmpty)
+                        pose = SharedPose(draws[order[index].Command], order[index]);
                     else
                     {
-                        ref readonly var draw = ref draws[CommandAt(order, index)];
-                        poses[used++] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
+                        ref readonly var draw = ref draws[index];
+                        pose = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
                     }
+                    if (page != null) page.Add(pose);
+                    else poses[used] = pose;
+                    used++;
                 }
-                if (used == poses.Length) return head + 1;
+                if (used == BatchSize) { head++; break; }
             }
-            return end;
         }
-        finally { _context.Unmap(_instanceBuffer, 0); }
+        finally { if (page == null) _context.Unmap(_instanceBuffer, 0); }
+        if (page != null) page.Flush(this);
+        else
+        {
+            _instanceUploads++;
+            instanceUploadBytes += used * Unsafe.SizeOf<Pose>();
+        }
+        instanceTicks += Elapsed(clock);
+        return head;
     }
-
     private static int DetailLevel(Vector3 distances, float distance)
     {
         if (distances.Z > 0 && distance >= distances.Z) return -1;

@@ -234,28 +234,56 @@ public static partial class UiInput
         if (!tab && !submit && axis == 0) return;
         foreach (var controller in session.Scene.Objects)
         {
-            if (!controller.ActiveInHierarchy ||
-                controller.Components.FirstOrDefault(c=>c is UiControllerComponent {Enabled:true,Kind:UiControllerKind.EventSystem})
-                    is not UiControllerComponent {Navigation:true} system ||
-                !controller.Components.Any(c=>c is UiControllerComponent {Enabled:true,Kind:UiControllerKind.StandaloneInputModule})) continue;
+            if (!controller.ActiveInHierarchy) continue;
+            UiControllerComponent? system = null;
+            bool module = false;
+            foreach (var component in controller.Components)
+            {
+                if (component is not UiControllerComponent { Enabled:true } ctrl) continue;
+                if (ctrl.Kind == UiControllerKind.EventSystem) system ??= ctrl;
+                if (ctrl.Kind == UiControllerKind.StandaloneInputModule) module = true;
+            }
+            if (system is not { Navigation:true } || !module) continue;
 
             var state = focus.GetOrCreateValue(session);
-            GameObject? selected = state.Selected ?? session.Scene.Objects.FirstOrDefault(o => system.FirstSelected != null && o.ScriptId == system.FirstSelected);
-            var list = new List<(GameObject Owner, HudComponent Hud)>();
+            GameObject? selected = state.Selected;
+            if (selected == null && system.FirstSelected is { } id)
+                foreach (var obj in session.Scene.Objects)
+                    if (obj.ScriptId == id) { selected = obj; break; }
+
+            // Keep only the neighbors needed for this key. A missing or no
+            // longer selectable focus starts at the first eligible control.
+            (GameObject Owner,HudComponent Hud)? first = null, last = null, pick = null;
+            bool takeNext = false, wrapBack = false;
             foreach (var obj in session.Scene.Objects)
-                if (obj.ActiveInHierarchy && Allows(obj,false) &&
-                    obj.Components.OfType<HudComponent>().FirstOrDefault(h=>h.Enabled && h.Interactable && (!h.OnlyOnWin || session.Won) && Clickable(h)) is { } item)
-                    list.Add((obj,item));
-            if (list.Count == 0) return;
-            int i = list.FindIndex(x=>x.Owner == selected);
-            if (i >= 0 && axis != 0 && list[i].Hud.Widget is {Kind: UiKind.Slider} slider)
             {
-                SetSlider(list[i].Hud, slider.Value + axis * (slider.WholeNumbers ? 1 : (slider.Max - slider.Min) / 10));
-                return;
+                if (!obj.ActiveInHierarchy) continue;
+                HudComponent? item = null;
+                foreach (var component in obj.Components)
+                    if (component is HudComponent { Enabled:true, Interactable:true } hud &&
+                        (!hud.OnlyOnWin || session.Won) && Clickable(hud)) { item = hud; break; }
+                if (item == null || !Allows(obj,false)) continue;
+                first ??= (obj,item);
+                if (selected == null || takeNext) { pick = (obj,item); break; }
+                if (!wrapBack && obj == selected)
+                {
+                    if (axis != 0 && item.Widget is {Kind: UiKind.Slider} slider)
+                    {
+                        SetSlider(item, slider.Value + axis * (slider.WholeNumbers ? 1 : (slider.Max - slider.Min) / 10));
+                        return;
+                    }
+                    if (axis < 0)
+                    {
+                        if (last.HasValue) { pick = last; break; }
+                        wrapBack = true;
+                    }
+                    else if (tab || axis > 0) takeNext = true;
+                    else { pick = (obj,item); break; }
+                }
+                last = (obj,item);
             }
-            if (i < 0) i = 0;
-            else if (tab || axis != 0) i = (i + (axis < 0 ? -1 : 1) + list.Count) % list.Count;
-            var (owner, spec) = list[i];
+            if ((pick ?? (wrapBack ? last : first)) is not { } result) return;
+            var (owner, spec) = result;
             state.Selected = owner;
             if (submit) Activate(session,owner,spec,.5f,.5f,pointer:false);
             return;

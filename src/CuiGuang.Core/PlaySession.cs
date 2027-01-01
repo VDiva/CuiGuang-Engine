@@ -137,6 +137,7 @@ public sealed partial class PlaySession : IDisposable
             catch { }
             finally
             {
+                ReleaseVirtualLists();
                 ResetWindows();
                 Tweens.Clear();
                 foreach (var request in VideoStreams) request.StopStream(stopping: true);
@@ -344,6 +345,7 @@ public sealed partial class PlaySession : IDisposable
         }
         finally
         {
+            ReleaseVirtualLists();
             ResetWindows();
             Tweens.Clear();
             Input.ResetPointerState();

@@ -52,6 +52,11 @@ internal static class InspectorColors
     public static IEnumerable<InspectorProperty> MeshFields(GameObject owner)
     {
         if (owner.Meshes.Count == 0) yield break;
+        if (owner.MaterialSlots.Count == 0)
+        {
+            yield return Argb("Tint", "材质颜色叠加", owner.Tint);
+            yield break;
+        }
         var slots = owner.MaterialSlots.Where(p => p.Key < owner.Meshes.Count && p.Value.Tint.HasValue)
             .OrderBy(p => p.Key).ToArray();
         if (slots.Length < owner.Meshes.Count)

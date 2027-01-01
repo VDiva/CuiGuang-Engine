@@ -14,6 +14,7 @@ impl Studio {
             return;
         }
         self.wide = false;
+        self.close_diagnostics();
         self.session.drawer_closed = false;
         if !self.session.profiling || self.session.review.is_some() {
             self.session.close_review();
@@ -113,6 +114,34 @@ impl Studio {
                     }),
             )
             .child(
+                label("渲染 CSV", if ready { BLUE } else { MUTED })
+                    .id("render-csv")
+                    .when(ready, |b| {
+                        b.cursor_pointer().on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(p) = s.session.profile.as_ref() {
+                                match p.write_render_frames() {
+                                    Ok(path) => cx.reveal_path(&path),
+                                    Err(e) => s.error(e.to_string()),
+                                }
+                            }
+                        }))
+                    }),
+            )
+            .children(
+                [("textures", "图集引用"), ("navigation", "导航路径")]
+                    .into_iter()
+                    .map(|(section, text)| {
+                        label(text, if live { BLUE } else { MUTED })
+                            .id(section)
+                            .when(live, |b| {
+                                b.cursor_pointer().on_click(cx.listener(move |s, _, _, cx| {
+                                    s.request_diagnostics(section, 0, None);
+                                    cx.notify();
+                                }))
+                            })
+                    }),
+            )
+            .child(
                 label("场景体检", if can_scan { GREEN } else { MUTED })
                     .id("profile-audit")
                     .tooltip(|_, cx| {
@@ -133,6 +162,169 @@ impl Studio {
                 .overflow_x_scroll()
                 .child(bar),
         )
+    }
+
+    pub(crate) fn close_diagnostics(&mut self) {
+        if self.session.perf.diagnostics.take().is_some() {
+            self.viewport.post(json!({"op":"endDiagnostics"}));
+        }
+    }
+
+    pub(crate) fn request_diagnostics(
+        &mut self,
+        section: &str,
+        page: usize,
+        address: Option<&str>,
+    ) {
+        if self.inspector_ready() && self.session.profiling && self.session.review.is_none() {
+            self.request(
+                json!({"op":"runtimeDiagnostics","section":section,"page":page,"address":address}),
+            );
+        }
+    }
+
+    pub(super) fn diagnostics_panel(&self, cx: &mut Context<Self>) -> Div {
+        let report = self.session.perf.diagnostics.as_ref().unwrap();
+        let page = report.page;
+        let nav = report.section == "navigation";
+        let title = match report.section.as_str() {
+            "navigation" => "导航路径",
+            "references" => "引用对象",
+            _ => "图集引用",
+        };
+        let mut bar = row()
+            .h(px(27.))
+            .px_2()
+            .gap_3()
+            .flex_none()
+            .bg(rgb(HEAD))
+            .child(label(
+                format!("{title}    {} / {}", page + 1, report.pages),
+                TEXT,
+            ))
+            .child(
+                label("返回帧分析", BLUE)
+                    .id("diagnostics-back")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.close_diagnostics();
+                        cx.notify();
+                    })),
+            );
+        for (id, text, next) in [
+            ("diag-prev", "上一页", page.checked_sub(1)),
+            (
+                "diag-next",
+                "下一页",
+                (page + 1 < report.pages).then_some(page + 1),
+            ),
+            ("diag-refresh", "刷新", Some(page)),
+        ] {
+            if let Some(next) = next {
+                let section = report.section.clone();
+                let address = report.address.clone();
+                bar = bar.child(
+                    label(text, BLUE)
+                        .id(id)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.request_diagnostics(&section, next, address.as_deref());
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        if report.section == "references" {
+            bar = bar.child(
+                label("返回图集", BLUE)
+                    .id("diag-textures")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.request_diagnostics("textures", 0, None);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut body = column().gap_1().p_2().child(info(
+            "diagnostics-summary",
+            report.summary.clone(),
+            GREEN,
+        ));
+        for (i, item) in report.rows.iter().enumerate() {
+            let text = item.title.clone();
+            let mut line = row().h(px(25.)).flex_none().gap_2().child(
+                label(text.clone(), if item.pinned { GOLD } else { TEXT })
+                    .id(("diag-row", i))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .tooltip(move |_, cx| cx.new(|_| FieldHint(text.clone())).into()),
+            );
+            if let Some(address) = item.address.clone() {
+                line = line.child(
+                    label("引用对象", BLUE)
+                        .id(("diag-refs", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.request_diagnostics("references", 0, Some(&address));
+                            cx.notify();
+                        })),
+                );
+            }
+            if let (Some(id), Some(key)) = (item.id, item.key) {
+                if nav {
+                    let pin = if item.pinned { -1 } else { id as i64 };
+                    line=line.child(label(if item.pinned {"隐藏路径"} else {"显示路径"},GREEN)
+                        .id(("diag-show",i)).cursor_pointer()
+                        .on_click(cx.listener(move|s,_,_,cx|{
+                            if s.inspector_ready() && s.session.profiling && s.session.review.is_none(){
+                                s.request(json!({"op":"runtimeDiagnostics","section":"navigation","page":page,"pin":pin,"key":key}));
+                                cx.notify();
+                            }
+                        })));
+                }
+                if !self.session.playing
+                    && self.doc.nodes.get(id).is_some_and(|n| n.view_key == key)
+                {
+                    line = line.child(
+                        label("定位", BLUE)
+                            .id(("diag-locate", i))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if s.inspector_ready()
+                                    && !s.session.playing
+                                    && s.doc.nodes.get(id).is_some_and(|n| n.view_key == key)
+                                {
+                                    s.select(id);
+                                    if s.doc.id == id && !s.session.game {
+                                        s.viewport.post(json!({"op":"focus"}));
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
+            body = body.child(line);
+        }
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("diag-toolbar")
+                    .flex_none()
+                    .overflow_x_scroll()
+                    .child(bar),
+            )
+            .child(
+                div()
+                    .id((title, page))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
     }
 
     pub(super) fn inspection_panel(&self, cx: &mut Context<Self>) -> Div {

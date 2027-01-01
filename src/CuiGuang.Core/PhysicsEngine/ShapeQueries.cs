@@ -17,6 +17,7 @@ public sealed partial class Physics
         public Vector3 Center, Half;
         int[] triangles = [];
         int[]? hull;
+        World.PickBox[]? blocks;
 
         public static MeshGeometry For(GameObject owner)
         {
@@ -30,6 +31,7 @@ public sealed partial class Physics
         {
             sources = owner.Meshes.ToArray();
             hull = null;
+            blocks = null;
             var points = new List<Vector3>();
             var indices = new List<int>();
             var min = new Vector3(float.PositiveInfinity);
@@ -78,6 +80,32 @@ public sealed partial class Physics
         }
 
         public int[] Indices(bool convex) => convex ? hull ??= BuildHull() : triangles;
+
+        // Build only on a ray entering a large triangle mesh. Contiguous
+        // blocks preserve source order, including the normal at a shared edge.
+        public World.PickBox[]? Blocks(int[] indices)
+        {
+            const int stride = 32 * 3;
+            if (indices != triangles || indices.Length < 4 * stride) return null;
+            if (blocks != null) return blocks;
+            var result = new World.PickBox[1 + (indices.Length - 1) / stride];
+            for (int i = 0; i < result.Length; i++)
+            {
+                int start = i * stride;
+                int end = start + Math.Min(stride, indices.Length - start);
+                var min = Vertices[indices[start]];
+                var max = min;
+                for (int j = start + 1; j < end; j++)
+                {
+                    var point = Vertices[indices[j]];
+                    min = Vector3.Min(min, point);
+                    max = Vector3.Max(max, point);
+                }
+                var pad = (Vector3.Max(Vector3.Abs(min), Vector3.Abs(max)) + Vector3.One) * 1e-5f;
+                result[i] = new(min - pad, max + pad, start, end);
+            }
+            return blocks = result;
+        }
     }
 
     static bool RayHitShape(GameObject obj, ColliderComponent col, Vector3 origin, Vector3 direction,
@@ -107,16 +135,31 @@ public sealed partial class Physics
                 normal = default;
                 if (!RayHitCollider(o, d, geometry.Center, geometry.Half, Quaternion.Identity, false, 0, out _, out _)) return false;
                 var points = geometry.Vertices;
-                for (int i = 0; i < indices.Length; i += 3)
+                var blocks = geometry.Blocks(indices);
+                var error = Vector3.Abs(o) * 1e-5f;
+                for (int block = 0; block < (blocks?.Length ?? 1); block++)
                 {
-                    var a = points[indices[i]];
-                    var b = points[indices[i + 1]];
-                    var c = points[indices[i + 2]];
-                    if (!Triangle.RayTest(a, b, c, o, d, out var t, out var n) &&
-                        !Triangle.RayTest(c, b, a, o, d, out t, out n)) continue;
-                    if (t >= distance) continue;
-                    distance = t;
-                    normal = n;
+                    int start = 0, end = indices.Length;
+                    if (blocks != null)
+                    {
+                        var box = blocks[block];
+                        // Allow for cancellation when the ray starts far from a small surface.
+                        box = box with { Min = box.Min - error, Max = box.Max + error };
+                        if (!box.Intersects(o, d, 0, float.PositiveInfinity)) continue;
+                        start = box.Start;
+                        end = box.End;
+                    }
+                    for (int i = start; i < end; i += 3)
+                    {
+                        var a = points[indices[i]];
+                        var b = points[indices[i + 1]];
+                        var c = points[indices[i + 2]];
+                        if (!Triangle.RayTest(a, b, c, o, d, out var t, out var n) &&
+                            !Triangle.RayTest(c, b, a, o, d, out t, out n)) continue;
+                        if (t >= distance) continue;
+                        distance = t;
+                        normal = n;
+                    }
                 }
                 if (!float.IsFinite(distance)) return false;
                 normal = Vector3.Normalize(Vector3.TransformNormal(normal, Matrix4x4.Transpose(inverse)));

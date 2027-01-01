@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace CuiGuang.Core;
 
@@ -30,6 +31,7 @@ public static partial class UiLayout
     /// Complete the width pass first so wrapping and grid rows use the final width.</summary>
     public static void Rebuild(Scene scene, float width, float height) => Ensure(scene, width, height, force:true);
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static void Ensure(Scene scene, float width, float height, bool force = false)
     {
         if (!(width > 0 && height > 0) || !float.IsFinite(width + height)) return;
@@ -37,8 +39,8 @@ public static partial class UiLayout
         scene.HasDrivenRects = false;
         foreach (var owner in scene.Objects)
         {
-            if (owner.Components.Count == 0 || owner.Get<RectTransformComponent>() is not {} rect ||
-                owner.Parent?.Get<RectTransformComponent>() != null || !owner.ActiveInHierarchy) continue;
+            if (owner.Components.Count == 0 || RectOf(owner) is not {} rect ||
+                owner.Parent is {} parent && RectOf(parent) != null || !owner.ActiveInHierarchy) continue;
             var tree = rect.Layout ??= new Node(rect);
             var size = new Vector2(width, height);
             var canvas = owner.Get<CanvasComponent>();
@@ -61,6 +63,13 @@ public static partial class UiLayout
         }
     }
 
+    // The authored rectangle normally precedes the visual. Preserve the
+    // first-enabled rule for unordered lists and disabled duplicates.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static RectTransformComponent? RectOf(GameObject owner) =>
+        owner.Components is [RectTransformComponent { Enabled: true } first, ..] ? first :
+        owner.Get<RectTransformComponent>();
+
     readonly record struct Demand(float Min, float Preferred, float Flexible);
 
     // Reused by the next pass. A clone never inherits references into this tree.
@@ -71,7 +80,7 @@ public static partial class UiLayout
         UiControllerComponent? group, fitter, element, scroll;
         HudComponent? text;
         Vector2 size, content;
-        Demand demand;
+        Demand demand, lineDemand;
         bool managed;
         public bool Applied, Playing;
         public RectTransformComponent.Rect Placement;
@@ -80,7 +89,7 @@ public static partial class UiLayout
         // references and input versions instead of trusting a scene change stamp.
         Vector2 arrangedSize, pivot;
         CanvasComponent? arrangedCanvas;
-        bool arranged, invalid;
+        bool arranged, invalid, textLeaf;
         long generation;
         static long nextGeneration;
         int groupVersion, fitterVersion, elementVersion, scrollVersion;
@@ -93,8 +102,11 @@ public static partial class UiLayout
             public HudKind Kind;
             public float FontSize, Width = -1;
             public Vector2 Natural, Wrapped;
+            public string? Literal;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool Matches(HudComponent hud) => Measure == MeasureText && Style == hud.TextStyle() &&
-                Kind == hud.Kind && FontSize == hud.FontSize && Display == hud.DisplayText(PlaySession.Current);
+                Kind == hud.Kind && FontSize == hud.FontSize &&
+                (Literal != null && ReferenceEquals(Literal,hud.Text) || Display == hud.DisplayText(PlaySession.Current));
         }
         TextMetrics? metrics;
 
@@ -119,6 +131,7 @@ public static partial class UiLayout
             arranged && Playing == playing && arrangedSize == viewport && arrangedCanvas == canvas &&
             Unchanged(owner, generation, 0);
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         bool Unchanged(GameObject owner, long pass, int depth)
         {
             if (invalid || generation != pass || pivot != rect.Pivot ||
@@ -135,9 +148,22 @@ public static partial class UiLayout
                 for (int i = 0; i < owner.Children.Count; i++)
                 {
                     var child = owner.Children[i];
-                    if (!child.Enabled || child.Get<RectTransformComponent>() is not {} r) continue;
-                    if (index >= children.Count || r.Layout != children[index] ||
-                        !children[index++].Unchanged(child, pass, depth+1)) return false;
+                    if (!child.Enabled || RectOf(child) is not {} r) continue;
+                    if (index >= children.Count) return false;
+                    var node = children[index++];
+                    if (r.Layout != node) return false;
+                    // For plain text rows check the exact two live records
+                    // instead of rediscovering four absent controllers and
+                    // recursively walking a known-empty subtree.
+                    if (node.textLeaf && child.Children.Count == 0 && child.Components.Count == 2)
+                    {
+                        var label = node.text!;
+                        if (node.invalid || node.generation != pass || node.pivot != r.Pivot ||
+                            child.Components[0] != r || child.Components[1] != label ||
+                            !label.Enabled || !label.HasCanvasText() ||
+                            node.metrics != null && !node.metrics.Matches(label)) return false;
+                    }
+                    else if (!node.Unchanged(child, pass, depth+1)) return false;
                 }
                 if (index != children.Count) return false;
             }
@@ -167,6 +193,8 @@ public static partial class UiLayout
             return (group, fitter, element, scroll, text);
         }
 
+        // A single layout change can already visit thousands of nodes.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         bool Collect(GameObject owner, bool playing, int depth, long pass, bool force)
         {
             generation = pass;
@@ -178,7 +206,18 @@ public static partial class UiLayout
             children.Clear();
             items.Clear();
             var previousText = text;
-            (group, fitter, element, scroll, text) = ControlsFor(owner);
+            if (owner.Children.Count == 0 && owner.Components.Count == 2 && owner.Components[0] == rect &&
+                owner.Components[1] is HudComponent { Enabled: true } label && label.HasCanvasText())
+            {
+                textLeaf = true;
+                group = fitter = element = scroll = null;
+                text = label;
+            }
+            else
+            {
+                textLeaf = false;
+                (group, fitter, element, scroll, text) = ControlsFor(owner);
+            }
             if (force || previousText != text || metrics != null && !metrics.Matches(text!)) metrics = null;
             if (scroll != null) scroll.FittedContent = null;
             groupVersion = group?.LayoutVersion ?? 0;
@@ -190,7 +229,7 @@ public static partial class UiLayout
             for (int i = 0; i < owner.Children.Count; i++)
             {
                 var child = owner.Children[i];
-                if (!child.Enabled || child.Get<RectTransformComponent>() is not {} r) continue;
+                if (!child.Enabled || RectOf(child) is not {} r) continue;
                 var node = r.Layout ??= new Node(r);
                 active |= node.Collect(child, playing, depth+1, pass, force);
                 children.Add(node);
@@ -213,6 +252,7 @@ public static partial class UiLayout
         float Gaps(int axis) => Math.Max(0,items.Count - 1) * group!.Spacing[axis];
         float Fitted(int axis) => Fit(axis) == UiFitMode.MinSize ? demand.Min : demand.Preferred;
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void Measure(int axis)
         {
             foreach (var child in children) child.Measure(axis);
@@ -228,7 +268,9 @@ public static partial class UiLayout
                         ? GridSpan(1,axis) + Padding(axis) : preferred;
                     demand = new(minimum, preferred, 0);
                 }
-                else demand = LinearDemand(axis);
+                // Arrangement consumes the same children's demands this axis.
+                // Keep the raw total before applying the group's own overrides.
+                else demand = lineDemand = LinearDemand(axis);
             }
             else if (text != null)
             {
@@ -237,6 +279,7 @@ public static partial class UiLayout
                 metrics ??= new TextMetrics
                 {
                     Display = text.DisplayText(PlaySession.Current), Measure = MeasureText, Style = text.TextStyle(),
+                    Literal = text.Text is {} raw && !raw.Contains('{') ? raw : null,
                     Kind = text.Kind, FontSize = text.FontSize,
                     Natural = MeasureText?.Invoke(text,float.PositiveInfinity) ?? EstimateText(text,float.PositiveInfinity)
                 };
@@ -277,6 +320,7 @@ public static partial class UiLayout
 
         float AuthoredLength(int axis) => rect.Authored.SizeDelta[axis];
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         Demand LinearDemand(int axis)
         {
             bool main = Main(axis);
@@ -292,6 +336,7 @@ public static partial class UiLayout
             return new(min + extra, pref + extra, flex);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public void Arrange(int axis, float parentSize, bool canvas = false)
         {
             var authored = rect.Authored;
@@ -335,9 +380,10 @@ public static partial class UiLayout
                 ? offset + length * rect.Pivot.X : -offset - length * (1-rect.Pivot.Y);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         void ArrangeLine(int axis)
         {
-            var total = LinearDemand(axis);
+            var total = lineDemand;
             bool main = Main(axis);
             float available = Math.Max(0,content[axis] - Padding(axis));
             float fraction = total.Preferred > total.Min

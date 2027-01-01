@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 using CuiGuang.Core.Navigation;
@@ -232,13 +233,25 @@ public sealed partial class Physics : IDisposable
         }
     }
 
+    // Reject render-only objects in one pass, before touching the hierarchy
+    // or resolving body mobility. FixedUpdate can replace components directly.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static bool HasPhysicsInput(GameObject obj, bool preparingMotion)
+    {
+        foreach (var component in CollectionsMarshal.AsSpan(obj.Components))
+            if (component is RigidBodyComponent ||
+                (preparingMotion ? component is WaterFlowComponent : component is ColliderComponent))
+                return true;
+        return false;
+    }
+
     void Tick(PlaySession session, float step)
     {
         bodies.Clear(); bounds.Clear(); active.Clear(); moving.Clear();
         int subdivisions = 1;
         foreach (var obj in session.Scene.Objects)
         {
-            if (obj.Components.Count == 0 || !obj.ActiveInHierarchy) continue;
+            if (!HasPhysicsInput(obj, preparingMotion:false) || !obj.ActiveInHierarchy) continue;
             var rb = MovableBody(obj);
             int first = bodies.Count;
             foreach (var component in obj.Components)
@@ -358,7 +371,7 @@ public sealed partial class Physics : IDisposable
         GameObject? camera = null;
         foreach (var obj in scene.Objects)
         {
-            if (obj.Components.Count == 0 || !obj.ActiveInHierarchy) continue;
+            if (!HasPhysicsInput(obj, preparingMotion:true) || !obj.ActiveInHierarchy) continue;
             if (obj.Get<WaterFlowComponent>() is { } flow && WaterFlow.Volume.TryCreate(obj, flow, time, out var volume))
                 water.Add(volume);
             if (MovableBody(obj) is not { } body) continue;
@@ -420,7 +433,7 @@ public sealed partial class Physics : IDisposable
 
         foreach (var obj in session.Scene.Objects)
         {
-            if (obj.Components.Count == 0 || !obj.ActiveInHierarchy) continue;
+            if (!HasPhysicsInput(obj, preparingMotion:false) || !obj.ActiveInHierarchy) continue;
             var col = PrimaryCollider(obj, out bool multiple);
             var rb = col is { Static: true, Trigger: false } ? null : MovableBody(obj);
             if (col == null)
@@ -649,6 +662,8 @@ public sealed partial class Physics : IDisposable
     }
 }
 
+public enum NavPlanReason { None, Initial, Periodic, TargetMoved, Blocked, Retry, SettingsChanged }
+
 /// <summary>
 /// Runtime navigation agent supporting multi-level 3D <see cref="RuntimeNavMesh"/> pathing
 /// and upgraded 8-way diagonal A* with string-pulling path smoothing and crowd separation.
@@ -680,13 +695,29 @@ public sealed partial class NavAgentComponent : GameComponent
         get => assigned?.Capture();
         set => NavMesh = value == null ? null : RuntimeNavMesh.Restore(value);
     }
-    [JsonIgnore] public IReadOnlyList<Vector3> CurrentPath => pathView;
+    // A direct route has one point, already stored in plannedGoal. Materialize
+    // its snapshot on demand, even if the queue has since been consumed.
+    Vector3[] PathSnapshot => pathView ??= [plannedGoal];
+    [JsonIgnore] public IReadOnlyList<Vector3> CurrentPath => PathSnapshot;
+    [JsonIgnore] public int RemainingPathCount => route?.Count ?? 0;
+    [JsonIgnore] public NavPlanReason LastPlanReason { get; private set; }
+    [JsonIgnore] public int PlanCount { get; private set; }
+    [JsonIgnore] public int LastExpandedNodes { get; private set; }
+    [JsonIgnore] public int DeferredPlanSteps { get; private set; }
+    [JsonIgnore] public int LastPlanDelaySteps { get; private set; }
+    [JsonIgnore] public int BlockCount { get; private set; }
+    /// <summary>Last world position at which a proposed movement was rejected.</summary>
+    [JsonIgnore] public Vector3? LastBlockedPosition { get; private set; }
+    [JsonIgnore] public bool IsBlocked { get; private set; }
     internal IReadOnlyList<Vector3> RemainingPath => route is {Count:>0}
-        ? new ArraySegment<Vector3>(pathView,pathView.Length-route.Count,route.Count) : [];
+        ? new ArraySegment<Vector3>(PathSnapshot,PathSnapshot.Length-route.Count,route.Count) : [];
 
     Queue<Vector3>? route;
-    Vector3[] pathView = [];
+    Vector3[]? pathView = [];
+    FailedSearch? failedSearch;
     Vector3 plannedGoal;
+    GameObject? plannedTarget;
+    (float Radius, float Cell, float Stop, bool Smooth) plannedSettings;
     float wait;
 
     public override Component Clone() => new NavAgentComponent
@@ -697,7 +728,7 @@ public sealed partial class NavAgentComponent : GameComponent
         AutoBakeNavMesh = AutoBakeNavMesh, BakedNavMesh = BakedNavMesh
     };
 
-    void ResetPath() { wait = 0; route = null; pathView = []; }
+    void ResetPath() { wait = 0; route = null; pathView = []; failedSearch = null; plannedTarget = null; IsBlocked = false; DeferredPlanSteps = 0; }
 
     void RefreshNavigation(PlaySession session)
     {
@@ -710,6 +741,9 @@ public sealed partial class NavAgentComponent : GameComponent
     public override void Start(GameObject owner)
     {
         ResetPath();
+        PlanCount = BlockCount = LastExpandedNodes = LastPlanDelaySteps = 0;
+        LastPlanReason = NavPlanReason.None;
+        LastBlockedPosition = null;
         if (PlaySession.Current is { } game) RefreshNavigation(game);
     }
 
@@ -717,7 +751,11 @@ public sealed partial class NavAgentComponent : GameComponent
     {
         if (PlaySession.Current is not { } game) return;
         if (owner.Get<LogicAssetsComponent>()?.Agent?.ControlsMotion == true) return;
-        if (game.Scene.AgentTarget(game, Target) is not { ActiveInHierarchy: true } target) return;
+        if (game.Scene.AgentTarget(game, Target) is not { ActiveInHierarchy: true } target)
+        {
+            ResetPath();
+            return;
+        }
         AdvanceTo(game, owner, target, target.WorldPosition, dt, Speed);
     }
 
@@ -731,44 +769,30 @@ public sealed partial class NavAgentComponent : GameComponent
         float distToGoal = use3DNav
             ? Vector3.Distance(goal, owner.WorldPosition)
             : Vector3.Distance(new Vector3(goal.X, owner.WorldPosition.Y, goal.Z), owner.WorldPosition);
-        if (distToGoal <= stop + 1e-4f) { route = null; pathView = []; return; }
+        if (distToGoal <= stop + 1e-4f) { ResetPath(); return; }
 
         wait -= dt;
-        bool needsPlan = wait <= 0 || Vector3.DistanceSquared(plannedGoal, goal) > Math.Max(.25f, CellSize * CellSize);
-        if (needsPlan && use3DNav && route is { Count: > 0 } &&
+        var settings = (Radius,CellSize,StopDistance,SmoothPath);
+        var reason = route == null ? NavPlanReason.Initial :
+            settings != plannedSettings ? NavPlanReason.SettingsChanged :
+            target != plannedTarget || Vector3.DistanceSquared(plannedGoal, goal) > Math.Max(.25f, CellSize * CellSize) ? NavPlanReason.TargetMoved :
+            wait > 0 ? NavPlanReason.None : route.Count == 0 ? NavPlanReason.Retry : NavPlanReason.Periodic;
+        if (reason != NavPlanReason.None && use3DNav && route is { Count: > 0 } &&
             NavMesh!.FindNearestNode(owner.WorldPosition, .02f) < 0)
         {
             // Between levels, snapping to the nearest floor may send a slow agent
             // back to its departure point indefinitely. Finish crossing first.
             wait = .25f;
-            needsPlan = false;
+            reason = NavPlanReason.None;
         }
-        if (route == null || needsPlan)
-        {
-            long stamp = game.ProfileStep ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            int expanded = 0;
-            route ??= new();
-            route.Clear();
-            if (use3DNav)
-            {
-                pathView = NavMesh!.FindPath(owner.WorldPosition, goal, out expanded);
-                foreach (var point in pathView) route.Enqueue(point);
-            }
-            else
-            {
-                var candidates = game.Scene.NavigationCandidates();
-                if (candidates.Count == 0) route.Enqueue(goal);
-                else expanded = (game.Scene.NavigationSearch ??= new()).Plan(this, candidates, owner, target, goal, route);
-                pathView = route.ToArray();
-            }
-            plannedGoal = goal;
-            wait = route.Count == 0 ? .45f : 1.25f;
-            if (stamp != 0) game.RecordPlan(stamp, expanded);
-        }
+        ObstacleIndex? candidates = null;
+        if (reason != NavPlanReason.None)
+            Replan(game, owner, target, goal, use3DNav, reason, ref candidates);
+        if (route is not { Count: > 0 }) return;
 
         float budget = Math.Max(0, speed) * dt;
         float radius = MathF.Max(Radius, AvoidanceRadius);
-        var neighbors = CrowdAvoidance && speed > 1e-4f && budget > 0 && route.Count > 0
+        var neighbors = CrowdAvoidance && speed > 1e-4f && budget > 0
             ? game.Scene.CrowdNeighbors(owner, radius, budget) : null;
         while (budget > 0 && route.TryPeek(out var point))
         {
@@ -792,10 +816,80 @@ public sealed partial class NavAgentComponent : GameComponent
             }
 
             float step = Math.Min(length, Math.Min(budget, distance - stop));
-            if (!owner.TrySetWorldPosition(position + moveDir * step)) break;
+            var next = position + moveDir * step;
+            // Check the actual steered segment, including fast steps spanning
+            // a thin wall. Baked navigation uses its own floor/link semantics.
+            if (!use3DNav && (candidates ??= game.Scene.NavigationCandidates()).Blocked(this,owner,target,next))
+            {
+                BlockCount++;
+                LastBlockedPosition = position;
+                Replan(game, owner, target, goal, false, NavPlanReason.Blocked, ref candidates);
+                return;
+            }
+            if (!owner.TrySetWorldPosition(next)) break;
+            IsBlocked = false;
             budget -= step;
             if (length <= step + .0001f) route.Dequeue();
         }
     }
 
+    void Replan(PlaySession game, GameObject owner, GameObject? target, Vector3 goal, bool use3DNav,
+        NavPlanReason reason, ref ObstacleIndex? candidates)
+    {
+        long stamp = game.ProfileStep ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        int expanded = 0;
+        if (use3DNav)
+        {
+            failedSearch = null;
+            route ??= new();
+            route.Clear();
+            pathView = NavMesh!.FindPath(owner.WorldPosition, goal, out expanded);
+            foreach (var point in pathView) route.Enqueue(point);
+        }
+        else
+        {
+            candidates ??= game.Scene.NavigationCandidates();
+            bool detour = candidates.Blocked(this, owner, target, goal);
+            bool refresh = reason is NavPlanReason.Periodic or NavPlanReason.Retry ||
+                (reason == NavPlanReason.Initial && game.Scene.BudgetInitialNavigation);
+            if (detour && refresh && game.Scene.DeferRefresh(DeferredPlanSteps))
+            {
+                // Keep the old route, but AdvanceTo still sweeps the actual
+                // motion. A new obstruction overrides the budget immediately.
+                if (DeferredPlanSteps == 0) wait = 0;
+                DeferredPlanSteps++;
+                return;
+            }
+            route ??= new();
+            route.Clear();
+            if (!detour)
+            {
+                failedSearch = null;
+                route.Enqueue(goal);
+                pathView = null;
+            }
+            else
+            {
+                expanded = (game.Scene.NavigationSearch ??= new()).Detour(this, candidates, owner, target, goal, route,
+                    reason == NavPlanReason.Retry);
+                pathView = route.ToArray();
+                // Continuous target changes must not starve older refreshes.
+                if (refresh) game.Scene.CountSearch(expanded);
+            }
+        }
+        LastPlanDelaySteps = DeferredPlanSteps;
+        DeferredPlanSteps = 0;
+        PlanCount++;
+        LastPlanReason = reason;
+        LastExpandedNodes = expanded;
+        plannedSettings = (Radius,CellSize,StopDistance,SmoothPath);
+        plannedGoal = goal;
+        plannedTarget = target;
+        IsBlocked = route.Count == 0 || reason == NavPlanReason.Blocked;
+        // A queued retry has already waited. Don't add the queue latency
+        // to the next check for a newly opened direct passage.
+        wait = route.Count != 0 ? 1.25f :
+            reason == NavPlanReason.Retry && LastPlanDelaySteps > 0 ? Math.Max(0, .45f + wait) : .45f;
+        if (stamp != 0) game.RecordPlan(stamp, expanded);
+    }
 }

@@ -24,7 +24,7 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($FailOnRegression -and !$Baseline) { throw '-FailOnRegression requires -Baseline.' }
 if ($Baseline) {
     $previous = Get-Content -LiteralPath $Baseline -Encoding UTF8 -Raw | ConvertFrom-Json
-    if ($previous.schema -ne 1 -or !$previous.metrics) { throw 'Invalid baseline.' }
+    if ($previous.schema -notin 1,2,3 -or !$previous.metrics) { throw 'Invalid baseline.' }
 }
 if (!$OutputDirectory) {
     $OutputDirectory = Join-Path $root "work\perf-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
@@ -43,6 +43,7 @@ $jobs = [ordered]@{
 }
 if ($IncludeGpu) { $jobs['RenderBench'] = 'tests\RenderBench' }
 $bins = @{}
+$hashes = [ordered]@{}
 $samples = @{}
 $system = [ordered]@{
     cpu = $env:PROCESSOR_IDENTIFIER
@@ -67,9 +68,38 @@ function Invoke-Benchmark([string]$Name, [string]$Program, [string[]]$Options, [
     foreach ($line in $lines) {
         if ($line -match '^Simulation backend = (.+)$') {
             $system.backend = $Matches[1]
+        } elseif ($line -match '^Simulation runtime = (.+)$') {
+            $system.runtime = $Matches[1]
         } elseif ($line -match '^(.+) \| (.+x MSAA) \| Rust \| (.+)$') {
             $system.gpu = "$($Matches[1]) $($Matches[2])"
             $system.runtime = $Matches[3]
+        } elseif ($line -match '^Reference \d+ rows n=') {
+            # The full projection is timed alongside the HUD only as a control.
+            continue
+        } elseif ($line -match '^atlas offscreenBytes=(\d+) visibleBytes=(\d+) hotReloadRetained=(\d+) deletedBytes=(\d+)$') {
+            Add-Measurement Atlas offscreen_bytes $Matches[1]
+            Add-Measurement Atlas visible_bytes $Matches[2]
+            Add-Measurement Atlas reload_failures (1-[int]$Matches[3])
+            Add-Measurement Atlas deleted_bytes $Matches[4]
+            $found++
+        } elseif ($line -match '^instances staticUploadedBytes=(\d+) staticReuses=(\d+) movedUploadedBytes=(\d+) movedReuses=(\d+)$') {
+            Add-Measurement Instances static_bytes $Matches[1]
+            Add-Measurement Instances static_misses (4096-[int]$Matches[2])
+            Add-Measurement Instances moved_bytes $Matches[3]
+            Add-Measurement Instances moved_misses (4095-[int]$Matches[4])
+            $found++
+        } elseif ($line -match '^shadow staticBytes=(\d+) movedBytes=(\d+)$') {
+            Add-Measurement Shadows static_bytes $Matches[1]
+            Add-Measurement Shadows moved_bytes $Matches[2]
+            $found++
+        } elseif ($line -match '^mixed selectedBytes=(\d+) materialBytes=(\d+) sortReused8193=(\d+)$') {
+            Add-Measurement Mixed selected_bytes $Matches[1]
+            Add-Measurement Mixed material_bytes $Matches[2]
+            Add-Measurement Mixed sort_misses (1-[int]$Matches[3])
+            $found++
+        } elseif ($line -match '^Refresh (\w+) maxDelay=(\d+) steps minPlans=(\d+)$') {
+            Add-Measurement "Refresh $($Matches[1])" max_delay_steps $Matches[2]
+            $found++
         } elseif ($line -match '^(.+?) n=\d+ (?:p50|median)=[\d.,]+ms p95=([\d.,]+)ms (?:p99=([\d.,]+)ms .*? )?alloc=(\d+)B/step') {
             $case = $Matches[1]
             Add-Measurement $case p95_ms $Matches[2]
@@ -77,9 +107,13 @@ function Invoke-Benchmark([string]$Name, [string]$Program, [string[]]$Options, [
             Add-Measurement $case bytes $Matches[4]
             if ($case -like 'Crowd *' -and $line -match 'activeMedian=([\d.,]+)ms') {
                 Add-Measurement $case replan_ms $Matches[1]
+            } elseif ($case -like 'Projection *' -and $line -match 'projected=(\d+)') {
+                Add-Measurement $case projected_rows $Matches[1]
+            } elseif ($case -like 'Tiles *' -and $line -match 'calls=(\d+)') {
+                Add-Measurement $case rebuilds $Matches[1]
             }
             $found++
-        } elseif ($line -match '^(Undo \d+) p50=[\d.,]+ p95=([\d.,]+) ms B/op=(\d+) utf8=(\d+)') {
+        } elseif ($line -match '^(Undo(?:2|100)? \d+) p50=[\d.,]+ p95=([\d.,]+) ms B/op=(\d+) utf8=(\d+)') {
             Add-Measurement $Matches[1] p95_ms $Matches[2]
             Add-Measurement $Matches[1] bytes $Matches[3]
             Add-Measurement $Matches[1] utf8 $Matches[4]
@@ -104,6 +138,7 @@ try {
         $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
     }
     $commit = if (Get-Command git.exe -ErrorAction SilentlyContinue) { git.exe rev-parse --short HEAD }
+    $dirty = if ($commit) { [bool](git.exe status --porcelain) }
     foreach ($program in $jobs.Keys) {
         $project = $jobs[$program]
         $buildArgs = @('build', $project, '-c', 'Release', '-p:BuildRust=true', '-p:NuGetAudit=false', '-v:q')
@@ -119,20 +154,38 @@ try {
             if ($LASTEXITCODE) { throw "Failed to build $program." }
         }
         if (!(Test-Path -LiteralPath $bins[$program])) { throw "Missing $($bins[$program])" }
+        $folder = Split-Path -Parent $bins[$program]
+        foreach ($file in "$program.dll",'CuiGuang.Core.dll','CuiGuang.Rendering.dll','cuiguang_native.dll') {
+            $binary = Join-Path $folder $file
+            if (Test-Path -LiteralPath $binary) {
+                $hashes["$program/$file"] = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+            }
+        }
     }
     foreach ($round in 1..$Rounds) {
         Invoke-Benchmark crowd SimulationBench @('--require-native','--crowd-long') 4
+        Invoke-Benchmark replans SimulationBench @('--require-native','--replan') 8
         Invoke-Benchmark ui SimulationBench @('--require-native','--ui-list') 3
+        Invoke-Benchmark projection SimulationBench @('--require-native','--ui-projection') 2
+        Invoke-Benchmark obstacles SimulationBench @('--require-native','--obstacles') 2
+        Invoke-Benchmark tiles SimulationBench @('--require-native','--tiles-long') 7
         Invoke-Benchmark frame SimulationBench @('--require-native','--frame') 5
-        Invoke-Benchmark edit CuiGuang.StudioBridge @('--edit-bench') 4
-        if ($IncludeGpu) { Invoke-Benchmark render RenderBench @('--require-rust') 5 }
+        Invoke-Benchmark edit CuiGuang.StudioBridge @('--edit-bench') 6
+        if ($IncludeGpu) {
+            Invoke-Benchmark render RenderBench @('--require-rust') 5
+            Invoke-Benchmark sprites RenderBench @('--sprites') 1
+            Invoke-Benchmark instances RenderBench @('--instances') 3
+        }
     }
-    if (!$system.backend -or ($IncludeGpu -and !$system.gpu)) { throw 'Missing device or simulation backend.' }
+    if (!$system.runtime -or !$system.backend -or ($IncludeGpu -and !$system.gpu)) { throw 'Missing runtime, device or simulation backend.' }
     if ($Baseline) {
         foreach ($key in $system.Keys) {
+            if ($previous.schema -eq 1 -and $key -eq 'runtime' -and !$previous.system.runtime) { continue }
             if ($previous.system.$key -ne $system[$key]) { throw "Baseline configuration differs for $key." }
         }
-        if ($previous.metrics.Count -ne $samples.Count) { throw 'Baseline case count differs.' }
+        foreach ($metric in $previous.metrics) {
+            if (!$samples.ContainsKey($metric.key)) { throw "Missing case $($metric.key)." }
+        }
     }
     $metrics = foreach ($key in ($samples.Keys | Sort-Object)) {
         $values = $samples[$key].ToArray()
@@ -141,18 +194,23 @@ try {
         $value = ($values[[int][math]::Floor(($Rounds-1)/2)] + $values[[int][math]::Floor($Rounds/2)]) / 2
         $reference = $null
         $worse = $false
-        if ($Baseline) {
+        $newCase = $Baseline -and $previous.schema -eq 1 -and $key -match '^(Undo2 |Undo100 |Projection |Obstacles |Tiles |Instances/|Atlas/)'
+        if ($Baseline -and $previous.schema -lt 3 -and
+            $key -match '^(Crowd \d+ (emptyAnimator|narrow|distantX|noRoute)/|Refresh |Tiles runs=32768 bodies=\d+ (mixed|repaint|toggle|substeps)/|Shadows/|Mixed/)') {
+            $newCase = $true
+        }
+        if ($Baseline -and !$newCase) {
             $match = @($previous.metrics | Where-Object key -EQ $key)
             if ($match.Count -ne 1 -or $null -eq $match[0].median) { throw "No unique baseline for $key." }
             $reference = [double]$match[0].median
-            $slack = if ($key.EndsWith('_ms')) { $SlackMs } else { 256 }
+            $slack = if ($key.EndsWith('_ms')) { $SlackMs } elseif ($key -match '/(bytes|utf8)$') { 256 } else { 0 }
             $worse = $value -gt ($reference * (1 + $RegressionPercent / 100) + $slack)
         }
         [pscustomobject]@{key=$key; median=$value; baseline=$reference; regression=$worse; samples=$values}
     }
     $path = Join-Path $OutputDirectory 'summary.json'
     [ordered]@{
-        schema=1; utc=[DateTime]::UtcNow.ToString('o'); commit=$commit; system=$system; rounds=$Rounds
+        schema=3; utc=[DateTime]::UtcNow.ToString('o'); commit=$commit; dirty=$dirty; sha256=$hashes; system=$system; rounds=$Rounds
         regressionPercent=$RegressionPercent; slackMs=$SlackMs; slackBytes=256; metrics=$metrics
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding UTF8
     $metrics | Format-Table key, median, baseline, regression -AutoSize

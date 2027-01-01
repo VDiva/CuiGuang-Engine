@@ -34,6 +34,8 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 [Rust 编辑器操作与构建](src/CuiGuang.StudioRust/README.md) · [性能体检、慢帧分析与回归测试](docs/performance-tools.md) · [原生模块与性能实测](docs/rust-performance.md)
 
+[F8 图集引用与导航路径](docs/performance-tools.md#查看图集与导航) · [批量编辑和撤销](docs/editor-followup.md) · [动态障碍与瓦片碰撞](docs/navigation-optimization.md) · [静态实例与画质](docs/render-followup.md)
+
 ## 关卡与渲染
 
 | 关卡模式 | 多轨时间轴 |

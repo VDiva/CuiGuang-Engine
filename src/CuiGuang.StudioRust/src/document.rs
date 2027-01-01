@@ -286,25 +286,49 @@ impl Document {
 
     pub fn replace_nodes(&mut self, nodes: Vec<Node>, selection: usize) {
         if !self.collapsed.is_empty() {
-            let old_keys = node_keys(&self.nodes);
-            let new_keys = node_keys(&nodes);
-            let new_index: HashMap<_, usize> = new_keys
-                .into_iter()
-                .enumerate()
-                .map(|(i, key)| (key, i))
-                .collect();
-            let same_len = self.nodes.len() == nodes.len();
+            // Bridge view keys follow objects through a structural undo.
+            // Map only folded objects. Renaming, reparenting and inserting a
+            // same-name sibling must not move the fold to a different object.
+            let mut wanted = HashMap::with_capacity(self.collapsed.len());
+            let mut legacy = Vec::new();
+            for &old in &self.collapsed {
+                if let Some(node) = self.nodes.get(old) {
+                    if node.view_key == 0 {
+                        legacy.push(old);
+                    } else {
+                        wanted.insert(node.view_key, old);
+                    }
+                }
+            }
             let mut preserved = HashSet::new();
-            for &old_idx in &self.collapsed {
-                if let Some(key) = old_keys.get(old_idx) {
-                    if let Some(&mapped) = new_index.get(key) {
+            for (i, node) in nodes.iter().enumerate() {
+                if wanted.remove(&node.view_key).is_some() {
+                    preserved.insert(i);
+                    if wanted.is_empty() { break; }
+                }
+            }
+            // A wholly replaced document (e.g. restoring a file) can get a
+            // fresh set of keys. Within the same document a missing key means
+            // deletion, so never transfer a fold to a replacement by index.
+            if !wanted.is_empty() && preserved.is_empty() {
+                let known: HashSet<_> = self.nodes.iter().map(|n| n.view_key).filter(|&k| k != 0).collect();
+                if !nodes.iter().any(|n| known.contains(&n.view_key)) {
+                    legacy.extend(wanted.into_values());
+                }
+            }
+            if !legacy.is_empty() {
+                let mut paths = HashMap::new();
+                let old_keys = node_keys(&self.nodes, &mut paths);
+                let new_keys = node_keys(&nodes, &mut paths);
+                let new_index: HashMap<_, usize> = new_keys.into_iter()
+                    .enumerate().map(|(i, key)| (key, i)).collect();
+                for old in legacy {
+                    if let Some(&mapped) = new_index.get(&old_keys[old]) {
                         preserved.insert(mapped);
-                    } else if same_len
-                        && old_idx < nodes.len()
-                        && nodes[old_idx].parent == self.nodes[old_idx].parent
-                        && nodes[old_idx].source == self.nodes[old_idx].source
-                    {
-                        preserved.insert(old_idx);
+                    } else if self.nodes[old].view_key == 0 && self.nodes.len() == nodes.len()
+                        && nodes[old].view_key == 0 && nodes[old].parent == self.nodes[old].parent
+                        && nodes[old].source == self.nodes[old].source {
+                        preserved.insert(old);
                     }
                 }
             }
@@ -439,9 +463,9 @@ impl Document {
     }
 }
 
-// Compute stable hierarchical keys (ancestor chain of (name, sibling_ordinal))
-// so collapsed branches survive object insertions, deletions, and index shifts.
-fn node_keys(nodes: &[Node]) -> Vec<Vec<(String, usize)>> {
+// Intern each prefix once across both snapshots instead of cloning every
+// ancestor name per node. Parents may follow their children in the file.
+fn node_keys<'a>(nodes: &'a [Node], paths: &mut HashMap<(usize, &'a str, usize), usize>) -> Vec<usize> {
     let mut sibling_counts: HashMap<(i32, &str), usize> = HashMap::new();
     let mut ordinals = Vec::with_capacity(nodes.len());
     for node in nodes {
@@ -451,22 +475,22 @@ fn node_keys(nodes: &[Node]) -> Vec<Vec<(String, usize)>> {
         ordinals.push(*entry);
         *entry += 1;
     }
-    let mut keys = Vec::with_capacity(nodes.len());
+    let mut keys = vec![0; nodes.len()];
+    let mut path = Vec::new();
     for i in 0..nodes.len() {
-        let mut path = Vec::new();
         let mut cursor = i;
-        let mut steps = 0;
-        while steps <= nodes.len() {
-            let node = &nodes[cursor];
-            path.push((node.name.clone(), ordinals[cursor]));
-            if node.parent < 0 || (node.parent as usize) >= nodes.len() {
-                break;
-            }
-            cursor = node.parent as usize;
-            steps += 1;
+        let mut parent = loop {
+            if cursor >= nodes.len() || keys[cursor] == usize::MAX { break 0; }
+            if keys[cursor] != 0 { break keys[cursor]; }
+            keys[cursor] = usize::MAX;
+            path.push(cursor);
+            cursor = nodes[cursor].parent as usize;
+        };
+        while let Some(index) = path.pop() {
+            let next = paths.len() + 1;
+            parent = *paths.entry((parent, &nodes[index].name, ordinals[index])).or_insert(next);
+            keys[index] = parent;
         }
-        path.reverse();
-        keys.push(path);
     }
     keys
 }
@@ -665,6 +689,42 @@ mod tests {
         assert!(!before.same_field(&after, 0, 0));
         after.properties.clear();
         assert!(!before.same_field(&after, 0, 0));
+    }
+
+    #[test]
+    fn collapsed_identity_follows_reparent_and_never_steals_a_replacements_fold() {
+        let node = |key, name, parent| {
+            let mut n = named_node(name, parent);
+            n.view_key = key;
+            n
+        };
+        let mut doc = Document::default();
+        doc.nodes = vec![node(1,"A",-1), node(2,"A",-1), node(3,"leaf",1), node(4,"other",-1)];
+        doc.toggle_branch(1);
+        doc.replace_nodes(vec![node(5,"A",-1), node(1,"A",-1), node(4,"other",-1),
+            node(3,"leaf",4), node(2,"renamed",2)], 0);
+        assert!(doc.is_collapsed(4) && !doc.is_collapsed(1));
+        doc.replace_nodes(vec![node(5,"A",-1), node(1,"A",-1), node(4,"other",-1),
+            node(3,"leaf",4), node(6,"renamed",2)], 0);
+        assert!(!doc.is_collapsed(4));
+        doc.toggle_branch(4);
+        // Rebuilding all object identities falls back to the exact path.
+        doc.replace_nodes(vec![node(12,"other",-1), node(11,"renamed",0),
+            node(13,"leaf",1), node(14,"A",-1)], 3);
+        assert!(doc.is_collapsed(1));
+    }
+
+    #[test]
+    fn legacy_path_keys_handle_deep_forward_links_and_duplicate_siblings() {
+        let mut nodes: Vec<_> = (0..5000).map(|i| named_node("node", i + 1)).collect();
+        nodes[4999].parent = -1;
+        nodes.push(named_node("node", 1));
+        let mut paths = HashMap::new();
+        let old = node_keys(&nodes, &mut paths);
+        let new = node_keys(&nodes, &mut paths);
+        assert_eq!(old, new);
+        assert_ne!(old[0], old[5000]);
+        assert_eq!(paths.len(), nodes.len());
     }
 
     #[test]

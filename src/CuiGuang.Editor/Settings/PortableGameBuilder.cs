@@ -37,7 +37,27 @@ internal static class PortableGameBuilder
         return (Path.Combine(scratch,"wwwroot"),Path.Combine(project,"Hosts"));
     }
 
-    static void CopyTree(string origin, string destination)
+    // In-place upgrades can leave several fingerprinted revisions of one
+    // assembly beside dotnet.js. Only the SDK's current publish set belongs
+    // in a new export. Keep custom and legacy templates without a manifest.
+    static HashSet<string>? FrameworkFiles(string template)
+    {
+        var path=Path.Combine(template,"..","CuiGuang.WebPlayer.staticwebassets.endpoints.json");
+        if (!File.Exists(path)) return null;
+        using var stream=File.OpenRead(path);
+        using var manifest=JsonDocument.Parse(stream);
+        var root=manifest.RootElement;
+        if (!root.TryGetProperty("ManifestType",out var kind) || kind.GetString()!="Publish" ||
+            !root.TryGetProperty("Endpoints",out var endpoints) || endpoints.ValueKind!=JsonValueKind.Array) return null;
+        var current=new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in endpoints.EnumerateArray())
+            if (entry.TryGetProperty("AssetFile",out var file) && file.GetString() is {} asset &&
+                asset.StartsWith("_framework/",StringComparison.Ordinal))
+                current.Add(asset);
+        return current.Contains("_framework/dotnet.js") ? current : null;
+    }
+
+    static void CopyTree(string origin, string destination, HashSet<string>? framework=null)
     {
         Directory.CreateDirectory(destination);
         var options=new EnumerationOptions { RecurseSubdirectories=true,IgnoreInaccessible=false,
@@ -45,6 +65,8 @@ internal static class PortableGameBuilder
         foreach (var file in Directory.EnumerateFiles(origin,"*",options))
         {
             string relative=Path.GetRelativePath(origin,file);
+            if (framework!=null && relative.StartsWith("_framework"+Path.DirectorySeparatorChar,StringComparison.Ordinal) &&
+                !framework.Contains(relative.Replace(Path.DirectorySeparatorChar,'/'))) continue;
             // Never copy an old game package or precompressed HTML from a reused template.
             if (relative is "index.html.br" or "index.html.gz" or "game.zip" or "game.cgdata") continue;
             if (relative.Split(Path.DirectorySeparatorChar).Any(x=>x is "build" or "DerivedData" or ".gradle" or "xcuserdata" or "local.properties" or "__pycache__")) continue;
@@ -144,7 +166,7 @@ internal static class PortableGameBuilder
             string output=Directory.CreateDirectory(Path.Combine(staging,"Output")).FullName;
             if (platform!="Web") CopyTree(Path.Combine(hosts,platform),output);
             string web=platform=="Web"? output : Path.Combine(output,"wwwroot");
-            CopyTree(template,web);
+            CopyTree(template,web,FrameworkFiles(template));
             foreach (string file in new[]{"index.html","player.js","game-data.js","_framework/dotnet.js"})
                 if (!File.Exists(Path.Combine(web,file))) throw new FileNotFoundException("Web 播放器缺少 "+file);
             if (!Directory.EnumerateFiles(Path.Combine(web,"_framework"),"dotnet.native*.wasm").Any())

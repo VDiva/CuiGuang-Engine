@@ -181,6 +181,7 @@ internal static class VisualComponentsChecks
             Check(Pixel(Render(scene)).Z > 100,"2D group draws atomically above ungrouped sprites");
             group.SortingOrder = -5;
             Check(Pixel(Render(scene)).Y > 100,"2D group sorting changes with parent");
+            SpriteSortingChecks.Run(gpu, frame);
 
             // Look straight down the terrain's local Y axis. A red height of 1
             // raises the surface in front of the blue billboard at 0.5.

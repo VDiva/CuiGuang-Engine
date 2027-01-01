@@ -884,6 +884,7 @@ impl Studio {
                 }
             }
             Some("changed") => {
+                self.close_diagnostics();
                 self.session.perf.inspection=None;
                 self.dismiss_media();
                 self.session.anchor_picker = false;
@@ -961,6 +962,7 @@ impl Studio {
                 }
             }
             Some("nodeUpdated") => {
+                if !self.session.playing && message["background"]!=true { self.close_diagnostics(); }
                 self.session.perf.inspection=None;
                 let background = message["background"] == true;
                 let reconcile = message["reconcile"].as_bool().unwrap_or(false);
@@ -1008,6 +1010,11 @@ impl Studio {
                                 let old = &self.doc.nodes[idx];
                                 if node.components != old.components {
                                     self.session.folded.clear();
+                                    if !background && !reconcile
+                                        && node.components.len() > old.components.len()
+                                    {
+                                        self.inspector.scroll_to_bottom();
+                                    }
                                 }
                                 // A hot reload can remove or reorder fields while
                                 // a text edit or slider drag is still in progress.
@@ -1077,6 +1084,14 @@ impl Studio {
                 self.history(&message);
             }
             Some("history") => self.history(&message),
+            Some("runtimeDiagnostics") => {
+                if self.finish_busy(req_id) && self.session.profiling && self.session.review.is_none() {
+                    match serde_json::from_value(message) {
+                        Ok(page)=>self.session.perf.diagnostics=Some(page),
+                        Err(error)=>self.error(format!("无法读取运行诊断  {error}")),
+                    }
+                }
+            }
             Some("scenePerformance") => {
                 if self.finish_busy(req_id) && !self.session.playing {
                     match serde_json::from_value(message) {
@@ -1176,6 +1191,7 @@ impl Studio {
                 }
             }
             Some("mode") => {
+                self.session.perf.diagnostics=None;
                 self.session.perf.inspection=None;
                 self.finish_busy(req_id);
                 self.release_keys();
@@ -1439,7 +1455,17 @@ impl Studio {
         self.post_object(json!({"op":"select","id":self.doc.id,"ids":self.doc.ids()}));
     }
 
+    // Reject stale multi-selection indices after undo, reload or hierarchy edits.
+    fn attach_view_keys(&self, data: &mut Value) {
+        if !self.session.playing && let Some(ids) = data["ids"].as_array() {
+            let keys: Vec<_> = ids.iter().map(|id| id.as_u64()
+                .and_then(|i| self.doc.nodes.get(i as usize)).map_or(0,|n|n.view_key)).collect();
+            data["viewKeys"] = json!(keys);
+        }
+    }
+
     fn post_object(&self, mut data: Value) {
+        if data["op"] == "edit" { self.attach_view_keys(&mut data); }
         if let Some(revision) = self.doc.play_revision() {
             data["playRevision"] = json!(revision);
         }
@@ -1485,14 +1511,11 @@ impl Studio {
             && !self.doc.group.is_empty() && data.get("ids").is_none() {
             data["ids"] = json!(self.doc.ids());
         }
-        // Validate persistent view identities as well as selection indices.
-        if !self.session.playing && matches!(data["op"].as_str(),
+        if matches!(data["op"].as_str(),
             Some("copyObjects" | "copyComponent" | "attachScript" | "pasteComponentValues" | "resetProperty"
-                | "resetComponent" | "removeComponent" | "applyComponentPreset"))
-            && let Some(ids) = data["ids"].as_array() {
-            let keys: Vec<_> = ids.iter().map(|id| id.as_u64()
-                .and_then(|i| self.doc.nodes.get(i as usize)).map_or(0,|n|n.view_key)).collect();
-            data["viewKeys"] = json!(keys);
+                | "layer" | "property" | "enabled" | "reset"
+                | "resetComponent" | "removeComponent" | "applyComponentPreset")) {
+            self.attach_view_keys(&mut data);
         }
         // A late inspector request must never fall through to the saved scene
         // if the simulation has already exited on the bridge.

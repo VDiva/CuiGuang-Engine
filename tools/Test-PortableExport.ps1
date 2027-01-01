@@ -15,6 +15,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $studio = (Resolve-Path -LiteralPath $StudioDirectory).Path
 $bridge = Join-Path $studio 'bridge\CuiGuang.StudioBridge.exe'
+$manifest = Join-Path $studio 'classic\WebPlayer\CuiGuang.WebPlayer.staticwebassets.endpoints.json'
+$framework = @()
+if (Test-Path -LiteralPath $manifest) {
+    $framework = @((Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).Endpoints.AssetFile |
+        Where-Object { $_ -like '_framework/*' } | Sort-Object -Unique)
+}
 $example = Join-Path $studio 'classic\Samples\LumenTrial'
 if (!$Output) { $Output = Join-Path $PSScriptRoot "..\work\checks\exports-$([guid]::NewGuid().ToString('N'))" }
 $folder = (New-Item -Path $Output -ItemType Directory).FullName
@@ -112,6 +118,13 @@ foreach ($platform in 'Web','Linux','Android','iOS','Windows') {
             }
         }
         if (!(Get-ChildItem -LiteralPath "$web/_framework" -Filter 'dotnet.native*.wasm')) { throw "Missing WebAssembly runtime" }
+        if ($framework.Count -gt 0) {
+            $actual = @(Get-ChildItem -LiteralPath "$web/_framework" -File -Recurse | ForEach-Object {
+                $_.FullName.Substring($web.Length+1).Replace('\','/')
+            })
+            $delta = @(Compare-Object -ReferenceObject $framework -DifferenceObject $actual -CaseSensitive)
+            if ($delta.Count) { throw "Unexpected or missing $platform runtime file: $($delta[0].InputObject)" }
+        }
         switch ($platform) {
             'Linux' {
                 Assert-GameFile "$game/Game.py"

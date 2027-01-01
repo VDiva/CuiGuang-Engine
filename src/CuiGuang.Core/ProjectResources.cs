@@ -228,15 +228,23 @@ public sealed partial class PrefabAsset
         SceneFile.SavePrefab(package, path);
     }
 
-    public static PrefabAsset Load(ProjectAsset asset)
+    public static PrefabAsset Load(ProjectAsset asset) =>
+        Load(asset,new SceneFile.ReadScope(SceneGuidIndex.ResolveStandalone));
+
+    internal static PrefabAsset Load(ProjectAsset asset, SceneFile.ReadScope? scope)
     {
-        var tree = SceneFile.LoadPrefabScene(asset.Path, out bool isLegacyCgs1);
+        // Hold the template file while computing its revision. Reopening a
+        // replaced file here would attach the new revision to the old tree.
+        using var file = GameFiles.OpenRead(asset.Path);
+        var tree = SceneFile.LoadPrefabScene(file,asset.Path,out bool isLegacyCgs1,scope);
         if (isLegacyCgs1)
             tree.Objects.RemoveAll(o => o.Parent == null && o.Source is World.Camera or World.Light);
         var prefab = new PrefabAsset(tree);
         prefab.Root.PrefabId = asset.Id;
-        using var file = GameFiles.OpenRead(asset.Path);
-        prefab.Root.PrefabRevision = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
+        // Mounted archives may provide a forward-only stream.
+        using var replay = file.CanSeek ? null : GameFiles.OpenRead(asset.Path);
+        if (file.CanSeek) file.Position = 0;
+        prefab.Root.PrefabRevision = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(replay ?? file));
         return prefab;
     }
 
@@ -266,19 +274,29 @@ public sealed partial class PrefabAsset
         instance.PrefabOverrides = null;
     }
 
-    public void CaptureInstances(Scene scene)
+    public void CaptureInstances(Scene scene) => CaptureInstances(scene.Objects);
+
+    internal void CaptureInstances(IEnumerable<GameObject> instances)
     {
-        foreach (var instance in scene.Objects)
-            if (instance.PrefabId == Root.PrefabId)
-                CaptureKnownRevision(scene,instance);
+        // Instances may still be based on different revisions of the same
+        // template. Share comparisons only within each actual baseline.
+        var comparisons = new Dictionary<GameObject,Comparison>();
+        foreach (var instance in instances)
+        {
+            if (instance.PrefabId != Root.PrefabId) continue;
+            var baseline = instance.PrefabRevision == Root.PrefabRevision ? this : instance.PrefabBaseline;
+            if (baseline == null || baseline.Root.PrefabId != instance.PrefabId ||
+                baseline.Root.PrefabRevision != instance.PrefabRevision) continue;
+            if (!comparisons.TryGetValue(baseline.Root,out var comparison))
+                comparisons[baseline.Root] = comparison = new(baseline.Root);
+            baseline.CaptureOverrides(instance,comparison);
+        }
     }
 
-    internal void CaptureKnownRevision(Scene scene, GameObject instance)
+    sealed class Comparison(GameObject root)
     {
-        var baseline = instance.PrefabRevision == Root.PrefabRevision ? this : instance.PrefabBaseline;
-        if (baseline != null && baseline.Root.PrefabId == instance.PrefabId &&
-            baseline.Root.PrefabRevision == instance.PrefabRevision)
-            baseline.CaptureOverrides(scene,instance);
+        public readonly Dictionary<string,GameObject> Nodes = IndexNodesById(root);
+        public readonly Dictionary<TextureMap,TextureMap> Verified = new(ReferenceEqualityComparer.Instance);
     }
 
     public PrefabAsset Clone() => new(Tree.Clone());
@@ -300,9 +318,13 @@ public sealed partial class PrefabAsset
     {
         if (!scene.Objects.Contains(instance) || instance.PrefabId != Root.PrefabId)
             throw new InvalidOperationException("请选择此预制体的实例。");
+        return CaptureOverrides(instance,new Comparison(Root));
+    }
 
+    PrefabOverrides CaptureOverrides(GameObject instance,Comparison comparison)
+    {
         var overrides = new PrefabOverrides();
-        var templateById = IndexNodesById(Root);
+        var templateById = comparison.Nodes;
         var options = SceneFile.JsonOptions;
 
         void CompareNode(GameObject instNode, GameObject tmplNode, string nodeKey, bool isRoot)
@@ -325,7 +347,11 @@ public sealed partial class PrefabAsset
                 CheckObjectProp(nameof(GameObject.Enabled), instNode.Enabled, tmplNode.Enabled);
             }
             CheckObjectProp(nameof(GameObject.Layer), instNode.Layer, tmplNode.Layer);
-            CheckObjectProp(nameof(GameObject.MaterialSlots), instNode.MaterialSlots, tmplNode.MaterialSlots);
+            // Keep the serialized override format (including dictionary order)
+            // for differences, but don't encode identical maps twice per node.
+            if (!instNode.MaterialSlots.Keys.SequenceEqual(tmplNode.MaterialSlots.Keys) ||
+                !SceneFile.SameMaterialSlots(instNode.MaterialSlots,tmplNode.MaterialSlots,options,comparison.Verified))
+                CheckObjectProp(nameof(GameObject.MaterialSlots),instNode.MaterialSlots,tmplNode.MaterialSlots);
             CheckObjectProp(nameof(GameObject.Tint), instNode.Tint, tmplNode.Tint);
             CheckObjectProp(nameof(GameObject.Roughness), instNode.Roughness, tmplNode.Roughness);
             CheckObjectProp(nameof(GameObject.Metallic), instNode.Metallic, tmplNode.Metallic);

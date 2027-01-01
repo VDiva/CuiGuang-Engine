@@ -14,7 +14,42 @@ static partial class Program
             Console.WriteLine("PASS " + label);
         }
         Directory.CreateDirectory(output);
+        if (OperatingSystem.IsWindows())
+        {
+            string file = Path.Combine(output,"sharing.prefab"), temp = file + ".tmp";
+            File.WriteAllText(file,"before");
+            File.WriteAllText(temp,"after");
+            int checks = 0;
+            using (var reader = File.OpenRead(file))
+                StudioDocument.CommitPrefab(temp,file,() =>
+                {
+                    if (++checks == 2) reader.Dispose();
+                    return true;
+                });
+            Verify(checks >= 2 && File.ReadAllText(file) == "after", "prefab replace recovers from a transient reader");
+            File.WriteAllText(temp,"pending");
+            checks = 0;
+            using (var reader = File.OpenRead(file))
+            {
+                try
+                {
+                    StudioDocument.CommitPrefab(temp,file,() =>
+                    {
+                        if (++checks == 1) return true;
+                        reader.Dispose();
+                        File.WriteAllText(file,"external");
+                        return false;
+                    });
+                    throw new InvalidOperationException("Overwrote a concurrent change.");
+                }
+                catch (IOException) { }
+            }
+            Verify(File.ReadAllText(file) == "external" && File.ReadAllText(temp) == "pending",
+                "prefab replace revalidates before retry");
+        }
         CheckPerformanceInspection();
+        CheckIndexedScene(output);
+        CheckAtlasRefresh();
         CheckSelectionEdits(output);
         SkyboxFacesChecks.Run();
         CheckSkySettings(output);

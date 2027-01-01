@@ -34,8 +34,57 @@ internal static class InstanceChecks
             if (!gpu.Render(scene, view).SequenceEqual(reference) || gpu.DrawCalls != 2 ||
                 gpu.InstancedObjects != 4096 || gpu.VisibleTriangleCount != 4097 * 12)
                 throw new InvalidOperationException("Split instance group lost the nearest transform or tint.");
+            if (gpu.RenderStats is not { InstanceUploadBytes: 4096 * 144, SceneSyncMs: 0, VisibilityMs: 0,
+                                         InstanceUploadMs: 0, SortMs: 0, ShadowCandidatesMs: 0 })
+                throw new InvalidOperationException($"Unexpected cold page or profiling cost: {gpu.RenderStats}");
+            gpu.EnableGpuProfiling = true;
+            if (!gpu.Render(scene, view).SequenceEqual(reference) ||
+                gpu.RenderStats is not { InstanceUploads: 0, InstanceUploadBytes: 0, StaticInstanceReuses: 4096,
+                                         SceneSyncMs: > 0, VisibilityMs: > 0, SortMs: 0, StaticViewReused: true, InstanceUploadMs: > 0 })
+                throw new InvalidOperationException($"Static page replay: {gpu.RenderStats}");
+            var replay = gpu.RenderStats;
+            var moved = scene.Objects[20];
+            moved.Position = Vector3.Zero;
+            moved.Tint = new(.05f, .95f, .07f, 1);
+            var changed = gpu.Render(scene, view).ToArray();
+            var partial = gpu.RenderStats;
+            if (changed.SequenceEqual(reference) ||
+                partial is not { InstanceUploads: 1, InstanceUploadBytes: 144, StaticInstanceReuses: 4095 })
+                throw new InvalidOperationException($"Single pose update: {partial}");
+            if (software) Console.WriteLine($"instances staticUploadedBytes={replay.InstanceUploadBytes} " +
+                $"staticReuses={replay.StaticInstanceReuses} movedUploadedBytes={partial.InstanceUploadBytes} " +
+                $"movedReuses={partial.StaticInstanceReuses}");
+            // A second scene has matching depth keys and the same mesh, but
+            // different transforms. A resized, angled view changes their order.
+            var other = World.Create(true);
+            var otherEnv = other.Objects[1].Add(new EnvironmentComponent { Bloom = 0, FogDensity = 0, Instancing = false });
+            var otherFar = far.Clone();
+            otherFar.Position = new(-.55f, .9f, 0);
+            var otherNear = near.Clone();
+            other.Objects.AddRange([otherFar, otherNear]);
+            var oblique = new Vector3(-1.5f, .25f, 5);
+            var tilted = view with { Width = 144, Height = 108, CameraPosition = oblique,
+                View = Matrix4x4.CreateLookAt(oblique, Vector3.Zero, Vector3.UnitY) };
+            var otherImage = gpu.Render(other, view).ToArray();
+            var tiltedImage = gpu.Render(other, tilted).ToArray();
+            for (int i = 1; i < 4096; i++) other.Objects.Add(otherFar.Clone());
+            otherEnv.Instancing = true;
+            if (!gpu.Render(other, view).SequenceEqual(otherImage) || !gpu.Render(other, tilted).SequenceEqual(tiltedImage) ||
+                !gpu.Render(scene, view).SequenceEqual(changed))
+                throw new InvalidOperationException("Cached instance poses leaked across scenes or viewports.");
+            scene.Objects.RemoveAt(scene.Objects.Count - 1);
+            var selected = view with { Selected = near };
+            var mixed = gpu.Render(scene, selected).ToArray();
+            if (!gpu.Render(scene, selected).SequenceEqual(mixed) || gpu.RenderStats.StaticInstanceReuses != 4095)
+                throw new InvalidOperationException("A selected object should not invalidate the other instances.");
+            scene.Objects.Add(far.Clone());
 
             scene.Objects.RemoveRange(4, 4095);
+            scene.Objects.Add(moved);
+            env.Instancing = false;
+            if (!gpu.Render(scene, view).SequenceEqual(changed) || !gpu.Render(scene, selected).SequenceEqual(mixed))
+                throw new InvalidOperationException("Partial page update disagrees with independent draws.");
+            scene.Objects.Remove(moved);
             var middle = far.Clone();
             middle.Position = new(0, 0, .5f);
             middle.Tint = new(.05f, .95f, .07f, 1);
@@ -69,9 +118,233 @@ internal static class InstanceChecks
             Compare(2);
             if (gpu.RenderStats.InstanceUploads != 1 || gpu.InstancedObjects != 4)
                 throw new InvalidOperationException("Distinct materials should share one instance upload.");
+            CheckSimpleSlots(gpu, view);
             CheckPoseAndShadowCulling(gpu, view);
+            CheckShadowGroups(gpu, view with { Shadows = true });
+            CheckPageBoundaries(gpu, view);
+            CheckStaticView(gpu, view with { Shadows = true });
             Console.WriteLine($"PASS opaque instance order, overrides and batch split, {gpu.DeviceName}");
         }
+    }
+
+    private static void CheckStaticView(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent { FogDensity = 0, Bloom = 0, Instancing = true });
+        var mesh = World.Primitive("立方体");
+        for (int i = 0; i < 144; ++i)
+        {
+            var clone = mesh.Clone();
+            clone.Position = new((i % 12 - 5.5f) * .23f, (i / 12 - 5.5f) * .23f, 0);
+            clone.Scale = new(.19f);
+            scene.AddObject(clone);
+        }
+        var obj = scene.Objects[72];
+        var renderer = obj.Add(new MeshRendererComponent());
+        void Prime()
+        {
+            var first = gpu.Render(scene, view).ToArray();
+            if (!gpu.Render(scene, view).SequenceEqual(first) || !gpu.Render(scene, view).SequenceEqual(first) ||
+                !gpu.RenderStats.StaticViewReused || gpu.ShadowMapUpdates != 0)
+                throw new InvalidOperationException($"Unstable static view: {gpu.RenderStats}");
+        }
+        void Invalidate(string edit)
+        {
+            var next = gpu.Render(scene, view).ToArray();
+            if (gpu.RenderStats.StaticViewReused)
+                throw new InvalidOperationException($"Static view ignored {edit}");
+            env.Instancing = false;
+            if (!gpu.Render(scene, view).SequenceEqual(next))
+                throw new InvalidOperationException($"Static view disagreed with individual draws after {edit}");
+            env.Instancing = true;
+        }
+        Prime();
+        obj.Tint = new(1,.2f,.1f,1);
+        Invalidate("tint");
+        Prime();
+        renderer.CastShadows = false;
+        Invalidate("shadow toggle");
+        Prime();
+        view = view with { Selected = obj };
+        Invalidate("selection");
+        Prime();
+        obj.MaterialSlots[0] = new MaterialSlot { Roughness = .35f };
+        Invalidate("material slot");
+        obj.MaterialSlots.Clear();
+        Prime();
+        obj.Meshes[0] = World.Primitive("平面").Meshes[0];
+        Invalidate("mesh replacement");
+        Prime();
+        obj.Components[0] = new MeshRendererComponent { Enabled = false };
+        Invalidate("same-count component replacement");
+        Prime();
+        view = view with { Shadows = false };
+        Invalidate("pass change");
+    }
+
+    private static void CheckSimpleSlots(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent { Bloom = 0, FogDensity = 0, AmbientOcclusion = 0 });
+        var cube = World.Primitive("立方体");
+        var cubes = new[] { cube, cube.Clone(), cube.Clone() };
+        for (int i = 0; i < cubes.Length; ++i)
+        {
+            cubes[i].Position = new(i - 1, 0, 0);
+            cubes[i].Scale = new(.75f);
+            cubes[i].MaterialSlots[0] = new MaterialSlot();
+            scene.AddObject(cubes[i]);
+        }
+        // Final GPU draw counts alone do not distinguish one shared CPU
+        // command from three identical commands merged during batching.
+        var commands = typeof(Renderer).GetField("_draws",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        void Compare(string label, int draws)
+        {
+            env.Instancing = false;
+            byte[] expected = gpu.Render(scene, view).ToArray();
+            env.Instancing = true;
+            if (!gpu.Render(scene, view).AsSpan().SequenceEqual(expected) || gpu.DrawCalls != draws)
+                throw new InvalidOperationException($"Slot {label} changed pixels or draw count ({gpu.DrawCalls})");
+            if (draws == 1 && ((System.Collections.ICollection)commands.GetValue(gpu)!).Count != 1)
+                throw new InvalidOperationException($"Slot {label} rebuilt identical CPU commands");
+        }
+        Compare("default", 1);
+        var white = new TextureMap("white", 1, 1, [255,255,255,255]);
+        foreach (var obj in cubes) obj.MaterialSlots[0].Albedo = white;
+        Compare("shared albedo", 1);
+        var middle = cubes[1].MaterialSlots[0];
+        middle.Albedo = new TextureMap("red", 1, 1, [255,0,0,255]);
+        Compare("different albedo", 2);
+        middle.Albedo = white;
+        middle.Offset = new(.25f, 0);
+        Compare("UV override", 2);
+        middle.Offset = Vector2.Zero;
+        var cutout = new TextureMap("cutout", 1, 1, [255,0,0,0]);
+        foreach (var obj in cubes) obj.MaterialSlots[0].Albedo = cutout;
+        middle.AlphaMode = MaterialAlphaMode.Opaque;
+        Compare("opaque override", 2);
+        middle.AlphaMode = MaterialAlphaMode.Auto;
+        middle.AlphaCutoff = 0;
+        Compare("cutoff override", 2);
+        middle.AlphaCutoff = .5f;
+        Compare("restored", 1);
+    }
+
+    static void CheckShadowGroups(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent { Instancing = true, Bloom = 0 });
+        var source = World.Primitive("立方体");
+        source.Scale = new(.12f);
+        for (int i=0;i<192;i++)
+        {
+            var item=source.Clone();
+            item.Position=new((i%16-8)*.2f,(i/16-6)*.2f,0);
+            scene.Objects.Add(item);
+        }
+        var subject=scene.Objects[59];
+        void Expect(int groups, int? bytesPerMap = null)
+        {
+            gpu.Render(scene,view);
+            if (gpu.ShadowMapUpdates==0 || gpu.ShadowDrawCalls!=gpu.ShadowMapUpdates*groups)
+                throw new InvalidOperationException($"Expected {groups} shadow batches per map, got {gpu.ShadowDrawCalls} draws in {gpu.ShadowMapUpdates} maps");
+            if (bytesPerMap != null && gpu.RenderStats.ShadowInstanceUploadBytes != gpu.ShadowMapUpdates * bytesPerMap)
+                throw new InvalidOperationException($"Unexpected shadow write: {gpu.RenderStats}");
+        }
+        Expect(1, 192 * 144);
+        gpu.Render(scene,view);
+        var idle = gpu.RenderStats.ShadowInstanceUploadBytes;
+        if (gpu.ShadowMapUpdates != 0 || idle != 0 || gpu.RenderStats.ShadowCandidates != 384)
+            throw new InvalidOperationException("Static cascades still submitted shadow batches.");
+        subject.Position+=Vector3.UnitZ*.25f;
+        Expect(1, 144);
+        var moved = gpu.RenderStats.ShadowInstanceUploadBytes;
+        if (gpu.IsSoftware) Console.WriteLine($"shadow staticBytes={idle} movedBytes={moved}");
+        // A new light projection redraws depth but the poses are unchanged.
+        var sun = view.SunDirection;
+        view = view with { SunDirection = Vector3.Normalize(new(.2f, .95f, .6f)) };
+        Expect(1, 0);
+        view = view with { SunDirection = sun };
+        Expect(1, 0);
+        subject.MaterialSlots[0]=new MaterialSlot { AlphaMode=MaterialAlphaMode.Mask,
+            Albedo=new TextureMap("mask",2,1,[255,255,255,255,255,255,255,0]) };
+        Expect(2);
+        subject.Position+=Vector3.UnitZ*.25f;
+        Expect(2);
+        scene.Objects.Remove(subject);
+        Expect(1);
+        scene.Objects.Add(subject);
+        Expect(2);
+        subject.MaterialSlots.Clear();
+        Expect(1);
+        // Enable the full material path, then return to simple depth. Sparse
+        // mask indices and the retained instance page must invalidate independently.
+        env.GlobalIllumination = .8f;
+        Expect(1);
+        subject.Tint = new(.2f,.6f,.4f,1);
+        Expect(2);
+        subject.Tint = source.Tint;
+        Expect(1);
+        env.GlobalIllumination = 0;
+        Expect(1);
+        subject.Position += Vector3.UnitX * .12f;
+        Expect(1, 144);
+        var batched = gpu.Render(scene, view).ToArray();
+        env.Instancing = false;
+        gpu.Render(scene, view with { Shadows = false });
+        if (!gpu.Render(scene, view).SequenceEqual(batched))
+            throw new InvalidOperationException("Retained cascades disagree with a fresh non-instanced draw.");
+        Console.WriteLine("PASS shadow groups survive motion and invalidate on mask, removal and append");
+    }
+
+    static void CheckPageBoundaries(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        scene.Objects[1].Add(new EnvironmentComponent { Bloom = 0, FogDensity = 0, AmbientOcclusion = 0 });
+        var source = World.Primitive("立方体");
+        source.Scale = new(.08f);
+        void Fill(int size)
+        {
+            for (int i = scene.Objects.Count - 2; i < size; i++)
+            {
+                var cube = source.Clone();
+                cube.Position = new((i % 128 - 63.5f) * .1f, (i / 128 - 31.5f) * .1f, 0);
+                scene.Objects.Add(cube);
+            }
+        }
+        view = view with { Width = 320, Height = 180, Projection = Matrix4x4.CreateOrthographic(16,9,.05f,20) };
+        Fill(4097);
+        var subject = scene.Objects[35];
+        var selected = view with { Selected = subject };
+        var first = gpu.Render(scene, selected).ToArray();
+        if (!gpu.Render(scene, selected).SequenceEqual(first) ||
+            gpu.RenderStats is not { StaticInstanceReuses: 4096, InstanceUploadBytes: 0, OpaqueSortReused: true })
+            throw new InvalidOperationException("An isolated selection displaced a complete mixed page.");
+        int selectedBytes = gpu.RenderStats.InstanceUploadBytes;
+        subject.Roughness = .17f;
+        var edited = gpu.Render(scene, view).ToArray();
+        if (edited.SequenceEqual(first) || !gpu.Render(scene, view).SequenceEqual(edited) ||
+            gpu.RenderStats is not { StaticInstanceReuses: 4096, InstanceUploadBytes: 0, OpaqueSortReused: true })
+            throw new InvalidOperationException("Material override or equal-depth permutation replay failed.");
+        int materialBytes = gpu.RenderStats.InstanceUploadBytes;
+        // One dynamic page precedes a retained page; exercise different offsets
+        // and equal-depth ties beyond the old 8192-record threshold.
+        Fill(8193);
+        var large = gpu.Render(scene, view).ToArray();
+        if (gpu.RenderStats.OpaqueSortReused || !gpu.Render(scene, view).SequenceEqual(large) ||
+            gpu.RenderStats is not { StaticInstanceReuses: 4096, InstanceUploadBytes: 4096 * 144, OpaqueSortReused: true })
+            throw new InvalidOperationException($"Unexpected 8193-item page packing: {gpu.RenderStats}");
+        if (gpu.IsSoftware)
+            Console.WriteLine($"mixed selectedBytes={selectedBytes} materialBytes={materialBytes} sortReused8193=1");
+        subject.Position += Vector3.UnitZ * .3f;
+        gpu.Render(scene, view);
+        if (gpu.RenderStats.OpaqueSortReused)
+            throw new InvalidOperationException("A depth edit replayed a stale permutation.");
+        subject.Position -= Vector3.UnitZ * .3f;
+        if (!gpu.Render(scene, view).SequenceEqual(large))
+            throw new InvalidOperationException("Original mixed page not restored after depth change.");
+        Console.WriteLine("PASS static 4097 selection, two-page material splits and 8193-item sort invalidation");
     }
 
     static void CheckPoseAndShadowCulling(Renderer gpu, RenderFrame view)
@@ -106,7 +379,8 @@ internal static class InstanceChecks
         }
         view = view with { Shadows = true };
         gpu.Render(scene, view);
-        if (gpu.LocalShadowFaces != 12 || gpu.RenderStats.LocalShadowTests != 11 * 12)
+        if (gpu.LocalShadowFaces != 12 || gpu.RenderStats.LocalShadowTests != 11 * 12 ||
+            gpu.RenderStats is not { ShadowCandidates: > 0, ShadowCandidatesMs: > 0 })
             throw new InvalidOperationException("Point shadow volume did not reject distant casters.");
         gpu.Render(scene, view);
         if (gpu.LocalShadowUpdates != 0 || gpu.RenderStats.PoseUploads != 0)

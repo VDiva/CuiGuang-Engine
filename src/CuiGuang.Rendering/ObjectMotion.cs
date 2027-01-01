@@ -90,6 +90,7 @@ public sealed partial class Renderer
     unsafe void UploadMotionPoses(ReadOnlySpan<MotionDraw> batch)
     {
         // Reuse the opaque instance buffer once all scene passes have finished.
+        var clock = StartMeasure();
         _instanceUploads++;
         var mapped = _context.Map(_instanceBuffer,0,MapMode.WriteDiscard);
         try
@@ -98,6 +99,8 @@ public sealed partial class Renderer
             for (int i=0; i<batch.Length; i++) poses[i] = batch[i].Instance;
         }
         finally { _context.Unmap(_instanceBuffer,0); }
+        instanceUploadBytes += batch.Length * Unsafe.SizeOf<Pose>();
+        instanceTicks += Elapsed(clock);
     }
 
     void DrawRigidMotion(in Matrix4x4 current)

@@ -132,7 +132,7 @@ public sealed partial class Renderer
     {
         int mask = frame.CullingMask & (_frameCamera?.Get<CameraComponent>()?.CullingMask ?? -1);
         if (mask == 0) return;
-        foreach (var obj in scene.Objects)
+        foreach (var obj in _activeWorld.DisplayOwners)
         {
             if (obj.Meshes.Count == 0 || (mask & (1 << obj.Layer)) == 0 ||
                 obj.Get<CaptureDisplayComponent>() is not { } display || !obj.ActiveInHierarchy ||
@@ -149,7 +149,7 @@ public sealed partial class Renderer
     {
         LastCaptureUpdates=0;
         bool checkedReceivers=false;
-        foreach (var obj in scene.Objects)
+        foreach (var obj in _activeWorld.CaptureOwners)
         {
             if (obj.Get<SceneCaptureComponent>() is not {} settings || !obj.ActiveInHierarchy ||
                 string.IsNullOrWhiteSpace(settings.Channel)) continue;

@@ -60,6 +60,7 @@ static partial class Program
         WorkbookWatcher? workbooks;
         readonly FrameHistory history = new();
         bool profiling;
+        (int index,GameObject owner)? trackedAgent;
         long? lastStepBytes;
 
         static object Diagnostics(GameCompiler.Issue[] issues, int count, double? ms=null, ulong? reqId=null, int? total=null)
@@ -234,6 +235,7 @@ static partial class Program
             multi=null;
             framePending=true;
             handlesDirty=true;
+            if(scene!=value) trackedAgent=null;
             scene = value;
             if (doc.RegionActive || hidden.Count > 0 || VisibilitySettings.Ids.Count > 0 || filtered != null) RefreshVisibility();
             hasRects = value.Objects.Any(o => o.Get<RectTransformComponent>() != null);
@@ -277,6 +279,7 @@ static partial class Program
 
         void Mode(ulong? reqId = null)
         {
+            trackedAgent=null;
             input.Clear();
             framePending=true;
             handlesDirty=true;
@@ -610,6 +613,23 @@ static partial class Program
             switch (op)
             {
                 case "refreshLinks": UpdateLinkedAssets(data); return;
+                case "endDiagnostics":
+                    trackedAgent=null;
+                    doc.EndDiagnostics();
+                    return;
+                case "runtimeDiagnostics":
+                    string section=data.GetProperty("section").GetString()!;
+                    int page=data.TryGetProperty("page",out var requestedPage) ? requestedPage.GetInt32() : 0;
+                    string? address=data.TryGetProperty("address",out var texture) ? texture.GetString() : null;
+                    if(section!="navigation") trackedAgent=null;
+                    else if(data.TryGetProperty("pin",out var pin))
+                    {
+                        int agentId=pin.GetInt32();
+                        trackedAgent=agentId<0 ? null : (agentId,doc.ResolveAgent(scene,agentId,data.GetProperty("key").GetInt64()));
+                    }
+                    Reply(doc.Diagnostics(scene,section,page,address,section=="textures" ? renderer.GetAtlasStats() : [],
+                        trackedAgent?.owner),reqId);
+                    return;
                 case "scenePerformance":
                     if (session!=null) throw new InvalidOperationException("请停止运行后检查编辑场景。");
                     Reply(doc.InspectPerformance(),reqId);
@@ -661,6 +681,7 @@ static partial class Program
                     return;
                 case "profile":
                     profiling=Bool("value");
+                    if(!profiling) trackedAgent=null;
                     history.Reset();
                     sampleStart=time.Elapsed.TotalSeconds;
                     frames=0;
@@ -982,7 +1003,9 @@ static partial class Program
                     if (session!=null) throw new InvalidOperationException("请停止运行后添加 LOD。");
                     doc.AddInspectedLod(data,camera);
                     Bind(doc.Scene);
-                    Reply(doc.NodeUpdatedMessage([doc.Selected],message:"已添加距离 LOD，可在细节中调整或用 Ctrl+Z 撤销。",resetSelection:true),reqId);
+                    if(doc.TryTakeIncrementalIds("addComponent",data) is {} lod)
+                        Reply(doc.NodeUpdatedMessage(lod.Updated,message:"已添加距离 LOD，可在细节中调整或用 Ctrl+Z 撤销。",resetSelection:true),reqId);
+                    else Reply(doc.Message("changed",Device),reqId);
                     return;
                 case "paintTiles":
                     if (game || multi != null || width<=0 || height<=0 || hidden.Contains(doc.Object))
@@ -1004,7 +1027,7 @@ static partial class Program
             else if (op == "property" && data.GetProperty("name").GetString() == "RenderMode") FrameUi(false);
             if (doc.TryTakeIncrementalIds(op, data) is { } incremental)
                 Reply(doc.NodeUpdatedMessage(incremental.Updated, selectionIds: incremental.Selection,
-                    resetSelection: op is "undo" or "redo"), reqId);
+                    resetSelection: op is "undo" or "redo" or "addComponent"), reqId);
             else
                 Reply(doc.Message("changed", Device, skySettings: op == "skySettings"), reqId);
         }
@@ -1146,6 +1169,13 @@ static partial class Program
                 brush.DrawOverlay(handles,frame,viewportDpi);
             }
             else if (brush == null && ShowMarkers && placement == null) handles.Markers(VisibleScene, frame, viewportDpi);
+            if (profiling && trackedAgent is var (index,owner))
+            {
+                if ((uint)index<(uint)scene.Objects.Count && scene.Objects[index]==owner &&
+                    owner.ActiveInHierarchy && owner.Get<NavAgentComponent>() is {} agent)
+                    handles.NavigationOverlay(frame,viewportDpi,owner.WorldPosition,agent);
+                else trackedAgent=null;
+            }
             if (session == null)
             {
                 var emitter = SelectedEmitter;

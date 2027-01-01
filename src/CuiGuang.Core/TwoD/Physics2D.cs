@@ -63,7 +63,7 @@ public sealed partial class PlaySession
 }
 
 /// <summary>Fixed-step XY dynamics, independent of the selected 3D backend. Z is preserved.</summary>
-public sealed class Physics2D
+public sealed partial class Physics2D
 {
     public Vector2 Gravity { get; set; } = new(0, -9.81f);
     readonly record struct Pair(GameObject A, GameObject B, Collider2DComponent First, Collider2DComponent Second, bool Trigger);
@@ -88,8 +88,8 @@ public sealed class Physics2D
         public float Project(Vector2 axis) => Math.Abs(Vector2.Dot(axis, X)) * Half.X + Math.Abs(Vector2.Dot(axis, Y)) * Half.Y;
     }
 
-    void Add(GameObject owner, int order, Rigidbody2DComponent? body, Collider2DComponent collider,
-        (Vector2 Center, Vector2 Size)[]? runs = null, float tileSize = 1)
+    static void Add(List<Shape> shapes, GameObject owner, int order, Rigidbody2DComponent? body, Collider2DComponent collider,
+        ReadOnlySpan<(Vector2 Center, Vector2 Size)> runs = default, float tileSize = 1)
     {
         collider.Owner = owner;
         // All solid runs of a tilemap share the same world axes for this step.
@@ -100,11 +100,11 @@ public sealed class Physics2D
         if (!(scale.X > 1e-6f && scale.Y > 1e-6f)) return;
         var x = u / scale.X;
         var y = v / scale.Y;
-        int count = runs?.Length ?? 1;
+        int count = runs.IsEmpty ? 1 : runs.Length;
         for (int i = 0; i < count; i++)
         {
-            var center = runs == null ? collider.Offset : runs[i].Center * tileSize;
-            var size = runs == null ? collider.Size : runs[i].Size * tileSize;
+            var center = runs.IsEmpty ? collider.Offset : runs[i].Center * tileSize;
+            var size = runs.IsEmpty ? collider.Size : runs[i].Size * tileSize;
             var offset = u * center.X + v * center.Y;
             var half = Vector2.Max(Vector2.Abs(size) * scale / 2, new Vector2(.0001f));
             var extents = Vector2.Abs(x) * half.X + Vector2.Abs(y) * half.Y;
@@ -118,6 +118,9 @@ public sealed class Physics2D
     {
         shapes.Clear();
         moving.Clear();
+        terrain.Clear();
+        int runCount = 0;
+        LastTileChunksSkipped = 0;
         var objects = session.Scene.Objects;
         for (int i = 0; i < objects.Count; i++)
         {
@@ -142,10 +145,21 @@ public sealed class Physics2D
             {
                 var component = components[j];
                 if (component is Collider2DComponent { Enabled: true } col)
-                    Add(obj, i, body, col);
+                    Add(shapes, obj, i, body, col);
                 else if (component is TilemapComponent { Enabled: true } map && (uint)map.SolidLayer < map.Layers &&
-                    map.SolidRuns() is { Length: > 0 } runs)
-                    Add(obj, i, body, map.TerrainCollider, runs, map.TileSize);
+                    map.CollisionRuns() is { Length: > 0 } runs)
+                {
+                    var collider = map.TerrainCollider;
+                    collider.Owner = obj;
+                    if (body == null &&
+                        collider is { Trigger:false, Shape:CollisionShape2D.Box } && Stationary(obj))
+                    {
+                        terrain.Add(new(obj,i,shapes.Count,collider,runs,map.CollisionRevision,map.TileSize,obj.World,obj.Parent));
+                        runCount += runs.Length;
+                    }
+                    else
+                        Add(shapes, obj, i, body, collider, runs.Span, map.TileSize);
+                }
             }
         }
         int substeps = 1;
@@ -159,12 +173,25 @@ public sealed class Physics2D
                 substeps = Math.Max(substeps, (int)Math.Min(24, MathF.Ceiling(dt * body.Velocity.Length() / unit)));
             }
         }
+        // No dynamic body or trigger means no pairs. Still process previous
+        // contacts below so disabling the final body sends its exit events.
+        bool indexed = false;
+        var source = shapes;
+        if (runCount > 0 && canPair)
+        {
+            var cache = PrepareTerrain(runCount);
+            source = cache.Combined;
+            indexed = runCount >= 128 && substeps == 1 && IndependentShapes();
+            if (substeps > 1 && MissesTerrain(cache,substeps,dt)) canPair = false;
+        }
+        else tileSweep?.ReleaseActors(terrain);
         for (int sub = 0; sub < substeps; sub++)
         {
             foreach (var (owner, body) in moving)
                 if (owner.ActiveInHierarchy) owner.TrySetWorldPosition(owner.WorldPosition + new Vector3(body.Velocity * (dt / substeps), 0));
             contacts.Clear();
-            if (canPair && shapes.Count > 1) FindContacts(session.Physics, sub == 0);
+            if (indexed) FindTerrainContacts(session.Physics, tileSweep!);
+            else if (canPair && source.Count > 1) FindContacts(session.Physics,source,sub == 0);
             foreach (var pair in contacts)
             {
                 bool stayed = previous.Contains(pair);
@@ -181,11 +208,17 @@ public sealed class Physics2D
         }
     }
 
-    void FindContacts(Physics physics, bool firstSubstep)
+    void FindContacts(Physics physics, List<Shape> source, bool firstSubstep)
     {
-        var items = CollectionsMarshal.AsSpan(shapes);
-        if (sweep.Length < items.Length) sweep = new (float, int, int)[shapes.Capacity];
+        var items = CollectionsMarshal.AsSpan(source);
+        if (sweep.Length < items.Length) sweep = new (float, int, int)[source.Capacity];
         var order = sweep.AsSpan(0, items.Length);
+        SortSweep(items,order,firstSubstep);
+        SolveContacts(physics,items,order,[],default);
+    }
+
+    static void SortSweep(ReadOnlySpan<Shape> items, Span<(float Left,int Index,int Next)> order, bool firstSubstep)
+    {
         // The old in-place sort used the preceding substep's order for ties.
         // Cache one sort key per shape, but use live positions in the solver.
         for (int i = 0; i < order.Length; i++)
@@ -205,8 +238,23 @@ public sealed class Physics2D
             if (shape.Body != null || shape.Trigger || shape.Owner.Parent != null) next = i;
             order[i].Next = next;
         }
+    }
+
+    void SolveContacts(Physics physics, ReadOnlySpan<Shape> items, ReadOnlySpan<(float Left,int Index,int Next)> order,
+        ReadOnlySpan<SweepChunk> chunks, Extent actors)
+    {
         for (int i = 0; i < order.Length; i++)
         {
+            if (!chunks.IsEmpty && i % ChunkSize == 0)
+            {
+                ref readonly var chunk = ref chunks[i / ChunkSize];
+                if (!chunk.HasActor && !chunk.Area.Overlaps(actors))
+                {
+                    LastTileChunksSkipped++;
+                    i += ChunkSize - 1;
+                    continue;
+                }
+            }
             ref readonly var a = ref items[order[i].Index];
             for (int j = i + 1; j < order.Length; j++)
             {
@@ -229,7 +277,16 @@ public sealed class Physics2D
                 bool trigger = a.Trigger || b.Trigger;
                 contacts.Add(a.Order < b.Order ? new(a.Owner, b.Owner, a.Collider, b.Collider, trigger)
                     : new(b.Owner, a.Owner, b.Collider, a.Collider, trigger));
-                if (!trigger) Resolve(a, b, normal, penetration);
+                if (!trigger)
+                {
+                    Resolve(a, b, normal, penetration);
+                    if (!chunks.IsEmpty && penetration > 0)
+                    {
+                        // A preceding correction may push an actor into a later chunk.
+                        if (a.Body != null) actors.IncludeBody(items,order[i].Index);
+                        if (b.Body != null) actors.IncludeBody(items,order[j].Index);
+                    }
+                }
             }
         }
     }

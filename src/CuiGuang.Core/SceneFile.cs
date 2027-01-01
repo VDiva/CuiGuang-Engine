@@ -77,13 +77,66 @@ public static partial class SceneFile
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
-    public static void SaveText(Scene scene, string path, string? projectRoot = null)
+    // Editor sessions can validate an existing sidecar index. Runtime packs,
+    // unsupported volumes, standalone callers and portable builds keep the
+    // normal resolver. Never retain an index outside its owning document.
+    internal delegate IReadOnlyDictionary<string,string>? GuidIndex(string projectRoot, bool relative);
+
+    static IReadOnlyDictionary<string,string> ResolveGuids(string? root, GuidIndex? index, bool relative)
+    {
+        if (index != null && !string.IsNullOrWhiteSpace(root) && GameFiles.At(root) == null &&
+            index(root,relative) is {} current) return current;
+        return relative ? BuildGuidToPathMap(root) : BuildGuidToFullPathMap(root);
+    }
+
+    // Lives for one scene operation, including reads of its prefab baselines.
+    // A nested project can own the same GUID. Never query a document's mutable
+    // index for a second root while the first root's map is still in use.
+    internal sealed class ReadScope(GuidIndex? index = null, string? saveRoot = null,
+        IReadOnlyDictionary<string,string>? relative = null)
+    {
+        readonly Dictionary<string,IReadOnlyDictionary<string,string>> roots = new(StringComparer.Ordinal);
+        readonly Dictionary<string,MaterialAsset> materials = new(StringComparer.Ordinal);
+        readonly Dictionary<string,string> templatePaths = new(StringComparer.OrdinalIgnoreCase);
+
+        internal string? Find(string root,string guid)
+        {
+            if (root == saveRoot && relative != null)
+            {
+                if (templatePaths.TryGetValue(guid,out var found)) return found;
+                if (!relative.TryGetValue(guid,out var path)) return null;
+                var full = Path.Combine(root,path);
+                // A replacement may have reused the old path since the outer
+                // save scanned Assets. Check each used sidecar once, without
+                // rescanning unrelated files or changing mounted archives.
+                if (GameFiles.At(root) == null &&
+                    !string.Equals(ReadSceneGuid(full+".meta"),guid,StringComparison.OrdinalIgnoreCase))
+                    throw new IOException($"预制体或引用资源已变化，请刷新后再保存 · {path}");
+                return templatePaths[guid]=full;
+            }
+            if (!roots.TryGetValue(root,out var paths))
+                roots[root] = paths = ResolveGuids(root,roots.Count == 0 ? index : null,false);
+            return paths.GetValueOrDefault(guid);
+        }
+
+        internal MaterialAsset Surface(string path)
+        {
+            if (!materials.TryGetValue(path,out var material))
+                materials[path] = material = MaterialAsset.Load(path);
+            return material;
+        }
+    }
+
+    public static void SaveText(Scene scene, string path, string? projectRoot = null) =>
+        SaveText(scene,path,projectRoot,null);
+
+    internal static void SaveText(Scene scene, string path, string? projectRoot, GuidIndex? index)
     {
         string temp = path + "." + Guid.NewGuid() + ".tmp";
         string? root = projectRoot ?? InferProjectRoot(path);
         try
         {
-            using (var file = File.Create(temp)) WriteJsonDocument(scene, file, FormatCgs2, 2, root, embedUnlinkedMeshes: root == null);
+            using (var file = File.Create(temp)) WriteJsonDocument(scene, file, FormatCgs2, 2, root, embedUnlinkedMeshes: root == null,index);
             File.Move(temp, path, true);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
@@ -192,7 +245,8 @@ public static partial class SceneFile
     public static void WriteText(Scene scene, Stream file, string? projectRoot = null) =>
         WriteJsonDocument(scene, file, FormatCgs2, version: 2, projectRoot ?? InferProjectRoot(scene.SourcePath), embedUnlinkedMeshes: false);
 
-    static void WriteJsonDocument(Scene scene, Stream file, string format, int version, string? projectRoot, bool embedUnlinkedMeshes)
+    static void WriteJsonDocument(Scene scene, Stream file, string format, int version, string? projectRoot,
+        bool embedUnlinkedMeshes, GuidIndex? index = null)
     {
         if (format == FormatCgs2) scene = SceneDocument(scene);
         if (scene.Objects.Count > 10000 || scene.Objects.Any(o => o.Meshes.Count > 10000))
@@ -204,20 +258,23 @@ public static partial class SceneFile
         var options = JsonOptions;
         var guidToRelative = scene.Objects.Any(o => o.AssetId.Length != 0 || o.MaterialId.Length != 0 ||
             o.PrefabId.Length != 0 || o.AssetLinks.Count != 0)
-            ? BuildGuidToPathMap(projectRoot) : new Dictionary<string,string>();
+            ? ResolveGuids(projectRoot,index,true) : new Dictionary<string,string>();
         var models = new Dictionary<string,GameObject?>(StringComparer.OrdinalIgnoreCase);
         // Diff once per revision. A changed disk template must not turn new
         // defaults into spurious local overrides on an older scene instance.
+        var templates = new ReadScope(saveRoot:projectRoot,relative:guidToRelative);
         foreach (var group in scene.Objects.Where(o => o.PrefabRevision != null && !string.IsNullOrEmpty(o.PrefabId))
                      .GroupBy(o => o.PrefabId))
         {
-            if (!guidToRelative.TryGetValue(group.Key, out var relative) ||
-                !relative.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
-            var template = PrefabAsset.Load(new ProjectAsset(group.Key, Path.Combine(projectRoot!,relative),false,0,0));
-            foreach (var instance in group)
-                template.CaptureKnownRevision(scene,instance);
+            if (projectRoot == null || templates.Find(projectRoot,group.Key) is not {} path ||
+                !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+            var template = PrefabAsset.Load(new ProjectAsset(group.Key,path,false,0,0),templates);
+            template.CaptureInstances(group);
         }
-        var materials = new Dictionary<string,MaterialAsset>(StringComparer.OrdinalIgnoreCase);
+        var materials = new Dictionary<string,MaterialAsset>(StringComparer.Ordinal);
+        // Maps are immutable and shared by instances. Verify a pair only once
+        // per save, so changed disk assets are still checked on the next save.
+        var verifiedMaps = new Dictionary<TextureMap,TextureMap>(ReferenceEqualityComparer.Instance);
         var uniqueMeshes = new Dictionary<Mesh, int>();
         var primitives = new Dictionary<string,Mesh>();
         var primitiveIds = new Dictionary<Mesh,int>();
@@ -256,9 +313,24 @@ public static partial class SceneFile
                 referencedExternalModel = source != null && o.Meshes.Count == source.Meshes.Count &&
                     o.Meshes.Zip(source.Meshes).All(pair => SameMesh(pair.First,pair.Second));
             }
+            string? matPath = o.MaterialId.Length == 0 ? null : guidToRelative.GetValueOrDefault(o.MaterialId);
+            var view = o;
+            // Compare before serialization, so every unchanged instance skips
+            // encoding its external texture data as temporary base64 strings.
+            if (!embedUnlinkedMeshes && matPath != null && matPath.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase)
+                && o.MaterialSlots.Count != 0)
+            {
+                if (!materials.TryGetValue(matPath,out var linked))
+                    materials[matPath] = linked = MaterialAsset.Load(Path.Combine(projectRoot!,matPath));
+                if (SameMaterialSlots(o.MaterialSlots, linked.Slots, options, verifiedMaps))
+                {
+                    view = o.ForModelReference();
+                    view.MaterialSlots.Clear();
+                }
+            }
             var node = referencedExternalModel
-                ? SerializeLinkedModel(o, source!, options)
-                : JsonSerializer.SerializeToNode(o, options)!.AsObject();
+                ? SerializeLinkedModel(view, source!, options)
+                : JsonSerializer.SerializeToNode(view, options)!.AsObject();
             if (o.Parent != null)
             {
                 if (!indices.TryGetValue(o.Parent, out int parent))
@@ -269,22 +341,11 @@ public static partial class SceneFile
             // Record human-readable project paths alongside GUIDs for Git readability.
             if (!string.IsNullOrEmpty(o.AssetId) && guidToRelative.TryGetValue(o.AssetId, out var assetPath))
                 node["AssetPath"] = assetPath;
-            if (!string.IsNullOrEmpty(o.MaterialId))
+            if (matPath != null) node["MaterialPath"] = matPath;
+            if (!ReferenceEquals(view,o))
             {
-                if (guidToRelative.TryGetValue(o.MaterialId, out var matPath))
-                    node["MaterialPath"] = matPath;
-                // Only elide the exact asset contents. Preserve edited slots and .cgmi overrides.
-                if (!embedUnlinkedMeshes && matPath != null && matPath.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase)
-                    && o.MaterialSlots.Count != 0)
-                {
-                    if (!materials.TryGetValue(matPath,out var linked))
-                        materials[matPath] = linked = MaterialAsset.Load(Path.Combine(projectRoot!,matPath));
-                    if (JsonNode.DeepEquals(node["MaterialSlots"],JsonSerializer.SerializeToNode(linked.Slots,options)))
-                    {
-                        node.Remove("MaterialSlots");
-                        node["ExternalSlots"] = true;
-                    }
-                }
+                node.Remove("MaterialSlots");
+                node["ExternalSlots"] = true;
             }
             if (!string.IsNullOrEmpty(o.PrefabId) && guidToRelative.TryGetValue(o.PrefabId, out var prefabPath))
                 node["PrefabPath"] = prefabPath;
@@ -361,20 +422,21 @@ public static partial class SceneFile
 
     public static Scene Load(string path) => Load(path, null);
 
-    public static Scene Load(string path, string? projectRoot)
+    public static Scene Load(string path, string? projectRoot) => Load(path,projectRoot,null);
+
+    internal static Scene Load(string path, string? projectRoot, ReadScope? scope)
     {
         using var file = GameFiles.OpenRead(path);
         var full = Path.GetFullPath(path);
-        var result = ReadCore(file, null, projectRoot ?? InferProjectRoot(full), out _);
+        var result = ReadCore(file, null, projectRoot ?? InferProjectRoot(full), out _, scope);
         result.SourcePath = full;
         return result;
     }
 
-    internal static Scene LoadPrefabScene(string path, out bool isLegacyCgs1)
+    internal static Scene LoadPrefabScene(Stream file, string path, out bool isLegacyCgs1, ReadScope? scope)
     {
-        using var file = GameFiles.OpenRead(path);
         var full = Path.GetFullPath(path);
-        var result = ReadCore(file, null, InferProjectRoot(full), out isLegacyCgs1);
+        var result = ReadCore(file, null, InferProjectRoot(full), out isLegacyCgs1,scope);
         result.SourcePath = full;
         return result;
     }
@@ -382,33 +444,83 @@ public static partial class SceneFile
     public static Scene Read(Stream file) => ReadCore(file, null, null, out _);
     internal static Scene Read(Stream file, Action<float>? progress, string? projectRoot = null) => ReadCore(file, progress, projectRoot, out _);
 
-    static Scene ReadCore(Stream file, Action<float>? progress, string? projectRoot, out bool isLegacyCgs1)
+    // One load owns both the decoded rigs and any fallback address index.
+    // Never cache rig bytes across opens. Bind resets each actor's playback.
+    sealed class SceneRigs(string root)
+    {
+        static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase) { ".cgrig2d" };
+        readonly Dictionary<string,Rig2D> loaded = new(StringComparer.OrdinalIgnoreCase);
+        readonly Lazy<IReadOnlyDictionary<string,string>?> guids = new(() => SceneGuidIndex.RuntimePaths(root));
+        Dictionary<string,string?>? paths;
+        AssetIndex? fallback;
+
+        public Rig2D Read(string asset)
+        {
+            if (!loaded.TryGetValue(asset,out var rig)) loaded[asset] = rig = Load(asset);
+            return rig;
+        }
+
+        Rig2D Load(string asset)
+        {
+            // AssetIndex matches only compact IDs. A dashed GUID may itself be
+            // a filename, and a missing or ambiguous ID may resolve as an alias.
+            if (fallback == null && GameFiles.At(root) == null)
+            {
+                bool byId = asset.Length == 32 && Guid.TryParseExact(asset,"N",out _);
+                string? candidate = byId ? guids.Value?.GetValueOrDefault(asset) : asset.Replace('\\','/');
+                if (candidate != null && candidate.StartsWith(AssetIndex.Prefix,StringComparison.OrdinalIgnoreCase) &&
+                    candidate.EndsWith(".cgrig2d",StringComparison.OrdinalIgnoreCase))
+                {
+                    // A validated GUID already has a unique physical path.
+                    // Plain path references need only the visible rig names.
+                    string? path = byId ? candidate : (paths ??= VisiblePaths()).GetValueOrDefault(candidate);
+                    using var stream = path == null ? null : RuntimeAssets.OpenLooseStream(root,path,byId ? asset : null);
+                    if (stream != null) return Rig2D.Read(stream);
+                }
+            }
+            return Skeleton2DComponent.Read(fallback ??= new AssetIndex(root),asset);
+        }
+
+        Dictionary<string,string?> VisiblePaths()
+        {
+            var result = new Dictionary<string,string?>(StringComparer.OrdinalIgnoreCase);
+            string assets = Path.Combine(root,"Assets");
+            if (!Directory.Exists(assets) || !RuntimeAssets.LocalRoot(assets)) return result;
+            foreach (string path in RuntimeAssets.PickerFiles(assets,Extensions))
+            {
+                string relative = Path.GetRelativePath(root,path).Replace('\\','/');
+                // Case-sensitive folders can contain ambiguous full addresses.
+                if (!result.TryAdd(relative,relative)) result[relative] = null;
+            }
+            return result;
+        }
+    }
+
+    static Scene ReadCore(Stream file, Action<float>? progress, string? projectRoot, out bool isLegacyCgs1, ReadScope? scope = null)
     {
         byte[] header = new byte[4];
         int read = file.ReadAtLeast(header, 2, throwOnEndOfStream: false);
         if (read < 2) throw new InvalidDataException("无法识别的场景版本。");
         using var stream = new PrefixedReadStream(header, read, file);
         isLegacyCgs1 = header[0] == 0x1F && header[1] == 0x8B;
-        var scene = isLegacyCgs1 ? ReadBinaryCgs1(stream, progress) : ReadTextJson(stream, progress, projectRoot);
+        scope ??= new();
+        var scene = isLegacyCgs1 ? ReadBinaryCgs1(stream, progress) : ReadTextJson(stream, progress, projectRoot,scope);
         if (isLegacyCgs1 && !string.IsNullOrEmpty(projectRoot))
         {
             // The standalone Game.cgs snapshot embeds target models but keeps
             // source motions in the mounted asset archive, once per source.
-            Dictionary<string,string>? files = null;
             Dictionary<string,byte[]> curves = [];
             foreach (var item in scene.Objects)
                 if (item.GetComponent<AnimatorComponent>() is { MotionLibrary: { } library } animator)
                 {
-                    files ??= BuildGuidToFullPathMap(projectRoot);
-                    if (!files.TryGetValue(library.Asset,out var path))
+                    if (scope.Find(projectRoot,library.Asset) is not {} path)
                         throw new InvalidDataException($"找不到引用的动作 · {item.Name} · {library.Asset}");
                     if (!curves.TryGetValue(library.Asset,out var bytes))
                         curves[library.Asset] = bytes = MotionLibrary.Read(path);
                     animator.UseMotionLibrary(library,bytes);
                 }
         }
-        AssetIndex? rigIndex = null;
-        Dictionary<string,Rig2D>? rigs = null;
+        SceneRigs? rigs = null;
         if (!string.IsNullOrEmpty(projectRoot))
             foreach (var owner in scene.Objects)
                 foreach (var component in owner.Components)
@@ -417,10 +529,7 @@ public static partial class SceneFile
                         // Resolve before the first editor pick or draw. Game instances keep their own playheads.
                         try
                         {
-                            rigs ??= new(StringComparer.OrdinalIgnoreCase);
-                            if (!rigs.TryGetValue(skeleton.Asset, out var rig))
-                                rigs[skeleton.Asset] = rig = Skeleton2DComponent.Read(rigIndex ??= new AssetIndex(projectRoot), skeleton.Asset);
-                            skeleton.Bind(rig);
+                            skeleton.Bind((rigs ??= new SceneRigs(projectRoot)).Read(skeleton.Asset));
                         }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
                         {
@@ -520,7 +629,7 @@ public static partial class SceneFile
 
     static GameObject LoadModel(string path) => ModelLoader.Load(path);
 
-    static Scene ReadTextJson(Stream file, Action<float>? progress, string? projectRoot)
+    static Scene ReadTextJson(Stream file, Action<float>? progress, string? projectRoot, ReadScope scope)
     {
         JsonDocument doc;
         try { doc = JsonDocument.Parse(file); }
@@ -566,7 +675,6 @@ public static partial class SceneFile
             Array.Fill(parents, -1);
 
             var primitiveMeshes = new Dictionary<(string Shape,int Id),Mesh>();
-            Dictionary<string, string>? guidToFull = null;
             var models = new Dictionary<string,GameObject>(StringComparer.OrdinalIgnoreCase);
             var motionData = new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
             byte[] MotionFile(string path)
@@ -580,11 +688,7 @@ public static partial class SceneFile
                 if (string.IsNullOrWhiteSpace(projectRoot)) return null;
                 // The old path may have been reused after a rename. Resolve identity first.
                 if (!string.IsNullOrWhiteSpace(guid))
-                {
-                    guidToFull ??= BuildGuidToFullPathMap(projectRoot);
-                    if (guidToFull.TryGetValue(guid, out var found)) return found;
-                    return null;
-                }
+                    return scope.Find(projectRoot,guid);
                 if (!string.IsNullOrWhiteSpace(relative))
                 {
                     string path = ProjectDatabase.Inside(Path.Combine(projectRoot,"Assets"),Path.Combine(projectRoot,relative));
@@ -666,7 +770,10 @@ public static partial class SceneFile
                 {
                     if (ResolveAssetFile(null, o.MaterialId) is not { } surface || !surface.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException($"找不到外链材质 · {o.MaterialId}");
-                    o.MaterialSlots = MaterialAsset.Load(surface).Slots;
+                    // Per-object mutable slots, shared immutable maps. Do not
+                    // re-apply the asset's tint or graph over scene overrides.
+                    o.MaterialSlots.Clear();
+                    foreach (var (slot,value) in scope.Surface(surface).Slots) o.MaterialSlots[slot] = value.Clone();
                 }
                 else if (!elem.TryGetProperty("MaterialSlots",out _) && !string.IsNullOrEmpty(o.MaterialId) && o.Meshes.Count > 0)
                 {
@@ -674,7 +781,7 @@ public static partial class SceneFile
                     if (ResolveAssetFile(matRel, o.MaterialId) is { } matFile &&
                         Path.GetExtension(matFile).Equals(".cgmat", StringComparison.OrdinalIgnoreCase))
                     {
-                        try { MaterialAsset.Load(matFile).Apply(o, o.MaterialId); }
+                        try { scope.Surface(matFile).Apply(o, o.MaterialId); }
                         catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException) { }
                     }
                 }
@@ -779,6 +886,14 @@ public static partial class SceneFile
         return map;
     }
 
+    internal static string? ReadSceneGuid(string meta)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(meta));
+        return doc.RootElement.ValueKind == JsonValueKind.Object &&
+            doc.RootElement.TryGetProperty("Guid", out var id) && id.ValueKind == JsonValueKind.String &&
+            Guid.TryParse(id.GetString(),out var parsed) && parsed != Guid.Empty ? parsed.ToString("N") : null;
+    }
+
     static Dictionary<string, string> BuildGuidToFullPathMap(string? projectRoot)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -806,12 +921,8 @@ public static partial class SceneFile
                 if (!File.Exists(target) || File.GetAttributes(target).HasFlag(FileAttributes.ReparsePoint) || new FileInfo(meta).Length > 4096) continue;
                 try
                 {
-                    using var doc = JsonDocument.Parse(File.ReadAllBytes(meta));
-                    if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                        doc.RootElement.TryGetProperty("Guid", out var id) && id.ValueKind == JsonValueKind.String &&
-                        Guid.TryParse(id.GetString(), out var parsed) && parsed != Guid.Empty)
-                        if (!map.TryAdd(parsed.ToString("N"), target))
-                            throw new InvalidDataException($"资源 GUID 重复 · {target}");
+                    if (ReadSceneGuid(meta) is {} guid && !map.TryAdd(guid, target))
+                        throw new InvalidDataException($"资源 GUID 重复 · {target}");
                 }
                 catch (Exception ex) when (ex is JsonException or IOException) { }
             }

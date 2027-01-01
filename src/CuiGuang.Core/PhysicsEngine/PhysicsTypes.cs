@@ -82,6 +82,56 @@ public sealed class PhysicsBodyDesc
     internal PhysicsBodyDesc[]? Parts { get; set; }
 }
 
+internal enum SceneCastKind { Ray, Sphere, Box }
+
+// Constrained value-type calls let all request types share one batch traversal
+// without boxing, converting the input arrays or adding fields to scene rays.
+internal interface ISceneCast
+{
+    Vector3 Origin { get; }
+    Vector3 Direction { get; }
+    float MaxDistance { get; }
+    int LayerMask { get; }
+    bool HitTriggers { get; }
+    GameObject? Ignore { get; }
+    float Radius { get; }
+    Vector3 HalfExtents { get; }
+    Quaternion Orientation { get; }
+    static abstract SceneCastKind Kind { get; }
+}
+
+/// <summary>One scene ray. Ignore excludes the object itself and all of its descendants.</summary>
+public readonly record struct RaycastRequest(
+    Vector3 Origin, Vector3 Direction, float MaxDistance = float.PositiveInfinity,
+    int LayerMask = -1, bool HitTriggers = true, GameObject? Ignore = null) : ISceneCast
+{
+    float ISceneCast.Radius => 0;
+    Vector3 ISceneCast.HalfExtents => default;
+    Quaternion ISceneCast.Orientation => default;
+    static SceneCastKind ISceneCast.Kind => SceneCastKind.Ray;
+}
+
+/// <summary>One scene sphere sweep. Ignore excludes the object itself and all of its descendants.</summary>
+public readonly record struct SphereCastRequest(
+    Vector3 Origin, float Radius, Vector3 Direction, float MaxDistance = float.PositiveInfinity,
+    int LayerMask = -1, bool HitTriggers = true, GameObject? Ignore = null) : ISceneCast
+{
+    Vector3 ISceneCast.HalfExtents => default;
+    Quaternion ISceneCast.Orientation => default;
+    static SceneCastKind ISceneCast.Kind => SceneCastKind.Sphere;
+}
+
+/// <summary>One oriented box sweep. Ignore excludes the object itself and all of its descendants.</summary>
+public readonly record struct BoxCastRequest(
+    Vector3 Center, Vector3 HalfExtents, Quaternion Orientation, Vector3 Direction,
+    float MaxDistance = float.PositiveInfinity, int LayerMask = -1, bool HitTriggers = true,
+    GameObject? Ignore = null) : ISceneCast
+{
+    Vector3 ISceneCast.Origin => Center;
+    float ISceneCast.Radius => 0;
+    static SceneCastKind ISceneCast.Kind => SceneCastKind.Box;
+}
+
 /// <summary>Result returned by Raycast, SphereCast, BoxCast, and Overlap queries.</summary>
 public readonly record struct PhysicsHit(
     GameObject? Object,

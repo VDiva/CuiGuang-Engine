@@ -14,6 +14,7 @@ public sealed partial class Renderer
         readonly Dictionary<HudComponent, Label> labels = [];
         readonly List<Label> visible = [];
         readonly List<HudComponent> stale = [];
+        readonly Stack<Label> spareLabels = new();
         ID3D11VertexShader? hudVertices;
         ID3D11PixelShader? hudShader;
         ID3D11BlendState? hudBlend;
@@ -81,6 +82,7 @@ public sealed partial class Renderer
             displayedScene = null;
             foreach (var label in labels.Values) label.Dispose();
             labels.Clear();
+            spareLabels.Clear();
             visible.Clear();
             stale.Clear();
         }
@@ -118,16 +120,23 @@ public sealed partial class Renderer
             if (session != null) session.InputView = displayedView;
             foreach (var item in visible) item.Visible = false;
             visible.Clear();
+            var projector = new UiView.HudProjector(displayedView);
             foreach (var obj in scene.Objects)
             foreach (var component in obj.Components)
             {
                 if (component is not HudComponent spec || !IsVisible(session,obj,spec)) continue;
                 if (session != null && spec.Widget is {Kind:UiKind.RawImage,Picture:null}) continue;
-                bool anchored = obj.Get<RectTransformComponent>() != null;
+                var rect = obj.Get<RectTransformComponent>();
+                bool anchored = rect != null;
                 UiQuad quad = default;
-                if (anchored ? !displayedView.TryProject(obj,out quad) || !quad.Visible : session == null) continue;
+                if (anchored ? !projector.TryVisible(obj,rect!,out quad) : session == null) continue;
                 var layout = quad.Box;
-                if (!labels.TryGetValue(spec, out var label)) labels.Add(spec, label = new Label(spec));
+                if (!labels.TryGetValue(spec, out var label))
+                {
+                    if (!spareLabels.TryPop(out label)) label = new Label();
+                    label.Spec = spec;
+                    labels.Add(spec,label);
+                }
                 label.Visible = true;
                 label.Owner = obj;
                 label.WindowOrder = session == null ? 0 : UiManager.GetLayer(obj);
@@ -148,7 +157,16 @@ public sealed partial class Renderer
             if (visible.Count < labels.Count)
             {
                 foreach (var (key,item) in labels)
-                    if (!item.Visible) { item.Dispose(); stale.Add(key); }
+                    if (!item.Visible)
+                    {
+                        item.Dispose();
+                        stale.Add(key);
+                        if (spareLabels.Count < 128)
+                        {
+                            item.Reset();
+                            spareLabels.Push(item);
+                        }
+                    }
                 foreach (var key in stale) labels.Remove(key);
                 stale.Clear();
             }
@@ -265,9 +283,9 @@ public sealed partial class Renderer
 
         // Only changed strings and font sizes touch GDI. Movement, tint and the
         // progress bar are driven by shader constants, with no scene readback.
-        sealed class Label(HudComponent spec) : IDisposable
+        sealed class Label : IDisposable
         {
-            public readonly HudComponent Spec = spec;
+            public HudComponent Spec = null!;
             public GameObject Owner = null!;
             public int WindowOrder, Layer, Order, X, Y, Width, Height, CanvasOrder;
             public int BoxWidth, BoxHeight;
@@ -280,15 +298,29 @@ public sealed partial class Renderer
             public bool Visible;
             public ID3D11ShaderResourceView? View;
             ID3D11Texture2D? texture;
-            (string Text, int Score, int Goal, bool Paused, int Time, int Size, int Limit, bool Bar, bool Checked) previous;
+            (string Text, int Score, int Goal, bool Paused, int Time, int Size, int Limit, bool Bar, bool? Checked) previous;
             byte[]? picture;
+
+            public void Reset()
+            {
+                Spec = null!;
+                Owner = null!;
+                Layout = null;
+                picture = null;
+                previous = default;
+                Width = Height = X = Y = 0;
+            }
 
             public void Update(Renderer renderer, PlaySession? session, int size, int limit)
             {
                 if(Spec.Widget is {Kind:UiKind.Image or UiKind.RawImage} image)
                 {
-                    if(picture==image.Picture)return;
+                    // A widget may switch modes without leaving the visible set.
+                    // Only an image view can satisfy an image cache hit.
+                    if(texture==null && picture==image.Picture)return;
                     Dispose();
+                    previous=default;
+                    Width=Height=0;
                     picture=image.Picture;
                     if(picture!=null && ImageDecoder.Decode(picture,out int width,out int height) is {} pixels)
                     {
@@ -297,16 +329,22 @@ public sealed partial class Renderer
                     }
                     return;
                 }
+                if(picture!=null)
+                {
+                    Dispose();
+                    picture=null;
+                }
                 var text = Spec.Text ?? "";
                 float time = session?.CompletionTime ?? session?.Elapsed ?? 0;
                 var state = (Text: text, Score: text.Contains("{score}") ? session?.Score ?? 0 : 0,
                     Goal: text.Contains("{goal}") ? session?.Goal ?? 0 : 0,
                     Paused: session?.Paused == true && text.Contains("{state}"),
                     Time: text.Contains("{time}") ? (int)Math.Round(time*10d,MidpointRounding.AwayFromZero) : 0,
-                    Size: size, Limit: limit, Bar: Spec.Kind == HudKind.Progress,Checked:Spec.Widget?.Checked==true);
+                    Size: size, Limit: limit, Bar: Spec.Kind == HudKind.Progress,
+                    Checked: Spec.Widget is { Kind:UiKind.Toggle } toggle ? toggle.Checked : (bool?)null);
                 if (state == previous && View != null) return;
                 if (text.Contains('{')) text = Spec.DisplayText(session);
-                if (Spec.Widget?.Kind==UiKind.Toggle) text=(state.Checked?"☑ ":"☐ ")+text;
+                if (state.Checked is bool on) text=(on?"☑ ":"☐ ")+text;
                 Rasterize(renderer,text.Length > 1024 ? text[..1024] : text,size,limit,state.Bar);
                 previous = state;
             }

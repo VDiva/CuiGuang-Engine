@@ -219,11 +219,18 @@ impl Studio {
             item("场景阴影", Toggle(Shadows), !d.hide_shadows),
             Item::Group(
                 "场景帧率与画质",
-                ["跟随项目", "画质优先", "均衡", "性能优先", "性能优先 · 75% 渲染比例"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, label)| item(label, Command::Performance(i as u8), d.performance == i as u8))
-                    .collect(),
+                [
+                    "跟随项目",
+                    "画质优先",
+                    "均衡",
+                    "性能优先",
+                    "性能优先 · 75% 渲染比例",
+                    "高画质 · 目标 60 FPS",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| item(label, Command::Performance(i as u8), d.performance == i as u8))
+                .collect(),
             ),
             item("场景 UI", Toggle(Ui), !d.hide_ui),
             Item::Separator,

@@ -1,11 +1,12 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace CuiGuang.Core;
 
 public sealed partial class NavAgentComponent
 {
-    readonly record struct Block(float Left, float Right, float Back, float Front)
+    internal readonly record struct Block(float Left, float Right, float Back, float Front)
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Cuts(Vector3 a, Vector3 b)
@@ -19,11 +20,23 @@ public sealed partial class NavAgentComponent
         }
     }
 
+    // Keep only the numeric inputs of an expensive failed search. A retry
+    // still resolves live colliders, including direct edits and moving parents.
+    sealed class FailedSearch
+    {
+        public Vector3 Start, Goal, Min, Max;
+        public float Cell, Stop;
+        public bool Windowed;
+        public Block[] Blocks = [];
+        public int Count;
+    }
+
     // Scratch is local to the scene and shared only by synchronous grid queries.
     // No live object or published route is retained by the search.
     internal sealed class GridSearch
     {
         readonly List<Block> obstacles = [], wide = [];
+        List<Block>? startRegion;
         readonly Dictionary<int, List<Block>> bands = [];
         readonly Stack<List<Block>> reusableRows = [];
         readonly List<Vector3> raw = [];
@@ -32,45 +45,47 @@ public sealed partial class NavAgentComponent
         float startZ, bandSize;
         int Band(float z) => (int)Math.Clamp(MathF.Floor((z - startZ) / bandSize), -100000, 100000);
 
-        public int Plan(NavAgentComponent nav, List<GameObject> candidates, GameObject agent,
-            GameObject? target, Vector3 goal, Queue<Vector3> path)
+        public int Detour(NavAgentComponent nav, ObstacleIndex candidates, GameObject agent,
+            GameObject? target, Vector3 goal, Queue<Vector3> path, bool retry = false)
         {
-            var start = agent.WorldPosition;
             float cell = Math.Clamp(nav.CellSize, .15f, 5);
-            float radius = Math.Max(0, nav.Radius);
-            float feet = start.Y, head = start.Y + Math.Max(.2f, radius * 2);
-            if (agent.Get<ColliderComponent>() is { } agentCollider)
+            var line = new Corridor(nav, agent, target);
+            var failed = nav.failedSearch;
+            if (retry && failed != null && failed.Start == line.Start && failed.Goal == goal &&
+                failed.Cell == cell && failed.Stop == nav.StopDistance)
             {
-                var body = Physics.Bounds.From(agent, agentCollider);
-                feet = body.Center.Y - body.Half.Y; head = body.Center.Y + body.Half.Y;
+                // Every edge tested was inside the final, monotonically grown
+                // window. A full scan ends window growth and must stay full.
+                if (failed.Windowed) candidates.CollectWindow(line, failed.Min, failed.Max, obstacles);
+                else candidates.Collect(nav, agent, target, obstacles);
+                if (CollectionsMarshal.AsSpan(obstacles).SequenceEqual(failed.Blocks.AsSpan(0, failed.Count))) return 0;
             }
-            obstacles.Clear();
-            bool blocked = false;
-            const float eps = 1e-4f;
-            foreach (var obj in candidates)
-            {
-                if (obj == agent || obj == target || obj.Components.Count == 0 || !obj.ActiveInHierarchy ||
-                    obj.Get<ColliderComponent>() is not { Trigger: false } collider ||
-                    (!collider.Static && obj.Get<RigidBodyComponent>() != null)) continue;
-                var b = Physics.Bounds.From(obj, collider);
-                float top = b.Center.Y + b.Half.Y;
-                if (top <= feet + .05f || b.Center.Y - b.Half.Y >= head) continue;
-                if (top <= start.Y + .05f && Math.Abs(start.X - b.Center.X) < b.Half.X &&
-                    Math.Abs(start.Z - b.Center.Z) < b.Half.Z) continue;
-                var half = b.Half + new Vector3(radius + eps);
-                var block = new Block(b.Center.X - half.X, b.Center.X + half.X, b.Center.Z - half.Z, b.Center.Z + half.Z);
-                blocked |= block.Cuts(start, goal);
-                obstacles.Add(block);
-            }
-
-            if (!blocked)
-            {
-                path.Enqueue(goal);
-                return 0;
-            }
-
-            startZ = start.Z;
+            nav.failedSearch = null;
+            startZ = line.Start.Z;
             bandSize = cell * 4;
+            int expanded = Search(line, candidates, goal, cell, nav.StopDistance, nav.SmoothPath, path,
+                out var min, out var max, out bool local);
+            if (path.Count == 0 && expanded >= 64 && obstacles.Count is > 0 and <= 128)
+            {
+                failed ??= new();
+                failed.Start = line.Start;
+                failed.Goal = goal;
+                failed.Cell = cell;
+                failed.Stop = nav.StopDistance;
+                failed.Min = min;
+                failed.Max = max;
+                failed.Windowed = local;
+                failed.Count = obstacles.Count;
+                if (failed.Blocks.Length < obstacles.Count) failed.Blocks = new Block[obstacles.Count];
+                obstacles.CopyTo(failed.Blocks);
+                nav.failedSearch = failed;
+            }
+            return expanded;
+        }
+
+        bool Gather(in Corridor line, ObstacleIndex candidates, Vector3 min, Vector3 max)
+        {
+            bool local = candidates.CollectWindow(line, min, max, obstacles);
             foreach (var row in bands.Values) { row.Clear(); reusableRows.Push(row); }
             bands.Clear();
             wide.Clear();
@@ -88,7 +103,7 @@ public sealed partial class NavAgentComponent
                     }
                 }
             }
-            return Search(start, goal, cell, nav.StopDistance, nav.SmoothPath, path);
+            return local;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -113,7 +128,7 @@ public sealed partial class NavAgentComponent
         // One slot replaces separate cost, predecessor and closed dictionaries.
         // The original budget allows at most 4095 discovered nodes + 8 neighbors,
         // so an 8192-slot table always has room. Stamps avoid clearing per agent.
-        const int Budget = 4096, Mask = 2 * Budget - 1;
+        const int BudgetSide = 64, Budget = BudgetSide * BudgetSide, Mask = 2 * Budget - 1;
         struct Node
         {
             public int X, Z, Parent;
@@ -179,11 +194,73 @@ public sealed partial class NavAgentComponent
             (1, 1, DiagCost), (1, -1, DiagCost), (-1, 1, DiagCost), (-1, -1, DiagCost)
         ];
 
+        // A wall separates the start and goal. Can A* even reach
+        // either end before exhausting its discovery budget? On the start
+        // side take 64 rows away from the wall and 64 columns centered on
+        // the start. Every one of those 4096 cells has a clear axial path
+        // of at most 63 + 32 steps. Along such a path the next frontier
+        // priority g+h increases by at most 2 per step (cost 1 and change
+        // in distance <= 1). Until the budget is reached, some such cell
+        // must still be open, even if A* explores outside that rectangle.
+        // Walking around an end costs at least the transverse displacement.
+        // Use a loose bound of 3 per step and guard cells for rounding.
+        bool BeyondBudget(in Corridor line, ObstacleIndex candidates, bool local, Vector3 goal, float cell, float stop)
+        {
+            var start = line.Start;
+            if (!(cell >= .15f && cell <= 5 && stop >= 0 && start.Y == goal.Y &&
+                Math.Max(Math.Abs(start.X), Math.Abs(start.Z)) < 16384 &&
+                Math.Max(Math.Abs(goal.X), Math.Abs(goal.Z)) < 16384)) return false;
+            float distance = Vector3.Distance(start, goal);
+            if (!(distance <= 256 * cell)) return false;
+            float reach = distance + (3 * (BudgetSide + BudgetSide / 2) + 4) * cell;
+            float clearance = stop + 2 * cell;
+            // Keep the goal's stopping disk and the final short segment
+            // strictly on the other side. Reject starts inside a blocker.
+            foreach (var wall in obstacles)
+            {
+                if (!(wall.Right - wall.Left >= .05f * cell && wall.Front - wall.Back >= .05f * cell))
+                    continue;
+                bool acrossZ = wall.Left < start.X - reach && wall.Right > start.X + reach &&
+                    ((start.Z < wall.Back && goal.Z > wall.Front + clearance) ||
+                     (start.Z > wall.Front && goal.Z < wall.Back - clearance));
+                bool acrossX = wall.Back < start.Z - reach && wall.Front > start.Z + reach &&
+                    ((start.X < wall.Left && goal.X > wall.Right + clearance) ||
+                     (start.X > wall.Right && goal.X < wall.Left - clearance));
+                if (!acrossX && !acrossZ) continue;
+                if (!local && obstacles.Count == 1) return true;
+
+                // The initial search window can omit obstacles behind us. Verify
+                // the whole start region without changing the normal A* window.
+                var extent = new Vector3(BudgetSide * cell);
+                var low = start - extent;
+                var high = start + extent;
+                var blocks = obstacles;
+                if (local)
+                {
+                    blocks = startRegion ??= [];
+                    candidates.CollectWindow(line, low, high, blocks);
+                }
+                foreach (var other in blocks)
+                    if (other != wall && !(other.Right < low.X || other.Left > high.X ||
+                        other.Front < low.Z || other.Back > high.Z)) return false;
+                return true;
+            }
+            return false;
+        }
+
         // Searches are infrequent but bursty. Optimize the first blocked query
         // without waiting for the runtime to tier up on a later replan.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        int Search(Vector3 start, Vector3 goal, float cell, float stop, bool smooth, Queue<Vector3> path)
+        int Search(in Corridor line, ObstacleIndex candidates, Vector3 goal, float cell, float stop, bool smooth, Queue<Vector3> path,
+            out Vector3 min, out Vector3 max, out bool local)
         {
+            var start = line.Start;
+            var margin = new Vector3(Math.Max(8, 16 * cell));
+            min = Vector3.Min(start, goal) - margin;
+            max = Vector3.Max(start, goal) + margin;
+            local = Gather(line, candidates, min, max);
+            if (obstacles.Count > 0 && BeyondBudget(line, candidates, local, goal, cell, stop))
+                return 0;
             if (nodes.Length == 0) nodes = new Node[Mask + 1];
             if (++stamp == 0) { Array.Clear(nodes); stamp = 1; }
             nodes[0] = new Node { Stamp = stamp };
@@ -199,6 +276,20 @@ public sealed partial class NavAgentComponent
                 node.Closed = true;
                 expanded++;
                 var here = Pos(node.X, node.Z);
+                // Cover the whole neighborhood, including both corner checks.
+                // Never shrink this window. String pulling can later join any
+                // two previously visited points, including the exact goal.
+                if (local)
+                {
+                    var low = Pos(node.X - 1, node.Z - 1);
+                    var high = Pos(node.X + 1, node.Z + 1);
+                    if (low.X < min.X || low.Z < min.Z || high.X > max.X || high.Z > max.Z)
+                    {
+                        min = Vector3.Min(min, low - margin);
+                        max = Vector3.Max(max, high + margin);
+                        local = Gather(line, candidates, min, max);
+                    }
+                }
                 float remaining = Vector3.Distance(here, goal);
                 if (remaining <= stop || (remaining < .9f * cell && Clear(here, goal)))
                 {

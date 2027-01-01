@@ -170,9 +170,9 @@ internal sealed partial class StudioSettingsWindow
             },"前向渲染占用显存较少。延迟渲染可减少重复的光照计算。");
             var performance = Field("帧率与画质", new ComboBox
             {
-                ItemsSource = new[] { "画质优先", "均衡", "性能优先" },
+                ItemsSource = new[] { "画质优先", "均衡", "性能优先", "高画质 · 目标 60 FPS" },
                 SelectedIndex = (int)pipeline.PerformanceMode
-            }, "均衡和性能档使用单采样，后处理可用时配合 FXAA 或 TAA。性能档简化阴影并以环境反射代替水面场景倒影。高清导出使用画质优先。");
+            }, "高画质档采用单采样，建议搭配 100% 渲染比例和后处理。实际帧率取决于硬件和场景，帧率上限由「目标帧率」单独设置。均衡和性能档也使用单采样，性能档简化阴影与水面反射。高清导出使用画质优先。");
             float[] scales = new[] { 1f,.85f,.75f,2f/3f,.5f,pipeline.RenderScale }.Distinct().OrderDescending().ToArray();
             var scale = Field("渲染比例", new ComboBox
             {

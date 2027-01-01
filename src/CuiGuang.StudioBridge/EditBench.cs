@@ -13,7 +13,7 @@ static partial class Program
     {
         const int warmup = 4, count = 20;
         var camera = new FlyCamera();
-        foreach (int size in new[] { 100, 1000, 5000, 10000 })
+        foreach (var (size, selection) in new[] { (100,1), (1000,1), (5000,1), (10000,1), (5000,2), (5000,100) })
         {
             var doc = new StudioDocument();
             doc.Open("",true);
@@ -28,7 +28,10 @@ static partial class Program
                 doc.Scene.AddObject(item);
             }
             int id = size-1, layer = doc.Scene.Objects[id].Layer;
-            var change = JsonSerializer.SerializeToElement(new { id, value = layer+1 });
+            var selected = Enumerable.Range(size-selection,selection).Reverse().ToArray();
+            if (selection > 1) doc.Selected = id;
+            var change = selection == 1 ? JsonSerializer.SerializeToElement(new { id, value = layer+1 })
+                : JsonSerializer.SerializeToElement(new { id, ids = selected, value = layer+1 });
             var undo = JsonSerializer.SerializeToElement(new { op = "undo" });
             var times = new double[count];
             long allocated = 0, bytes = 0;
@@ -40,7 +43,9 @@ static partial class Program
                 if (doc.Scene.Objects[id].Layer != layer+1) throw new InvalidDataException("Layer edit failed.");
                 doc.History(false);
                 var delta = doc.TryTakeIncrementalIds("undo",undo) ?? throw new InvalidDataException("Missing undo delta.");
-                if (delta.Updated.Length != 1 || delta.Updated[0] != id || doc.Scene.Objects[id].Layer != layer)
+                if (!delta.Updated.SequenceEqual(selected) ||
+                    selection > 1 && (delta.Selection == null || !delta.Selection.SequenceEqual(selected)) ||
+                    selected.Any(index => doc.Scene.Objects[index].Layer != layer))
                     throw new InvalidDataException("Undo did not restore the expected layer.");
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 long start = Stopwatch.GetTimestamp();
@@ -53,8 +58,9 @@ static partial class Program
                 bytes += Encoding.UTF8.GetByteCount(reply);
             }
             Array.Sort(times);
+            string label = selection == 1 ? "Undo" : "Undo"+selection;
             Console.WriteLine(FormattableString.Invariant(
-                $"Undo {size} p50={times[count/2-1]:F4} p95={times[(int)Math.Ceiling(.95*count)-1]:F4} ms B/op={allocated/count} utf8={bytes/count}"));
+                $"{label} {size} p50={times[count/2-1]:F4} p95={times[(int)Math.Ceiling(.95*count)-1]:F4} ms B/op={allocated/count} utf8={bytes/count}"));
         }
         return 0;
     }

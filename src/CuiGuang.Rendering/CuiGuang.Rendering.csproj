@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version>1.0.0-preview</Version>
+    <ShaderCacheDirectory Condition="'$(ShaderCacheDirectory)'==''">$(BaseIntermediateOutputPath)shader-cache</ShaderCacheDirectory>
     <PrecompileShaders Condition="'$(PrecompileShaders)'=='' and '$(OS)'=='Windows_NT' and Exists('$(SystemRoot)\System32\d3dcompiler_47.dll')">true</PrecompileShaders>
   </PropertyGroup>
   <ItemGroup>
@@ -22,7 +23,7 @@
   <Target Name="CompileShaderLibrary" Inputs="@(EmbeddedResource);ShaderLibrary.cs;$(MSBuildProjectFullPath);$(SystemRoot)\System32\d3dcompiler_47.dll"
           Outputs="$(IntermediateOutputPath)shaders.bin" DependsOnTargets="PrepareForBuild">
     <CompileCuiGuangShaders DirectoryPath="$(MSBuildProjectDirectory)/Shaders" Destination="$(IntermediateOutputPath)shaders.bin"
-                           CacheDirectory="$(BaseIntermediateOutputPath)shader-cache" />
+                           CacheDirectory="$(ShaderCacheDirectory)" />
   </Target>
   <Target Name="IncludeShaderLibrary" BeforeTargets="AssignTargetPaths"
           Condition="'$(PrecompileShaders)'=='true' and '$(DesignTimeBuild)'!='true'" DependsOnTargets="CompileShaderLibrary">

@@ -172,7 +172,7 @@ public sealed partial class Renderer
 
     private void BeginLighting(Scene scene, RenderFrame input, RenderPipelinePreset preset, ref FrameData frame)
     {
-        ActiveLightCount = ShadowMapUpdates = 0;
+        ActiveLightCount = ShadowMapUpdates = PartialShadowUpdates = 0;
         if (_frameCamera?.Get<CameraComponent>() is { SolidBackground: true } camera)
         {
             var c = camera.ClearColor;
@@ -429,6 +429,10 @@ public sealed partial class Renderer
                 data.Swell = new(height, 1, 0, 0);
         }
         var transmission = surface?.Transmission ?? SurfaceSettings.DefaultTransmission(model);
+        // Both regular and clustered draws pass through here. Opaque water
+        // shades forward and uses these channels for wave parameters instead.
+        if (!transparent && model != SurfaceModel.Water && transmission != Vector3.Zero)
+            _needsTransmission = true;
         data.Transmission = new Vector4(transmission, surface?.Reflection ?? (model == SurfaceModel.Water ? .83f : -1));
         // Water has a dedicated absorption model and only needs transmission.w.
         // Include its mean height in the key so distinct sea levels can batch safely.
@@ -523,8 +527,13 @@ public sealed partial class Renderer
         return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, tint, uv, map, metal, orm, motion);
     }
 
+    // Most depth-only casters need no material information. Keep their hot
+    // state together; construct a full command only for a submitted batch.
+    private readonly record struct ShadowCaster(GpuMesh Mesh, IndexSet Geometry, Matrix4x4 World,
+        int Kind, int Revision, int MaskIndex);
+
     // Each cascade caches its own depth map and caster list. Camera-only movement often reuses both.
-    private sealed class ShadowCascade
+    private sealed partial class ShadowCascade
     {
         public readonly uint Size;
         public readonly ID3D11DepthStencilView Depth;
@@ -533,8 +542,13 @@ public sealed partial class Renderer
         public ID3D11RenderTargetView? ReflectorTarget { get; private set; }
         public ID3D11ShaderResourceView? Reflectors { get; private set; }
         public long TargetBytes => (Reflectors == null ? 4L : 8L) * Size * Size;
-        public readonly List<DrawCommand> Draws = new();
-        private int _count;
+        public readonly List<ShadowCaster> Draws = new();
+        private readonly List<ShadowMask> _masks = new();
+        // Only the two sun cascades retain these integer links. A change to a
+        // pose or light projection redraws the map but preserves the grouping.
+        public (int Next, int Count)[] Links = [];
+        public bool LinksValid;
+        private int _count, _maskCount;
         private bool _dirty;
         private Matrix4x4 _previous;
 
@@ -562,30 +576,58 @@ public sealed partial class Renderer
             Reflectors = owner.Own(owner._device.CreateShaderResourceView(texture));
         }
 
-        public void Begin(bool enabled = true, bool reflective = false)
+        public void Begin(bool enabled = true, bool reflective = false, bool trackMotion = false)
         {
-            _count = 0;
+            _count = _maskCount = 0;
             if (Reflective != reflective) _dirty = true;
+            _trackRegion = trackMotion && enabled && !_dirty && Draws.Count > 0;
+            _region = default;
             Reflective = reflective;
             if (enabled || Draws.Count == 0) return;
             Draws.Clear();
+            _masks.Clear();
+            LinksValid = false;
             _dirty = true;
         }
 
         // A slot override can change the vertex program without changing the mesh.
         public void Add(GpuMesh mesh, IndexSet geometry, in Matrix4x4 world, int kind, in ShadowMask mask)
         {
+            int index = _maskCount++;
+            bool same = index < _masks.Count && _masks[index] == mask;
+            if (index == _masks.Count) _masks.Add(mask);
+            else if (!same) _masks[index] = mask;
+            AddDepth(mesh, geometry, world, kind, index, same);
+        }
+
+        public void AddDepth(GpuMesh mesh, in IndexSet geometry, in Matrix4x4 world, int kind,
+            int maskIndex = -1, bool sameMask = true)
+        {
             int i = _count++;
             if (i < Draws.Count)
             {
                 ref readonly var old = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Draws)[i];
-                if (old.Mesh == mesh && old.Geometry == geometry && old.Data.World == world && old.Data.Material.W == kind &&
-                    old.Revision == mesh.Revision && old.Data.RenderFlags.Y == mask.Cutoff &&
-                    old.Data.Tint == mask.Tint && old.Data.Material.Y == mask.Metal && old.Orm == mask.Orm &&
-                    old.Data.Uv == mask.UV && old.Data.Motion == mask.Motion && old.Albedo == mask.Texture) return;
+                if (sameMask && old.MaskIndex == maskIndex && old.Mesh == mesh && old.Kind == kind && old.Geometry == geometry)
+                {
+                    if (old.World == world && old.Revision == mesh.Revision) return;
+                    if (_trackRegion) TrackMove(old,world);
+                }
+                else _trackRegion = LinksValid = false;
             }
-            var data = new ObjectData { World = world };
-            data.Material.W = kind;
+            else _trackRegion = LinksValid = false;
+            var caster = new ShadowCaster(mesh, geometry, world, kind, mesh.Revision, maskIndex);
+            if (i < Draws.Count) Draws[i] = caster;
+            else Draws.Add(caster);
+            _dirty = true;
+        }
+
+        public ShadowMask Mask(in ShadowCaster caster) => caster.MaskIndex < 0 ? default : _masks[caster.MaskIndex];
+
+        public DrawCommand Command(in ShadowCaster caster)
+        {
+            var mask = Mask(caster);
+            var data = new ObjectData { World = caster.World };
+            data.Material.W = caster.Kind;
             data.RenderFlags.Y = mask.Cutoff;
             data.Tint = mask.Tint;
             data.Material.Y = mask.Metal;
@@ -593,16 +635,20 @@ public sealed partial class Renderer
             data.Motion = mask.Motion;
             data.ObjectFlags.Y = mask.Texture == null ? 0 : 1;
             data.ObjectFlags.W = mask.Orm == null ? 0 : 1;
-            var command = new DrawCommand(mesh, geometry, data, mask.Texture, null, mask.Orm, mesh.Revision);
-            if (i < Draws.Count) Draws[i] = command;
-            else Draws.Add(command);
-            _dirty = true;
+            return new DrawCommand(caster.Mesh, caster.Geometry, data, mask.Texture, null, mask.Orm, caster.Revision);
         }
 
         public bool Changed(Matrix4x4 projection)
         {
             if (!_dirty && _previous == projection && _count == Draws.Count) return false;
-            if (_count < Draws.Count) Draws.RemoveRange(_count, Draws.Count - _count);
+            if (!_trackRegion || _previous != projection || _count != Draws.Count || _region.Large(Size))
+                _region = default;
+            if (_maskCount < _masks.Count) _masks.RemoveRange(_maskCount, _masks.Count - _maskCount);
+            if (_count < Draws.Count)
+            {
+                Draws.RemoveRange(_count, Draws.Count - _count);
+                LinksValid = false;
+            }
             _dirty = false;
             _previous = projection;
             return true;

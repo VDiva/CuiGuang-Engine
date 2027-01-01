@@ -20,7 +20,8 @@ static partial class Program
             if (previewBase != settings || previewPipeline?.PerformanceMode != level || previewPipeline.RenderScale != previewScale)
             {
                 previewBase = settings;
-                previewPipeline = settings with { PerformanceMode=level, RenderScale=previewScale };
+                // A fixed scene preview can be below the game's minimum dynamic scale.
+                previewPipeline = settings with { PerformanceMode=level, RenderScale=previewScale, DynamicResolution=null };
             }
             return previewPipeline;
         }
@@ -61,6 +62,7 @@ static partial class Program
                 1 => RenderPerformance.Quality,
                 2 => RenderPerformance.Balanced,
                 3 or 4 => RenderPerformance.Performance,
+                5 => RenderPerformance.High60,
                 _ => null
             };
             previewScale = choice==4 ? .75f : 1f;

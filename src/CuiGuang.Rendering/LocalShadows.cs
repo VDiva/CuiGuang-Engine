@@ -108,6 +108,7 @@ public sealed partial class Renderer
                 }
                 _localShadowTests++;
                 if (!_localFrusta[j].Intersects(b.Center, b.Extents, b.World)) continue;
+                shadowCandidates++;
                 if (item.Clusters != null)
                 {
                     ClusterShadow(item, b.World, frame.LocalShadows[j], _localFaces[j]);
@@ -125,7 +126,9 @@ public sealed partial class Renderer
 
     private void DrawLocalShadows(ref FrameData frame)
     {
+        var clock = StartMeasure();
         CollectLocalCasters(frame);
+        candidateTicks += Elapsed(clock);
         var sun = frame.LightViewProjection;
         for (int i = 0; i < LocalShadowFaces; i++)
         {

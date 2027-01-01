@@ -8,7 +8,7 @@ namespace CuiGuang.StudioBridge;
 
 internal sealed partial class StudioDocument
 {
-    void RememberPrefabBaselines()
+    void RememberPrefabBaselines(SceneFile.ReadScope links)
     {
         if (projectDb == null) return;
         foreach (var group in Scene.Objects.Where(o=>o.PrefabRevision!=null && o.PrefabId.Length!=0)
@@ -18,7 +18,7 @@ internal sealed partial class StudioDocument
             try
             {
                 // Share one immutable baseline across all instances and undo records.
-                var template=PrefabAsset.Load(asset);
+                var template=PrefabAsset.Load(asset,links);
                 foreach (var root in group)
                     if (root.PrefabRevision==template.Root.PrefabRevision) root.PrefabBaseline=template;
             }

@@ -5,6 +5,33 @@ namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
+    public readonly record struct AtlasStats(string Address, int Width, int Height, long Bytes,
+        int LastUsedFrame, bool Visible, bool Pending, string? Error);
+
+    /// <summary>Render-thread snapshot, most recently used first. Visibility includes
+    /// requests by secondary views that share the same decoded image.</summary>
+    public AtlasStats[] GetAtlasStats() => _atlasCache.Snapshot();
+
+    // The general-purpose texture cache keys hold strong references to decoded
+    // maps. A replaced/evicted atlas can no longer be requested by identity.
+    // Retire its views in all cameras *after* submitting the frame that used it.
+    void TrimAtlases()
+    {
+        _atlasCache.Trim();
+        foreach (var old in _atlasCache.Retired)
+        {
+            ReleaseAtlas(old);
+            foreach (var capture in _captureTargets) capture.Camera?.ReleaseAtlas(old);
+        }
+        _atlasCache.Retired.Clear();
+    }
+
+    void ReleaseAtlas(TextureMap map)
+    {
+        if (_maps.Remove((map, true), out var color)) color.View.Dispose();
+        if (_maps.Remove((map, false), out var linear)) linear.View.Dispose();
+    }
+
     // Only the owner thread changes this cache. A worker receives the immutable
     // index and old pixels, never the scene, a component or the D3D11 context.
     sealed class AtlasCache
@@ -15,12 +42,17 @@ public sealed partial class Renderer
             public readonly LinkedListNode<string> Node = new(address);
             public TextureMap? Map;
             public long Stamp, NextCheck, LastFrame;
+            public string? Error;
+            public int Failures;
         }
 
-        readonly record struct Result(TextureMap? Map, long Stamp, string? Error = null);
+        readonly record struct Result(TextureMap? Map, long Stamp, string? Error = null, bool Missing = false);
         readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, Task<Result>> reads = new(StringComparer.OrdinalIgnoreCase);
+        readonly Queue<string> queue = new();
+        readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
         readonly LinkedList<string> recency = new();
+        public readonly List<TextureMap> Retired = [];
         Lazy<AssetIndex>? index;
         string? root;
         long version, frame, now, retryIndexAt;
@@ -29,10 +61,31 @@ public sealed partial class Renderer
         public long Bytes { get; private set; }
         public long Budget = 256L * 1024 * 1024;
 
-        public void Clear()
+        public AtlasStats[] Snapshot()
         {
+            var result = new AtlasStats[entries.Count];
+            int index = 0;
+            for (var node = recency.Last; node != null; node = node.Previous)
+            {
+                var e = entries[node.Value];
+                result[index++] = new(node.Value, e.Map?.Width ?? 0, e.Map?.Height ?? 0, e.Map?.StoredByteCount ?? 0,
+                    (int)e.LastFrame, e.LastFrame == frame, reads.ContainsKey(node.Value), e.Error);
+            }
+            return result;
+        }
+
+        public void Clear(bool retire = false)
+        {
+            if (retire)
+            {
+                foreach (var entry in entries.Values)
+                    if (entry.Map != null) Retired.Add(entry.Map);
+            }
+            else Retired.Clear();
             entries.Clear();
             reads.Clear();
+            queue.Clear();
+            queued.Clear();
             recency.Clear();
             index = null;
             Bytes = retryIndexAt = 0;
@@ -46,7 +99,7 @@ public sealed partial class Renderer
             replacements = 0;
             long current = Resources.IndexVersion;
             if (project == root && version == current) return;
-            Clear();
+            Clear(retire: true);
             root = project;
             version = current;
         }
@@ -68,10 +121,9 @@ public sealed partial class Renderer
         // Even blocking thumbnails join the same read and never show a placeholder.
         public void Prefetch(Component component)
         {
-            if (reads.Count >= MaxReads || string.IsNullOrWhiteSpace(root)) return;
+            if (string.IsNullOrWhiteSpace(root)) return;
             switch (component)
             {
-                case Graphic2DComponent g: Start(g.Texture); Start(g.NormalTexture); break;
                 case TerrainRendererComponent t: Start(t.HeightMap); Start(t.Texture); Start(t.NormalTexture); break;
                 case DecalProjectorComponent d: Start(d.Texture); Start(d.NormalTexture); break;
                 case SpriteMaskComponent m: Start(m.Texture); break;
@@ -79,15 +131,31 @@ public sealed partial class Renderer
             }
         }
 
-        void Start(string? address)
+        public void Start(string? address)
         {
-            if (string.IsNullOrWhiteSpace(address) || reads.Count >= MaxReads ||
-                entries.ContainsKey(address) || reads.ContainsKey(address)) return;
-            var source = Index();
-            reads.Add(address, Task.Run(() => Read(source, address, null, 0)));
+            if (string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(root) ||
+                entries.ContainsKey(address) || reads.ContainsKey(address) || !queued.Add(address)) return;
+            queue.Enqueue(address);
+            Pump();
         }
 
-        public TextureMap? Get(string address)
+        void Pump()
+        {
+            while (reads.Count < MaxReads && queue.TryDequeue(out var address))
+            {
+                queued.Remove(address);
+                if (entries.ContainsKey(address)) continue;
+                var source = Index();
+                reads.Add(address, ReadAsync(source, address, null, 0));
+            }
+        }
+
+        // Isolate the worker closure. Creating it in Get allocates even for
+        // an empty address or the same cached atlas on the very next sprite.
+        static Task<Result> ReadAsync(Lazy<AssetIndex>? source, string address, TextureMap? old, long stamp)
+            => Task.Run(() => Read(source, address, old, stamp));
+
+        public TextureMap? Get(string? address)
         {
             if (string.IsNullOrWhiteSpace(address)) return null;
             if (entries.TryGetValue(address, out var entry))
@@ -100,26 +168,30 @@ public sealed partial class Renderer
             }
 
             var old = entry?.Map;
-            long stamp = entry?.Stamp ?? 0;
+            long stamp = entry is { Error: not null } ? long.MinValue : entry?.Stamp ?? 0;
             var source = Index();
             bool defer = background && old != null && source != null;
             if (!reads.TryGetValue(address, out var pending) && defer)
             {
                 // Keep drawing the old image until the replacement has decoded.
                 if (reads.Count < MaxReads)
-                    reads.Add(address, Task.Run(() => Read(source, address, old, stamp)));
+                    reads.Add(address, ReadAsync(source, address, old, stamp));
                 return old;
             }
             if (defer && (!pending!.IsCompleted || replacements >= 2)) return old;
 
             var result = pending == null ? Read(source, address, old, stamp) : pending.GetAwaiter().GetResult();
             reads.Remove(address);
+            if (queue.Count > 0) Pump();
             if (result.Error != null)
             {
-                if (entry == null || old != null) Debug.Log($"贴图 {address} · {result.Error}");
+                if (entry?.Error != result.Error) Debug.Log($"贴图 {address} · {result.Error}");
+                // An importer may replace a file over several writes. Keep the last
+                // valid pixels through sharing/decoder errors, but honor deletion.
+                if (!result.Missing && old != null) result = result with { Map = old, Stamp = entry!.Stamp };
                 // A missing file may appear after import. Multiple bad addresses
                 // must not each cause another full project scan on the same frame.
-                if (source != null && now >= retryIndexAt)
+                if (source != null && result.Missing && now >= retryIndexAt)
                 {
                     string folder = root!;
                     index = new(() => new AssetIndex(folder));
@@ -133,19 +205,26 @@ public sealed partial class Renderer
                 entries.Add(address, entry);
             }
             if (defer && !ReferenceEquals(result.Map, old)) replacements++;
+            if (old != null && !ReferenceEquals(result.Map, old)) Retired.Add(old);
             Bytes += (result.Map?.StoredByteCount ?? 0) - (old?.StoredByteCount ?? 0);
             entry.Map = result.Map;
             entry.Stamp = result.Stamp;
-            entry.NextCheck = source == null ? long.MaxValue : now + 1000;
+            entry.Error = result.Error;
+            entry.Failures = result.Error == null ? 0 : Math.Min(4, entry.Failures + 1);
+            entry.NextCheck = source == null && result.Error == null ? long.MaxValue :
+                now + (1000 << Math.Max(0, entry.Failures - 1));
             return entry.Map;
         }
 
         public void Trim()
         {
+            queue.Clear();
+            queued.Clear();
             while ((Bytes > Budget || entries.Count > 4096) && recency.First is { } head)
             {
                 var entry = entries[head.Value];
                 if (entry.LastFrame == frame) break;
+                if (entry.Map != null) Retired.Add(entry.Map);
                 Bytes -= entry.Map?.StoredByteCount ?? 0;
                 recency.RemoveFirst();
                 entries.Remove(head.Value);
@@ -191,7 +270,7 @@ public sealed partial class Renderer
             catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException
                 or UnauthorizedAccessException or InvalidDataException or OperationCanceledException)
             {
-                return new(null, 0, error.Message);
+                return new(null, 0, error.Message, error is FileNotFoundException or DirectoryNotFoundException);
             }
         }
     }

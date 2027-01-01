@@ -47,7 +47,7 @@ public sealed partial class Renderer : IDisposable
         public Vector4 Background, WaterMirror, Weather, Atmosphere;
         public Vector4 TileScale;
         public TileMasks TileLights;
-        public Vector4 PipelineStyle, ViewMode;
+        public Vector4 PipelineStyle, ViewMode, MaterialOptions;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -667,7 +667,6 @@ public sealed partial class Renderer : IDisposable
         _poseUploadBytes = 0;
         _surfaceTime = MathF.Max(0, input.Time);
         BeginClusterFrame();
-        _draws.Clear();
         _transparent.Clear();
         // Empty scenes and disabled shadows must release the previous frame's
         // batch keys too, or a retired GPU mesh keeps the entire source rig alive.
@@ -680,21 +679,44 @@ public sealed partial class Renderer : IDisposable
         // Cel lighting uses the shadow depth, but never gathers diffuse bounce.
         // Retain the cascade resolution and filtering without writing unused reflectors.
         bool reflectors = frame.SunColor.W > 0 && asset.Preset != RenderPipelinePreset.Toon;
-        _near.Begin(frame.Flags.Y != 0, reflectors);
-        _far.Begin(frame.Flags.Y != 0 && frame.SceneFlags.W > 0, reflectors && frame.SceneFlags.W > 0);
+        uint passes = frame.Flags.Y == 0 ? 1u : frame.SceneFlags.W > 0 ? 7u : 3u;
+        _pointSprites = input.Projection.M44 == 1 &&
+            _frameCamera?.Get<PixelPerfectCameraComponent>() is { PointFiltering:true };
+        var visibilityStart = StartMeasure();
+        if (ReuseStaticView(input, passes, reflectors, ref frame))
+        {
+            PrepareVisuals(input, frame.ViewProjection, passes);
+            QueueParticleLights(input);
+            FinalizeLights(ref frame, lit && input.Shadows);
+        }
+        else
+        {
+            CollectScene(scene, input, asset, lit, passes, reflectors, ref frame);
+            RememberStaticView(input, passes, reflectors, frame);
+        }
+        visibilityTicks = Math.Max(0, Elapsed(visibilityStart) - sortTicks - candidateTicks);
+        RetireDrawResources();
+    }
+
+    private void CollectScene(Scene scene, RenderFrame input, RenderPipelineAsset asset,
+        bool lit, uint passes, bool reflectors, ref FrameData frame)
+    {
+        _draws.Clear();
+        bool trackMotion = asset.PerformanceMode == RenderPerformance.High60 && profile == RenderProfile.Standard && !_captureOnly;
+        _near.Begin(frame.Flags.Y != 0, reflectors, trackMotion);
+        _far.Begin(frame.Flags.Y != 0 && frame.SceneFlags.W > 0, reflectors && frame.SceneFlags.W > 0, trackMotion);
         int previousCount = _itemCount;
         _itemCount = 0;
         VisibleTriangleCount = 0;
-        uint passes = frame.Flags.Y == 0 ? 1u : frame.SceneFlags.W > 0 ? 7u : 3u;
         TriangleCount = 0;
         int activeAnimated = 0;
         _ropeCount = 0;
         _visuals.Clear();
-        _pointSprites = input.Projection.M44 == 1 &&
-            _frameCamera?.Get<PixelPerfectCameraComponent>() is { PointFiltering:true };
+        graphicRequests.Clear();
         GpuSkinnedMeshCount = 0;
-        var renderWorld = renderWorlds.GetValue(scene, static _ => new RenderWorld());
-        var entities = renderWorld.Sync(scene, _atlasCache, input.CullingMask, out transformUpdates, out normalUpdates);
+        var renderWorld = _activeWorld;
+        var entities = renderWorld.Entities;
+        GpuMesh? spriteQuad = null;
         entityCount = entities.Length;
         for (int row = 0; row < entities.Length; row++)
         {
@@ -721,7 +743,7 @@ public sealed partial class Renderer : IDisposable
                 if (component is RopeComponent rope)
                     QueueRope(scene, obj, rope);
                 if (component is Graphic2DComponent graphic)
-                    QueueGraphic2D(obj, graphic, ref graphicIndex, input.AssetRoot);
+                    QueueGraphic2D(obj, graphic, ref graphicIndex, ref spriteQuad);
                 if (component is VisualComponent visual)
                     _visuals.Add((obj, visual, graphicIndex++));
             }
@@ -766,6 +788,13 @@ public sealed partial class Renderer : IDisposable
         FinalizeLights(ref frame, lit && input.Shadows);
         if (_itemCount < previousCount) Array.Clear(_items, _itemCount, previousCount - _itemCount);
         CollectDraws(scene, input, lit && asset.WaterReflections && asset.PerformanceMode != RenderPerformance.Performance, ref frame);
+    }
+
+    private void RetireDrawResources()
+    {
+        _opaquePage.Trim(_frameNumber, false);
+        _nearPage.Trim(_frameNumber, _instancing && _near.Draws.Count >= 128);
+        _farPage.Trim(_frameNumber, _instancing && _far.Draws.Count >= 128);
         RetireWaterPatches();
         foreach (var (mesh, gpu) in _uploaded)
         {
@@ -870,6 +899,8 @@ public sealed partial class Renderer : IDisposable
     private void RenderShadowDepth(ShadowCascade cascade, ID3D11VertexShader shader)
     {
         ShadowMapUpdates++;
+        if (cascade.Region.Valid) ClearShadowRegion(cascade);
+        else _context.ClearDepthStencilView(cascade.Depth, DepthStencilClearFlags.Depth, 1, 0);
         if (cascade.Reflective)
         {
             cascade.PrepareReflectors(this);
@@ -877,12 +908,11 @@ public sealed partial class Renderer : IDisposable
             // Depth clears to 1. Empty texels are rejected before decoding the reflector.
         }
         else _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), cascade.Depth);
-        _context.ClearDepthStencilView(cascade.Depth, DepthStencilClearFlags.Depth, 1, 0);
         _context.RSSetViewport(0, 0, cascade.Size, cascade.Size);
-        _context.RSSetState(_shadowRasterizer);
+        _context.RSSetState(cascade.Region.Valid ? _shadowClip! : _shadowRasterizer);
         _context.VSSetShader(shader);
         _context.PSSetShader(cascade.Reflective ? _reflectorPS : null);
-        DrawShadowBatches(cascade.Draws, shader, cascade == _far ? _farShadowBatchVS : _shadowBatchVS, cascade.Reflective);
+        DrawShadowBatches(cascade, shader, cascade == _far ? _farShadowBatchVS : _shadowBatchVS);
     }
 
     private void PrepareFrame(Scene scene, RenderFrame frame, RenderPipelineAsset asset, out FrameData constants)
@@ -915,7 +945,9 @@ public sealed partial class Renderer : IDisposable
         };
         _bakedSun = sun;
         _probes = World.FindPrimaryLight(scene)?.Get<BakedProbesComponent>();
+        _needsTransmission = false;
         PrepareDraws(scene, frame, asset, ref constants);
+        if (asset.Path == RenderPath.Deferred) PrepareDeferredTargets(ref constants);
         PrepareLightTiles(ref constants, asset.LightTiles);
         MarkGpu(0);
         ShadowDrawCalls = 0;
@@ -927,12 +959,14 @@ public sealed partial class Renderer : IDisposable
 
     private void DrawShadows(ref FrameData constants)
     {
+        int before = instanceUploadBytes;
         if (constants.Flags.Y != 0)
         {
             DrawShadowMap(_near, constants.LightViewProjection, _shadowVS);
             if (constants.SceneFlags.W > 0) DrawShadowMap(_far, constants.FarLightViewProjection, _farShadowVS);
         }
         if (LocalShadowFaces != 0) DrawLocalShadows(ref constants);
+        shadowInstanceUploadBytes += instanceUploadBytes - before;
         MarkGpu(1);
     }
 
@@ -1074,12 +1108,15 @@ public sealed partial class Renderer : IDisposable
         if (inkDepth) _context.PSSetShaderResource(9, _depthView);
         _context.PSSetShaderResource(10, _maskView);
         bool postShadow = profile != RenderProfile.Standard || (ActiveFogVolumes > 0 && constants.Flags.Y > 0);
+        bool fogFarShadow = ActiveFogVolumes > 0 && constants.Flags.Y > 0 && constants.SceneFlags.W > 0;
         if (postShadow) _context.PSSetShaderResource(0, _near.Resource);
+        if (fogFarShadow) _context.PSSetShaderResource(7, _far.Resource);
         var post = Samples == MaxSamples ? _postPS :
             _singlePostPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSPost",profile,1).Span));
         _context.PSSetShader(post);
         _context.Draw(3, 0);
         if (postShadow) _context.PSSetShaderResource(0, null!);
+        if (fogFarShadow) _context.PSSetShaderResource(7, null!);
         _context.PSSetShaderResource(2, null!);
         _context.PSSetShaderResource(3, null!);
         if (inkDepth) _context.PSSetShaderResource(9, null!);
@@ -1122,6 +1159,9 @@ public sealed partial class Renderer : IDisposable
         _streams.Clear();
         foreach (var map in _maps.Values) map.View.Dispose();
         _maps.Clear();
+        _opaquePage.Dispose();
+        _nearPage.Dispose();
+        _farPage.Dispose();
         foreach (var entry in _allBaseColors) entry.View.Dispose();
         _allBaseColors.Clear();
         _baseColorByRef.Clear();

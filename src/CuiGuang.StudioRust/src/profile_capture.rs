@@ -232,6 +232,7 @@ impl Studio {
                     Ok(capture) => {
                         s.session.perf.armed=None;
                         s.session.perf.inspection=None;
+                        s.session.perf.diagnostics=None;
                         s.viewport.post(json!({"op":"profile","value":false}));
                         s.log(format!(
                             "正在回看 {}  ·  共 {} 帧",

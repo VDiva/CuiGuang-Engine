@@ -163,13 +163,26 @@ public readonly struct UiView
         this.sceneView = sceneView;
         UiLayout.Ensure(scene, layout.X, layout.Y);
         if (!sceneView && PlaySession.Current is {} game && game.Scene == scene && width > 0 && height > 0)
+        {
+            // Use the final viewport after layout, including late edits and
+            // resizes while paused. A removed viewport unregisters its list.
+            if (game.VirtualLists is {} lists)
+                for (int i = lists.Count - 1; i >= 0; i--) lists[i].Refresh(layout);
             game.InputView = this;
+        }
     }
 
+    // Never match a live lens onto this read-only fallback. A headless or
+    // overlay-only scene uses the same default view at every resolution.
+    static readonly FlyCamera defaultLens = new();
     public static UiView Game(Scene scene, float width, float height)
     {
-        var camera = new FlyCamera();
-        if (World.FindMainCamera(scene) is {} main) camera.Match(main,(int)MathF.Round(width),(int)MathF.Round(height));
+        var camera = defaultLens;
+        if (World.FindMainCamera(scene) is {} main)
+        {
+            camera = new FlyCamera();
+            camera.Match(main,(int)MathF.Round(width),(int)MathF.Round(height));
+        }
         return new(scene,width,height,camera.View,camera.Projection(width / Math.Max(1,height)),false);
     }
 
@@ -177,9 +190,14 @@ public readonly struct UiView
     {
         if (scene == null || pose.Canvas is not { RenderMode: RenderMode.ScreenSpaceCamera } canvas)
             return null;
-        var camera = canvas.CameraId is { Length: > 0 } id
-            ? scene.Objects.FirstOrDefault(o => o.ScriptId == id && UiLayout.HasCamera(o))
-            : World.FindMainCamera(scene);
+        // Avoid a captured predicate per projected quad, including overlays.
+        GameObject? camera = null;
+        if (canvas.CameraId is { Length: > 0 } id)
+        {
+            foreach (var candidate in scene.Objects)
+                if (candidate.ScriptId == id && UiLayout.HasCamera(candidate)) { camera = candidate; break; }
+        }
+        else camera = World.FindMainCamera(scene);
         // A camera parented under its own driven canvas would depend on its own projection.
         for (var p = camera; p != null; p = p.Parent)
             if (p == pose.Root) return null;
@@ -222,6 +240,58 @@ public readonly struct UiView
         var size = canvas.Viewport == default ? canvas.ReferenceResolution : canvas.Viewport;
         var pose = UiLayout.Resolve(owner,size.X,size.Y);
         return pose.Local * RootTransform(PlaySession.Current?.Scene,pose,size,out _);
+    }
+
+    // One cursor per HUD pass. Siblings share their parent's clip bounds.
+    // TryProject itself must still return geometry for offscreen editor handles.
+    internal struct HudProjector(UiView view)
+    {
+        GameObject? previous;
+        bool clip;
+        float top, bottom;
+        public int Culled { get; private set; }
+
+        public bool TryVisible(GameObject owner, RectTransformComponent rect, out UiQuad quad)
+        {
+            var parent = owner.Parent;
+            if (previous != parent)
+            {
+                previous = parent;
+                clip = false;
+                if (!view.sceneView && parent != null && UiLayout.ScrollView(parent) is {} scroll &&
+                    parent.Get<RectTransformComponent>() != null)
+                {
+                    var pose = UiLayout.Resolve(parent, view.layout.X, view.layout.Y);
+                    if (pose.Canvas?.RenderMode == RenderMode.ScreenSpaceOverlay && pose.Box.Scale > 0 &&
+                        pose.Box.Height > 0 && pose.Local.M31 == 0 && pose.Local.M32 == 0)
+                    {
+                        // Layout groups drive each row from the top of the content.
+                        // Retain rows touching an edge despite floating-point roundoff.
+                        float offset = UiLayout.ClampedOffset(scroll, pose.Box).Y;
+                        float margin = 1 + UiLayout.ScrollRange(scroll, pose.Box).Y * 0.000001f;
+                        top = offset - margin;
+                        bottom = offset + pose.Box.Height / pose.Box.Scale + margin;
+                        clip = true;
+                    }
+                }
+            }
+            if (clip)
+            {
+                var p = rect.Resolved;
+                if (p.AnchorMin.Y == 1 && p.AnchorMax.Y == 1 && p.SizeDelta.Y > 0 &&
+                    owner.Rotation == Vector3.Zero && owner.Scale == Vector3.One)
+                {
+                    float y = -p.AnchoredPosition.Y - p.SizeDelta.Y * (1 - rect.Pivot.Y);
+                    if (y > bottom || y + p.SizeDelta.Y < top)
+                    {
+                        Culled++;
+                        quad = default;
+                        return false;
+                    }
+                }
+            }
+            return view.TryProject(owner, out quad) && quad.Visible;
+        }
     }
 
     public bool TryProject(GameObject owner, out UiQuad quad)

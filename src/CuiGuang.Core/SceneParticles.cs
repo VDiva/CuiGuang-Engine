@@ -225,7 +225,7 @@ public sealed partial class SceneParticles
         sampleStats.Reset();
         if(seconds<0 || seconds>graph.Duration || !float.IsFinite(seconds))return;
         List<(int Layer,int Start,int Count,FxMotion Motion)>? interactions=null;
-        Scene? surfaces=null;
+        CollisionBatch? surfaces=null;
         int surfaceMask=0;
         for(int layer=0;layer<graph.Layers.Count;layer++)
         {
@@ -301,7 +301,7 @@ public sealed partial class SceneParticles
                 if(scene!=null && (motion.Collision!=FxCollision.None || p.Output.ProjectDistance>0))
                 {
                     if(surfaces==null || surfaceMask!=motion.CollisionMask)
-                        surfaces=CollisionScene(scene,owner,surfaceMask=motion.CollisionMask);
+                        surfaces=CollisionScene(scene,owner,surfaceMask=motion.CollisionMask,particleSurfaces ??= new());
                     if(!ResolveCollision(p,world,surfaces,ref position,ref planeX,ref planeZ,ref velocity,ref tail))continue;
                 }
                 particles.Add(new(position, velocity,
@@ -318,6 +318,7 @@ public sealed partial class SceneParticles
                 (interactions??=[]).Add((layer,start,particles.Count-start,motion));
             if(full)break;
         }
+        surfaces?.Clear();
         // Charge the neighbour pass to its own output after all layers are sampled.
         if(interactions==null)return;
         foreach(var entry in interactions)

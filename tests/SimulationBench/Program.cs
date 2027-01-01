@@ -5,14 +5,34 @@ using CuiGuang.Core;
 
 // Run in Release, once with CUIGUANG_MANAGED=1 and once with the native DLL.
 Console.WriteLine($"Simulation backend = {NativeEngine.Backend}");
+Console.WriteLine($"Simulation runtime = {Environment.Version}");
 if (args.Contains("--require-native") && !NativeEngine.Enabled)
     throw new InvalidOperationException("Missing native library");
 PhysicsTests.Run();
 CrowdTests.Run();
+SpatialBench.Check();
+NavigationRefreshBench.Check();
 AnimationTests.Run();
 FrameBudgetBench.Check();
+UiProjectionBench.Check();
+VirtualListChecks.Run();
 Console.WriteLine("PASS simulation correctness");
 if (args.Contains("--check")) return;
+if (args.Contains("--ui-virtual"))
+{
+    VirtualListChecks.Measure();
+    return;
+}
+if (args.Contains("--replan"))
+{
+    NavigationRefreshBench.Run();
+    return;
+}
+if (args.Contains("--ui-projection"))
+{
+    UiProjectionBench.Run();
+    return;
+}
 
 static void Measure(string name, Action action, int frames, int warmup = 100)
 {
@@ -30,6 +50,16 @@ static void Measure(string name, Action action, int frames, int warmup = 100)
     Console.WriteLine($"{name} n={frames} median={times[frames / 2]:F3}ms p95={times[(int)(frames * .95)]:F3}ms alloc={allocated}B/step");
 }
 
+if (args.Contains("--obstacles"))
+{
+    SpatialBench.Obstacles();
+    return;
+}
+if (args.Contains("--tiles-long"))
+{
+    SpatialBench.TilesLong();
+    return;
+}
 if (args.Contains("--crowd-long"))
 {
     FrameBudgetBench.Crowd();

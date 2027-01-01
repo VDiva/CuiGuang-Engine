@@ -9,7 +9,8 @@ cbuffer PostSettings : register(b8)
     float4 PostPreviousLook; // lower LUT weight, velocity samples, motion jitter correction.xy
     float4 PostLensFX, PostShadowsTint, PostMidtonesTint, PostHighlightsTint;
     row_major float4x4 PostCameraMotion;
-    float4 PostShutter; // sample pairs, distance between samples as a fraction of shutter
+    float4 PostShutter; // sample pairs, shutter fraction, native HDRP detail, short directional AA
+    float4 PostTemporal; // jitter delta in UV, accumulated weight, display resolve (1 moving, 2 still)
 };
 Texture2D<float> PostExposure : register(t30);
 Texture2D<float4> Source : register(t31);
@@ -48,20 +49,32 @@ float PSMeter(float4 p : SV_POSITION) : SV_TARGET
 }
 
 // Repeated bilinear resampling softens brickwork and foliage even with a still
-// camera. Reconstruct the history with a separable Catmull-Rom kernel, combining
+// camera. Reconstruct the history with a separable cubic kernel, combining
 // its two positive central weights into a single bilinear tap per axis.
-float3 historyColor(float2 uv)
+float3 historyColor(float2 uv, bool compact)
 {
+    float tension=compact ? .66 : .5;
     float2 pos=uv/PostScreen.xy;
     float2 center=floor(pos-.5)+.5;
     float2 t=pos-center, t2=t*t, t3=t2*t;
-    float2 left=t2-.5*(t+t3);
-    float2 right=.5*(t3-t2);
-    float2 second=.5*t+2*t2-1.5*t3;
+    float2 left=tension*(2*t2-t-t3);
+    float2 right=tension*(t3-t2);
+    float2 second=tension*t+(3-2*tension)*t2-(2-tension)*t3;
     float2 main=1-left-right;
     float2 a=(center-1)*PostScreen.xy;
     float2 b=(center+second/main)*PostScreen.xy;
     float2 c=(center+2)*PostScreen.xy;
+    if (compact)
+    {
+        // Skip the four products of small negative lobes. Renormalize
+        // the remaining five taps so a uniform wall stays uniform.
+        float3 middle = Previous.SampleLevel(ClampSampler,b,0).rgb;
+        float3 across = left.x*Previous.SampleLevel(ClampSampler,float2(a.x,b.y),0).rgb +
+                       right.x*Previous.SampleLevel(ClampSampler,float2(c.x,b.y),0).rgb;
+        float3 down = left.y*Previous.SampleLevel(ClampSampler,float2(b.x,a.y),0).rgb +
+                     right.y*Previous.SampleLevel(ClampSampler,float2(b.x,c.y),0).rgb;
+        return (main.y*(main.x*middle+across)+main.x*down)/(main.x+main.y-main.x*main.y);
+    }
     float3 x=float3(a.x,b.x,c.x), y=float3(a.y,b.y,c.y);
     float3 wx=float3(left.x,main.x,right.x), wy=float3(left.y,main.y,right.y);
     float3 sum=0;
@@ -106,10 +119,79 @@ float4 PSTemporal(float4 p : SV_POSITION) : SV_TARGET
         lo = min(lo,v);
         hi = max(hi,v);
     }
-    float3 history = clamp(historyColor(priorUV),lo,hi);
+    float3 history = clamp(historyColor(priorUV,false),lo,hi);
     float change = abs(luminance(history-color))/(.05+luminance(history+color));
     float confidence = .80 * (1-smoothstep(.10,.65,change));
     return float4(lerp(color,history,confidence*PostControls.w),1-z);
+}
+
+// High60 integrates the actual coverage of thin silhouettes on a fixed
+// output grid. Depth follows the jittered raster, unlike resolved RGB.
+float4 PSDisplayTemporal(float4 p : SV_POSITION) : SV_TARGET
+{
+    int2 pixel = int2(p.xy);
+    float2 uv = p.xy*PostScreen.xy;
+    float3 color = Source.Load(int3(pixel,0)).rgb;
+    float z = Depth.Load(int3(pixel,0));
+    float4 current = float4(color,1-z);
+    if (PostControls.w <= 0) return current;
+    float4 motion = rigidMotion(pixel,z);
+    float2 priorUV;
+    float expected;
+    if (motion.w > 0)
+    {
+        if (motion.z < 0) return current;
+        priorUV = uv+motion.xy;
+        expected = motion.z;
+    }
+    else if (PostTemporal.w > 1)
+    {
+        // Exact for a fixed camera even far from the world origin.
+        priorUV = uv-PostTemporal.xy;
+        expected = 1-z;
+    }
+    else
+    {
+        float4 q = mul(float4(uv*float2(2,-2)+float2(-1,1),z,1),PostReprojection);
+        if (q.w <= 0 || q.z < 0 || (z < 1 && q.z > q.w)) return current;
+        priorUV = q.xy/q.w * float2(.5,-.5)+.5;
+        expected = z >= 1 ? 0 : 1-q.z/q.w;
+    }
+    float2 historyUV = priorUV+PostTemporal.xy;
+    if (any(historyUV < 0) || any(historyUV > 1)) return current;
+    float2 delta = abs(historyUV-uv)/PostScreen.xy;
+    float speed = max(delta.x,delta.y);
+    float tolerance = max(1e-5,expected*.035);
+    // Compare real depths: a filtered value between cable and sky
+    // describes neither surface. Trust mixed footprints less in motion.
+    float4 d = abs(Previous.GatherAlpha(ClampSampler,priorUV)-expected);
+    if (all(d > tolerance)) return current;
+    bool mixed = any(d > tolerance);
+    float3 lo = color, hi = color;
+    [unroll] for (int i=-1;i<=1;i++)
+    [unroll] for (int j=-1;j<=1;j++)
+    {
+        if (i==0 && j==0) continue;
+        float3 tap = readTap(uv+float2(i,j)*PostScreen.xy);
+        lo = min(lo,tap);
+        hi = max(hi,tap);
+    }
+    float3 history;
+    [branch] if (speed < .005) history = Previous.Load(int3(pixel,0)).rgb;
+    else history = historyColor(historyUV,true);
+    history = clamp(history,lo,hi);
+    float span = luminance(hi-lo);
+    float change = abs(luminance(history-color));
+    float reactive = smoothstep(.25,.9,change/(.035+span));
+    float moving = smoothstep(.15,2.0,speed);
+    // A fractional pan repeatedly interpolates the history. Admit more
+    // current detail as soon as that footprint starts to move.
+    float weight = min(PostTemporal.z,.92-.05*smoothstep(.02,.45,speed)-.12*moving);
+    weight *= 1-lerp(.05,.63,moving)*reactive;
+    if (mixed) weight *= 1-.65*smoothstep(1,5,speed)*reactive;
+    // Blend in approximate linear display light to avoid a dark fringe
+    // where a subpixel foreground covers only part of a bright background.
+    return float4(sqrt(lerp(color*color,history*history,weight*PostControls.w)),1-z);
 }
 
 float3 downsample(float2 pixel)
@@ -189,7 +271,7 @@ float3 motionBlur(float3 center, float2 uv, float z)
         if(any(tap<0) || any(tap>1)) continue;
         float sampleDepth = Depth.Load(int3(min(tap,1-PostScreen.xy*.5)/PostScreen.xy,0));
         float4 color = Source.SampleLevel(ClampSampler,tap,0);
-        float weight = saturate(1-abs(z-sampleDepth)/tolerance)*color.a;
+        float weight = saturate(1-abs(z-sampleDepth)/tolerance)*(PostTemporal.w > 0 ? 1 : color.a);
         sum += color.rgb*weight;
         total += weight;
     }
@@ -203,6 +285,65 @@ float3 edgeFilter(float4 center, float2 uv, float2 stepUV)
     float3 e = readTap(uv+float2(stepUV.x,0)), w = readTap(uv-float2(stepUV.x,0));
     float3 lo = min(center.rgb,min(min(n,s),min(e,w)));
     float3 hi = max(center.rgb,max(max(n,s),max(e,w)));
+    [branch] if (PostShutter.w > .5)
+    {
+        // Contrast must come from actual pixels, not a mix of channel extrema.
+        // Opposing gradients cancel on narrow wires and repeated texture detail.
+        float l = luminance(c);
+        float4 around = float4(luminance(e),luminance(w),luminance(s),luminance(n));
+        float brightest = max(l,max(max(around.x,around.y),max(around.z,around.w)));
+        float darkest = min(l,min(min(around.x,around.y),min(around.z,around.w)));
+        float span = brightest-darkest;
+        float threshold = max(.052,.14*brightest);
+        float edge = smoothstep(threshold,2*threshold,span);
+        [branch] if (edge > 0)
+        {
+            float3 nw = readTap(uv-stepUV), se = readTap(uv+stepUV);
+            float3 ne = readTap(uv+float2(stepUV.x,-stepUV.y));
+            float3 sw = readTap(uv+float2(-stepUV.x,stepUV.y));
+            float2 diagonal = float2(luminance(se-nw),luminance(ne-sw));
+            float2 grad = 2*(around.xz-around.yw) +
+                float2(diagonal.x+diagonal.y,diagonal.x-diagonal.y);
+            // Interpolate the two nearest directions along the Sobel
+            // tangent. All samples already belong to the 3x3 footprint.
+            float2 g = abs(grad);
+            float major = max(g.x,g.y);
+            float3 axial = g.x>g.y ? n+s : e+w;
+            float3 oblique = grad.x*grad.y>0 ? ne+sw : nw+se;
+            float3 along = .5*lerp(axial,oblique,min(g.x,g.y)/max(.0001,major));
+            // A narrow stroke can have zero gradient at its centre.
+            // Prefer the pair that continues it, preserving straight lines.
+            float4 d = abs(around-l);
+            float3 stroke = d.x+d.y<d.z+d.w ? e+w : n+s;
+            float2 diagError = float2(abs(luminance(nw)-l)+abs(luminance(se)-l),
+                                      abs(luminance(ne)-l)+abs(luminance(sw)-l));
+            if (min(diagError.x,diagError.y)<min(d.x+d.y,d.z+d.w))
+                stroke = diagError.x<diagError.y ? nw+se : ne+sw;
+            float confidence = smoothstep(.45,2.6,major/span);
+            float3 correction = lerp(.25*(.5*stroke-c),.60*(along-c),confidence);
+            c = lerp(c,clamp(c+correction,lo,hi),edge);
+        }
+        // Apply only the authored amount of sharpening, away from silhouettes.
+        float gain = smoothstep(.008,.045,span)*(1-smoothstep(.16,.38,span))*(1-edge);
+        float limit = min(.022,.13*span);
+        float detail = (l-dot(around,.25))*PostControls.z*gain*1.45;
+        return saturate(c+clamp(detail,-limit,limit));
+    }
+    [branch] if (PostShutter.z > 0 && PostControls.z > 0 && PostControls.y == 0)
+    {
+        // Two scales of luminance detail. A small amount of headroom lets
+        // mortar and other local extrema survive without outlining silhouettes.
+        float span = luminance(hi-lo);
+        float gain = smoothstep(.008,.045,span)*(1-smoothstep(.17,.44,span));
+        float2 d = stepUV*1.5, b = float2(d.x,-d.y);
+        float3 broad = .25*(readTap(uv+d)+readTap(uv-d)+readTap(uv+b)+readTap(uv-b));
+        float3 nearMean = (n+s+e+w)*.25;
+        float detail = luminance((c-nearMean)*1.45+(c-broad)*.65);
+        if (PostTemporal.w > 0) detail *= 1.18;
+        float headroom = min(.018,span*.12);
+        float delta = clamp(detail*gain*PostControls.z,-.035,.035);
+        return saturate(clamp(c+delta,lo-headroom,hi+headroom));
+    }
     if (PostControls.y > 0 && luminance(hi-lo) > max(.025,luminance(hi)*.1))
     {
         float nw = luminance(readTap(uv-stepUV)), se = luminance(readTap(uv+stepUV));
@@ -222,9 +363,10 @@ float4 PSFinish(float4 p : SV_POSITION) : SV_TARGET
 {
     float2 stepUV = PostScreen.xy, uv = p.xy*stepUV;
     float4 center = Source.Load(int3(p.xy,0));
+    if (PostTemporal.w > 0) center.a = 1;
     if (center.a <= 0) return center;
     float3 c = center.rgb;
-    [branch] if (center.a >= .999 && (PostControls.y > 0 || PostControls.z > 0))
+    [branch] if (center.a >= .999 && (PostShutter.w > .5 || PostControls.y > 0 || PostControls.z > 0))
         c = edgeFilter(center,uv,stepUV);
     [branch] if (PostLensFX.x > 0 && center.a >= .999)
         c = motionBlur(c,uv,Depth.Load(int3(p.xy,0)));
@@ -234,7 +376,7 @@ float4 PSFinish(float4 p : SV_POSITION) : SV_TARGET
         float2 shift = radial*dot(radial,radial)*stepUV*(PostLensFX.z*1.5);
         float4 red = Source.SampleLevel(ClampSampler,uv+shift,0);
         float4 blue = Source.SampleLevel(ClampSampler,uv-shift,0);
-        c.rb += float2(red.r-center.r,blue.b-center.b)*float2(red.a,blue.a);
+        c.rb += float2(red.r-center.r,blue.b-center.b)*(PostTemporal.w > 0 ? 1 : float2(red.a,blue.a));
     }
     float luma = saturate(luminance(c));
     float shadows = 1-smoothstep(.12,.52,luma);

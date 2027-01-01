@@ -168,15 +168,8 @@ public sealed partial class AnimatorComponent
         if (MotionLibrary?.Feet is not { } feet || PreviewOnly || PlaySession.Current is not { } game ||
             !Matrix4x4.Invert(owner.World,out var inverse)) return;
         float scale = Vector3.TransformNormal(Vector3.UnitY,owner.World).Length();
-        foreach (var foot in feet)
-        {
-            // An explicit foot solver on the controller takes priority.
-            bool configured=false;
-            if (Tracks?.Dynamics is { } dynamics)
-                foreach (var custom in dynamics.Feet)
-                    if (StringComparer.OrdinalIgnoreCase.Equals(custom.Bone,foot.Bone)) { configured=true; break; }
-            if (!configured) Plant(owner,game,foot,inverse,scale);
-        }
+        // An explicit foot solver on the controller takes priority.
+        PlantFeet(owner,game,feet,inverse,scale,Tracks?.Dynamics?.Feet);
     }
 
     sealed class MotionSampler

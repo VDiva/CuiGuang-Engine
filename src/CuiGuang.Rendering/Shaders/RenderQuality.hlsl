@@ -52,6 +52,25 @@ float3 qualitySky(float3 sky,float3 ray,SkyVertex input)
     return scatterAir(sky,cloud,skyRayOrigin(input.Ray,ray),ray,1e20,1);
 }
 
+// Sample the same directional cascades as the surfaces behind the mist.
+// A border sample on the near map alone would illuminate distant fog.
+float fogVisibility(float3 q, float3 nearClip)
+{
+    float edge=max(max(abs(nearClip.x),abs(nearClip.y)),abs(nearClip.z*2-1));
+    float blend=SceneFlags.w>0 ? max(smoothstep(.81,.99,edge),
+        smoothstep(15,21,dot(CameraTime.xyz-q,EyeAxis.xyz))) : 0;
+    float nearLight=1, farLight=1;
+    [branch] if (blend<1 && edge<1)
+        nearLight=ShadowMap.SampleCmpLevelZero(ShadowSampler,nearClip.xy*float2(.5,-.5)+.5,nearClip.z-.00015);
+    [branch] if (blend>0)
+    {
+        float3 f=mul(float4(q,1),FarLightViewProjection).xyz;
+        if (max(abs(f.x),abs(f.y))<1 && f.z>0 && f.z<1)
+            farLight=FarShadowMap.SampleCmpLevelZero(ShadowSampler,f.xy*float2(.5,-.5)+.5,f.z-.00015);
+    }
+    return lerp(nearLight,farLight,blend);
+}
+
 float3 composeAtmosphere(float3 color, float3 p, float2 uv)
 {
     float3 start=CameraTime.xyz;
@@ -75,6 +94,9 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
         float exitDepth=min(range,min(mx.x,min(mx.y,mx.z)));
         if (exitDepth<=entry) continue;
         float stepLen=(exitDepth-entry)/8;
+        float phase=.16+.32*pow(saturate(dot(ray,SunIntensity.xyz)),8);
+        float3 nearStart=mul(float4(start,1),LightViewProjection).xyz;
+        float3 nearStep=mul(float4(ray,0),LightViewProjection).xyz;
         float3 scatter=0;
         float trans=1;
         [loop] for (int j=0;j<8;++j)
@@ -83,13 +105,12 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
             float3 local=abs(org+dir*t);
             float fade=saturate((.5-max(local.x,max(local.y,local.z)))/fog.settings.x);
             float3 q=start+ray*t;
-            float variation=noise(q.xz*.7+q.y*.29+CameraTime.w*fog.settings.z);
+            float variation=fog.settings.y>0 ? noise(q.xz*.7+q.y*.29+CameraTime.w*fog.settings.z) : .5;
             float density=fog.tintDensity.w*fade*lerp(1,variation*2,fog.settings.y);
             float lit=1;
             if (Flags.y>.5 && fog.settings.w>0)
             {
-                float3 clipPos=mul(float4(q,1),LightViewProjection).xyz;
-                lit=ShadowMap.SampleCmpLevelZero(ShadowSampler,clipPos.xy*float2(.5,-.5)+.5,clipPos.z-.00015);
+                lit=fogVisibility(q,nearStart+nearStep*t);
             }
             float aFog=1-exp(-stepLen*density);
             if (Flags.y>.5 && fog.settings.w>0 && AirProfile.w>1 && q.y<AirProfile.z && CloudLighting.z>0)
@@ -98,7 +119,6 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
                 if (all(sunUV>=0) && all(sunUV<=1))
                     lit*=lerp(1,CloudSun.SampleLevel(PostSampler,sunUV,0),CloudLighting.z*smoothstep(.01,.1,SunIntensity.y));
             }
-            float phase=.16+.32*pow(saturate(dot(ray,SunIntensity.xyz)),8);
             scatter+=trans*aFog*fog.tintDensity.rgb*(.52+fog.settings.w*phase*lit*SunIntensity.w*SunColor.rgb);
             trans*=1-aFog;
         }

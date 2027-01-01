@@ -249,7 +249,7 @@ try
     byte[] bitmap=new byte[58];
     bitmap[0]=66;bitmap[1]=77;bitmap[2]=58;bitmap[10]=54;bitmap[14]=40;
     bitmap[18]=1;bitmap[22]=1;bitmap[26]=1;bitmap[28]=24;bitmap[55]=255;
-    picture.Add(new HudComponent {Text="",Color="#FFFFFF",Widget=new UiWidget {Kind=UiKind.RawImage,Picture=bitmap}});
+    var pictureHud=picture.Add(new HudComponent {Text="",Color="#FFFFFF",Widget=new UiWidget {Kind=UiKind.RawImage,Picture=bitmap}});
     scene.Objects.Add(picture);
     output.Present(scene,frame,session);
     drawUi(target,scene,session);
@@ -261,6 +261,21 @@ try
         Check((pixel&0xffffff)==0x00ff00,"RawImage BGRA pixels in WARP HUD");
     }
     finally {context.Unmap(stage,0);}
+    int WidgetPixel(UiWidget widget)
+    {
+        pictureHud.Widget=widget;
+        using var rtv=device.CreateRenderTargetView(target);
+        context.ClearRenderTargetView(rtv,new(0,0,0,1));
+        drawUi(target,scene,session);
+        context.CopyResource(stage,target);
+        return PixelAt(W/2,H/2);
+    }
+    var greenWidget=pictureHud.Widget!;
+    var toggleWidget=new UiWidget {Kind=UiKind.Toggle};
+    int togglePixel=WidgetPixel(toggleWidget);
+    Check(togglePixel!=0x00ff00 && WidgetPixel(greenWidget)==0x00ff00 &&
+        WidgetPixel(toggleWidget)==togglePixel, "reuse same HUD for image / text / same image / text");
+    pictureHud.Widget=greenWidget;
     scene.Objects.Remove(picture);
 
     int PixelAt(int x,int y)
@@ -537,6 +552,23 @@ try
         output.Present(list,frame,play);
         Check(!output.ClickHud(play,324,128) && !output.ClickHud(play,256,168) &&
             output.ClickHud(play,256,128), "scroll view clips button hits in play mode");
+        row.Enabled = image.Enabled = text.Enabled = false;
+        int selection = -1;
+        using var virtualRows = new UiVirtualList(play,inner,
+            Enumerable.Range(0,5000).Select(i => $"Item {i}").ToArray(),28,i => selection=i);
+        virtualRows.ScrollTo(123);
+        output.Present(list,frame,play);
+        CuiGuang.Input.Sample([],new(256,114));
+        Check(virtualRows.RowCount == 3 && !output.ClickHud(play,324,114) &&
+            output.ClickHud(play,256,114),"virtual list nested clip and pointer");
+        play.Step(1f/60);
+        Check(selection == 123,"virtual button resolves the visible data index");
+        Check(output.ClickHud(play,256,114),"press before virtual jump");
+        virtualRows.ScrollTo(4400);
+        output.Present(list,frame,play);
+        play.Step(1f/60);
+        Check(selection == 123,"scrolling cannot redirect an outstanding button press");
+        CuiGuang.Input.Sample([]);
     }
     ProbeScrollViews();
 

@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Text.Json;
 using CuiGuang.Core;
 
@@ -78,14 +79,29 @@ public static class RuntimeAssets
     static bool Audio(string ext) => AudioExtensions.Contains(ext);
     public static bool Video(string ext) => VideoExtensions.Contains(ext);
 
-    internal static IEnumerable<string> Files(string assets,string pattern = "*")
+    static EnumerationOptions FileOptions() => new()
     {
-        var options = new EnumerationOptions
+        RecurseSubdirectories=true, IgnoreInaccessible=false, AttributesToSkip=Excluded
+    };
+
+    internal static IEnumerable<string> Files(string assets,string pattern = "*") =>
+        AllowedFiles(assets,Directory.EnumerateFiles(assets,pattern,FileOptions()));
+
+    // Reject unrelated files before allocating full paths or validating segments.
+    internal static IEnumerable<string> PickerFiles(string assets,HashSet<string> extensions)
+    {
+        var accepted = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
+        return AllowedFiles(assets,new FileSystemEnumerable<string>(assets,static (ref FileSystemEntry entry) =>
+            entry.ToFullPath(),FileOptions())
         {
-            RecurseSubdirectories=true, IgnoreInaccessible=false,
-            AttributesToSkip=Excluded
-        };
-        foreach (var path in Directory.EnumerateFiles(assets,pattern,options))
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                !entry.IsDirectory && accepted.Contains(Path.GetExtension(entry.FileName))
+        });
+    }
+
+    static IEnumerable<string> AllowedFiles(string assets,IEnumerable<string> files)
+    {
+        foreach (var path in files)
         {
             if (path.EndsWith(".meta",StringComparison.OrdinalIgnoreCase)) continue;
             if (IsRuntimePath(AssetIndex.Prefix + Path.GetRelativePath(assets,path).Replace('\\','/')))
@@ -107,9 +123,15 @@ public static class RuntimeAssets
     {
         if (IsRuntimePath(relative) && GameFiles.At(root) is { } pack)
             return pack.Open(pack.Find(relative) ?? throw new FileNotFoundException("资源不存在。",relative));
+        return OpenLooseStream(root,relative) ?? throw new FileNotFoundException("资源不存在或不在本地项目内。",relative);
+    }
+
+    // A reused scene index must still point to a visible, unchanged local address.
+    internal static Stream? OpenLooseStream(string root,string relative,string? expectedId=null)
+    {
         if (!IsRuntimePath(relative) || !LocalRoot(root) ||
-            ExactFile(root,relative.Split('/')) is not { } file)
-            throw new FileNotFoundException("资源不存在或不在本地项目内。",relative);
+            ExactFile(root,relative.Split('/')) is not { } file ||
+            expectedId != null && !Names.Equals(expectedId,ReadId(file))) return null;
         return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
     }
 

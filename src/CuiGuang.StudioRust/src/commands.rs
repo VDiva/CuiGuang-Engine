@@ -849,6 +849,7 @@ impl Studio {
             if let Some(p) = self.session.profile.as_mut() { p.freeze(); }
             self.session.perf.armed = None;
             self.session.perf.inspection = None;
+            self.session.perf.diagnostics = None;
             self.session.profiling = false;
             self.viewport.post(json!({"op":"profile","value":false}));
         }

@@ -108,6 +108,13 @@ public sealed partial class Renderer
             filter==0 ? Filter.MinMagMipLinear : Filter.Anisotropic,TextureAddressMode.Wrap)
             {MaxAnisotropy=filter==0 ? 1u : 2u << filter}));
         _context.PSSetSampler(3,_qualitySamplers[filter]!);
+        // Recover a fraction of a mip on opaque colour only. Keep normal and
+        // roughness filtering intact to avoid reintroducing specular shimmer.
+        bool high60 = pipeline.PerformanceMode == RenderPerformance.High60;
+        if (pipeline.Preset == RenderPipelinePreset.HDRP && (high60 || pipeline.PerformanceMode == RenderPerformance.Quality) &&
+            filter >= (int)MaterialFiltering.Anisotropic8 && input.ViewMode == SceneViewMode.Lit &&
+            !input.Wireframe && _stillSample == 0 && !IsScaled)
+            frame.MaterialOptions.Y = high60 && !_displayTaa ? -.22f : -.32f;
         var data=new QualityData();
         ActiveFogVolumes = ActiveLensFlares = 0;
         if (pipeline.SmoothCutouts && Samples==4 && !input.Wireframe) data.Options.X=1;
@@ -115,7 +122,7 @@ public sealed partial class Renderer
         if (pipeline.SpecularAA && input.ViewMode == SceneViewMode.Lit && pipeline.Preset != RenderPipelinePreset.Toon)
             frame.ViewMode.W = 1;
         if (input.ViewMode==SceneViewMode.Lit && !input.Wireframe)
-        foreach (var node in scene.Objects)
+        foreach (var node in _activeWorld.QualityOwners)
         {
             if (!node.ActiveInHierarchy || (input.CullingMask & (1 << node.Layer)) == 0) continue;
             foreach (var component in node.Components)
@@ -163,7 +170,10 @@ public sealed partial class Renderer
             }
         }
         data.Options.Z=ActiveFogVolumes;
-        data.Clouds.W=(int)pipeline.PerformanceMode;
+        // Independent of the serialized enum order. High60 uses the middle
+        // cloud budget and half-resolution AO, with its own shading controls.
+        data.Clouds.W=high60 ? 1 : (int)pipeline.PerformanceMode;
+        frame.MaterialOptions.Z = high60 ? 1 : 0;
         _cloudsEnabled = data.Clouds.X > 0 && data.Clouds.Y > 0;
         _cloudSunEnabled = _cloudsEnabled && frame.SunIntensity.Y > .01f && frame.SunIntensity.W > 0 &&
             (data.SkyScattering.X > 0 || (data.CloudLighting.Z > 0 && frame.Flags.Y > 0));

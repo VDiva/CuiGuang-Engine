@@ -43,7 +43,9 @@ public abstract class Graphic2DComponent : GameComponent
         }
         // Freeze the tile array as immutable geometry. A sprite only needs its copied dimensions.
         if (this is TilemapComponent) _ = Geometry;
-        return (Graphic2DComponent)MemberwiseClone();
+        var copy = (Graphic2DComponent)MemberwiseClone();
+        if (copy is TilemapComponent map) map.ClearCollisionCache();
+        return copy;
     }
 }
 
@@ -205,7 +207,7 @@ public sealed class SpriteRendererComponent : Graphic2DComponent
 }
 
 [ComponentDiscriminator("tilemap")]
-public sealed class TilemapComponent : Graphic2DComponent
+public sealed partial class TilemapComponent : Graphic2DComponent
 {
     int width = 1, height = 1, layers = 1;
     int[] tiles = [0];
@@ -273,7 +275,14 @@ public sealed class TilemapComponent : Graphic2DComponent
         Array.Fill(result, -1);
         return result;
     }
-    void Invalidate() { mesh = null; meshKey = default; layout = null; version++; }
+    void Invalidate(bool resetCollision = true)
+    {
+        mesh = null;
+        meshKey = default;
+        layout = null;
+        version++;
+        if (resetCollision) collision = null;
+    }
     public void Resize(int columns, int rows, int depth = 1)
     {
         if ((columns, rows, depth) == (width, height, layers)) return;
@@ -296,35 +305,16 @@ public sealed class TilemapComponent : Graphic2DComponent
         if (id < -1) throw new ArgumentOutOfRangeException(nameof(id));
         int i = Index(x, y, layer);
         if (tiles[i] == id) return;
+        if (collision?.Layer == layer && (tiles[i] < 0) != (id < 0)) collision.Invalidate(y);
         tiles[i] = id;
-        Invalidate();
+        Invalidate(resetCollision:false);
     }
     public override Component Clone()
     {
         var copy = (TilemapComponent)base.Clone();
         copy.tiles = (int[])tiles.Clone();
+        copy.ClearCollisionCache();
         return copy;
-    }
-
-    (int Version, int Layer) terrainKey = (-1, -1);
-    (Vector2 Center, Vector2 Size)[] terrain = [];
-    internal (Vector2 Center, Vector2 Size)[] SolidRuns()
-    {
-        if (terrainKey == (Version, SolidLayer)) return terrain;
-        var result = new List<(Vector2, Vector2)>();
-        for (int y = 0; y < height; y++)
-        {
-            int x = 0;
-            while (x < width)
-            {
-                if (GetTile(x, y, SolidLayer) < 0) { x++; continue; }
-                int from = x++;
-                while (x < width && GetTile(x, y, SolidLayer) >= 0) x++;
-                result.Add((new((from + x) * .5f, y + .5f), new(x - from, 1)));
-            }
-        }
-        terrainKey = (Version, SolidLayer);
-        return terrain = result.ToArray();
     }
 
     internal override Mesh? Geometry

@@ -663,6 +663,7 @@ public partial class Scene
     {
         if (!float.IsFinite(dt) || dt < 0) throw new ArgumentOutOfRangeException(nameof(dt));
         animationEye=null;
+        if (iterationDepth == 0) BeginNavigationStep();
         int startVersion = StructureVersion;
         int startCount = Objects.Count;
         int offset = 0;
@@ -683,6 +684,11 @@ public partial class Scene
                     if (only.Enabled) UpdateComponent(owner, only, dt);
                     continue;
                 }
+                // The two sealed UI records inherit empty updates. Check the
+                // actual list each time: a script can attach a behaviour or
+                // replace a row part without a structure notification.
+                if (owner.Components is [RectTransformComponent { Started: true }, HudComponent { Started: true }])
+                    continue;
                 var components = SnapshotComponents(owner, out bool pooledComponents);
                 try
                 {
@@ -723,7 +729,7 @@ public partial class Scene
         // ScriptComponent is only the record here. ScriptRuntime dispatches
         // actual script updates before and after Scene.Update.
         else if (shareNavigation && component is not (ColliderComponent or MeshRendererComponent or
-                 RigidBodyComponent or ScriptComponent or LodGroupComponent))
+                 RigidBodyComponent or ScriptComponent or LodGroupComponent or AnimatorComponent { InertUpdate: true }))
             EndNavigationBatch();
         if (!updatingCrowd && crowd is { Ready: true } &&
             (component is VisualLogicComponent || component.GetType().Assembly != typeof(Scene).Assembly))

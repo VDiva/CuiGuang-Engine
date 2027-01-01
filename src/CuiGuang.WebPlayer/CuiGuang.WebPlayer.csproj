@@ -8,10 +8,20 @@
     <Nullable>enable</Nullable>
     <PublishTrimmed>false</PublishTrimmed>
     <WasmEnableWebcil>true</WasmEnableWebcil>
-    <WasmBuildNative>false</WasmBuildNative>
     <WasmEnableThreads>false</WasmEnableThreads>
     <CompressionEnabled>false</CompressionEnabled>
   </PropertyGroup>
+  <!-- Game packages load scripts at runtime. Keep managed assemblies intact,
+       but relink the native browser runtime on Release publish when available.
+       Plain builds and SDKs without wasm-tools retain the portable runtime. -->
+  <Target Name="OptimizeWebRuntime" BeforeTargets="_SetWasmBuildNativeDefaults"
+          Condition="'$(Configuration)' == 'Release' and '$(WasmBuildingForNestedPublish)' == 'true'">
+    <PropertyGroup Condition="'$(EMSDK_PATH)' != '' or Exists('$(EmscriptenSdkToolsPath)')">
+      <WasmBuildNative Condition="'$(WasmBuildNative)' == ''">true</WasmBuildNative>
+      <WasmNativeDebugSymbols Condition="'$(WasmNativeDebugSymbols)' == ''">false</WasmNativeDebugSymbols>
+      <EmccLinkOptimizationFlag>-Oz</EmccLinkOptimizationFlag>
+    </PropertyGroup>
+  </Target>
   <ItemGroup>
     <ProjectReference Include="../CuiGuang.Core/CuiGuang.Core.csproj" />
     <ProjectReference Include="../../extensions/CuiGuang.Adventure/CuiGuang.Adventure.csproj" />

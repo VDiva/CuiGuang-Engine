@@ -18,6 +18,10 @@ static partial class Program
 
     static string EncodeReply(object data, ulong? reqId)
     {
+        // Batch inspector updates can span hundreds of nodes. Attach the ID
+        // before serialization instead of materializing and rewriting a DOM.
+        if (data is StudioDocument.NodeReply update)
+            return JsonSerializer.Serialize(reqId == null ? update : update with { reqId = reqId });
         if (reqId is { } id && JsonSerializer.SerializeToNode(data) is JsonObject obj)
         {
             obj["reqId"] = id;

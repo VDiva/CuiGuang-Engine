@@ -51,7 +51,10 @@ static partial class Program
         Change("rename", new {name = "保留其他引用标签"});
         Step(false, null);
         Change("layer", new { id = cube, ids = new[]{cube,0}, value=8 });
-        Step(false, null);
+        d.History(false);
+        if (d.TryTakeIncrementalIds("undo",default) is not {} restored || d.Selected != cube ||
+            !restored.Updated.SequenceEqual([cube,0]) || restored.Selection?.SequenceEqual([cube,0]) != true)
+            throw new InvalidDataException("Batch layer undo selection.");
         for (int i = 0; i < 64; i++) Change("layer", new { id = cube, value = i % 32 });
         for (int i = 63; i >= 0; i--)
         {
@@ -64,9 +67,177 @@ static partial class Program
         Console.WriteLine("PASS incremental undo/redo, selection, history limit and structural fallback");
     }
 
+    static void CheckBatchHistory()
+    {
+        var d = new StudioDocument();
+        d.Open("",true);
+        var camera = new FlyCamera();
+        void Change(string op,object fields) => d.Change(op,JsonSerializer.SerializeToElement(fields),camera);
+        Change("create",new {shape="cube"});
+        int a = d.Selected;
+        Change("create",new {shape="cube"});
+        int b = d.Selected;
+        int[] ids = [a,b];
+        void Delta(string op,int active,bool extraHints = false)
+        {
+            var delta = d.TryTakeIncrementalIds(op,default) ?? throw new InvalidDataException("Missing "+op);
+            if (d.Selected != active || delta.Selection?.SequenceEqual(ids) != true ||
+                !ids.All(delta.Updated.Contains) || !extraHints && delta.Updated.Length != ids.Length)
+                throw new InvalidDataException("Wrong batch selection for "+op);
+            var reply = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(delta.Updated,
+                selectionIds:delta.Selection,resetSelection:op is "undo" or "redo"));
+            if (reply.GetProperty("id").GetInt32() != active || reply.GetProperty("ids").GetArrayLength()!=2 ||
+                reply.GetProperty("updates").GetArrayLength()!=delta.Updated.Length)
+                throw new InvalidDataException("Wrong batch response for "+op);
+        }
+        var nodes = d.Scene.Objects;
+        nodes[a].Layer = 4;
+        var keys = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(ids))
+            .GetProperty("updates").EnumerateArray().Select(v=>v.GetProperty("node").GetProperty("viewKey").GetInt64()).ToArray();
+        Change("layer",new {id=a,ids,value=7,viewKeys=keys});
+        Delta("layer",a);
+        d.Selected = 0;
+        d.History(false);
+        Delta("undo",b);
+        if (nodes[a].Layer!=4 || nodes[b].Layer!=0) throw new InvalidDataException("Layer inverse");
+        var revision = d.EditRevision;
+        try { Change("layer",new {id=a,ids,value=9,viewKeys=new[]{-1,-2}}); throw new Exception("stale keys accepted"); }
+        catch(InvalidOperationException) {}
+        try { Change("layer",new {id=a,ids=new[]{a,10000},value=9}); throw new Exception("invalid ids accepted"); }
+        catch(InvalidOperationException) {}
+        if (!d.CanRedo || d.EditRevision!=revision || nodes[a].Layer!=4) throw new InvalidDataException("Failed batch changed history.");
+        d.History(true);
+        Delta("redo",a);
+        Change("enabled",new {id=a,ids,value=false});
+        Delta("enabled",a,true);
+        d.History(false);
+        Delta("undo",a,true);
+        if (ids.Any(i=>!nodes[i].Enabled)) throw new InvalidDataException("Enabled inverse");
+
+        nodes[a].Position = new(2,3,4);
+        nodes[b].Scale = new(3,4,5);
+        void Sample(int x,bool first) => d.Edit(JsonSerializer.SerializeToElement(new {
+            id=a,ids,field=0,enabled=true,values=new[]{x,0,0,0,0,0,1,1,1}
+        }),first);
+        Sample(7,true);
+        Sample(9,false);
+        d.History(false);
+        Delta("undo",a);
+        if (nodes[a].Position.X!=2) throw new InvalidDataException("Continuous transform split.");
+        d.History(true);
+        Delta("redo",a);
+        Change("reset",new {id=a,ids});
+        Delta("reset",a);
+        if (nodes[a].Position.X!=0 || nodes[b].Scale.X!=1) throw new InvalidDataException("Transform reset");
+        d.History(false);
+        Delta("undo",a);
+        if (nodes[a].Position.X!=9 || nodes[b].Scale.X!=3 || nodes[b].Position.X!=9)
+            throw new InvalidDataException("Transform reset inverse");
+
+        nodes[a].Add(new ColliderComponent {Bounce=.1f});
+        nodes[b].Add(new RotateComponent());
+        int slot = nodes[a].Components.Count-1;
+        void Bounce(string value) => Change("property",new {id=a,ids,index=slot,name="Bounce",value});
+        revision = d.EditRevision;
+        try { Bounce("0.7"); throw new Exception("missing collider accepted"); } catch(InvalidOperationException) {}
+        nodes[b].Add(new ColliderComponent {Bounce=.2f});
+        try { Bounce("NaN"); throw new Exception("invalid bounce accepted"); } catch(InvalidDataException) {}
+        float Current(int i) => ((ColliderComponent)nodes[i].Components[^1]).Bounce;
+        if (d.EditRevision!=revision || Current(a)!=.1f || Current(b)!=.2f)
+            throw new InvalidDataException("Failed property batch changed values.");
+        Bounce("0.7");
+        Delta("property",a);
+        var last = nodes[b].Components[^1];
+        nodes[b].Components.Remove(last);
+        try { d.History(false); throw new Exception("partial undo"); } catch(InvalidOperationException) {}
+        nodes[b].Add(last);
+        if (Current(a)!=.7f || Current(b)!=.7f || nodes[b].Get<ColliderComponent>()?.Bounce!=0)
+            throw new InvalidDataException("Wrong occurrence or partial field undo.");
+        Change("duplicate",new {id=a});
+        d.History(false);
+        if (d.TryTakeIncrementalIds("undo",default)!=null) throw new InvalidDataException("Missing structural snapshot.");
+        nodes = d.Scene.Objects;
+        d.History(false);
+        Delta("undo",a);
+        if (Current(a)!=.1f || Current(b)!=.2f) throw new InvalidDataException("Property inverse after clone.");
+        d.History(true);
+        Delta("redo",a);
+        if (Current(a)!=.7f || Current(b)!=.7f) throw new InvalidDataException("Property redo after clone.");
+
+        void Lod(string op)
+        {
+            if (d.TryTakeIncrementalIds(op,default) is not {} patch || !patch.Updated.SequenceEqual([a]) ||
+                patch.Selection!=null || d.Scene.Objects!=nodes) throw new InvalidDataException("LOD delta "+op);
+        }
+        Change("addComponent",new {id=a,type="LODGroup"});
+        Lod("addComponent");
+        try { Change("addComponent",new {id=a,type="LODGroup"}); throw new Exception("duplicate LOD"); }
+        catch(InvalidOperationException) {}
+        Change("duplicate",new {id=a});
+        d.History(false);
+        nodes = d.Scene.Objects;
+        d.Selected = b;
+        d.History(false);
+        Lod("undo");
+        if (nodes[a].Get<LodGroupComponent>()!=null) throw new InvalidDataException("Failed to remove LOD.");
+        d.History(true);
+        Lod("redo");
+        if (nodes[a].Get<LodGroupComponent>()==null || d.Selected!=a) throw new InvalidDataException("Failed to redo LOD.");
+        foreach (var id in ids) nodes[id].Add(new PointLightComponent());
+        Change("property",new {id=a,ids,index=nodes[a].Components.Count-1,name="Intensity",value="4"});
+        Delta("property",a);
+        d.History(false);
+        Delta("undo",a);
+        if (ids.Any(id => nodes[id].Get<PointLightComponent>()?.Intensity!=12)) throw new InvalidDataException("Inherited field inverse.");
+        nodes[a].Add(new ScriptComponent {ClassName="Other"});
+        Change("addComponent",new {id=b,type="LODGroup"});
+        if (d.TryTakeIncrementalIds("addComponent",default)!=null) throw new InvalidDataException("Script references require refresh.");
+        d.History(false);
+        if (d.TryTakeIncrementalIds("undo",default)!=null || d.Scene.Objects!=nodes || nodes[b].Get<LodGroupComponent>()!=null)
+            throw new InvalidDataException("Script refresh must preserve local LOD history.");
+        int[] children = Enumerable.Range(nodes.Count,40).ToArray();
+        foreach (var id in children)
+        {
+            d.Scene.AddObject(new GameObject("Child"));
+            if (!d.Scene.Reparent(nodes[id],nodes[ids[id%2]],false)) throw new InvalidDataException("Parent setup.");
+        }
+        var updates = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(children)).GetProperty("updates");
+        foreach (var update in updates.EnumerateArray())
+            if (update.GetProperty("node").GetProperty("parent").GetInt32()!=ids[update.GetProperty("id").GetInt32()%2])
+                throw new InvalidDataException("Wrong parent in batch message.");
+        // Check shared renderer descriptions against individual replies. A
+        // second batch changes the values without changing the object IDs.
+        var renderers = children.Take(16).Select(i =>
+            nodes[i].Add(new MeshRendererComponent())).ToArray();
+        for (int pass=0; pass<2; pass++)
+        {
+            for (int i=0; i<renderers.Length; i++)
+            {
+                renderers[i].Enabled = ((i+pass)&1)!=0;
+                renderers[i].ReceiveShadows = (i&2)!=0;
+                renderers[i].CastShadows = (i&4)!=0;
+            }
+            var batch=d.NodeUpdatedMessage(children,message:"批量 \"更新\"");
+            var plain=JsonSerializer.SerializeToElement(batch);
+            if (plain.TryGetProperty("reqId",out _)) throw new InvalidDataException("Unexpected request ID");
+            var legacy=JsonSerializer.SerializeToNode(batch)!.AsObject();
+            legacy["reqId"]=ulong.MaxValue;
+            if (EncodeReply(batch,ulong.MaxValue)!=legacy.ToJsonString())
+                throw new InvalidDataException("Node update wire format changed");
+            for (int i=0;i<renderers.Length;i++)
+            {
+                var single=JsonSerializer.SerializeToElement(d.NodeUpdatedMessage([children[i]]));
+                if (single.GetProperty("updates")[0].GetRawText()!=plain.GetProperty("updates")[i].GetRawText())
+                    throw new InvalidDataException("Batch renderer fields differ");
+            }
+        }
+        Console.WriteLine("PASS batch fields, ordinals, transform coalescing, atomic selection and local LOD history");
+    }
+
     static int CheckSelectionEdits(string output)
     {
         CheckLocalHistory();
+        CheckBatchHistory();
         var doc = new StudioDocument();
         doc.CreateProject(Path.GetFullPath(Path.Combine(output, "MultipleSelection")));
         var camera = new FlyCamera();

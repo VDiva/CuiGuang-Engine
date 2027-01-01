@@ -101,6 +101,39 @@ static class FrameBudgetBench
             int previous = calls;
             _ = UiView.Game(scene, 460, 360);
             Require(calls > previous, "Resizing must update text wrapping");
+
+            // An ordinary row has no script or controller. Replacing an entry
+            // in-place is legal and does not bump the scene's structure version.
+            row = scene.Objects[3];
+            Compare();
+            var replacement = new HudComponent { Text = new string('a', 180), Kind = HudKind.Label };
+            row.Components[1] = replacement;
+            Compare();
+            play.Step(Step);
+            Require(replacement.Started, "New HUD on a running row did not start");
+            replacement.Enabled = false;
+            Compare();
+            replacement.Enabled = true;
+            replacement.Widget = new UiWidget { Kind = UiKind.Image };
+            Compare();
+            replacement.Widget = null;
+            Compare();
+            row.Get<RectTransformComponent>()!.Pivot = new(.2f,.6f);
+            Compare();
+            replacement.Text = "{score}";
+            Compare();
+            previous = calls;
+            play.Act(GameAction.AddScore, "", row);
+            _ = UiView.Game(scene, 800, 600);
+            Require(calls == previous + 4, "Both token labels must follow the live score");
+            UiLayout.MeasureText = (_, _) => new(65,47);
+            Compare();
+            Require(Box().Height == 47, "Changed text measurer was ignored");
+            row.Components[1] = new RotateComponent();
+            var rotation = row.Rotation;
+            play.Step(Step);
+            Require(row.Rotation != rotation, "Replacing the label with an active behaviour must resume updates");
+            Compare();
         }
         finally
         {
@@ -110,7 +143,7 @@ static class FrameBudgetBench
         Console.WriteLine("PASS  UI cache invalidation, scroll projection, blueprint and layout counters");
     }
 
-    static (Scene, UiControllerComponent, HudComponent[]) ListScene(int count)
+    internal static (Scene, UiControllerComponent, HudComponent[]) ListScene(int count)
     {
         var scene = new Scene();
         var canvas = new GameObject("canvas");
@@ -190,7 +223,7 @@ static class FrameBudgetBench
         }
     }
 
-    static void Measure(string name, Func<int,(int count,double work,int expanded)> tick)
+    internal static void Measure(string name, Func<int,(int count,double work,int expanded)> tick)
     {
         var samples = new double[Frames];
         var active = new List<double>(Frames);

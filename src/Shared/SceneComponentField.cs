@@ -8,6 +8,12 @@ namespace CuiGuang;
 internal readonly record struct SceneAssetField(string Name, string Caption, string Kind, IReadOnlyList<string> Extensions)
 {
     static readonly IReadOnlyList<string> Textures = [".png", ".jpg", ".jpeg", ".bmp", ".hdr", ".gif", ".tif", ".tiff"];
+    static readonly IReadOnlyList<string> Profiles = [".cgvolume"], Luts = [".cube"], Stages = [".cg2d"], Rigs = [".cgrig2d"];
+    static readonly HashSet<string> PickerExtensions = new(
+        [.. Textures, .. Profiles, .. Luts, .. Stages, .. Rigs, .. RuntimeAssets.AudioExtensions, .. RuntimeAssets.VideoExtensions],
+        StringComparer.OrdinalIgnoreCase);
+
+    internal static IEnumerable<string> PickerFiles(string assets) => RuntimeAssets.PickerFiles(assets,PickerExtensions);
 
     public static SceneAssetField? Describe(Component component, string name) => (component, name) switch
     {
@@ -20,10 +26,10 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
         (VisualComponent or LayeredMaterialComponent, "HeightMap") => new(name, "高度图", "Texture", Textures),
         (LayeredMaterialComponent, "DetailNormalMap") => new(name, "细节法线贴图", "Texture", Textures),
         (ReflectionProbeComponent, "PanoramaPath") => new(name, "全景贴图", "Panorama", Textures),
-        (PostProcessVolumeComponent, "ProfilePath") => new(name, "后处理配置", "VolumeProfile", [".cgvolume"]),
-        (PostProcessVolumeComponent, "LutPath") => new(name, "调色 LUT", "ColorLut", [".cube"]),
-        (Stage2DComponent, "Asset") => new(name, "2D 场景", "Stage2D", [".cg2d"]),
-        (Skeleton2DComponent, "Asset") => new(name, "2D 骨骼角色", "Skeleton2D", [".cgrig2d"]),
+        (PostProcessVolumeComponent, "ProfilePath") => new(name, "后处理配置", "VolumeProfile", Profiles),
+        (PostProcessVolumeComponent, "LutPath") => new(name, "调色 LUT", "ColorLut", Luts),
+        (Stage2DComponent, "Asset") => new(name, "2D 场景", "Stage2D", Stages),
+        (Skeleton2DComponent, "Asset") => new(name, "2D 骨骼角色", "Skeleton2D", Rigs),
         _ => null
     };
 

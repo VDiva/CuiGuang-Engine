@@ -1,4 +1,7 @@
+using System.Buffers;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using CuiGuang.Core.PhysicsEngine;
 using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
@@ -174,7 +177,7 @@ public sealed partial class AnimatorComponent
         if(game!=null)
         {
             if(rig.Goals.Count!=0) SolveBody(game,rig,inverse);
-            foreach(var foot in rig.Feet) Plant(owner,game,foot,inverse);
+            PlantFeet(owner,game,CollectionsMarshal.AsSpan(rig.Feet),inverse);
         }
         if (rig.Springs.Count>0 && dt>0) SimulateChains(owner,game,rig,dt,inverse);
     }
@@ -219,11 +222,63 @@ public sealed partial class AnimatorComponent
         }
     }
 
-    void Plant(GameObject owner,PlaySession game,FootPlant plant,Matrix4x4 inverse,float? modelScale=null)
+    void PlantFeet(GameObject owner,PlaySession game,ReadOnlySpan<FootPlant> feet,Matrix4x4 inverse,
+        float? modelScale=null,List<FootPlant>? overrides=null)
     {
-        if (plant.Weight<=0 || !root!.NodesByName.TryGetValue(plant.Bone,out int tip)) return;
-        int mid=root.Parents[tip];
-        if(mid<0 || root.Parents[mid]<0) return;
+        if (feet.IsEmpty) return;
+        int Tip(FootPlant plant)
+        {
+            if (overrides!=null)
+                foreach (var custom in overrides)
+                    if (StringComparer.OrdinalIgnoreCase.Equals(custom.Bone,plant.Bone)) return -1;
+            if (plant.Weight<=0 || !root!.NodesByName.TryGetValue(plant.Bone,out int tip)) return -1;
+            int mid=root.Parents[tip];
+            return mid<0 || root.Parents[mid]<0 ? -1 : tip;
+        }
+        if (feet.Length==1)
+        {
+            int tip=Tip(feet[0]);
+            if (tip>=0) Plant(owner,game,feet[0],tip,inverse,modelScale);
+            return;
+        }
+
+        // Controllers allow sixteen feet. Keep order for overlapping IK chains.
+        Span<int> tips=feet.Length<=16 ? stackalloc int[feet.Length] : new int[feet.Length];
+        var requests=ArrayPool<RaycastRequest>.Shared.Rent(feet.Length);
+        var hits=ArrayPool<PhysicsHit>.Shared.Rent(feet.Length);
+        try
+        {
+            int count=0;
+            for (int i=0;i<feet.Length;i++)
+            {
+                var plant=feet[i];
+                int tip=tips[i]=Tip(plant);
+                if (tip<0) continue;
+                float probe=plant.Probe*(modelScale??1), height=plant.FootHeight*(modelScale??1);
+                if (!(probe>0)) { tips[i]=-1; continue; }
+                var point=Vector3.Transform(frameNodeWorld[tip].Translation,owner.World);
+                requests[count++]=new(point+Vector3.UnitY*probe,-Vector3.UnitY,probe*2+height,plant.Layers,false,owner);
+            }
+            Physics.RaycastBatch(game.Scene,requests.AsSpan(0,count),hits);
+            int index=0;
+            for (int i=0;i<feet.Length;i++)
+            {
+                if (tips[i]<0) continue;
+                Plant(owner,game,feet[i],tips[i],inverse,modelScale,requests[index].Origin,hits[index]);
+                index++;
+            }
+        }
+        finally
+        {
+            ArrayPool<RaycastRequest>.Shared.Return(requests,clearArray:true);
+            ArrayPool<PhysicsHit>.Shared.Return(hits,clearArray:true);
+        }
+    }
+
+    void Plant(GameObject owner,PlaySession game,FootPlant plant,int tip,Matrix4x4 inverse,float? modelScale,
+        Vector3? plannedOrigin=null,PhysicsHit hit=default)
+    {
+        int mid=root!.Parents[tip];
         int hip=root.Parents[mid];
         var a=frameNodeWorld[hip];
         var b=frameNodeWorld[mid];
@@ -232,8 +287,10 @@ public sealed partial class AnimatorComponent
         float probe=plant.Probe*(modelScale??1), height=plant.FootHeight*(modelScale??1);
         if (!(probe>0)) return;
         var origin=point+Vector3.UnitY*probe;
-        if (!Physics.RaycastIgnoring(game.Scene,origin,-Vector3.UnitY,out var hit,probe*2+height,
-            plant.Layers,false,owner) || hit.Normal.Y<.35f) return;
+        // An earlier solver may have moved this tip. Probe its updated position.
+        if (plannedOrigin!=origin)
+            Physics.RaycastIgnoring(game.Scene,origin,-Vector3.UnitY,out hit,probe*2+height,plant.Layers,false,owner);
+        if (hit.Object==null || hit.Normal.Y<.35f) return;
         var contact=hit.Point+Vector3.UnitY*height;
         float weight=plant.Weight;
         if (modelScale.HasValue)

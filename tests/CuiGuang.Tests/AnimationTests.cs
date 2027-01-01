@@ -206,6 +206,31 @@ public static class AnimationTests
         Check(animator.TryGetBoneLocalMatrix("Tip", out var goal) && Vector3.Distance(goal.Translation, new(1, 1, 0)) < 1e-5f &&
               animator.TryGetBoneLocalMatrix("Leaf", out var child) && Vector3.Distance(child.Translation, Vector3.One) < 1e-5f,
             "IK solves the chain and propagates its result to children");
+
+        // Both probes start at y=2. Planting Tip on the floor moves Leaf into
+        // range of its short probe, so the second result must be refreshed.
+        animator.IkTargets.Clear();
+        animator.Tracks = new() { Dynamics = new() { Feet = [new("Tip",0,1.5f), new("Leaf",.2f,.3f)] } };
+        var world = new Scene();
+        var floor = new GameObject("floor") { Position = new(0,.5f,0) };
+        floor.Add(new ColliderComponent { Static = true, Size = new(8,1,8) });
+        world.AddObject(floor);
+        var self = new GameObject("self") { Position = new(0,1.5f,0), Parent = actor };
+        self.Add(new ColliderComponent { Static = true, Size = new(3,.5f,3) });
+        world.AddObject(actor);
+        world.AddObject(self);
+        using var game = new PlaySession(world);
+        game.Start();
+        animator.Play("Curves");
+        animator.Update(actor, 0);
+        Check(animator.TryGetBoneLocalMatrix("Leaf",out child) &&
+              Vector3.Distance(child.Translation,new(0,1.2f,1)) < 1e-5f,
+            $"Shared IK chain requires a fresh ray at the moved foot, got {child.Translation}");
+        floor.Position = new(0,.25f,0);
+        animator.Update(actor, 0);
+        Check(animator.TryGetBoneLocalMatrix("Leaf",out child) &&
+              Vector3.Distance(child.Translation,new(0,.95f,1)) < 1e-5f,
+            $"Foot probes observe a moved floor, got {child.Translation}");
     }
 
     static void CheckPoseQueries(GameObject original)

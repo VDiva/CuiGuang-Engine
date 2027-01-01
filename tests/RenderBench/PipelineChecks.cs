@@ -18,6 +18,7 @@ internal static class PipelineChecks
             if (!warp && renderer.IsSoftware) continue;
             CheckViewModes(renderer);
             CheckRenderer(renderer);
+            CheckDeferredTransmission(renderer);
             CheckPresets(renderer);
             CheckSampling(renderer);
             CheckStills(renderer);
@@ -28,6 +29,88 @@ internal static class PipelineChecks
             CheckWaveShading(renderer);
             CheckSky(renderer);
             Console.WriteLine($"PASS pipeline, {renderer.DeviceName}, {renderer.Samples}x MSAA");
+        }
+    }
+
+    static void CheckDeferredTransmission(Renderer gpu)
+    {
+        const int size = 64, center = (size / 2 * size + size / 2) * 4;
+        var scene = World.Create(true);
+        var cube = SceneObjectFactory.Create(scene,"cube");
+        cube.Tint = new(.52f,.52f,.52f,1);
+        var slot = cube.MaterialSlots[0] = new MaterialSlot { Roughness=.75f, Metallic=0, Emission=0 };
+        var blue = new SurfaceSettings { Transmission=new Vector3(0,0,3) };
+        var eye = new Vector3(0,0,4);
+        var frame = new RenderFrame(size,size,Matrix4x4.CreateLookAt(eye,Vector3.Zero,Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(2,2,.1f,20),eye,new(.6f,0,-.8f),1,0,false,false,false,null);
+        foreach (var mode in new[] { RenderPerformance.Balanced, RenderPerformance.Quality })
+        {
+            if (mode==RenderPerformance.Quality && gpu.MaxSamples==1) continue;
+            var deferred = new RenderPipelineAsset(RenderPipelinePreset.HDRP)
+                { PerformanceMode=mode, PostProcessing=false, Weather=false, WaterReflections=false };
+            var forward = deferred with { Path=RenderPath.Forward };
+            byte[] Draw(RenderPipelineAsset asset) => gpu.Render(scene,frame with { Pipeline=asset }).ToArray();
+            long Targets() => gpu.GetResourceStats().TargetBytes;
+            slot.Surface=null;
+            slot.Emission=0;
+            bool supportsNarrow = mode==RenderPerformance.Balanced;
+            if (!supportsNarrow)
+            {
+                // Query the actual device before asserting allocation sizes on 4x hardware.
+                var pipeline = gpu.Pipeline;
+                gpu.Pipeline = new RenderPipeline(forward, graph => graph.AddPass("ProbeR16",RenderStage.Shadows,
+                    c => supportsNarrow=c.Device.CheckMultisampleQualityLevels(Vortice.DXGI.Format.R16_Float,4)>0));
+                try { Draw(forward); }
+                finally { gpu.Pipeline=pipeline; }
+            }
+            var plainForward = Draw(forward);
+            long baseBytes = Targets(), samples = gpu.Samples;
+            slot.Emission=.75f;
+            var glowForward = Draw(forward);
+            slot.Surface=blue;
+            var blueForward = Draw(forward);
+            slot.Emission=0;
+            slot.Surface=null;
+            var plain = Draw(deferred);
+            long narrowBytes = Targets();
+            CheckNear(plainForward,plain,"Deferred ordinary surface");
+            slot.Emission=.75f;
+            var glow = Draw(deferred);
+            CheckNear(glowForward,glow,"Deferred scalar emission");
+            Check(glow[center+1]>plain[center+1]+10 && Targets()==narrowBytes,
+                "Scalar emission was lost or unnecessarily expanded the G-buffer");
+            slot.Surface=blue;
+            var transmitted = Draw(deferred);
+            long wideBytes = Targets();
+            CheckNear(blueForward,transmitted,"Deferred blue transmission on the first frame");
+            Check(transmitted[center]>glow[center]+10 && Math.Abs(transmitted[center+2]-glow[center+2])<=1,
+                "Blue transmission lost or leaked into another channel");
+            long pixels = size*size*samples;
+            Check(wideBytes-baseBytes==24*pixels && wideBytes-narrowBytes==(supportsNarrow ? 6*pixels : 0),
+                $"Unexpected {samples}x G-buffer bytes, forward {baseBytes}, ordinary {narrowBytes}, transmission {wideBytes}");
+            slot.Surface=null;
+            Check(Draw(deferred).SequenceEqual(glow) && Targets()==wideBytes,
+                "Stale transmission or premature G-buffer shrink");
+            slot.Surface=blue;
+            Check(Draw(deferred).SequenceEqual(transmitted),"Transmission did not return on re-entry");
+            slot.Surface=null;
+            if (supportsNarrow)
+            {
+                for (int i=0; i<119; i++) gpu.Render(scene,frame with { Pipeline=deferred });
+                Check(Targets()==wideBytes,"Transmission retention was not reset on re-entry");
+                Check(Draw(deferred).SequenceEqual(glow) && Targets()==narrowBytes,
+                    "Deferred buffer did not shrink cleanly after 120 frames");
+            }
+            slot.Surface=blue;
+            Check(Draw(deferred).SequenceEqual(transmitted) && Targets()==wideBytes,
+                "G-buffer did not expand on the first frame after shrink");
+            Check(Draw(forward).SequenceEqual(blueForward) && Targets()==baseBytes,
+                "Forward switch retained the transmission target");
+            Draw(deferred);
+            slot.Surface=null;
+            gpu.Render(scene,frame with { Pipeline=deferred, Width=size-1 });
+            Check(Draw(deferred).SequenceEqual(glow) && Targets()==narrowBytes,
+                "Resize retained the previous transmission format or its contents");
         }
     }
 

@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using CuiGuang.PlayKit.Effects;
 
 namespace CuiGuang.Core;
@@ -67,13 +68,103 @@ public sealed partial class SceneParticles
     internal static void TerrainHeightSource(TerrainRendererComponent terrain,TextureMap? texture)
         =>heights.GetOrCreateValue(terrain).Image=texture;
 
-    static Scene CollisionScene(Scene source,GameObject? owner,int mask)
+    readonly record struct Area(Vector3 Min,Vector3 Max)
     {
-        var query=new Scene();
+        public static Area Empty => new(new(float.PositiveInfinity),new(float.NegativeInfinity));
+        public static Area All => new(new(float.NegativeInfinity),new(float.PositiveInfinity));
+        public Area Union(Area other) => new(Vector3.Min(Min,other.Min),Vector3.Max(Max,other.Max));
+        public bool Intersects(Area other) =>
+            !(Max.X < other.Min.X || Min.X > other.Max.X || Max.Y < other.Min.Y ||
+              Min.Y > other.Max.Y || Max.Z < other.Min.Z || Min.Z > other.Max.Z);
+
+        public static Area For(GameObject owner)
+        {
+            var w = owner.World;
+            var x = new Vector3(w.M11,w.M12,w.M13);
+            var y = new Vector3(w.M21,w.M22,w.M23);
+            var z = new Vector3(w.M31,w.M32,w.M33);
+            var result = Empty;
+            foreach (var component in owner.Components)
+            {
+                if (!component.Enabled) continue;
+                // Generated surfaces, height data and hulls keep their original
+                // live tests. A visual mesh and a solid may extend differently.
+                if (component is TerrainRendererComponent or Graphic2DComponent) return All;
+                if (component is not ColliderComponent {Trigger:false} col) continue;
+                if (col.Shape is CollisionShape.ConvexHull or CollisionShape.StaticMesh) return All;
+                var center = Vector3.Transform(col.Center,w);
+                var size = Vector3.Max(Vector3.Abs(col.Size)*.5f,new(.0001f));
+                var scale = new Vector3(x.Length(),y.Length(),z.Length());
+                // The circumscribed sphere also covers rotated and sheared
+                // hierarchies, capsule end caps and the narrow-phase minima.
+                var extent = new Vector3((size*scale).Length()+.004f);
+                result = result.Union(new(center-extent,center+extent));
+            }
+            foreach (var mesh in owner.Meshes)
+            {
+                if (mesh.Indices.Length < 3) continue;
+                var local = World.MeshBounds(mesh)[0];
+                var center = Vector3.Transform((local.Min+local.Max)*.5f,w);
+                var half = (local.Max-local.Min)*.5f;
+                var extent = Vector3.Abs(x)*half.X + Vector3.Abs(y)*half.Y + Vector3.Abs(z)*half.Z;
+                result = result.Union(new(center-extent,center+extent));
+            }
+            var margin = Vector3.Max(Vector3.Abs(result.Min),Vector3.Abs(result.Max))*1e-5f+new Vector3(.001f);
+            if (!float.IsFinite(margin.LengthSquared())) return All;
+            return new(result.Min-margin,result.Max+margin);
+        }
+    }
+
+    // Keep scene order, including equal-distance ties. Bounds are valid for
+    // exactly one graph sample. Nested impact emitters get their own batch.
+    sealed class CollisionBatch
+    {
+        const int BlockSize = 16;
+        public readonly List<(GameObject Owner,Area Bounds)> Objects = [];
+        readonly List<Area> blocks = [];
+        readonly Scene nearby = new();
+
+        public void Clear()
+        {
+            Objects.Clear();
+            blocks.Clear();
+            nearby.Objects.Clear();
+        }
+        public void Add(GameObject owner)
+        {
+            var bounds = Area.For(owner);
+            if (Objects.Count % BlockSize == 0) blocks.Add(bounds);
+            else blocks[^1] = blocks[^1].Union(bounds);
+            Objects.Add((owner,bounds));
+        }
+
+        public Scene Candidates(Vector3 a,Vector3 b)
+        {
+            var list = nearby.Objects;
+            list.Clear();
+            var margin = Vector3.Max(Vector3.Abs(a),Vector3.Abs(b))*1e-5f+new Vector3(.001f);
+            var segment = new Area(Vector3.Min(a,b)-margin,Vector3.Max(a,b)+margin);
+            var entries = CollectionsMarshal.AsSpan(Objects);
+            for (int k = 0; k < blocks.Count; k++)
+            {
+                if (!blocks[k].Intersects(segment)) continue;
+                int end = Math.Min((k+1)*BlockSize,entries.Length);
+                for (int i = k*BlockSize; i < end; i++)
+                    if (entries[i].Bounds.Intersects(segment)) list.Add(entries[i].Owner);
+            }
+            return nearby;
+        }
+    }
+    CollisionBatch? particleSurfaces;
+
+    static CollisionBatch CollisionScene(Scene source,GameObject? owner,int mask,CollisionBatch? reuse=null)
+    {
+        var query=reuse ?? new CollisionBatch();
+        query.Clear();
         foreach(var obj in source.Objects)
             if(obj!=owner && (mask&(1<<obj.Layer))!=0 && obj.ActiveInHierarchy &&
                 (obj.Meshes.Count>0 || obj.Get<ColliderComponent>()!=null ||
-                obj.Get<TerrainRendererComponent>() is {Enabled:true})) query.Objects.Add(obj);
+                obj.Get<TerrainRendererComponent>() is {Enabled:true})) query.Add(obj);
         return query;
     }
 
@@ -127,12 +218,14 @@ public sealed partial class SceneParticles
         return false;
     }
 
-    static bool Trace(Scene surfaces,int mask, Vector3 a,Vector3 b,out Vector3 point,out Vector3 normal)
+    static bool Trace(CollisionBatch batch,int mask, Vector3 a,Vector3 b,out Vector3 point,out Vector3 normal)
     {
         point=normal=default;
         Vector3 dir=b-a;
         float length=dir.Length();
         if(!(length>1e-6f))return false;
+        var surfaces=batch.Candidates(a,b);
+        if(surfaces.Objects.Count==0)return false;
         bool found=Physics.Raycast(surfaces,a,dir,out var wall,length,mask,false);
         if(found){point=wall.Point;normal=wall.Normal;length=wall.Distance;}
         if(World.TryPick(surfaces,a,dir,out var hit,.0001f,length) && (mask&(1<<hit.Object.Layer))!=0)
@@ -149,7 +242,7 @@ public sealed partial class SceneParticles
     }
 
     readonly record struct Contact(float Age,Vector3 Point,Vector3 Normal,Vector3 Incoming);
-    static bool FirstContact(FxParticle p,Matrix4x4 world,Scene surfaces,float age,out Contact contact)
+    static bool FirstContact(FxParticle p,Matrix4x4 world,CollisionBatch surfaces,float age,out Contact contact)
     {
         contact=default;
         if(age<=0 || surfaces.Objects.Count==0)return false;
@@ -175,7 +268,7 @@ public sealed partial class SceneParticles
         return false;
     }
 
-    static Vector3 TraceResponse(FxParticle p, Matrix4x4 world,Scene surfaces,Contact hit,float age,
+    static Vector3 TraceResponse(FxParticle p, Matrix4x4 world,CollisionBatch surfaces,Contact hit,float age,
         ref Vector3 velocity)
     {
         var m=p.Motion;
@@ -221,7 +314,7 @@ public sealed partial class SceneParticles
         }
     }
 
-    static bool ResolveCollision(FxParticle p, Matrix4x4 world, Scene surfaces,
+    static bool ResolveCollision(FxParticle p, Matrix4x4 world, CollisionBatch surfaces,
         ref Vector3 position, ref Vector3 planeX,ref Vector3 planeZ,ref Vector3 velocity,ref Vector3? tail)
     {
         var m=p.Motion;

@@ -4,11 +4,11 @@ public partial class Scene
 {
     // Public object/component lists can be edited without a notification. Only
     // share lookups across uninterrupted runs of agents and inert components.
-    // Positions, bounds, activity and body flags are always read live.
+    // ObstacleIndex tracks transforms which can change inside a run.
     sealed class NavigationBatch
     {
         readonly Dictionary<string, GameObject?> targets = new(StringComparer.Ordinal);
-        readonly List<GameObject> colliders = [];
+        readonly NavAgentComponent.ObstacleIndex colliders = new();
         bool collected;
 
         public GameObject? Target(PlaySession game, string name)
@@ -19,12 +19,11 @@ public partial class Scene
             return target;
         }
 
-        public List<GameObject> Colliders(Scene scene)
+        public NavAgentComponent.ObstacleIndex Colliders(Scene scene, bool share)
         {
-            if (collected) return colliders;
-            foreach (var obj in scene.Objects)
-                if (obj.Get<ColliderComponent>() != null) colliders.Add(obj);
-            collected = true;
+            if (share && collected) return colliders;
+            colliders.Build(scene);
+            collected = share;
             return colliders;
         }
 
@@ -40,13 +39,51 @@ public partial class Scene
     bool shareNavigation;
     internal GameObject? AgentTarget(PlaySession game, string name) =>
         shareNavigation ? (navigation ??= new()).Target(game, name) : game.Find(name);
-    internal List<GameObject> NavigationCandidates() =>
-        shareNavigation ? (navigation ??= new()).Colliders(this) : Objects;
+    internal NavAgentComponent.ObstacleIndex NavigationCandidates() =>
+        (navigation ??= new()).Colliders(this, shareNavigation);
     internal NavAgentComponent.GridSearch? NavigationSearch;
+
+    /// <summary>Soft limit on expanded grid nodes per Update for periodic
+    /// refreshes and retries. Zero disables deferral. A running search finishes
+    /// normally and urgent requests always run synchronously.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int NavigationRefreshBudget { get; set; } = 20480;
+
+    /// <summary>Opt in when spawning crowds that can wait for an initial
+    /// detour. Straight routes still start immediately.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool BudgetInitialNavigation { get; set; }
+    long expandedThisStep;
+    int priorOldest, oldest;
+
+    void BeginNavigationStep()
+    {
+        expandedThisStep = 0;
+        priorOldest = oldest;
+        oldest = 0;
+    }
+
+    // Age is held on the agent, never a queued reference to a deleted object.
+    // Serve the oldest pending wave before newly due agents, even if scene
+    // order changes. A vanished wave can delay work by at most one more step.
+    internal bool DeferRefresh(int age)
+    {
+        // Behavior trees move agents too. They can share the budget even
+        // though logic callbacks must never share cached obstacle data.
+        if (!updatingCrowd || iterationDepth != 1 || NavigationRefreshBudget <= 0 ||
+            (age >= priorOldest && expandedThisStep < NavigationRefreshBudget)) return false;
+        oldest = Math.Max(oldest, age + 1);
+        return true;
+    }
+
+    internal void CountSearch(int expanded)
+    {
+        if (updatingCrowd && iterationDepth == 1) expandedThisStep += expanded;
+    }
 
     void EndNavigationBatch()
     {
-        if (!shareNavigation) return;
+        // Non-shared queries can also leave references in the scratch index.
         shareNavigation = false;
         navigation?.Clear();
     }

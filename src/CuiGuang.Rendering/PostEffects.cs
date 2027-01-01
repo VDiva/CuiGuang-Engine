@@ -20,24 +20,30 @@ public sealed partial class Renderer
         public Vector4 LensFX, ShadowsTint, MidtonesTint, HighlightsTint;
         public Matrix4x4 CameraMotion;
         // Optional suffix consumed only by the standalone post shader.
-        public Vector4 Shutter;
+        public Vector4 Shutter, Temporal;
     }
 
     sealed record PostTarget(int Width, int Height, ID3D11RenderTargetView Target, ID3D11ShaderResourceView Input);
     readonly List<(PostProcessVolumeComponent Volume,float Weight)> _volumes = [];
     readonly List<PostTarget> _downsample = [], _upsample = [];
-    PostTarget? _finishSource, _aoSource, _previousMeter, _nextMeter, _history, _nextHistory;
+    PostTarget? _finishSource, _display10, _display16, _aoSource, _halfAoSource, _previousMeter, _nextMeter, _history, _nextHistory;
+    PostTarget? _rangeAoSource;
+    public int OcclusionWidth { get; private set; }
+    public int OcclusionHeight { get; private set; }
     ID3D11Buffer? _postBuffer;
     ID3D11PixelShader? _meterShader, _bloomShader, _reduceShader, _upsampleShader, _finishShader, _taaShader, _aoShader;
+    ID3D11PixelShader? _displayTaaShader;
     ID3D11ShaderResourceView? _lookLut, _previousLut;
     PostSettings _post;
     bool _finishPost, _canUsePost, _temporal, _wasTemporal, _wasMetering;
     bool _fallbackFxaa;
+    bool _displayTaa;
+    int _historyAge;
     public int BloomLevels { get; private set; }
     float _previousTime, _frameDelta;
     object? _viewKey;
     long _cameraIdentity;
-    Matrix4x4 _previousVp;
+    Matrix4x4 _previousVp, _lastProjection;
     Matrix4x4 _lastCamera;
     bool _cameraMoved, _lastPostEnabled;
     Vector3 _previousEye, _previousDirection;
@@ -47,7 +53,10 @@ public sealed partial class Renderer
         get
         {
             long bytes = (_previousMeter != null ? 4L : 0L) + (long)_width*_height *
-                ((_history != null ? 16 : 0) + (_finishSource != null ? 8 : 0) + (_aoSource != null ? 2 : 0));
+                ((_history != null ? 16 : 0) + (_display16 != null ? 8 : 0) + (_display10 != null ? 4 : 0) +
+                 (_aoSource != null ? 2 : 0));
+            if (_halfAoSource != null) bytes += 2L*_halfAoSource.Width*_halfAoSource.Height;
+            if (_rangeAoSource != null) bytes += 4L*_rangeAoSource.Width*_rangeAoSource.Height;
             foreach (var target in _downsample) bytes += 8L*target.Width*target.Height;
             foreach (var target in _upsample) bytes += 8L*target.Width*target.Height;
             if (_rigidMotionTarget != null) bytes += 8L*_width*_height*Samples;
@@ -59,8 +68,9 @@ public sealed partial class Renderer
     {
         _downsample.Clear();
         _upsample.Clear();
-        _finishSource = _aoSource = _previousMeter = _nextMeter = _history = _nextHistory = null;
+        _finishSource = _display10 = _display16 = _aoSource = _halfAoSource = _previousMeter = _nextMeter = _history = _nextHistory = null;
         _rigidMotionTarget = null;
+        _rangeAoSource = null;
         _viewKey = null;
     }
 
@@ -68,12 +78,13 @@ public sealed partial class Renderer
     {
         _volumes.Clear();
         BloomLevels = 0;
+        OcclusionWidth = OcclusionHeight = 0;
         _canUsePost = asset.PostProcessing && frame.ViewMode == SceneViewMode.Lit && frame.Time >= -5 && !frame.Wireframe &&
             Array.Exists(_graph!.Steps, static step => step.Op == RenderGraph.Operation.PostProcess);
         float temporal = 0;
         if (_canUsePost)
         {
-            foreach (var obj in scene.Objects)
+            foreach (var obj in _activeWorld.PostOwners)
             {
                 if ((frame.CullingMask & (1 << obj.Layer)) == 0) continue;
                 foreach (var component in obj.Components)
@@ -98,6 +109,13 @@ public sealed partial class Renderer
             _frameDelta < 0 || _frameDelta > .5f ||
             Vector3.DistanceSquared(frame.CameraPosition,_previousEye) > 16 ||
             Vector3.Dot(direction,_previousDirection) < .85f;
+        // A lens cut can leave the camera transform unchanged. Ignore
+        // off-axis shifts here, since those are valid reprojectable pans.
+        if (_displayTaa && (frame.Projection.M44 != _lastProjection.M44 ||
+            MathF.Abs(frame.Projection.M11-_lastProjection.M11) > .25f*MathF.Abs(_lastProjection.M11) ||
+            MathF.Abs(frame.Projection.M22-_lastProjection.M22) > .25f*MathF.Abs(_lastProjection.M22)))
+            cut = true;
+        _lastProjection = frame.Projection;
         _previousTime = frame.Time;
         _previousEye = frame.CameraPosition;
         _previousDirection = direction;
@@ -106,7 +124,7 @@ public sealed partial class Renderer
         int pairs = asset.PerformanceMode switch
         {
             RenderPerformance.Performance => 2,
-            RenderPerformance.Balanced => 3,
+            RenderPerformance.Balanced or RenderPerformance.High60 => 3,
             _ => 4
         };
         _post = new()
@@ -115,7 +133,9 @@ public sealed partial class Renderer
             Controls = new(.6f,0,0,0), Screen = new(1f/_width,1f/_height,1,0),
             ShadowsTint = Vector4.One, MidtonesTint = Vector4.One, HighlightsTint = Vector4.One,
             LensFX = new(0,0,0,MathF.Floor(frame.Time*60) % 4096), CameraMotion = Matrix4x4.Identity,
-            Shutter = new(pairs, .5f / pairs, 0, 0)
+            Shutter = new(pairs, .5f / pairs,
+                asset.Preset == RenderPipelinePreset.HDRP && asset.PerformanceMode is RenderPerformance.Quality or RenderPerformance.High60 &&
+                _stillSample == 0 && !frame.TransparentBackground && !IsScaled ? 1 : 0, 0)
         };
         // Track camera motion before applying TAA jitter. A static camera may
         // still require shutter blur once moving instances are collected.
@@ -128,23 +148,35 @@ public sealed partial class Renderer
         }
         _lastCamera = vp;
         _lastPostEnabled = _canUsePost;
-        _temporal = temporal > .001f && !frame.TransparentBackground && _stillSample == 0;
-        _fallbackFxaa = _canUsePost && asset.PerformanceMode != RenderPerformance.Quality && !_temporal &&
-            !frame.TransparentBackground && _frameCamera?.Get<PixelPerfectCameraComponent>() == null;
+        bool high60 = asset.PerformanceMode == RenderPerformance.High60;
+        bool pixelCamera = _frameCamera?.Get<PixelPerfectCameraComponent>() != null;
+        _temporal = temporal > .001f && !frame.TransparentBackground && _stillSample == 0 && !(high60 && pixelCamera);
+        bool displayTaa = high60 && _temporal;
+        if (displayTaa != _displayTaa) _wasTemporal = false;
+        _displayTaa = displayTaa;
+        // A cut has no coverage history yet. Keep the unjittered spatial
+        // filter for that frame without feeding sharpening back into TAA.
+        _fallbackFxaa = _canUsePost && asset.PerformanceMode != RenderPerformance.Quality &&
+            (!_temporal || (displayTaa && (cut || !_wasTemporal))) && !frame.TransparentBackground && !pixelCamera;
         _resetRigidMotion = cut || !_canUsePost;
         _currentJitter = Vector2.Zero;
         if (cut) _wasTemporal = _wasMetering = false;
         if (!_canUsePost) _wasMetering = false;
         if (!_temporal) { _wasTemporal = false; return vp; }
         _post.Controls.W = _wasTemporal ? temporal : 0;
-        // Halton(2,3), zero-centred. Post-multiplication works for orthographic
+        _historyAge = _wasTemporal ? Math.Min(12,_historyAge+1) : 0;
+        // Post-multiplication works for orthographic
         // and perspective projections. A camera cut gets an unjittered first frame.
         if (_wasTemporal)
         {
-            ReadOnlySpan<Vector2> offsets = [
+            // Symmetric pairs and one sample in each eighth of both axes
+            // avoid a net displacement of narrow silhouettes over a cycle.
+            ReadOnlySpan<Vector2> offsets = displayTaa ? [
+                new(1,-3), new(-1,3), new(5,1), new(-5,-1),
+                new(-3,-5), new(3,5), new(7,-7), new(-7,7)] : [
                 new(.0f,-.16667f), new(-.25f,.16667f), new(.25f,-.38889f), new(-.375f,-.05556f),
                 new(.125f,.27778f), new(-.125f,-.27778f), new(.375f,.05556f), new(-.4375f,.38889f)];
-            var jitter = offsets[_frameNumber & 7] * (2 * temporal);
+            var jitter = offsets[_frameNumber & 7] * (2 * temporal * (displayTaa ? 1f/16 : 1));
             _currentJitter = new(jitter.X*.5f/_width,-jitter.Y*.5f/_height);
             vp *= Matrix4x4.CreateTranslation(jitter.X/_width, jitter.Y/_height, 0);
         }
@@ -207,7 +239,13 @@ public sealed partial class Renderer
             _post.HighlightsTint = Vector4.Lerp(_post.HighlightsTint,new Vector4(Rgb(p.HighlightsTint),1),weight);
         }
         _volumes.Clear();
-        if (_fallbackFxaa) _post.Controls.Y = Math.Max(_post.Controls.Y,.85f);
+        if (_fallbackFxaa)
+        {
+            if (_performanceMode == RenderPerformance.High60 && _post.Controls.Y == 0)
+                _post.Shutter.W = 1;
+            else if (_performanceMode != RenderPerformance.High60)
+                _post.Controls.Y = Math.Max(_post.Controls.Y,.85f);
+        }
         if (_stillSample != 0) _post.LensFX.X = 0;
         BeginRigidMotion();
         _post.Screen.Z = frame.Effects.X;
@@ -248,7 +286,7 @@ public sealed partial class Renderer
         int limit = _graph!.Asset.PerformanceMode switch
         {
             RenderPerformance.Performance => 3,
-            RenderPerformance.Balanced => 4,
+            RenderPerformance.Balanced or RenderPerformance.High60 => 4,
             _ => 5
         };
         if (_post.Controls.X == 0) limit = 1;
@@ -279,6 +317,10 @@ public sealed partial class Renderer
         _finishPost = false;
         var source = _colorView;
         if (!_canUsePost || !effects) return source;
+        // RGB in the High60 history is on the unjittered display grid.
+        // Alpha still stores the depth at the actual raster sample.
+        if (_displayTaa)
+            _post.Temporal = new(_currentJitter-_lastJitter, _historyAge/(1f+_historyAge), _cameraMoved ? 1 : 2);
         DrawRigidMotion(constants.ViewProjection);
         _postBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<PostSettings>(), BindFlags.ConstantBuffer));
         _post.Reprojection = constants.InverseViewProjection * _previousVp;
@@ -289,9 +331,12 @@ public sealed partial class Renderer
         {
             _history ??= NewPostTarget(_width,_height);
             _nextHistory ??= NewPostTarget(_width,_height);
-            RunPost(_nextHistory,_taaShader ??= PostShader("PSTemporal"),source,_history.Input);
-            (_history,_nextHistory) = (_nextHistory,_history);
-            source = _history.Input;
+            if (!_displayTaa)
+            {
+                RunPost(_nextHistory,_taaShader ??= PostShader("PSTemporal"),source,_history.Input);
+                (_history,_nextHistory) = (_nextHistory,_history);
+                source = _history.Input;
+            }
             _previousVp = constants.ViewProjection;
         }
         _wasTemporal = _temporal;
@@ -306,17 +351,29 @@ public sealed partial class Renderer
         }
         if (constants.Effects.Z > 0)
         {
-            _aoSource ??= NewPostTarget(_width,_height,Format.R16_Float);
-            RunPost(_aoSource,_aoShader ??= PostShader("PSAmbientOcclusion","Scene"),source);
-            _context.PSSetShaderResource(34,_aoSource.Input);
+            var ao = _performanceMode switch
+            {
+                RenderPerformance.Quality => _aoSource ??= NewPostTarget(_width,_height,Format.R16_Float),
+                RenderPerformance.High60 => _rangeAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16G16_Float),
+                _ => _halfAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16_Float)
+            };
+            OcclusionWidth = ao.Width;
+            OcclusionHeight = ao.Height;
+            RunPost(ao,_aoShader ??= PostShader("PSAmbientOcclusion","Scene"),source);
+            _context.PSSetShaderResource(34,ao.Input);
         }
         if (constants.Effects.Y > 0) _context.PSSetShaderResource(33,BloomPyramid(source));
         if (_lookLut != null) _context.PSSetShaderResource(35,_lookLut);
         if (_previousLut != null) _context.PSSetShaderResource(36,_previousLut);
-        _finishPost = _post.Controls.Y > 0 || _post.Controls.Z > 0 ||
+        _finishPost = _displayTaa || _post.Shutter.W > 0 || _post.Controls.Y > 0 || _post.Controls.Z > 0 ||
             _post.LensFX.X > 0 || _post.LensFX.Y > 0 || _post.LensFX.Z > 0 ||
             _post.ShadowsTint != Vector4.One || _post.MidtonesTint != Vector4.One || _post.HighlightsTint != Vector4.One;
-        if (_finishPost) _finishSource ??= NewPostTarget(_width,_height);
+        // PSPost has already tone-mapped opaque frames to display RGB. Keep
+        // linear HDR, history and fractional alpha in their original formats.
+        if (_finishPost)
+            _finishSource = _performanceMode == RenderPerformance.High60 && constants.ViewMode.Y == 0
+                ? _display10 ??= NewPostTarget(_width,_height,Format.R10G10B10A2_UNorm)
+                : _display16 ??= NewPostTarget(_width,_height);
         _context.RSSetViewport(0,0,_width,_height);
         return source;
     }
@@ -326,9 +383,20 @@ public sealed partial class Renderer
         if (!_canUsePost) return;
         if (_finishPost)
         {
+            var source = _finishSource!.Input;
+            if (_displayTaa)
+            {
+                // Include contact shadows, AO, fog and reflections in the
+                // resolve. Grain, shutter blur and sharpening stay outside.
+                _context.PSSetShaderResource(3,_postDepthView);
+                RunPost(_nextHistory!,_displayTaaShader ??= PostShader("PSDisplayTemporal"),source,_history!.Input);
+                (_history,_nextHistory) = (_nextHistory,_history);
+                source = _history!.Input;
+                _context.PSSetShaderResource(3,null!);
+            }
             _context.OMSetRenderTargets(_postTarget);
             if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,_postDepthView);
-            _context.PSSetShaderResource(31,_finishSource!.Input);
+            _context.PSSetShaderResource(31,source);
             _context.PSSetShader(_finishShader ??= PostShader("PSFinish"));
             _context.Draw(3,0);
             if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,null!);

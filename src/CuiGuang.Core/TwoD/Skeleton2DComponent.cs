@@ -63,6 +63,7 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
     [JsonIgnore] public IReadOnlyList<string> IkTargets => rig?.Ik.Select(k => k.Target).Distinct().ToArray() ?? [];
     internal Skeleton2DComponent Defaults() => new() { Asset = Asset, rig = rig };
     internal IReadOnlyList<RigClip2D>? Clips => rig?.Clips;
+    internal IReadOnlyList<RigSlot2D>? LoadedSlots => rig?.Slots;
     RigClip2D? ActiveClip => rig?.Clips.Find(c => c.Name == Clip) ?? rig?.Clips.FirstOrDefault();
 
     public static Skeleton2DComponent Attach(GameObject owner, ProjectAsset asset)

@@ -119,5 +119,74 @@ static partial class Program
             "media references persist");
         _ = RuntimeAssets.Collect(doc.Scene,root);
         Console.WriteLine("PASS typed media, texture, volume and 2D file references, validation, clear, undo and reload");
+        CheckPickerGuids(output);
+    }
+
+    static void CheckPickerGuids(string output)
+    {
+        string root = Path.GetFullPath(Path.Combine(output,"PickerA"));
+        string other = Path.GetFullPath(Path.Combine(output,"PickerB"));
+        var field = SceneAssetField.Describe(new Skeleton2DComponent(),"Asset")!.Value;
+        string id = Guid.NewGuid().ToString("N"), replacement = Guid.NewGuid().ToString("N");
+        const string rig = "Assets/演员.CGRIG2D", second = "Assets/Resources/演员.cgrig2d", missing = "引用已丢失";
+        static void Write(string project,string relative,string? guid)
+        {
+            var path = Path.Combine(project,relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path,[1]);
+            if (guid != null) File.WriteAllText(path+".meta",JsonSerializer.Serialize(new { Guid = guid }));
+        }
+        void Check(string project,string raw,string expected)
+        {
+            var picker = new ReferenceChoices.AssetFiles(project);
+            string label = picker.Label(field,raw);
+            string runtime = field.Resolve(raw,project,new(()=>new AssetIndex(project)));
+            if (label != expected || label != runtime)
+                throw new InvalidDataException($"Picker {raw} · {label} · expected {expected} · runtime {runtime}");
+        }
+        Write(root,rig,id);
+        Write(other,second,id);
+        Check(root,Guid.Parse(id).ToString("B"),rig);
+        Check(other,id,second);
+        Check(root,id,rig);
+        var sidecar = Path.Combine(root,rig+".meta");
+        var stamp = File.GetLastWriteTimeUtc(sidecar);
+        Write(root,rig,replacement);
+        File.SetLastWriteTimeUtc(sidecar,stamp);
+        Check(root,id,missing);
+        Check(root,replacement,rig);
+        Write(root,second,replacement);
+        Check(root,replacement,missing);
+        Check(root,"演员","演员"); // ambiguous short name
+        if (OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(sidecar,FileAttributes.Hidden);
+            Check(root,replacement,missing);
+            File.SetAttributes(sidecar,FileAttributes.Normal);
+        }
+        File.Delete(Path.Combine(root,rig)); // orphaned .meta
+        Check(root,replacement,second);
+        Check(root,"演员",second);
+        var alias = $"Assets/{id}.cgrig2d";
+        Write(root,alias,null);
+        Check(root,id,alias); // GUID-like filename without a sidecar
+        Write(root,"Assets/关卡.cg2d",id);
+        Check(root,id,missing); // matching GUID outranks the alias but has the wrong extension
+        Write(root,"Assets/Editor/私有.cgrig2d",replacement);
+        Write(root,"Assets/说明.txt",replacement);
+        Check(root,replacement,second); // only one runtime byte[] match
+        var choices = new ReferenceChoices.AssetFiles(root).Choices(field);
+        if (!choices.SequenceEqual(["无", .. new[]{second,alias}.Order(StringComparer.OrdinalIgnoreCase)]))
+            throw new InvalidDataException("Picker visibility and ordering");
+
+        using (var writer = new GameArchive.Writer(other))
+        {
+            writer.Add(new("Game.cgs","",null,1),new MemoryStream([1]));
+            writer.Add(new(rig,id,null,1),new MemoryStream([1]));
+            writer.Finish();
+        }
+        using (GameFiles.Mount(other)) Check(other,id,rig);
+        Check(other,id,second);
+        Console.WriteLine("PASS 2D picker GUIDs, external rewrites, duplicates, aliases, project roots and mounted assets");
     }
 }

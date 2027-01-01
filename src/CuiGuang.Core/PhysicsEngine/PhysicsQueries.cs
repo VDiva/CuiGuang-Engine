@@ -16,11 +16,20 @@ public sealed partial class Physics
         var w = owner.World;
         center = Vector3.Transform(col.Center, w);
         var s = Vector3.Max(Vector3.Abs(col.Size) * 0.5f, new Vector3(0.0001f));
+        isSphere = col.Shape == CollisionShape.Sphere;
+        // A translated unit basis needs neither three vector lengths nor
+        // reconstruction and normalization of a rotation quaternion.
+        w.Translation = default;
+        if (w.IsIdentity)
+        {
+            half = isSphere ? new Vector3(MathF.Max(s.X, MathF.Max(s.Y, s.Z))) : s;
+            rotation = Quaternion.Identity;
+            return;
+        }
         var x = new Vector3(w.M11, w.M12, w.M13);
         var y = new Vector3(w.M21, w.M22, w.M23);
         var z = new Vector3(w.M31, w.M32, w.M33);
         float lx = x.Length(), ly = y.Length(), lz = z.Length();
-        isSphere = col.Shape == CollisionShape.Sphere;
         if (isSphere)
         {
             float r = MathF.Max(lx * s.X, MathF.Max(ly * s.Y, lz * s.Z));
@@ -72,9 +81,14 @@ public sealed partial class Physics
         }
 
         // Transform ray into OBB local space for exact rotated-box intersection.
-        var invRot = Quaternion.Conjugate(rot);
-        var lp = Vector3.Transform(origin - center, invRot);
-        var ld = Vector3.Transform(dir, invRot);
+        var lp = origin - center;
+        var ld = dir;
+        if (rot != Quaternion.Identity)
+        {
+            var invRot = Quaternion.Conjugate(rot);
+            lp = Vector3.Transform(lp, invRot);
+            ld = Vector3.Transform(ld, invRot);
+        }
         var ext = half + new Vector3(expandRadius);
 
         float near = float.NegativeInfinity, far = float.PositiveInfinity;
@@ -224,34 +238,49 @@ public sealed partial class Physics
     }
 
     public static bool BoxCast(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation, Vector3 direction,
-        out PhysicsHit hit, float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true)
+        out PhysicsHit hit, float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true) =>
+        BoxCastIgnoring(scene, center, halfExtents, orientation, direction, out hit, maxDistance, layerMask, hitTriggers, null);
+
+    // Prepare the querying box once. Both the scalar and indexed paths use the
+    // same target-local projection and the same slab test, including spheres.
+    readonly struct SweepBox(Vector3 halfExtents, Quaternion orientation)
+    {
+        public readonly Vector3 Half = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
+        public readonly Quaternion Rotation = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
+
+        public bool Intersects(Vector3 center, Vector3 dir, Vector3 targetCenter, Vector3 targetHalf,
+            Quaternion targetRot, bool isSphere, out float t, out Vector3 normal)
+        {
+            var invTarget = Quaternion.Conjugate(targetRot);
+            var relRot = Matrix4x4.CreateFromQuaternion(Quaternion.Normalize(invTarget * Rotation));
+            var projected =
+                new Vector3(MathF.Abs(relRot.M11), MathF.Abs(relRot.M12), MathF.Abs(relRot.M13)) * Half.X +
+                new Vector3(MathF.Abs(relRot.M21), MathF.Abs(relRot.M22), MathF.Abs(relRot.M23)) * Half.Y +
+                new Vector3(MathF.Abs(relRot.M31), MathF.Abs(relRot.M32), MathF.Abs(relRot.M33)) * Half.Z;
+            var combined = isSphere ? new Vector3(targetHalf.X) + projected : targetHalf + projected;
+            return RayHitCollider(center, dir, targetCenter, combined, targetRot, false, 0f, out t, out normal);
+        }
+    }
+
+    internal static bool BoxCastIgnoring(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation,
+        Vector3 direction, out PhysicsHit hit, float maxDistance, int layerMask, bool hitTriggers, GameObject? ignore)
     {
         hit = default;
         float len = direction.Length();
         if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
         var dir = direction / len;
-        var queryHalf = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
-        var queryRot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
+        var query = new SweepBox(halfExtents, orientation);
         float best = maxDistance;
         bool found = false;
 
         foreach (var obj in scene.Objects)
         {
-            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            if (!MatchesQueryFilter(obj, layerMask) || InIgnoredHierarchy(obj, ignore)) continue;
             foreach (var c in obj.Components)
             {
                 if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
                 ExtractColliderTransform(obj, col, out var targetCenter, out var targetHalf, out var targetRot, out bool isSphere);
-                // Minkowski-sum half-extents projected into target local space.
-                var invTarget = Quaternion.Conjugate(targetRot);
-                var relRot = Matrix4x4.CreateFromQuaternion(Quaternion.Normalize(invTarget * queryRot));
-                var projectedQueryHalf =
-                    new Vector3(MathF.Abs(relRot.M11), MathF.Abs(relRot.M12), MathF.Abs(relRot.M13)) * queryHalf.X +
-                    new Vector3(MathF.Abs(relRot.M21), MathF.Abs(relRot.M22), MathF.Abs(relRot.M23)) * queryHalf.Y +
-                    new Vector3(MathF.Abs(relRot.M31), MathF.Abs(relRot.M32), MathF.Abs(relRot.M33)) * queryHalf.Z;
-
-                Vector3 combinedHalf = isSphere ? new Vector3(targetHalf.X) + projectedQueryHalf : targetHalf + projectedQueryHalf;
-                if (!RayHitCollider(center, dir, targetCenter, combinedHalf, targetRot, false, 0f, out float t, out var n) || t > best)
+                if (!query.Intersects(center, dir, targetCenter, targetHalf, targetRot, isSphere, out float t, out var n) || t > best)
                     continue;
                 best = t;
                 found = true;

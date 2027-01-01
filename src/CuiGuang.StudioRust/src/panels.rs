@@ -526,6 +526,9 @@ impl Studio {
                     })))
                 .child(button("close", "", Action::Profiler, false, cx));
             let panel = panel.child(bar);
+            if self.session.perf.diagnostics.is_some() {
+                return panel.child(self.diagnostics_panel(cx));
+            }
             if self.session.perf.inspection.is_some() {
                 return panel.child(self.inspection_panel(cx));
             }
@@ -556,13 +559,14 @@ impl Studio {
                     r.detail.pose_uploads,r.detail.pose_upload_bytes,r.detail.instance_uploads,r.detail.local_shadow_tests,r.detail.capture_updates
                 )
             });
+            let cpu=selected.or_else(||p.timeline.last()).and_then(|f|f.render_stats.as_ref()).and_then(|r|r.detail.render_cpu());
             let overview=p.memory_text();
             let scene=self.session.review.as_ref().map_or(&self.doc.name,|r|&r.scene);
             let comparison=self.session.perf.compare.as_ref().map(|base|p.compare_text(scene,base));
             let breakdown=selected.or_else(||p.timeline.last()).map(FrameSample::breakdown);
             let rows = 3 + u8::from(ecs.is_some()) + u8::from(batch.is_some())
                 + u8::from(overview.is_some()) + u8::from(comparison.is_some()) + u8::from(breakdown.is_some())
-                + u8::from(rendering.is_some()) + u8::from(p.resources.is_some());
+                + u8::from(rendering.is_some()) + u8::from(cpu.is_some()) + u8::from(p.resources.is_some());
             let (line, gap) = if rows >= 7 && self.session.bottom < 206. {
                 (15., 1.)
             } else if rows >= 6 { (16., 2.) } else { (20., 4.) };
@@ -665,6 +669,7 @@ impl Studio {
                     .child(label(details.clone(), SOFT).id("frame-details").truncate().text_size(px(12.))
                         .tooltip(move |_,cx| cx.new(|_|FieldHint(details.clone())).into()))
                     .when_some(breakdown,|b,s| b.child(performance_panel::info("profile-extra",s,TEXT)))
+                    .when_some(cpu,|b,s| b.child(performance_panel::info("profile-render-cpu",s,TEXT)))
                     .when_some(overview,|b,s| b.child(performance_panel::info("profile-memory",s,GREEN)))
                     .when_some(ecs, |b, s| b.child(label(s, SOFT).truncate().text_size(px(12.))))
                     .when_some(batch, |b, s| {

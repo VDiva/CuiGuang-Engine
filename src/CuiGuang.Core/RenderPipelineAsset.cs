@@ -6,7 +6,7 @@ namespace CuiGuang.Core;
 public enum RenderPath { Forward, Deferred }
 
 [JsonConverter(typeof(JsonStringEnumConverter<RenderPerformance>))]
-public enum RenderPerformance { Quality, Balanced, Performance }
+public enum RenderPerformance { Quality, Balanced, Performance, High60 }
 
 /// <summary>3D material filtering. Atlases, HUD and post processing keep their own samplers.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<MaterialFiltering>))]

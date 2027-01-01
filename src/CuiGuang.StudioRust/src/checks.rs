@@ -1015,7 +1015,9 @@ impl Studio {
                 );
                 self.request(json!({"op":"undo"}));
             }
-            (95, "changed") => {
+            (95, "nodeUpdated") if !self.session.busy => {
+                assert_eq!(self.doc.group.len(), 2);
+                assert!(self.doc.group.iter().all(|&i| self.doc.nodes[i].state.enabled));
                 stage = 41;
                 let root = self.doc.project_root.join("Assets");
                 let prefab = "07 方块预制体.prefab";
@@ -1088,11 +1090,27 @@ impl Studio {
                 for item in inspection.findings {
                     assert_eq!(self.doc.nodes[item.id].view_key, item.key);
                 }
+                self.session.profiling=true;
+                self.viewport.post(json!({"op":"profile","value":true}));
+                self.request_diagnostics("textures",0,None);
+                stage=271;
+            }
+            (271,"runtimeDiagnostics")=>{
+                let page=self.session.perf.diagnostics.take().unwrap();
+                assert_eq!(page.section,"textures");
+                assert!(page.pages>0 && !page.summary.is_empty());
+                self.request_diagnostics("navigation",0,None);
+                stage=272;
+            }
+            (272,"runtimeDiagnostics")=>{
+                let page=self.session.perf.diagnostics.take().unwrap();
+                assert_eq!(page.section,"navigation");
+                assert!(page.pages>0 && !page.summary.is_empty());
                 self.live = true;
                 self.viewport.post(json!({"op":"live","value":true}));
-                if test.editor {
-                    self.session.profiling = true;
-                    self.viewport.post(json!({"op":"profile","value":true}));
+                if !test.editor {
+                    self.session.profiling = false;
+                    self.viewport.post(json!({"op":"profile","value":false}));
                 }
                 stage = 30;
             }
@@ -1144,6 +1162,14 @@ impl Studio {
                     assert_eq!(profile.samples.len(), profile.timeline.len());
                     assert!(profile.timeline.windows(2).all(|p| p[0].id < p[1].id));
                     assert!(profile.memory.is_some() && profile.configuration.is_some());
+                    let render=profile.write_render_frames().unwrap();
+                    let rows=std::fs::read_to_string(&render).unwrap();
+                    assert_eq!(rows.lines().count(),profile.timeline.len()+1);
+                    assert!(rows.lines().all(|l|l.split(',').count()==10));
+                    assert!(profile.timeline.iter().any(|f| f.render_stats.as_ref()
+                        .and_then(|r|r.detail.scene_sync_ms).is_some_and(|ms|ms>0.)));
+                    std::fs::write(test.folder.join("render.csv"),rows).unwrap();
+                    std::fs::remove_file(render).unwrap();
                     let detailed = profile.write_frames(true).unwrap();
                     let capture = std::fs::read_to_string(&detailed).unwrap();
                     assert_eq!(capture.lines().count(), profile.timeline.len() + 1);

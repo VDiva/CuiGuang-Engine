@@ -26,13 +26,14 @@ if ($ExpectedLibrary) {
 }
 
 function Invoke-ShaderCacheCheck {
-    param([string]$Stage, [string]$OutputName, [int]$ExpectedCompiles = -1)
+    param([string]$Stage, [string]$OutputName, [int]$ExpectedCompiles = -1, [string]$Base = 'obj')
     # Vary the output folder to force execution without touching the cache. Use
     # the same folder for edits to exercise the project's own input timestamps.
-    $output = Join-Path $fixture "obj\$OutputName\shaders.bin"
+    $output = Join-Path $fixture "$Base\$OutputName\shaders.bin"
     $log = & $dotnet msbuild "$fixture\CuiGuang.Rendering.csproj" -nologo -v:minimal -t:CompileShaderLibrary @(
         '-p:Configuration=Release', '-p:AppendTargetFrameworkToOutputPath=false',
-        "-p:IntermediateOutputPath=obj/$OutputName/", '-p:BaseIntermediateOutputPath=obj/'
+        "-p:IntermediateOutputPath=$Base/$OutputName/", "-p:BaseIntermediateOutputPath=$Base/",
+        "-p:ShaderCacheDirectory=$cache"
     )
     $code = $LASTEXITCODE
     $report = $log -join [Environment]::NewLine
@@ -47,8 +48,14 @@ function Invoke-ShaderCacheCheck {
     }
     return [pscustomobject]@{
         Count = $hits + $compiled
+        Compiled = $compiled
         Hash = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
     }
+}
+
+function Get-BytecodeDigest([string]$Key) {
+    # The input fingerprint may change even when the optimized bytecode is identical.
+    [BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $cache "$Key.bin")),32,32)
 }
 
 $work = [IO.Directory]::CreateDirectory((Join-Path $root 'work')).FullName
@@ -68,6 +75,33 @@ try {
     if ($ExpectedLibrary -and $baseline.Hash -ne $expectedHash) { throw 'Baseline differs from the supplied library.' }
     $warm = Invoke-ShaderCacheCheck 'Full hits' 'live' 0
     if ($warm.Hash -ne $baseline.Hash) { throw 'Cache hits changed the shader library.' }
+    $shared = Invoke-ShaderCacheCheck 'Shared cache' 'second' 0 'other'
+    if ($shared.Hash -ne $baseline.Hash) { throw 'Changing build directories changed the library.' }
+
+    $shader = Join-Path $fixture 'Shaders\Deferred.hlsl'
+    $original = [IO.File]::ReadAllText($shader)
+    $bounce = Get-BytecodeDigest 'Scene.Standard.1.PSHalfBounce'
+    $shadow = Get-BytecodeDigest 'Scene.Standard.1.VSSkinShadow'
+    [IO.File]::WriteAllText($shader,$original.Replace('min(length(p-CameraTime.xyz),65504)','min(length(p-CameraTime.xyz),4096)'))
+    $edit = Invoke-ShaderCacheCheck 'Scene leaf' 'live'
+    if ($edit.Count -ne $count -or $edit.Compiled -gt 16 -or $edit.Hash -eq $baseline.Hash -or
+        (Get-BytecodeDigest 'Scene.Standard.1.PSHalfBounce') -eq $bounce -or
+        (Get-BytecodeDigest 'Scene.Standard.1.VSSkinShadow') -ne $shadow) { throw 'Incorrect scene leaf invalidation.' }
+    [IO.File]::WriteAllText($shader,$original)
+    $restore = Invoke-ShaderCacheCheck 'Restore leaf' 'live' $edit.Compiled
+    if ($restore.Hash -ne $baseline.Hash) { throw 'Restoring the scene leaf changed the library.' }
+
+    # VSSkinShadow -> VSShadow -> shadowVertex. A direct-calls-only key is stale here.
+    $shader = Join-Path $fixture 'Shaders\Scene.hlsl'
+    $original = [IO.File]::ReadAllText($shader)
+    [IO.File]::WriteAllText($shader,$original.Replace('o.Position = mul(p, light);','o.Position = mul(p, light) * .9;'))
+    $edit = Invoke-ShaderCacheCheck 'Indirect caller' 'live'
+    if ($edit.Count -ne $count -or $edit.Compiled -gt 40 -or $edit.Hash -eq $baseline.Hash -or
+        (Get-BytecodeDigest 'Scene.Standard.1.VSSkinShadow') -eq $shadow -or
+        (Get-BytecodeDigest 'Scene.Standard.1.PSHalfBounce') -ne $bounce) { throw 'Incorrect transitive invalidation.' }
+    [IO.File]::WriteAllText($shader,$original)
+    $restore = Invoke-ShaderCacheCheck 'Restore helper' 'live' $edit.Compiled
+    if ($restore.Hash -ne $baseline.Hash) { throw 'Restoring the scene helper changed the library.' }
 
     # Spatial has one entry point. Make an actual bytecode change in the copy.
     $shader = Join-Path $fixture 'Shaders\Spatial.hlsl'

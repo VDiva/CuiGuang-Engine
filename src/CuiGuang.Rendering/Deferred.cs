@@ -6,15 +6,19 @@ namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
-    private ID3D11PixelShader? _geometryPS, _deferredPS, _deferredSinglePS, _interiorPS;
-    private ID3D11PixelShader? _materialPS;
-    private bool _litGeometry, _usingMaterialPS;
+    private ID3D11PixelShader? _geometryPS, _deferredPS, _deferredSinglePS, _deferredSplitPS, _interiorPS;
+    private ID3D11PixelShader? _materialPS, _opaqueMaterialPS, _boundGeometryPS;
+    private ID3D11PixelShader? _halfBouncePS, _deferredBouncePS;
+    private bool _litGeometry;
     private ID3D11DepthStencilState? _markInterior, _testEdge;
     private ID3D11DepthStencilView? _interiorMask;
     private bool? _supportsInteriorMask;
+    private bool? _supportsEmissionMS;
+    private bool _needsTransmission;
     private GBuffer? _gBuffer;
     private long DeferredTargetBytes => _gBuffer == null ? 0 :
-        (long)_width * _height * Samples * (3 * 8 + (_interiorMask == null ? 0 : 2));
+        (long)_width * _height * Samples * (16 + (_gBuffer.Compact ? 2 : 8) + (_interiorMask == null ? 0 : 2)) +
+        (_gBuffer.BounceTarget == null ? 0 : 8L*((_width+1)/2)*((_height+1)/2));
 
     // Keep the views separate from _sizeResources so a switch to the forward
     // path releases the full-resolution buffers even without a viewport resize.
@@ -23,18 +27,19 @@ public sealed partial class Renderer
         public readonly ID3D11RenderTargetView[] Targets = new ID3D11RenderTargetView[4];
         public readonly ID3D11ShaderResourceView[] Inputs = new ID3D11ShaderResourceView[3];
 
-        public GBuffer(Renderer owner)
+        public bool Compact { get; private set; }
+        public ID3D11RenderTargetView? BounceTarget { get; private set; }
+        public ID3D11ShaderResourceView? BounceInput { get; private set; }
+        private int _compactFrames;
+
+        public GBuffer(Renderer owner, bool compact)
         {
             try
             {
-                for (int i = 0; i < Inputs.Length; ++i)
-                {
-                    using var texture = owner._device.CreateTexture2D(new Texture2DDescription(
-                        SceneColorFormat, (uint)owner._width, (uint)owner._height, mipLevels: 1,
-                        bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource, sampleCount: owner.Samples));
-                    Targets[i] = owner._device.CreateRenderTargetView(texture);
-                    Inputs[i] = owner._device.CreateShaderResourceView(texture);
-                }
+                Replace(owner, 0, SceneColorFormat);
+                Replace(owner, 1, SceneColorFormat);
+                Replace(owner, 2, compact ? Format.R16_Float : SceneColorFormat);
+                Compact = compact;
                 Targets[3] = owner._maskTarget;
             }
             catch
@@ -44,8 +49,48 @@ public sealed partial class Renderer
             }
         }
 
+        private void Replace(Renderer owner, int index, Format format)
+        {
+            using var texture = owner._device.CreateTexture2D(new Texture2DDescription(
+                format, (uint)owner._width, (uint)owner._height, mipLevels: 1,
+                bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource, sampleCount: owner.Samples));
+            var target = owner._device.CreateRenderTargetView(texture);
+            ID3D11ShaderResourceView input;
+            try { input = owner._device.CreateShaderResourceView(texture); }
+            catch { target.Dispose(); throw; }
+            Targets[index]?.Dispose();
+            Inputs[index]?.Dispose();
+            Targets[index] = target;
+            Inputs[index] = input;
+        }
+
+        public void PrepareTransmission(Renderer owner, bool compact)
+        {
+            // Expand before the first transmitting draw. Don't reallocate every
+            // time a branch or fence moves across the edge of the viewport.
+            if (compact == Compact) { _compactFrames = 0; return; }
+            if (compact && ++_compactFrames < 120) return;
+            Replace(owner, 2, compact ? Format.R16_Float : SceneColorFormat);
+            Compact = compact;
+            _compactFrames = 0;
+        }
+
+        public void PrepareBounce(Renderer owner)
+        {
+            if (BounceTarget != null) return;
+            using var texture = owner._device.CreateTexture2D(new Texture2DDescription(SceneColorFormat,
+                (uint)(owner._width+1)/2,(uint)(owner._height+1)/2,mipLevels:1,
+                bindFlags:BindFlags.RenderTarget | BindFlags.ShaderResource));
+            var target = owner._device.CreateRenderTargetView(texture);
+            try { BounceInput = owner._device.CreateShaderResourceView(texture); }
+            catch { target.Dispose(); throw; }
+            BounceTarget = target;
+        }
+
         public void Dispose()
         {
+            BounceTarget?.Dispose();
+            BounceInput?.Dispose();
             // The last target belongs to the scene, not this G-buffer.
             for (int i = 0; i < Inputs.Length; ++i)
             {
@@ -53,6 +98,15 @@ public sealed partial class Renderer
                 Targets[i]?.Dispose();
             }
         }
+    }
+
+    private void PrepareDeferredTargets(ref FrameData frame)
+    {
+        bool compact = !_needsTransmission && (Samples == 1 ||
+            (_supportsEmissionMS ??= _device.CheckMultisampleQualityLevels(Format.R16_Float, Samples) > 0));
+        if (_gBuffer == null) _gBuffer = new GBuffer(this, compact);
+        else _gBuffer.PrepareTransmission(this, compact);
+        frame.MaterialOptions.X = _gBuffer.Compact ? 1 : 0;
     }
 
     private void ReleaseDeferred()
@@ -67,13 +121,9 @@ public sealed partial class Renderer
     {
         writingGBuffer = true;
         _litGeometry = lit;
-        _usingMaterialPS = false;
         _geometryPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene", "PSGBuffer", profile, Samples).Span));
-        ref var lighting = ref (Samples == 1 ? ref _deferredSinglePS : ref _deferredPS);
-        lighting ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene", "PSDeferred", profile, Samples).Span));
-        _gBuffer ??= new GBuffer(this);
-        _context.OMSetRenderTargets(_gBuffer.Targets, _depth);
-        _context.PSSetShader(_geometryPS);
+        _context.OMSetRenderTargets(_gBuffer!.Targets, _depth);
+        _context.PSSetShader(_boundGeometryPS = _geometryPS);
     }
 
     private void BindGeometryShader(in DrawCommand draw)
@@ -85,10 +135,19 @@ public sealed partial class Renderer
             d.Material.W != (float)SurfaceModel.Water && d.BakeOrigin.W == 0 && d.ProbeAmbient.W == 0 &&
             d.Toon.X == 0 && d.Glow.W == 0 && d.Layer.Coat.Y == 0 && d.Layer.Highlight.W == 0 &&
             d.Layer.Display.X == 0 && d.Layer.Display.W == 0;
-        if (simple == _usingMaterialPS) return;
-        if (simple) _materialPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSMaterial",profile).Span));
-        _context.PSSetShader(simple ? _materialPS : _geometryPS);
-        _usingMaterialPS = simple;
+        var shader = _geometryPS;
+        if (simple)
+        {
+            // Early depth writes would occlude the background through holes in
+            // alpha masks and dissolves. Those always use the coverage shader.
+            bool solid = _performanceMode == RenderPerformance.High60 && profile == RenderProfile.Standard &&
+                Samples == 1 && d.RenderFlags.X == 0 && d.RenderFlags.Y == 0 && d.Motion.W == 0;
+            shader = solid
+                ? _opaqueMaterialPS ??= PostShader("PSOpaqueMaterial","Scene")
+                : _materialPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSMaterial",profile).Span));
+        }
+        if (shader == _boundGeometryPS) return;
+        _context.PSSetShader(_boundGeometryPS = shader);
     }
 
     private void SetInteriorMask(bool enabled)
@@ -112,9 +171,20 @@ public sealed partial class Renderer
         _interiorMask = _device.CreateDepthStencilView(texture);
     }
 
-    private void ShadeDeferred(bool adaptive)
+    private void ShadeDeferred(bool adaptive, bool hasBounce)
     {
         writingGBuffer = false;
+        // Adaptive shading already handles interiors once. Preserve full
+        // per-sample lighting on its edges, on secondary cameras and in exports.
+        bool split = hasBounce && Samples == 4 && !adaptive && _litGeometry &&
+            profile == RenderProfile.Standard && _stillSample == 0 && !_captureOnly;
+        bool halfBounce = hasBounce && _performanceMode == RenderPerformance.High60 && _litGeometry &&
+            profile == RenderProfile.Standard && _graph!.Asset.Preset == RenderPipelinePreset.HDRP &&
+            Samples == 1 && _stillSample == 0 && !_captureOnly;
+        ref var lighting = ref (halfBounce ? ref _deferredBouncePS : ref (Samples == 1 ? ref _deferredSinglePS :
+            ref (split ? ref _deferredSplitPS : ref _deferredPS)));
+        lighting ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene",
+            halfBounce ? "PSDeferredBounce" : split ? "PSDeferredSplit" : "PSDeferred", profile, Samples).Span));
         SetInteriorMask(adaptive);
         // Detach all MRTs and writable depth before sampling them. The scene
         // mask already holds reflection/selection data from the geometry pass.
@@ -124,6 +194,17 @@ public sealed partial class Renderer
         _context.VSSetShader(_skyVS);
         for (uint i = 0; i < 3; ++i) _context.PSSetShaderResource(21 + i, _gBuffer!.Inputs[i]);
         _context.PSSetShaderResource(24, _depthView);
+        if (halfBounce)
+        {
+            _gBuffer!.PrepareBounce(this);
+            _context.OMSetRenderTargets(_gBuffer.BounceTarget!);
+            _context.RSSetViewport(0,0,(_width+1)/2,(_height+1)/2);
+            _context.PSSetShader(_halfBouncePS ??= PostShader("PSHalfBounce","Scene"));
+            _context.Draw(3,0);
+            _context.OMSetRenderTargets(_target);
+            _context.RSSetViewport(0,0,_width,_height);
+            _context.PSSetShaderResource(46,_gBuffer.BounceInput!);
+        }
         if (_interiorMask != null)
         {
             // VSSky emits z=1. Pixels discarded by PSInterior keep z=0, so
@@ -134,8 +215,9 @@ public sealed partial class Renderer
             _context.Draw(3, 0);
             _context.OMSetDepthStencilState(_testEdge);
         }
-        _context.PSSetShader(Samples == 1 ? _deferredSinglePS : _deferredPS);
+        _context.PSSetShader(lighting);
         _context.Draw(3, 0);
+        if (halfBounce) _context.PSSetShaderResource(46,null!);
         if (_interiorMask != null) _context.OMSetDepthStencilState(_normalDepth);
         for (uint i = 21; i <= 24; ++i) _context.PSSetShaderResource(i, null!);
         _context.OMSetRenderTargets(_sceneTargets, _depth);

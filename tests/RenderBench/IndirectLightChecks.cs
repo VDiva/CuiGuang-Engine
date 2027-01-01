@@ -6,17 +6,104 @@ internal static class IndirectLightChecks
 {
     public static void Run()
     {
+        var forward = new RenderPipelineAsset { PerformanceMode = RenderPerformance.Quality };
+        var deferred = forward with { Path = RenderPath.Deferred };
+        var adaptive = deferred with { AdaptiveShading = true };
         foreach (bool warp in new[] { true, false })
         {
             using var gpu = new Renderer(warp);
             if (!warp && gpu.IsSoftware) continue;
-            CheckWall(gpu, 6, textured: false);
-            CheckWall(gpu, 42, textured: true);
+            if (gpu.MaxSamples == 1)
+                Console.WriteLine($"SKIP  {gpu.DeviceName}: 4x MSAA unavailable, checking 1x GI fallback.");
+            // 18 m is halfway through the 15–21 m directional cascade transition.
+            foreach (int distance in new[] { 6, 18, 42 })
+            {
+                var reference = CheckWall(gpu, distance, forward);
+                foreach (var pipeline in new[] { deferred, adaptive })
+                {
+                    var actual = CheckWall(gpu, distance, pipeline);
+                    // Compare reflected energy on the receiver. Subpixel sample
+                    // positions and the half-float G-buffer can differ from forward.
+                    if (Vector3.Distance(reference.Red, actual.Red) > 2 ||
+                        Vector3.Distance(reference.Green, actual.Green) > 2)
+                        throw new InvalidOperationException($"Deferred GI brightness changed at {distance} m " +
+                            $"(adaptive={pipeline.AdaptiveShading}): expected {reference}, got {actual}.");
+                }
+            }
+            // Exercise the HDRP half-resolution irradiance pass at the cascade blend.
+            // Compare to the same device's GI-off frame, independent of Quality's tone curve.
+            CheckWall(gpu, 18, new RenderPipelineAsset(RenderPipelinePreset.HDRP)
+                { PerformanceMode = RenderPerformance.High60 });
+            CheckMovingCaster(gpu);
         }
     }
 
-    private static void CheckWall(Renderer gpu, float distance, bool textured)
+    private static void CheckMovingCaster(Renderer gpu)
     {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent
+        {
+            Cascades = true, FogDensity = 0, Ambient = .3f, SunRadiance = new(4)
+        });
+        scene.AddObject(World.Primitive("平面"));
+        foreach (float x in new[] { -3f, 0f, 3f })
+        {
+            var pillar = World.Primitive("立方体");
+            pillar.Position = new(x, 1, -1.8f);
+            pillar.Scale = new(.52f, 2, .52f);
+            scene.AddObject(pillar);
+        }
+        var moving = World.Primitive("立方体");
+        moving.Scale = new(.7f);
+        moving.Tint = new(.95f, .18f, .09f, 1);
+        scene.AddObject(moving);
+
+        // At 18 m the receiver samples both cascades. Looking straight down
+        // separates the suspended cube from its shadow in the lower third.
+        const int w = 160, h = 120;
+        var eye = new Vector3(0, 18, 0);
+        var frame = new RenderFrame(w, h, Matrix4x4.CreateLookAt(eye, Vector3.Zero, -Vector3.UnitZ),
+            Matrix4x4.CreateOrthographic(8, 6, .1f, 50), eye, new(.3f, 1, -.86f), 1, 1, true, false, false, null)
+        {
+            Pipeline = new RenderPipelineAsset(RenderPipelinePreset.HDRP)
+                { PerformanceMode = RenderPerformance.High60, PostProcessing = false }
+        };
+        byte[] FullRedraw()
+        {
+            gpu.Render(scene, frame with { Shadows = false });
+            var result = gpu.Render(scene, frame).ToArray();
+            if (gpu.PartialShadowUpdates != 0 || gpu.ShadowMapUpdates == 0)
+                throw new InvalidOperationException("Shadow reset failed to force a full redraw.");
+            return result;
+        }
+        foreach (float gi in new[] { 0f, 1f })
+        {
+            env.GlobalIllumination = gi;
+            moving.Position = new(-1.3f, 1.6f, 0);
+            var previous = FullRedraw();
+            foreach (float x in new[] { -.55f, .3f, 1.15f, .4f, -.5f, -1.3f })
+            {
+                moving.Position = new(x, 1.6f, 0);
+                var incremental = gpu.Render(scene, frame).ToArray();
+                if (gpu.PartialShadowUpdates == 0)
+                    throw new InvalidOperationException($"Moving caster missed partial update at x={x}, GI={gi}.");
+                var expected = FullRedraw();
+                if (!incremental.AsSpan().SequenceEqual(expected))
+                    throw new InvalidOperationException($"Partial and full shadow redraws differ at x={x}, GI={gi}.");
+                int changed = 0;
+                for (int i = (h * 2 / 3) * w * 4 + 1; i < expected.Length; i += 4)
+                    if (Math.Abs(previous[i] - expected[i]) > 8) changed++;
+                if (changed < 8)
+                    throw new InvalidOperationException($"No visible moving floor shadow at x={x}, GI={gi}.");
+                previous = expected;
+            }
+        }
+        Console.WriteLine($"PASS  {gpu.DeviceName} High60 partial shadow redraws with GI off/on");
+    }
+
+    private static (Vector3 Red, Vector3 Green) CheckWall(Renderer gpu, int distance, RenderPipelineAsset pipeline)
+    {
+        bool textured = distance != 6;
         var scene = World.Create(true);
         var env = new EnvironmentComponent
         {
@@ -39,7 +126,8 @@ internal static class IndirectLightChecks
         const int w = 128, h = 64;
         var eye = new Vector3(0, 1.2f, distance);
         var frame = new RenderFrame(w, h, Matrix4x4.CreateLookAt(eye, eye-Vector3.UnitZ, Vector3.UnitY),
-            Matrix4x4.CreateOrthographic(4, 2, .1f, 80), eye, new(.2f, 1, -.12f), 1, 0, true, false, false, null);
+            Matrix4x4.CreateOrthographic(4, 2, .1f, 80), eye, new(.2f, 1, -.12f), 1, 0, true, false, false, null)
+            { Pipeline = pipeline };
         var red = new TextureMap("Red", 1, 1, [0, 0, 255, 255]);
         var green = new TextureMap("Green", 1, 1, [0, 255, 0, 255]);
         if (textured) floor.MaterialSlots[0] = new() { AlphaMode = MaterialAlphaMode.Opaque };
@@ -67,13 +155,19 @@ internal static class IndirectLightChecks
             throw new InvalidOperationException("An opaque colour change invalidated depth-only shadows with GI off.");
         env.GlobalIllumination = 1;
         var warm = gpu.Render(scene, frame).ToArray();
+        uint expectedSamples = pipeline.PerformanceMode == RenderPerformance.High60 ? 1u : gpu.MaxSamples;
+        if (gpu.Samples != expectedSamples || gpu.InternalWidth != w || gpu.InternalHeight != h ||
+            gpu.PassNames.Contains("DeferredLighting") != (pipeline.Path == RenderPath.Deferred))
+            throw new InvalidOperationException($"Unexpected GI render path or sampling for {pipeline.Path}.");
         if (!gpu.Render(scene, frame).SequenceEqual(warm) || gpu.ShadowMapUpdates != 0)
             throw new InvalidOperationException("The static scene did not reuse its directional lighting.");
         SetFloor(false);
         var a = WallRgb(warm);
         var b = WallRgb(gpu.Render(scene, frame));
-        if (a.X - b.X < 5 || b.Y - a.Y < 5)
-            throw new InvalidOperationException($"Missing floor bounce at {distance} m. Wall RGB with red {a}, green {b}.");
+        var noBounce = WallRgb(legacy);
+        if (a.X - b.X < 5 || b.Y - a.Y < 5 || a.X <= noBounce.X || b.Y <= noBounce.Y)
+            throw new InvalidOperationException($"Missing {pipeline.PerformanceMode} floor bounce at {distance} m. " +
+                $"Wall RGB with GI off {noBounce}, red {a}, green {b}.");
         if (textured)
         {
             // The ORM blue channel masks the metallic factor. A perfect
@@ -101,6 +195,8 @@ internal static class IndirectLightChecks
         SetFloor(false);
         if (!gpu.Render(scene, dark).SequenceEqual(night))
             throw new InvalidOperationException("The floor reflected sunlight with the sun off.");
-        Console.WriteLine($"PASS  {gpu.DeviceName} {distance} m GI, offscreen floor, cache and reset. Wall RGB red {a}, green {b}");
+        Console.WriteLine($"PASS  {gpu.DeviceName} {gpu.Samples}x {pipeline.PerformanceMode} {pipeline.Path} adaptive={pipeline.AdaptiveShading} " +
+            $"{distance} m GI, offscreen floor, cache and reset. Wall RGB red {a}, green {b}");
+        return (a, b);
     }
 }

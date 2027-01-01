@@ -218,6 +218,8 @@ public sealed partial class AnimatorComponent : GameComponent
     readonly Dictionary<string, BoneSocket> sockets = new(StringComparer.OrdinalIgnoreCase);
     Palette? primaryPalette;
     AnimationRig? root;
+    // Only after Start. A live rig can move the owner and dispatch events.
+    internal bool InertUpdate => Started && root == null;
     float time, fade, previousTime, cachedTime, duration, priorDuration;
     Matrix4x4[] outgoingScratch = [];
     int prior = -1, cachedState = -1;

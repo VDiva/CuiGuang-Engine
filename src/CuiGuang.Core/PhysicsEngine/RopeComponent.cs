@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 using CuiGuang.Core.PhysicsEngine;
 
@@ -88,6 +89,10 @@ public sealed class RopeComponent : GameComponent
         return points;
     }
 
+    const int PreviewWidth = 16;
+    [InlineArray(PreviewWidth)]
+    struct PreviewBuffer<T> { T first; }
+
     /// <summary>Writes the trajectory into caller-owned storage and returns the number of points written.</summary>
     public int PreviewLaunch(PlaySession session, GameObject owner, Vector3 direction,
         Span<Vector3> points, out PhysicsHit hit, float radius = .1f, int layerMask = -1)
@@ -104,6 +109,8 @@ public sealed class RopeComponent : GameComponent
         for (int i = 0; i < 32; i++)
             if (!physics.GetLayerCollision(owner.Layer, i)) layerMask &= ~(1 << i);
         points[0] = owner.WorldPosition;
+        if (physics.BepuBackend == null && points.Length > 2)
+            return PreviewScene(points, out hit);
         for (int i = 1; i < points.Length; i++)
         {
             velocity = physics.PredictVelocity(body, velocity, Time.fixedDeltaTime, physics.UseBepu3D && collider != null);
@@ -124,6 +131,47 @@ public sealed class RopeComponent : GameComponent
             points[i] = points[i - 1] + displacement;
         }
         return points.Length;
+
+        int PreviewScene(Span<Vector3> output, out PhysicsHit firstHit)
+        {
+            // The free-flight steps are independent of obstacles up to first
+            // contact. Stage a bounded window and publish only its valid prefix.
+            PreviewBuffer<SphereCastRequest> queries = default;
+            PreviewBuffer<PhysicsHit> results = default;
+            bool bepuDrag = physics.UseBepu3D && collider != null;
+            firstHit = default;
+            for (int start = 1; start < output.Length;)
+            {
+                int count = Math.Min(PreviewWidth, output.Length - start);
+                var position = output[start - 1];
+                for (int j = 0; j < count; j++)
+                {
+                    velocity = physics.PredictVelocity(body, velocity, Time.fixedDeltaTime, bepuDrag);
+                    var displacement = velocity * Time.fixedDeltaTime;
+                    float distance = displacement.Length();
+                    // Retain even a tiny step in the trajectory, but skip its
+                    // sweep using the same threshold as the scalar prediction.
+                    queries[j] = new(position + center, radius, displacement,
+                        distance > 1e-8f ? distance : -1f, layerMask, false, owner);
+                    position += displacement;
+                }
+                Physics.SphereCastBatch(session.Scene, queries[..count], results[..count]);
+                for (int j = 0; j < count; j++)
+                {
+                    ref readonly var query = ref queries[j];
+                    int i = start + j;
+                    if (results[j].Object != null)
+                    {
+                        firstHit = results[j];
+                        output[i] = output[i - 1] + query.Direction * Math.Clamp(firstHit.Distance / query.MaxDistance, 0f, 1f);
+                        return i + 1;
+                    }
+                    output[i] = output[i - 1] + query.Direction;
+                }
+                start += count;
+            }
+            return output.Length;
+        }
     }
 
     public override void ResetRuntimeState()

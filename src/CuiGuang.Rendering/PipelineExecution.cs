@@ -36,14 +36,21 @@ public sealed partial class Renderer
         {
             var asset = frame.Pipeline ?? Pipeline.Asset;
             if (!_captureOnly) _atlasCache.Begin(frame.AssetRoot, backgroundReload);
+            var sync = StartMeasure();
+            visibilityTicks = sortTicks = candidateTicks = instanceTicks = 0;
+            shadowCandidates = staticInstanceReuses = instanceUploadBytes = shadowInstanceUploadBytes = 0;
+            opaqueSortReused = false;
             _frameCamera = frame.CameraOverride ?? World.FindMainCamera(scene);
+            if (_frameCamera?.Get<CameraComponent>() is { CullingMask: not -1 } cam)
+                frame = frame with { CullingMask = frame.CullingMask & cam.CullingMask };
+            _activeWorld = renderWorlds.GetValue(scene, static _ => new RenderWorld());
+            _activeWorld.Sync(scene, _atlasCache, frame.CullingMask, out transformUpdates, out normalUpdates);
+            syncTicks = Elapsed(sync);
             var scaled = PrepareScale(frame,asset,gameView);
             BeginGpuFrame();
             // One frozen simulation instant, including any secondary cameras.
             if (!_captureOnly && _stillSample <= 1) UpdateCaptures(scene, frame, asset, particles);
             frame = scaled;
-            if (_frameCamera?.Get<CameraComponent>() is { CullingMask: not -1 } cam)
-                frame = frame with { CullingMask = frame.CullingMask & cam.CullingMask };
             _particleLayerMask = frame.CullingMask;
             if (_graph == null || _graph.Asset != asset)
             {
@@ -74,7 +81,7 @@ public sealed partial class Renderer
                         MarkGpu(3);
                         break;
                     case Op.DeferredLighting:
-                        ShadeDeferred(asset.AdaptiveShading);
+                        ShadeDeferred(asset.AdaptiveShading, constants.SunColor.W > 0);
                         MarkGpu(4);
                         break;
                     case Op.ForwardOpaque:
@@ -118,12 +125,19 @@ public sealed partial class Renderer
             if (!overlay) EndGpuFrame();
             return image;
         }
+        catch
+        {
+            // A partially prepared view or shadow list must never be replayed.
+            staticViewCount = 0;
+            throw;
+        }
         finally
         {
             // Local mist samples cloud transmittance during the post pass.
             if (_cloudSunEnabled) _context.PSSetShaderResource(76, null!);
-            if (!_captureOnly) _atlasCache.Trim();
+            if (!_captureOnly) TrimAtlases();
             _frameCamera = null;
+            _activeWorld = null!;
             _drawing = false;
         }
     }

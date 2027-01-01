@@ -16,11 +16,97 @@ internal sealed partial class StudioDocument
         : HistoryEntry(Selection, Revision);
     sealed record FieldState(int Index, object Identity, int Slot, PropertyInfo Property, object Value,
         int Selection, long Revision) : HistoryEntry(Selection, Revision);
+    readonly record struct BatchItem(int Index, object Identity, int Slot, object Value);
+    // A null property denotes an object layer. Slots are recorded separately
+    // because repeated colliders can occupy different slots on each object.
+    sealed record BatchState(BatchItem[] Items, PropertyInfo? Property, int ActiveAfter, int Selection, long Revision)
+        : HistoryEntry(Selection, Revision);
+    sealed record LodState(int Index, object Identity, int Slot, LodGroupComponent? Restore,
+        int ActiveAfter, int Selection, long Revision) : HistoryEntry(Selection, Revision);
+
+    int[]? restoredGroup;
+    bool localFields;
+
+    void ValidateLocalIds(int[] ids,int active,JsonElement data)
+    {
+        if (!ids.Contains(active) || ids.Any(i => (uint)i >= Scene.Objects.Count))
+            throw new InvalidOperationException("所选对象已改变，请重新选择。");
+        if (!data.TryGetProperty("viewKeys",out var keys)) return;
+        if (keys.GetArrayLength() != ids.Length)
+            throw new InvalidOperationException("所选对象已改变，请重新选择。");
+        int i = 0;
+        foreach (var key in keys.EnumerateArray())
+            if (InspectorKey(Scene.Objects[ids[i++]]) != key.GetInt64())
+                throw new InvalidOperationException("场景或所选对象已改变，已取消操作。");
+    }
+
+    bool TryLocalEdit(string op,int active,JsonElement data,JsonElement selection,bool multiple)
+    {
+        if (op is not ("layer" or "reset" or "enabled" or "property")) return false;
+        int[] ids;
+        if (multiple)
+        {
+            ids = selection.EnumerateArray().Select(v => v.GetInt32()).Distinct().ToArray();
+            if (!data.TryGetProperty("id",out _)) active = ids[0];
+            ValidateLocalIds(ids,active,data);
+        }
+        else
+        {
+            if (selection.ValueKind == JsonValueKind.Array && selection.GetArrayLength() == 1 &&
+                selection[0].GetInt32() != active)
+                throw new InvalidOperationException("所选对象已改变，请重新选择。");
+            if (data.TryGetProperty("viewKeys",out _)) ValidateLocalIds([active],active,data);
+            if (op == "layer")
+            {
+                var target = Scene.Objects[active];
+                var previous = new LayerState(active, ViewId(target), target.Layer, Selected, revision);
+                target.Layer = data.GetProperty("value").GetInt32();
+                Commit(previous);
+                Selected = active;
+                return true;
+            }
+            if (op == "property") return TryEditField(active,Scene.Objects[active],data,null);
+            ids = [active];
+        }
+        if (op == "property") return TryEditField(active,Scene.Objects[active],data,ids);
+        if (op == "layer")
+        {
+            int value = data.GetProperty("value").GetInt32();
+            if ((uint)value >= 32) throw new ArgumentOutOfRangeException(nameof(value));
+            var items = new BatchItem[ids.Length];
+            for (int i=0;i<ids.Length;i++)
+            {
+                var node = Scene.Objects[ids[i]];
+                items[i] = new(ids[i],ViewId(node),-1,node.Layer);
+            }
+            foreach (var id in ids) Scene.Objects[id].Layer = value;
+            Commit(new BatchState(items,null,active,Selected,revision));
+        }
+        else
+        {
+            bool enabled = op == "enabled" && data.GetProperty("value").GetBoolean();
+            var previous = CaptureTransforms(ids) with { ActiveAfter = active };
+            foreach (var id in ids)
+            {
+                var node = Scene.Objects[id];
+                if (op == "enabled") node.Enabled = enabled;
+                else
+                {
+                    node.Position = node.Rotation = Vector3.Zero;
+                    node.Scale = Vector3.One;
+                }
+            }
+            Commit(previous);
+        }
+        affected = ids;
+        Selected = active;
+        return true;
+    }
 
     // Only isolated value properties can be replayed without invalidating a
     // different inspector, changing a link, or creating a reference target.
     // New properties and scripts continue to take the transactional snapshot.
-    bool TryEditField(int index, GameObject owner, JsonElement data)
+    bool TryEditField(int index, GameObject owner, JsonElement data, int[]? ids)
     {
         int slot = data.GetProperty("index").GetInt32();
         if ((uint)slot >= owner.Components.Count) return false;
@@ -30,14 +116,36 @@ internal sealed partial class StudioDocument
         {
             MeshRendererComponent => name is "ReceiveShadows" or "CastShadows" or "Enabled",
             LightComponent => name is "Intensity" or "Range" or "CastShadows" or "InnerAngle" or "OuterAngle",
+            LocalLightComponent => name is "Intensity" or "Range" or "CastShadows" ||
+                component is SpotLightComponent && name is ("InnerAngle" or "OuterAngle"),
             CameraComponent => name is "FieldOfView" or "NearPlane" or "FarPlane" or "Orthographic" or "OrthographicSize",
             RigidBodyComponent => name is "Gravity" or "Drag" or "Mass",
             ColliderComponent => name is "Trigger" or "Static" or "Bounce",
             RotateComponent => name == "DegreesPerSecond",
+            LodGroupComponent => name is "MediumDistance" or "FarDistance" or "CullDistance" or "VirtualGeometry" or "PixelError",
             _ => false
         };
         if (!isolated || component.GetType().GetProperty(name) is not { CanWrite: true } property ||
             !property.PropertyType.IsValueType) return false;
+        if (ids != null)
+        {
+            var group = Array.ConvertAll(ids,id => Scene.Objects[id]);
+            var matches = MatchingComponents(owner,group,slot);
+            var items = new BatchItem[ids.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var (node,c) = matches[i];
+                items[i] = new(ids[i],ViewId(node),node.Components.IndexOf(c),property.GetValue(c)!);
+            }
+            var batch = new BatchState(items,property,index,Selected,revision);
+            try { SetProperty(owner,group,data); }
+            catch { ApplyBatch(batch); throw; }
+            Commit(batch);
+            Selected = index;
+            affected = ids;
+            localFields = true;
+            return true;
+        }
         var before = new FieldState(index, ViewId(owner), slot, property, property.GetValue(component)!, Selected, revision);
         // The same setter validates and normalizes edits as on the snapshot path.
         // Each allowlisted setter either succeeds or throws before changing state.
@@ -46,7 +154,30 @@ internal sealed partial class StudioDocument
         Selected = index;
         return true;
     }
-    sealed record TransformState(LocalValues[] Values, int Selection, long Revision, bool Continuous = false)
+    void ApplyBatch(BatchState batch)
+    {
+        foreach (ref readonly var item in batch.Items.AsSpan())
+        {
+            var owner = Scene.Objects[item.Index];
+            if (batch.Property == null) owner.Layer = (int)item.Value;
+            else batch.Property.SetValue(owner.Components[item.Slot], item.Value);
+        }
+    }
+
+    // Adding an LOD is append-only. A script on another node may expose a
+    // reference picker for this type, so keep the complete reply in that case.
+    void MarkLodUpdate(int index)
+    {
+        Scene.NotifyStructureChanged();
+        foreach (var node in Scene.Objects)
+            foreach (var component in node.Components)
+                if (component is ScriptComponent) return;
+        localFields = true;
+        affected = [index];
+    }
+
+    sealed record TransformState(LocalValues[] Values, int Selection, long Revision, bool Continuous = false,
+        int? ActiveAfter = null)
         : HistoryEntry(Selection, Revision)
     {
         public bool Matches(ReadOnlySpan<int> ids, bool ui)
@@ -97,13 +228,52 @@ internal sealed partial class StudioDocument
     {
         var values = new LocalValues[ids.Length];
         for (int i = 0; i < ids.Length; i++) values[i] = ReadLocal(ids[i], ui);
-        return new(values, Selected, revision, continuous);
+        return new(values, Selected, revision, continuous, ids.Length > 1 ? Selected : null);
     }
 
     // Read the inverse on undo/redo, after the last sample of a continuous edit.
     // Check every target before writing any part of a multi-object change.
     HistoryEntry SwapFields(HistoryEntry entry)
     {
+        if (entry is LodState lod)
+        {
+            var owner = HistoryNode(lod.Index,lod.Identity);
+            var components = owner.Components;
+            LodGroupComponent? removed = null;
+            if (lod.Restore == null)
+            {
+                if (components.Count != lod.Slot+1 || components[lod.Slot] is not LodGroupComponent currentLod)
+                    throw new InvalidOperationException("LOD 组件已改变，无法还原编辑。");
+                removed = currentLod;
+                components.RemoveAt(lod.Slot);
+            }
+            else
+            {
+                if (components.Count != lod.Slot || components.Any(c => c is LodGroupComponent))
+                    throw new InvalidOperationException("LOD 组件已改变，无法还原编辑。");
+                owner.Add(lod.Restore);
+            }
+            MarkLodUpdate(lod.Index);
+            return lod with { Restore=removed, ActiveAfter=lod.Selection, Selection=lod.ActiveAfter, Revision=revision };
+        }
+        if (entry is BatchState batch)
+        {
+            var inverse = new BatchItem[batch.Items.Length];
+            for (int i=0;i<inverse.Length;i++)
+            {
+                ref readonly var item = ref batch.Items[i];
+                var node = HistoryNode(item.Index,item.Identity);
+                if (batch.Property != null && ((uint)item.Slot >= node.Components.Count ||
+                    node.Components[item.Slot].GetType() != batch.Property.ReflectedType))
+                    throw new InvalidOperationException("组件已改变，无法还原编辑。");
+                inverse[i] = item with { Value = batch.Property == null ? node.Layer :
+                    batch.Property.GetValue(node.Components[item.Slot])! };
+            }
+            ApplyBatch(batch);
+            affected = Array.ConvertAll(batch.Items,item => item.Index);
+            if (affected.Contains(batch.Selection)) restoredGroup = affected;
+            return new BatchState(inverse,batch.Property,batch.Selection,batch.ActiveAfter,revision);
+        }
         if (entry is LayerState layer)
         {
             var owner = HistoryNode(layer.Index, layer.Identity);
@@ -131,20 +301,23 @@ internal sealed partial class StudioDocument
             node.Name = rename.Name;
             return inverse;
         }
-        var values = ((TransformState)entry).Values;
+        var transform = (TransformState)entry;
+        var values = transform.Values;
         var current = new LocalValues[values.Length];
+        bool toggled = false;
         for (int i = 0; i < values.Length; i++)
         {
             ref readonly var item = ref values[i];
             HistoryNode(item.Index, item.Identity);
             current[i] = ReadLocal(item.Index, item.Anchor.HasValue);
+            toggled |= item.Enabled != current[i].Enabled;
         }
         foreach (ref readonly var item in values.AsSpan()) item.Apply(Scene.Objects[item.Index]);
-        // A toggle can change the active camera/light and environment hints.
-        // Keep the full response for that case, group edits and all renames
-        // (the latter also change labels in other objects' reference fields).
-        if (values.Length == 1 && current[0].Enabled == values[0].Enabled)
-            affected = [values[0].Index];
-        return new TransformState(current, Selected, revision);
+        var ids = Array.ConvertAll(values,item => item.Index);
+        if (ids.Length > 1 && ids.Contains(transform.Selection)) restoredGroup = ids;
+        // Extra environment inspectors need fresh hints, not selection.
+        affected = toggled ? ids.Union(EnvironmentIds()).ToArray() : ids;
+        return new TransformState(current, transform.ActiveAfter ?? Selected, revision,
+            ActiveAfter:transform.ActiveAfter == null ? null : transform.Selection);
     }
 }
