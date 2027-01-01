@@ -175,11 +175,13 @@ namespace CuiGuang.StudioBridge
             var slot = new { type = "integer", minimum = 0, maximum = Modeling.ModelDocument.MaxMaterials - 1 };
             var face = new { type = "integer", minimum = 0, maximum = Modeling.ModelDocument.MaxFaces - 1 };
             yield return new("model_material",
-                "Add a material (omit slot) or edit, select, assign or remove an existing slot. New and edited materials become active. Assign requires mode: whole omits face, part or face uses a triangle index or current selection. Colors are #RRGGBB or #AARRGGBB. Opacity overrides color alpha. Removal reassigns faces to slot 0.",
+                "Add a material (omit slot) or edit, select, assign or remove an existing slot. For add/edit, use assetPath to copy a project .cgmat or .cgmi, optionally specifying a zero-based sourceSlot and local overrides. New and edited materials become active. Assign requires mode: whole omits face, part or face uses a triangle index or current selection. Colors are #RRGGBB or #AARRGGBB. Opacity overrides color alpha. Removal reassigns faces to slot 0.",
                 new
                 {
                     action = new { type = "string", @enum = new[] { "add", "edit", "select", "assign", "remove" } },
                     slot, face, mode = new { type = "string", @enum = new[] { "face", "part", "whole" } },
+                    assetPath = new { type = "string", maxLength = 1024, description = "Project-relative Assets/... material path." },
+                    sourceSlot = new { type = "integer", minimum = 0 },
                     name = new { type = "string", minLength = 1, maxLength = 96 },
                     color = new { type = "string", pattern = "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$" },
                     metallic = unit, roughness = unit, opacity = unit, emission = new { type = "number", minimum = 0, maximum = 16 },

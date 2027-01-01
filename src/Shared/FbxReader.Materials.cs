@@ -46,6 +46,18 @@ internal sealed partial class FbxReader
         float strength = Math.Max(1, Math.Max(light.X, Math.Max(light.Y, light.Z)));
         emission.Color = new Vector4(Vector3.Max(light / strength, Vector3.Zero), 1);
         if (strength > 1) emission.SetFactor("EmissiveStrength", strength);
+        if (UfbxEvaluate.FindProp(source.Props, "cuiguangMaterial", out var native) && native.Type == UfbxPropType.Blob)
+        {
+            if (native.ValueBlob is not { Length: > 0 } data || native.ValueInt != data.Length ||
+                (geometryLeft -= data.Length) < 0)
+                throw new InvalidDataException("FBX 内嵌材质无效或模型超过 128 MiB。");
+            Core.EmbeddedMaterial.Write(surface, data);
+            if (UfbxEvaluate.FindProp(source.Props, "cuiguangSourceId", out var guid) &&
+                guid.Type == UfbxPropType.Blob && guid.ValueBlob is { Length: 16 } bytes &&
+                UfbxEvaluate.FindProp(source.Props, "cuiguangSourceSlot", out var slot) &&
+                slot.ValueInt is >= 0 and <= int.MaxValue)
+                Core.EmbeddedMaterial.WriteSource(surface, new Guid(bytes), (int)slot.ValueInt);
+        }
         return surface;
     }
 

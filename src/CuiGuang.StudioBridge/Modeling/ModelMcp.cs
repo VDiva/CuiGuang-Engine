@@ -155,7 +155,9 @@ internal sealed partial class ModelStudio
                         opacity=m.BaseColor.W,alphaMode=m.Alpha.ToString().ToLowerInvariant(),alphaCutoff=m.AlphaCutoff,
                         metallic=m.Metallic,roughness=m.Roughness,emission=m.Emission,doubleSided=m.DoubleSided,
                         albedo=m.Albedo?.Name,normal=m.Normal?.Name,metallicRoughness=m.MetallicRoughness?.Name,
-                        occlusion=m.Occlusion?.Name};
+                        occlusion=m.Occlusion?.Name,sourceId=m.Source?.Id.ToString("N"),sourceSlot=m.Source?.Slot,
+                        graphNodes=m.Engine?.Graphs.GetValueOrDefault(0)?.Nodes.Count ?? 0,
+                        shader=m.Engine?.Slots[0].Shader != null};
                 });
             case "bones":
                 var pose=model.SamplePose(frame);

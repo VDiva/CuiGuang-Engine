@@ -8,7 +8,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using CuiGuang.Core;
 using CuiGuang.Rendering;
-using Microsoft.Win32;
 using static CuiGuang.Editor.Kit;
 
 namespace CuiGuang.Editor;
@@ -374,9 +373,9 @@ partial class Studio
         "AimDistance"=>"瞄准距离","Shoulder"=>"肩侧偏移","Aiming"=>"瞄准",
         "Speed"=>"速度","Shape"=>"形状","Size"=>"尺寸","Center"=>"中心","Trigger"=>"触发器","Static"=>"静态","Bounce"=>"弹性",
         "Target"=>"目标名称","Offset"=>"偏移","Smoothing"=>"平滑度","Points"=>"分值","Collector"=>"收集者","Kind"=>"类型",
-        "Color"=>"颜色","ClearColor"=>"背景色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号","File"=>"音频文件",
+        "Color"=>"颜色","ClearColor"=>"背景色","Text"=>"文本","Click"=>"点击动作","OnlyOnWin"=>"仅通关显示","FontSize"=>"字号",
         "Volume"=>"音量","Loop"=>"循环","PlayOnStart"=>"启动播放","Rate"=>"每秒发射","Lifetime"=>"生命周期","Interval"=>"间隔",
-        "VideoFile"=>"视频文件","PlaybackRate"=>"播放倍速","Mute"=>"静音","WidthPercent"=>"宽度 %","HeightPercent"=>"高度 %",
+        "PlaybackRate"=>"播放倍速","Mute"=>"静音","WidthPercent"=>"宽度 %","HeightPercent"=>"高度 %",
         "Action"=>"动作","Event"=>"事件","Key"=>"按键","CellSize"=>"网格大小","Radius"=>"半径","StopDistance"=>"停止距离",
         "DegreesPerSecond"=>"角速度","Height"=>"振幅","Clip"=>"默认动画","MovingClip"=>"移动动画","JumpClip"=>"跳跃动画",
         "FadeSeconds"=>"过渡秒数","X"=>"横向 %","Y"=>"纵向 %","Intensity"=>"强度","Range"=>"范围","InnerAngle"=>"内锥角",
@@ -551,6 +550,7 @@ partial class Studio
             ScriptComponent script => script.ClassName,
             ColliderComponent => "碰撞体",
             Collider2DComponent => "碰撞体 2D",
+            Skeleton2DComponent => "2D 骨骼角色",
             LogicAssetsComponent => "玩法资源",
             CuiGuang.Gameplay.AdventureComponent => "守灯人 · 玩法",
             WorldKitComponent => "世界草图",
@@ -566,6 +566,7 @@ partial class Studio
                 : (Component)Activator.CreateInstance(component.GetType())!;
             if (component is ScriptComponent sc) fresh = new ScriptComponent { AssetPath=sc.AssetPath,ClassName=sc.ClassName };
             if (component is AnimatorComponent anim) fresh = new AnimatorComponent { Data=anim.Data };
+            if (component is Skeleton2DComponent skeleton) fresh = skeleton.Defaults();
             if (component is WaterFlowComponent flow && fresh is WaterFlowComponent water) water.FollowRiver=flow.FollowRiver;
             if (component is ClimateComponent climate)
             {
@@ -595,6 +596,7 @@ partial class Studio
                         VisualLogicComponent => key == ".cgbp",
                         TimelineComponent => key == ".cgtimeline",
                         Stage2DComponent => key == ".cg2d",
+                        Skeleton2DComponent => key == ".cgrig2d",
                         PostProcessVolumeComponent => key == ".cgvolume",
                         HudComponent => key == ".cgui",
                         WorldKitComponent => key == ".cgworld",
@@ -675,37 +677,17 @@ partial class Studio
             foreach (var clip in animator.Clips) settings.Children.Add(Text(clip, Soft, 11));
             if (animator.Data.Length == 0) settings.Children.Add(Text("导入含动画的 GLB 或 glTF 时自动挂载", Accent, 11));
         }
-        if (component is AudioSourceComponent audio)
-            settings.Children.Add(Btn("选择并导入音频…","WAV / MP3 / M4A / WMA",()=>ProjectAction(() =>
-            {
-                if (project == null) { Log("请先打开项目"); return; }
-                var dialog = new OpenFileDialog { Filter="音频文件|*.wav;*.mp3;*.m4a;*.wma" };
-                if (dialog.ShowDialog(this) != true) return;
-                var entry=project.Import(dialog.FileName,project.Folder("Audio"));
-                Remember(); audio.File=Path.GetRelativePath(project.Root,entry.Path);
-                RebuildInspector(); RebuildAssets();
-            })));
-        if (component is VideoPlayerComponent video)
-        {
-            settings.Children.Add(Btn("选择并导入视频…","MP4 / M4V / WMV / AVI / MOV / MKV / WebM / MPEG / MPG",()=>ProjectAction(() =>
-            {
-                if (project == null) { Log("请先打开项目"); return; }
-                var dialog = new OpenFileDialog { Filter="本地视频|*.mp4;*.m4v;*.wmv;*.avi;*.mov;*.mkv;*.webm;*.mpeg;*.mpg" };
-                if (dialog.ShowDialog(this) != true) return;
-                if (dialog.FileName.StartsWith(@"\\",StringComparison.Ordinal)) throw new IOException("请选择本地视频文件。");
-                var entry = project.Import(dialog.FileName,project.Folder("Video"));
-                Remember(); video.File=Path.GetRelativePath(project.Root,entry.Path);
-                if (playing) video.Play();
-                RebuildInspector(); RebuildAssets();
-            })));
-            if (playing)
-                settings.Children.Add(Row(Btn("播放","从头播放",video.Play),Btn("暂停","保持当前帧",video.Pause),
-                    Btn("继续","恢复播放",video.Resume), Btn("停止","关闭视频",video.Stop)));
-        }
+        if (playing && component is VideoPlayerComponent video)
+            settings.Children.Add(Row(Btn("播放","从头播放",video.Play),Btn("暂停","保持当前帧",video.Pause),
+                Btn("继续","恢复播放",video.Resume), Btn("停止","关闭视频",video.Stop)));
         foreach (var prop in component.GetType().GetProperties())
             if (prop.Name != "Enabled" && prop.SetMethod?.IsPublic == true &&
-                SceneObjectFactory.ShowUIProperty(component, prop.Name, anchored, owner) && prop.GetValue(component) is { } value)
+                SceneObjectFactory.ShowUIProperty(component, prop.Name, anchored, owner))
             {
+                var value = prop.GetValue(component);
+                if (prop.PropertyType == typeof(string) &&
+                    InspectAsset(settings, owner, component, prop.Name, value as string)) continue;
+                if (value == null) continue;
                 if (component is HudComponent text && anchored && text.HasCanvasText() && prop.Name is "Text" or "FontSize" or "Color") continue;
                 if (component is RectTransformComponent && prop.Name == "AnchoredPosition" && UiOnly(owner)) continue;
                 if (component is UiControllerComponent layout && prop.Name == nameof(UiControllerComponent.Padding))
@@ -724,6 +706,21 @@ partial class Studio
                 }
                 if (SceneComponentField.Describe(component, prop.Name) is { } field)
                 {
+                    if (component is Skeleton2DComponent { Clips: { Count: > 0 } clips } actor && prop.Name == "Clip")
+                    {
+                        string Caption(string clip) => clip.Length == 0 ? $"默认（{clips[0].Name}）" : clip;
+                        var choose = Btn(Caption(actor.Clip) + "   ▾", field.Hint ?? "", () => { });
+                        choose.Click += (_,_) => Menu(choose, clips.Select(c => c.Name).Prepend("").Select(clip =>
+                            (Caption(clip), "", (Action)(() =>
+                            {
+                                if (actor.Clip == clip) return;
+                                Remember();
+                                actor.Clip = clip;
+                                RebuildInspector();
+                            }))).ToArray());
+                        Property(settings, field.Caption, choose);
+                        continue;
+                    }
                     void SaveField(object next)
                     {
                         var previous = (component as PostProcessVolumeComponent)?.Profile;
@@ -731,25 +728,7 @@ partial class Studio
                         if (component is PostProcessVolumeComponent volume && !ReferenceEquals(previous,volume.Profile))
                             owner.AssetLinks.Remove(".cgvolume");
                     }
-                    if (component is PostProcessVolumeComponent look && prop.Name is "ProfilePath" or "LutPath")
-                    {
-                        // Field validates before Remember(). Invalid paths must preserve
-                        // the old look, asset link and undo history.
-                        Field(settings,field.Caption,value,next =>
-                        {
-                            look.CopyLook((PostProcessVolumeComponent)next);
-                            owner.AssetLinks.Remove(".cgvolume");
-                        },prepare:next =>
-                        {
-                            var candidate = (PostProcessVolumeComponent)look.Clone();
-                            prop.SetValue(candidate,next);
-                            try { candidate.RefreshProfile(ProjectRoot); }
-                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-                            { throw new InvalidDataException("无法读取后处理配置或调色表。" + ex.Message,ex); }
-                            return candidate;
-                        });
-                    }
-                    else if (field.Range is { } limits && value is float x)
+                    if (field.Range is { } limits && value is float x)
                         Range(settings,field.Caption,x,limits.Min,limits.Max,v=>SaveField(v));
                     else Field(settings,field.Caption,value,SaveField,
                             prepare:v=>SceneComponentField.Validate(component,prop,v));
@@ -765,7 +744,7 @@ partial class Studio
                     continue;
                 }
                 bool worldSize = component is RectTransformComponent && prop.Name == "SizeDelta" && UiLayout.IsWorldRoot(owner);
-                string key = worldSize ? "画布尺寸" : component is VideoPlayerComponent && prop.Name == "File" ? "VideoFile" : prop.Name;
+                string key = worldSize ? "画布尺寸" : prop.Name;
                 Field(settings,key,value,v=>prop.SetValue(component,v),worldSize);
             }
     }
@@ -774,28 +753,18 @@ partial class Studio
     {
         if (widget.Kind is UiKind.Image or UiKind.RawImage)
         {
-            var choose = Btn(Text(widget.PictureName ?? (widget.Picture == null ? "选择图像…" : "替换内嵌图像…")),
-                widget.PictureName ?? "PNG、JPEG 或 BMP，图像将保存在场景中", () => ProjectAction(() =>
+            FileField(body, "图像", widget.PictureName ?? (widget.Picture != null ? "内嵌图像" : null),
+                [".png", ".jpg", ".jpeg", ".bmp"], path =>
             {
-                var root = ProjectRoot;
-                var dialog = new OpenFileDialog { Filter = "图像|*.png;*.jpg;*.jpeg;*.bmp" };
-                if (root != null)
-                {
-                    dialog.Title = "选择项目 Assets 下的图像";
-                    dialog.InitialDirectory = Path.Combine(root, "Assets");
-                }
-                if (dialog.ShowDialog(this) != true) return;
                 var staged = widget with { };
-                if (root == null) UiPictureAsset.AssignFile(staged, dialog.FileName);
-                else UiPictureAsset.Assign(staged, root, Path.GetRelativePath(dialog.InitialDirectory, dialog.FileName));
+                if (path == null) UiPictureAsset.Assign(staged, "", null);
+                else if (project == null) UiPictureAsset.AssignFile(staged, path);
+                else UiPictureAsset.Assign(staged, project.Root, Path.GetRelativePath(project.AssetRoot, path));
                 Remember();
                 widget.Picture = staged.Picture;
                 widget.PictureName = staged.PictureName;
                 RebuildInspector();
-            }));
-            var clear = Tool("close", "清除图像", () => { Remember(); UiPictureAsset.Assign(widget, "", null); RebuildInspector(); });
-            clear.IsEnabled = widget.Picture != null;
-            Property(body, "图像", Docked(null, clear, choose));
+            }, embedded: project == null, hint: "图像将保存在场景中");
         }
         foreach (var property in SceneObjectFactory.WidgetProperties(widget.Kind))
         {

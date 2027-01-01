@@ -45,6 +45,9 @@ public static class PhysicsTests
         Triggers();
         Navigation();
         ManyStatics();
+        StaticSync();
+        Add2DInContact();
+        TilemapRuns();
         OrderedContacts();
         CompoundContactAcrossGroups();
         NonFiniteNeighbor(bepu: false);
@@ -203,6 +206,126 @@ public static class PhysicsTests
         using var session = Begin(scene);
         for (int i = 0; i < 12; i++) session.Step(Step);
         Check(player.Get<RigidBodyComponent>()!.Grounded && player.Position == new Vector3(0, .5f, 0), "Static world collision");
+    }
+
+    static void StaticSync()
+    {
+        var scene = new Scene();
+        var parent = new GameObject("parent");
+        scene.AddObject(parent);
+        var box = Box(scene, Vector3.UnitX, Vector3.One);
+        box.Parent = parent;
+        box.Add(new MeshRendererComponent());
+        var col = box.Get<ColliderComponent>()!;
+        using var game = Begin(scene, bepu: true);
+        game.Step(Step);
+        var world = game.Physics.BepuBackend!;
+        Check(game.Physics.TryGetBepuBody(box, out var handle), "Missing static body");
+        void CheckPose(bool rebuild)
+        {
+            game.Step(Step);
+            Check(game.Physics.TryGetBepuBody(box, out var next) && (handle != next) == rebuild &&
+                world.TryGetPose(next, out var position, out var rotation) &&
+                Vector3.DistanceSquared(position, Vector3.Transform(col.Center, box.World)) < 1e-8f &&
+                MathF.Abs(Quaternion.Dot(rotation, box.WorldRotation)) > .9999f, "Stale static shape or pose");
+            handle = next;
+        }
+
+        CheckPose(false);
+        world.SetPose(handle, new(40, 20, 10), Quaternion.CreateFromAxisAngle(Vector3.UnitY, 1));
+        CheckPose(false);
+        world.RemoveBody(handle);
+        CheckPose(true);
+        parent.Position = new(1, 2, 3);
+        parent.Rotation = new(0, 90, 0);
+        _ = box.World; // A different consumer resolved the changed transform first.
+        CheckPose(false);
+        parent.Scale = new(2);
+        CheckPose(true);
+        col.Center = Vector3.UnitZ;
+        CheckPose(true);
+        col.Size = new(1, 2, 3);
+        CheckPose(true);
+        col.Bounce = .5f;
+        CheckPose(true);
+        col.Shape = CollisionShape.Sphere;
+        CheckPose(true);
+        box.Layer = 4;
+        CheckPose(true);
+        var extra = new ColliderComponent { Static = true, Trigger = true };
+        box.Components.Insert(0, extra);
+        CheckPose(true);
+        Check(world.BodyCount == 2, "Missing extra sensor");
+        extra.Enabled = false;
+        CheckPose(true);
+        Check(world.BodyCount == 1, "Stale extra sensor");
+        box.Components[1] = col = new ColliderComponent { Static = true };
+        CheckPose(true);
+        parent.Enabled = false;
+        game.Step(Step);
+        Check(world.BodyCount == 0 && !game.Physics.TryGetBepuBody(box, out _), "Disabled static body survived");
+        parent.Enabled = true;
+        CheckPose(true);
+        scene.Objects[1] = new GameObject("replacement");
+        game.Step(Step);
+        Check(world.BodyCount == 0, "Replaced object retained a static body");
+    }
+
+    static void Add2DInContact()
+    {
+        var scene = new Scene();
+        var area = Box(scene, Vector3.Zero, Vector3.One);
+        area.Get<ColliderComponent>()!.Trigger = true;
+        var mover = Box(scene, Vector3.Zero, Vector3.One, false);
+        mover.Get<RigidBodyComponent>()!.Gravity = false;
+        using var game = Begin(scene);
+        int entered = 0, exited = 0;
+        var trigger = new Collider2DComponent { Trigger = true };
+        game.ContactEntered += (a, b, _) =>
+        {
+            if (a != area || b != mover) return;
+            area.Components.Add(trigger);
+            mover.Components.Add(new Collider2DComponent());
+            mover.Components.Add(new Rigidbody2DComponent { Kinematic = true, Velocity = new(3, 0) });
+        };
+        game.ContactEntered2D += (a, _, _) => { if (a == area) entered++; };
+        game.ContactExited2D += (a, _, _) => { if (a == area) exited++; };
+        game.Step(Step);
+        Check(entered == 1 && mover.Position.X == 3 * Step, "Late 2D components missed the current fixed step");
+        area.Components.Remove(trigger);
+        game.Step(Step);
+        Check(exited == 1, "Removing the last 2D shape missed the exit event");
+    }
+
+    static void TilemapRuns()
+    {
+        var scene = new Scene();
+        var terrain = new GameObject("terrain") { Rotation = new(0, 0, 45), Scale = new(2, .5f, 1) };
+        var map = terrain.Add(new TilemapComponent { SolidLayer = 0, TileSize = 2, Tiles = "0,-1,0,0" });
+        scene.AddObject(terrain);
+        var probe = new GameObject("probe");
+        probe.Add(new Collider2DComponent { Trigger = true, Size = new(.1f) });
+        scene.AddObject(probe);
+        using var game = Begin(scene);
+        int entered = 0, exited = 0;
+        game.ContactEntered2D += (a, b, _) => { if (a == probe && b == terrain) entered++; };
+        game.ContactExited2D += (a, b, _) => { if (a == probe && b == terrain) exited++; };
+        void Sample(float x)
+        {
+            probe.Position = Vector3.Transform(new Vector3(x, .5f, 0) * map.TileSize, terrain.World);
+            game.Step(Step);
+        }
+        Sample(.5f);
+        Sample(1.5f);
+        Sample(3.8f);
+        Check(entered == 2 && exited == 1, "Rotated tile runs lost a contact or filled the gap");
+        map.SetTile(3, 0, -1);
+        Sample(3.8f);
+        Check(exited == 2, "Tile removal did not shorten the last run");
+        map.TileSize = .75f;
+        terrain.Scale = new(-1, 2, 1);
+        Sample(2.5f);
+        Check(entered == 3, "Tile size or mirrored axes were stale");
     }
 
     static void OrderedContacts()

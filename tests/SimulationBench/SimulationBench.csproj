@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Include="../CuiGuang.Tests/PhysicsTests.cs" Link="PhysicsTests.cs" />
+    <Compile Include="../CuiGuang.Tests/CrowdTests.cs" Link="CrowdTests.cs" />
     <Compile Include="../CuiGuang.Tests/AnimationTests.cs" Link="AnimationTests.cs" />
   </ItemGroup>
 </Project>

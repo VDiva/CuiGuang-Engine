@@ -92,6 +92,9 @@ try {
         '--', '--check-blueprints')
     Invoke-EngineCheck 'dotnet.exe' @('run', '--project', 'src\CuiGuang.StudioBridge', '-c', 'Release', '--no-build',
         '--', '--check-mcp-tools')
+    $rigOutput = Join-Path $root "work\checks\rig2d-$([guid]::NewGuid().ToString('N'))"
+    Invoke-EngineCheck 'dotnet.exe' @('run', '--project', 'src\CuiGuang.Editor', '-c', 'Release', '--no-build',
+        '--', '--check', '--rig2d', $rigOutput)
     foreach ($mode in 'workspaces', 'organizer', 'model-studio') {
         $output = Join-Path $root "work\checks\$mode-$([guid]::NewGuid().ToString('N'))"
         Invoke-EngineCheck 'dotnet.exe' @('run', '--project', 'src\CuiGuang.StudioBridge', '-c', 'Release', '--no-build',

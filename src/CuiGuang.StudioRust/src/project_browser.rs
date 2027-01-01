@@ -25,7 +25,7 @@ fn asset_badge(
     let extension = project::resource_extension(&entry.path);
     let (shape, fallback, color) = match extension {
         Some(".cgstate") => ("animation", "", 0xb38ae8),
-        Some(".cgclip" | ".cganim" | ".cgtimeline") => ("play", "", 0xe885b2),
+        Some(".cgclip" | ".cganim" | ".cgrig2d" | ".cgtimeline") => ("play", "", 0xe885b2),
         Some(".cgbp" | ".cgbt") => ("hierarchy", "", 0x579bf2),
         Some(".cgs" | ".cgworld") => ("scene", "", 0xe4ac57),
         Some(".cgfx") => ("light", "", 0xff8c56),
@@ -652,11 +652,7 @@ impl Studio {
             icon(shape, accent, icon_size).into_any_element()
         };
         let drag = entry
-            .filter(|e| {
-                !self.session.playing
-                    && e.icon != "folder"
-                    && asset_menu::apply_op(&e.path).is_some()
-            })
+            .filter(|e| !self.session.playing && e.icon != "folder")
             .map(|e| AssetDrag(e.path.clone(), None));
         let tip = match drag.as_ref().and_then(|a| asset_menu::apply_op(&a.0)) {
             Some("import") => format!("{tip}\n单击查看模型和动画 · 双击打开模型工作台 · 拖入关卡视口或右键添加到场景"),
@@ -664,6 +660,8 @@ impl Studio {
             Some("material") => format!("{tip}\n拖到视口中的模型上应用材质 · Esc 取消"),
             _ if !self.session.playing && entry.is_some_and(|e| e.icon == "cube") =>
                 format!("{tip}\n单击查看模型和动画 · 双击打开模型工作台 · 保存为 GLB 后可拖入关卡视口"),
+            _ if drag.is_some() && matches!(symbol, "audio" | "video" | "image" | "props") =>
+                format!("{tip}\n拖到「细节」面板中对应的资源引用框"),
             _ => tip,
         };
         let body = if list {
@@ -730,6 +728,7 @@ impl Studio {
                 })
         };
         body.relative()
+            .children(checks::asset_source_probe(self, entry, cx))
             .when(model, |b| b.child(self.model_arrow(i, expanded, list, indent, cx)))
             .id(("project-item", i))
             .flex_none()
@@ -742,6 +741,14 @@ impl Studio {
                 let owner = cx.weak_entity();
                 b.on_drag(asset, move |asset, _, _, cx| {
                     let owner = owner.clone();
+                    // A previously previewed file may still cover the object's inspector.
+                    let _ = owner.update(cx, |s, cx| {
+                        if s.session.selected_asset.is_some() {
+                            s.dismiss_media();
+                            s.session.selected_asset = None;
+                            cx.notify();
+                        }
+                    });
                     cx.new(|cx| {
                         // Covers release outside the window and aborted drags.
                         cx.on_release(move |_, cx| {
@@ -766,20 +773,20 @@ impl Studio {
                     }),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    cx.stop_propagation();
+            // Wait for release so starting a drag never opens an asset preview.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(
+                cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                     if embedded {
                         s.select(i);
                         s.reveal();
-                        if e.click_count == 2 {
+                        if e.click_count() == 2 {
                             s.act(Action::Focus, w, cx);
                         }
                     } else if let Some(file) = s.session.assets.entries().get(i) {
                         s.status = file.path.display().to_string();
                         s.pick_asset_row(i, None);
-                        if e.click_count == 2 {
+                        if e.click_count() == 2 {
                             s.open_selected(w, cx);
                         }
                     }

@@ -14,6 +14,8 @@ internal sealed partial class ModelView
     readonly Image engineImage = new() { Stretch = Stretch.Fill, IsHitTestVisible = false };
     readonly DispatcherTimer poll = new(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(5) };
     readonly ModelEngineMesh engineMesh = new();
+    readonly DispatcherTimer surfaceTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1d / 30) };
+    readonly System.Diagnostics.Stopwatch surfaceTime = new();
     readonly Scene scene = new();
     readonly GameObject rim = new("轮廓光");
     readonly GameObject fill = new("补光");
@@ -49,12 +51,17 @@ internal sealed partial class ModelView
         scene.Objects.Add(fill);
         RenderOptions.SetBitmapScalingMode(engineImage, BitmapScalingMode.HighQuality);
         poll.Tick += (_,_) => DrawFrame(false);
+        surfaceTimer.Tick += (_,_) =>
+        {
+            if (EngineActive && IsVisible && IsLoaded) RequestFrame();
+            else StopSurfaceAnimation();
+        };
         Sky.PanoramaChanged += RequestFrame;
         Loaded += (_,_) => RequestFrame();
         IsVisibleChanged += (_,_) =>
         {
             if (IsVisible) RequestFrame();
-            else poll.Stop();
+            else { poll.Stop(); StopSurfaceAnimation(); }
         };
         Unloaded += (_,_) => ReleaseRenderer();
     }
@@ -98,8 +105,15 @@ internal sealed partial class ModelView
         catch (Exception e) { FailRenderer(e); }
     }
 
+    void StopSurfaceAnimation()
+    {
+        surfaceTimer.Stop();
+        surfaceTime.Reset();
+    }
+
     internal void ReleaseRenderer()
     {
+        StopSurfaceAnimation();
         poll.Stop();
         renderer?.Dispose();
         renderer = null;
@@ -148,6 +162,15 @@ internal sealed partial class ModelView
                 NormalizeModel();
             }
             if (pendingMaterials != null) engineMesh.RefreshMaterials(pendingMaterials);
+            if (meshDirty || pendingMaterials != null || !surfaceTimer.IsEnabled)
+            {
+                if (engineMesh.Animated)
+                {
+                    surfaceTime.Start();
+                    surfaceTimer.Start();
+                }
+                else StopSurfaceAnimation();
+            }
             pendingMaterials = null;
             meshDirty = false;
             var frame = MakeFrame();
@@ -216,23 +239,37 @@ internal sealed partial class ModelView
         var target = delta - eye*Vector3.Dot(delta,eye);
         if(Perspective)target=delta;
         var camera = target + eye*(Perspective?PerspectiveDistance*scale:7);
-        // A lower key leaves the eyes and the lower fringe visible under hats.
-        bool toon = Pipeline.Preset == RenderPipelinePreset.Toon;
-        var sun = Vector3.Normalize(toon ? -.76f*right + .44f*up + .80f*eye :
-            -.54f*right + .82f*up + .68f*eye);
-        rim.Position = 4*right + 3*up - 2*eye;
-        fill.Position = 3*right - up + 7*eye;
-        // Keep the painted palette neutral under the built-in studio lights.
-        lighting.Exposure = Exposure - (toon ? .05f : .28f);
-        lighting.Panorama = Sky.LightingMap;
-        lighting.SkyBrightness = Sky.BuiltIn ? 4.5f : 1;
-        lighting.Temperature = Sky.BuiltIn ? (toon ? .04f : .55f) : 0;
+        var sun = UpdateStudioLights();
         return new RenderFrame(width,height,Matrix4x4.CreateLookAt(camera,target,up),
             Perspective?Matrix4x4.CreatePerspective(span*.001f,span*.001f*(float)(ActualHeight/ActualWidth),PerspectiveDistance*scale*.001f,Math.Max(24,span*10)):
             Matrix4x4.CreateOrthographic(span,span*(float)(ActualHeight/ActualWidth),.01f,24),
-            camera,sun,1,0,Shadows,false,false,null)
+            camera,sun,1,(float)surfaceTime.Elapsed.TotalSeconds,Shadows,false,false,null)
             { Pipeline=Pipeline, TransparentBackground=true, ViewMode=Shading,
               ToonOutlineWidth=Math.Max(1,(int)Math.Round(pixels)) };
+    }
+
+    // Match SurfaceTransform and materialUV for both picking and brush placement.
+    internal Vector2 MaterialUV(ModelMaterial material, Vector2 uv, Vector3 position)
+    {
+        if (!EngineActive || material.Engine?.Slots[0] is not { } slot) return uv;
+        var offset = slot.Offset;
+        if (slot.Animation is { } motion)
+        {
+            if (motion.WorldXZ)
+            {
+                var world = (position - pivot) * scale;
+                uv = new(world.X, world.Z);
+            }
+            float time = (float)surfaceTime.Elapsed.TotalSeconds;
+            var shift = motion.Scroll * time;
+            offset += new Vector2(shift.X % 1, shift.Y % 1);
+            if (motion.Rotation != 0)
+            {
+                float angle = MathF.Tau * ((motion.Rotation * time) % 1);
+                uv = Vector2.Transform(uv, Matrix3x2.CreateRotation(angle, new Vector2(.5f)));
+            }
+        }
+        return uv * slot.Tiling + offset;
     }
 
     // Test the displayed triangles directly. This avoids keeping a duplicate
@@ -270,7 +307,7 @@ internal sealed partial class ModelView
             if (material.Alpha != SharpGLTF.Schema2.AlphaMode.OPAQUE)
             {
                 var uv = doc.UV[doc.Indices[i]]*(1-u-v) + doc.UV[doc.Indices[i+1]]*u + doc.UV[doc.Indices[i+2]]*v;
-                if (!engineMesh.Covers(material,uv)) continue;
+                if (!engineMesh.Covers(material, MaterialUV(material, uv, origin + direction * depth))) continue;
             }
             nearest = depth;
             face = i/3;

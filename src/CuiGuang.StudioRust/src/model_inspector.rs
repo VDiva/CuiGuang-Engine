@@ -698,6 +698,11 @@ impl Job {
                 Reply::Saved(serde_json::from_value(response["path"].clone())?)
             }
             Kind::Pose(_) => {
+                if let Some(code) = response["sample"]["recoveredFrom"].as_i64() {
+                    diagnostics::report(format_args!(
+                        "模型预览设备重置 (0x{:08X})，已切换至 WARP。", code as u32
+                    ));
+                }
                 // GPUI's RenderImage and Studio's renderer both use BGRA.
                 const BYTES: usize = 320 * 180 * 4;
                 if response["bytes"] != BYTES {
@@ -733,6 +738,7 @@ fn start(cx: &mut Context<Studio>) -> mpsc::Sender<Job> {
                 continue;
             }
             let result = job.execute(&mut worker).unwrap_or_else(|error| {
+                diagnostics::report(format_args!("模型工作进程通信失败，{error}"));
                 worker = None;
                 Err(format!("无法读取模型工作进程的响应，{error}"))
             });

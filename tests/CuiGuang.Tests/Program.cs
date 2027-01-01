@@ -208,6 +208,9 @@ var temporary = Directory.CreateTempSubdirectory("CuiGuangTests-");
 try
 {
     CheckFiles(temporary.FullName);
+    Rig2DTests.Run(temporary.FullName);
+    RigSkinTests.Run(temporary.FullName);
+    RigIkTests.Run(temporary.FullName);
     ProductionTests.Run(temporary.FullName);
     ComponentTests.Run(temporary.FullName);
     HierarchyTests.Run();
@@ -216,6 +219,8 @@ try
     AdventureTests.Run(temporary.FullName, MakeTriangle);
     AnimationTests.Run();
     PhysicsTests.Run();
+    CrowdTests.Run();
+    ResolutionTests.Run();
     TwoDPhysicsTests.Run();
     ParticleTests.Run();
     Console.WriteLine("PASS  Project database / animations / fixed-step physics / navigation");

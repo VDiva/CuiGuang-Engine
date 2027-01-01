@@ -35,6 +35,7 @@ static partial class Program
             Editor(new { op = "new" });
             Reject("scene_save");
             Reject("asset_list");
+            Reject("rig2d_create", new { path = "Assets/test.cgrig2d" });
             Reject("history_undo");
             Reject("play_control", new { action = "pause" });
             Reject("openScript", new { path = "unused" });
@@ -125,10 +126,177 @@ static partial class Program
             Reject("component_set", new { id = triangle, index = mover, name = "AssetPath", value = "other" });
             int audio = Selected(Call("object_create", new { shape = "audio" }));
             Reject("component_set", new { id = audio, index = 0, name = "File", value = model });
+            const string sound = "Assets/sound.wav";
+            File.WriteAllBytes(Path.Combine(root,sound),[1]);
+            Reject("component_set", new { id = audio, index = 0, name = "File", value = Path.Combine(root,sound), importMedia = true });
+            Call("component_set", new { id = audio, index = 0, name = "File", value = sound });
+            Verify(Call("object_get").GetProperty("references").GetProperty("asset:AudioClip").Deserialize<string[]>()!.Contains(sound),
+                "typed audio references");
+            Call("component_set", new { id = audio, index = 0, name = "File", value = "无" });
             int image = Selected(Call("object_create", new { shape = "image" }));
             var picture = Call("object_get").GetProperty("components").EnumerateArray()
                 .Single(c => c.GetProperty("type").GetString() == "ImageComponent").GetProperty("index").GetInt32();
             Reject("component_set", new { id = image, index = picture, name = "Picture", value = "../other.png" });
+
+            const string puppet = "Assets/木偶.cgrig2d";
+            foreach (string bad in new[] { "Assets/../木偶.cgrig2d", "Assets/missing/木偶.cgrig2d", "Assets/con.cgrig2d",
+                "Assets/木偶.cs", "Assets/.hidden.cgrig2d", "Assets/a:b.cgrig2d", Path.Combine(root, puppet) })
+                Reject("rig2d_create", new { path = bad });
+            File.WriteAllText(Path.Combine(root, "Assets", "reserved.cgrig2d.meta"), "reserved");
+            Reject("rig2d_create", new { path = "Assets/reserved.cgrig2d" });
+            var rest = new { name = "静止", duration = 1, keys = Array.Empty<object>() };
+            var rig = new
+            {
+                bones = new object[] { new { name = "root", length = 40 }, new { name = "arm", parent = "root", x = 40, length = 30 } },
+                slots = new[] { new { name = "hand", bone = "arm", shape = "ellipse", x = 30, color = "#6DC3F1" } },
+                clips = new[] { rest }
+            };
+            Reject("rig2d_create", new { path = puppet, rig, template = "demo" });
+            var createdRig = Call("rig2d_create", new { path = puppet, rig });
+            string ifVersion = createdRig.GetProperty("version").GetString()!;
+            string sidecar = Path.Combine(root, puppet + ".meta");
+            string guid = File.ReadAllText(sidecar);
+            Reject("rig2d_create", new { path = puppet });
+            Reject("rig2d_update", new { path = puppet, clip = rest });
+            Reject("rig2d_update", new { path = puppet, ifVersion, clip = rest, clips = new[] { rest } });
+            Reject("rig2d_update", new { path = puppet, ifVersion, bones = new[] { new { name = "root", parent = "root" } } });
+            Reject("rig2d_update", new { path = puppet, ifVersion, slots = new[] { new { name = "head", bone = "root", shape = "image", texture = "Assets/../head.png" } } });
+            Reject("rig2d_update", new { path = puppet, ifVersion, slots = new[] { new { name = "head", bone = "root", typo = true } } });
+            Reject("rig2d_update", new { path = puppet, ifVersion, clip = new { name = "静止", duration = 1 } });
+            Reject("rig2d_update", new { path = puppet, ifVersion, clip = new { name = "静止", duration = 1, keys = new[] { new { bone = "arm" } } } });
+            Verify(Call("rig2d_get", new { path = puppet }).GetProperty("version").GetString() == ifVersion, "rig batch rollback");
+            var salute = new { name = "招手", duration = 1, keys = new[]
+            {
+                new { bone = "root", time = 0, rotation = 0 }, new { bone = "root", time = 1, rotation = 180 }
+            } };
+            var animated = Call("rig2d_update", new { path = puppet, ifVersion, clip = salute });
+            string next = animated.GetProperty("version").GetString()!;
+            Verify(next != ifVersion && File.ReadAllText(sidecar) == guid, "new revision, stable asset id");
+            Reject("rig2d_update", new { path = puppet, ifVersion, clip = rest });
+            var reloaded = Call("rig2d_get", new { path = puppet }).GetProperty("rig");
+            Verify(reloaded.GetProperty("clips").GetArrayLength() == 2 && reloaded.GetProperty("slots")[0].GetProperty("name").GetString() == "hand", "single clip preserves rig");
+            var at = new { path = puppet, clip = "招手", time = .5 };
+            var tip = Call("rig2d_pose", at).GetProperty("bones")[1].GetProperty("tail");
+            Verify(Math.Abs(tip[0].GetSingle()) < .001f && Math.Abs(tip[1].GetSingle() - 70) < .001f, "parent animation sampled");
+            Verify(Call("rig2d_pose", new { path = puppet, setup = true }).GetProperty("bones")[1].GetProperty("tail")[0].GetSingle() == 70, "bind pose");
+            Reject("rig2d_pose", new { path = puppet, setup = true, time = .5 });
+            Reject("rig2d_capture", new { path = puppet, clip = "未定义" });
+            var png = Call("rig2d_capture", at).GetProperty("png").GetBytesFromBase64();
+            Verify(png.AsSpan(1, 3).SequenceEqual("PNG"u8), "rig capture");
+            const string cutout = "Assets/贴图角色.cgrig2d";
+            var blank = Call("rig2d_create", new { path = cutout, template = "blank" });
+            var bind = new
+            {
+                path = cutout, ifVersion = blank.GetProperty("version").GetString(),
+                slots = new[] { new { name = "art", bone = "root", shape = "image", texture = "Assets/arm.png" } }
+            };
+            Reject("rig2d_update", bind);
+            File.WriteAllBytes(Path.Combine(root, "Assets", "arm.png"), png);
+            var cutoutState = Call("rig2d_update", bind);
+            Verify(Call("rig2d_capture", new { path = cutout, setup = true }).GetProperty("png").GetBytesFromBase64().Length > 1000, "image attachment preview");
+            CheckSkin(cutout, cutoutState.GetProperty("version").GetString()!);
+
+            void CheckSkin(string path, string version)
+            {
+                const string slot = "art";
+                JsonElement Edit(string tool, object fields)
+                {
+                    var result = Call(tool, fields);
+                    version = result.GetProperty("version").GetString()!;
+                    return result;
+                }
+                Reject("rig2d_weights", new { path, slot });
+                Reject("rig2d_bind", new { path, slot, ifVersion = version, prefix = "arm", count = 0 });
+                Reject("rig2d_bind", new { path, slot, ifVersion = version, prefix = "arm", columns = 64 });
+                Reject("rig2d_bind", new { path, slot, ifVersion = version, bones = new[] { "root", "root" } });
+                var auto = Edit("rig2d_bind", new { path, slot, ifVersion = version, prefix = "arm", axis = "x", count = 2, columns = 4, rows = 2 });
+                string[] chain = auto.GetProperty("generatedBones").Deserialize<string[]>()!;
+                Verify(chain.Length == 2 && auto.GetProperty("meshes")[0].GetProperty("vertices").GetInt32() == 15, "generated mesh and chain");
+                Reject("rig2d_bind", new { path, slot, ifVersion = version, columns = 8 });
+                Edit("rig2d_bind", new { path, slot, ifVersion = version, bones = chain, falloff = 3 });
+                var page = Call("rig2d_weights", new { path, slot, offset = 1, limit = 1 });
+                var first = page.GetProperty("vertices")[0];
+                var weights = first.GetProperty("weights");
+                Verify(page.GetProperty("total").GetInt32() == 15 && first.GetProperty("index").GetInt32() == 1 &&
+                    weights.GetArrayLength() == 2 && Math.Abs(weights.EnumerateArray().Sum(w => w.GetProperty("weight").GetSingle()) - 1) < .0001f, "normalized weights");
+                var x = first.GetProperty("x").GetSingle();
+                var y = first.GetProperty("y").GetSingle();
+                var stroke = new { bone = chain[1], x, y, radius = 1, strength = 1 };
+                Reject("rig2d_weight", new { path, slot, ifVersion = version, strokes = new object[] { stroke, new { bone = "missing", x, y, radius = 2, strength = .5 } } });
+                Reject("rig2d_weight", new { path, slot, ifVersion = version, strokes = new[] { new { bone = chain[1], y, radius = 4, strength = .5 } } });
+                var painted = Edit("rig2d_weight", new { path, slot, ifVersion = version, strokes = new[] { stroke } });
+                Verify(painted.GetProperty("painted")[0].GetInt32() == 1, "paint one vertex");
+                Reject("rig2d_weight", new { path, slot, ifVersion = page.GetProperty("version"), strokes = new[] { stroke } });
+                weights = Call("rig2d_weights", new { path, slot }).GetProperty("vertices")[1].GetProperty("weights");
+                Verify(weights.GetArrayLength() == 1 && weights[0].GetProperty("bone").GetString() == chain[1], "paint persists");
+
+                var beforeAdjust = Call("rig2d_weights", new { path, slot }).GetProperty("vertices");
+                var original = Call("rig2d_get", new { path }).GetProperty("rig");
+                var bones = original.GetProperty("bones").Deserialize<RigBone2D[]>(Rig2D.Json)!;
+                bones[1].Rotation += 15;
+                bones[2].X += 2;
+                var adjusted = JsonSerializer.SerializeToElement(bones, Rig2D.Json);
+                Reject("rig2d_update", new { path, ifVersion = version, keepMeshPose = true, ik = Array.Empty<object>() });
+                Reject("rig2d_update", new { path, ifVersion = version, keepMeshPose = true, bones = adjusted, slots = original.GetProperty("slots") });
+                Edit("rig2d_update", new { path, ifVersion = version, keepMeshPose = true, bones = adjusted });
+                var afterAdjust = Call("rig2d_weights", new { path, slot }).GetProperty("vertices");
+                for (int i = 0; i < beforeAdjust.GetArrayLength(); i++)
+                    foreach (var axis in new[] { "x", "y" })
+                        Verify(Math.Abs(beforeAdjust[i].GetProperty(axis).GetSingle() - afterAdjust[i].GetProperty(axis).GetSingle()) < .001f,
+                            "bone correction keeps mesh rest pose");
+                Verify(Call("rig2d_get", new { path }).GetProperty("rig").GetProperty("bones")[1].GetProperty("rotation").GetSingle()
+                    == bones[1].Rotation, "corrected bind transform saved");
+
+                var moving = Edit("rig2d_animate", new { path, ifVersion = version, name = "挥动", preset = "wave", bones = chain });
+                var count = moving.GetProperty("clips")[1].GetProperty("keys").GetInt32();
+                var key = new { bone = "root", time = .5, x = 25 };
+                Reject("rig2d_animate", new { path, ifVersion = version, name = "挥动", keys = new[] { key, key } });
+                var merged = Edit("rig2d_animate", new { path, ifVersion = version, name = "挥动", keys = new[] { key } });
+                Verify(count > 0 && merged.GetProperty("clips")[1].GetProperty("keys").GetInt32() == count + 1, "merge one key");
+                var pose = new { path, slot, clip = "挥动", time = .5 };
+                var bent = Call("rig2d_weights", pose).GetProperty("vertices")[1];
+                Verify(Math.Abs(bent.GetProperty("posedX").GetSingle() - x) > .01f &&
+                    Math.Abs(bent.GetProperty("x").GetSingle() - x) < .001f, "animated and rest vertices");
+                var ik = Edit("rig2d_ik", new { path, ifVersion = version, action = "add", tip = chain[1] }).GetProperty("ik")[0];
+                string name = ik.GetProperty("name").GetString()!, target = ik.GetProperty("target").GetString()!;
+                Reject("rig2d_ik", new { path, ifVersion = version, name, action = "edit", target = chain[1] });
+                Edit("rig2d_ik", new { path, ifVersion = version, name, action = "edit", bendPositive = false, mix = .7 });
+                Edit("rig2d_animate", new { path, ifVersion = version, name = "抓取", keys = new[] { new { bone = target, time = 0, y = -5 } } });
+                Verify(Call("rig2d_capture", new { path, clip = "抓取" }).GetProperty("png").GetBytesFromBase64().Length > 1000, "render IK with weighted PNG");
+
+                const string spine = "Assets/arm.json", copy = "Assets/copy.cgrig2d";
+                foreach (var bad in new[] { "Assets/../escape.json", "Assets/../escape.spine", "Assets/arm.exe", "Assets/con.json" })
+                {
+                    Reject("rig2d_spine_export", new { path, ifVersion = version, spine = bad });
+                    Reject("rig2d_spine_import", new { path = copy, spine = bad });
+                }
+                Reject("rig2d_spine_export", new { path, ifVersion = "stale", spine });
+                var export = Call("rig2d_spine_export", new { path, ifVersion = version, spine });
+                Verify(export.GetProperty("version").GetString() == version && File.Exists(Path.Combine(root, spine)), "export JSON");
+                Reject("rig2d_spine_export", new { path, ifVersion = version, spine });
+                Reject("rig2d_spine_export", new { path, ifVersion = version, spine = "Assets/arm.spine" });
+                Reject("rig2d_spine_import", new { path = copy, spine, images = "Assets/../" });
+                var imported = Call("rig2d_spine_import", new { path = copy, spine });
+                Verify(imported.GetProperty("meshes")[0].GetProperty("vertices").GetInt32() == 15 &&
+                    imported.GetProperty("ik").GetArrayLength() == 1 && imported.GetProperty("clips").GetArrayLength() >= 2, "Spine round trip");
+                Reject("rig2d_spine_import", new { path = copy, spine });
+                var removed = Edit("rig2d_ik", new { path, ifVersion = version, action = "remove", name });
+                Verify(removed.GetProperty("ik").GetArrayLength() == 0 && removed.GetProperty("bones").Deserialize<string[]>()!.Contains(target), "IK removal preserves target");
+                Edit("rig2d_ik", new { path, ifVersion = version, action = "add", constraint = ik });
+                var full = Call("rig2d_get", new { path }).GetProperty("rig");
+                Call("rig2d_create", new { path = "Assets/clone.cgrig2d", rig = full });
+                var humanoid = Edit("rig2d_bind", new { path, slot, ifVersion = version, prefix = "figure", axis = "humanoid", rebuild = true });
+                Verify(humanoid.GetProperty("generatedBones").GetArrayLength() == 15, "humanoid auto rig");
+            }
+
+            int actor = Selected(Call("object_create", new { shape = "empty", name = "提线" }));
+            Call("asset_apply", new { path = puppet, id = actor });
+            Verify(Call("object_get", new { id = actor }).GetProperty("components").EnumerateArray()
+                .Any(c => c.GetProperty("type").GetString() == nameof(Skeleton2DComponent)), "attach rig");
+            Call("history_undo");
+            Verify(Call("object_get", new { id = actor }).GetProperty("components").GetArrayLength() == 0 &&
+                Call("rig2d_get", new { path = puppet, summary = true }).GetProperty("version").GetString() == next, "scene undo leaves rig file");
+            Call("history_redo");
             var saved = Call("scene_save");
             string scene = saved.GetProperty("path").GetString()!;
             Verify(!saved.GetProperty("dirty").GetBoolean() && SceneFile.Load(scene).Objects.Any(o => o.Name == "triangle"), "scene save");

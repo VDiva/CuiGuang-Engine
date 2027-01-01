@@ -47,7 +47,7 @@ pub(super) fn menu(
                         .child(label(caption, TEXT))
                         .child(icon("down", TEXT, 10.)),
                     Menu::ViewOptions => b.px(px(4.)).child(icon("dots", TEXT, 13.)),
-                    Menu::SnapSteps => b.px(px(4.)).bg(rgb(BUTTON)).hover(|b| b.bg(rgb(HOVER)))
+                    Menu::SnapSteps => b.px(px(4.)).bg(rgb(BUTTON))
                         .child(icon("down", SOFT, 10.))
                         .tooltip(|_, cx| cx.new(|_| Hint("移动、旋转和缩放的吸附步长")).into()),
                     Menu::ViewCamera | Menu::ViewShading | Menu::ViewShow | Menu::ViewComposition => {
@@ -57,7 +57,7 @@ pub(super) fn menu(
                             Menu::ViewShow => ("eye", TEXT, "显示选项与纯净视图    Shift+G"),
                             _ => ("framing", TEXT, "构图辅助线、画幅与安全框"),
                         };
-                        b.bg(rgb(BUTTON)).hover(|b| b.bg(rgb(HOVER)))
+                        b.bg(rgb(BUTTON))
                             .px(px(6.)).gap(px(4.))
                             .child(icon(symbol, color, 15.))
                             .when(!caption.is_empty(), |b| b.child(label(caption, TEXT)))
@@ -65,7 +65,7 @@ pub(super) fn menu(
                             .tooltip(move |_, cx| cx.new(|_| Hint(tip)).into())
                     }
                     Menu::Device | Menu::Zoom => b.px(px(7.)).gap(px(5.))
-                        .bg(rgb(BUTTON)).hover(|b| b.bg(rgb(HOVER)))
+                        .bg(rgb(BUTTON))
                         .child(label(caption, TEXT)).child(icon("down", SOFT, 10.)),
                     Menu::CameraSpeed => b.px(px(7.)).gap(px(4.))
                         .child(icon("speed", SOFT, 16.))

@@ -56,10 +56,17 @@ internal sealed partial class ModelStudio
             case "add":
             case "edit":
             {
-                a.Only("action", "slot", "name", "color", "metallic", "roughness", "emission",
+                a.Only("action", "slot", "assetPath", "sourceSlot", "name", "color", "metallic", "roughness", "emission",
                     "opacity", "alphaMode", "alphaCutoff", "doubleSided", "weathered");
                 if (add && a.Has("slot")) throw new InvalidDataException("添加材质时应省略 slot。");
                 var old = add ? ModelMaterial.Default with { Name = $"材质 {slot + 1}" } : model.Materials[slot];
+                if (a.Has("assetPath"))
+                {
+                    string file = Program.McpProjectPath(projectRoot, a.Text("assetPath", 1024));
+                    old = ModelMaterial.FromAsset(file, projectRoot,
+                        a.Has("sourceSlot") ? McpInteger(a, "sourceSlot", 0, int.MaxValue) : null);
+                }
+                else if (a.Has("sourceSlot")) throw new InvalidDataException("指定 sourceSlot 时需要提供 assetPath。");
                 var tint = old.BaseColor;
                 if (a.Has("color"))
                 {
@@ -87,7 +94,9 @@ internal sealed partial class ModelStudio
                     DoubleSided = a.Flag("doubleSided", old.DoubleSided)
                 };
                 if (a.Flag("weathered", false)) updated = ModelPatina.Weather(updated);
-                if (!add && updated == old) throw new InvalidOperationException("请至少修改一个材质属性。");
+                updated = old.ApplyEdits(updated);
+                if (!add && updated == model.Materials[slot]) throw new InvalidOperationException("请至少修改一个材质属性。");
+                updated = updated.AsEngine();
                 Edit(() =>
                 {
                     if (add) model.AddMaterial(updated);

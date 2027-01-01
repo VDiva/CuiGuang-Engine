@@ -34,6 +34,7 @@ internal sealed record InspectorProperty(string name, string value, string type,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? showValue { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? caption { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string[]? optionLabels { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? assetExtensions { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? header { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? tooltip { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public InspectorRange? range { get; init; }
@@ -344,6 +345,18 @@ internal sealed partial class ScriptProperties
         foreach (var property in Native(c))
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,anchored,owner)) continue;
+            if (SceneAssetField.Describe(c, property.Name) is { } resource)
+            {
+                yield return references.Asset(resource, (string?)property.GetValue(c), root);
+                continue;
+            }
+            if (c is Skeleton2DComponent { Clips: { Count: > 0 } clips } skeleton && property.Name == "Clip")
+            {
+                var names = clips.Select(clip => clip.Name).ToArray();
+                yield return new("Clip", skeleton.Clip, "enum", ["", .. names])
+                    { caption = "骨骼动作", optionLabels = [$"默认（{names[0]}）", .. names] };
+                continue;
+            }
             if (property.Name == "Color" && c is HudComponent or ParticlesComponent)
             {
                 yield return new(property.Name, (string?)property.GetValue(c) ?? "", "argb")
@@ -487,7 +500,8 @@ internal sealed partial class ScriptProperties
             {
                 const string key = "asset:Font";
                 if (!references.Options.ContainsKey(key)) references.Options[key] = ["无",..UiTextInspector.FontFiles(root)];
-                yield return new(name,style.FontFile ?? "无",key) { caption=field.Caption,tooltip=UiTextInspector.FontHint };
+                yield return new(name,style.FontFile ?? "无",key)
+                    { caption=field.Caption,tooltip=UiTextInspector.FontHint,assetExtensions=[".ttf",".otf"] };
                 continue;
             }
             foreach (var row in Rows(name,field.Property.PropertyType,field.Property.GetValue(style)))
@@ -535,7 +549,7 @@ internal sealed partial class ScriptProperties
     }
 
     public void Set(Component c,string name,string text,string root,Func<string,ProjectAsset> asset,Scene scene,GameObject? owner=null,
-        PlayInspector? play=null)
+        PlayInspector? play=null, Func<ProjectDatabase>? database=null)
     {
         if (c is CameraComponent cameraView && name == "ClearColor")
         {
@@ -609,6 +623,13 @@ internal sealed partial class ScriptProperties
         {
             if (!SceneObjectFactory.ShowUIProperty(c,property.Name,false))
                 throw new InvalidDataException("该 UI 组件不支持此属性。");
+            if (SceneAssetField.Describe(c, property.Name) is { } resource)
+            {
+                if (name != property.Name) throw new InvalidDataException("无效的资源字段。");
+                resource.Prepare(c,owner,root,text,database)();
+                if (play != null) play.AssetFiles = null;
+                return;
+            }
             bool padding = c is UiControllerComponent && property.Name == nameof(UiControllerComponent.Padding);
             var next = axis == "" && InspectorColors.ColorField(c, name) is { } colorField
                 ? InspectorColors.Parse(text, colorField.type == "argb")
@@ -634,22 +655,9 @@ internal sealed partial class ScriptProperties
             }
             if (c is PostProcessVolumeComponent volume)
             {
-                if (name is "ProfilePath" or "LutPath")
-                {
-                    // Validate the external file on a detached copy before updating
-                    // the live object so an invalid path cannot discard its old look.
-                    var candidate = (PostProcessVolumeComponent)volume.Clone();
-                    property.SetValue(candidate,next);
-                    candidate.RefreshProfile(root);
-                    volume.CopyLook(candidate);
-                    owner?.AssetLinks.Remove(".cgvolume");
-                }
-                else
-                {
-                    var look = volume.Profile;
-                    property.SetValue(volume,next);
-                    if (!ReferenceEquals(look,volume.Profile)) owner?.AssetLinks.Remove(".cgvolume");
-                }
+                var look = volume.Profile;
+                property.SetValue(volume,next);
+                if (!ReferenceEquals(look,volume.Profile)) owner?.AssetLinks.Remove(".cgvolume");
             }
             else property.SetValue(c,next);
             return;

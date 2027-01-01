@@ -18,7 +18,7 @@ internal sealed class LinkedAssetWatcher : IDisposable
         ".bin" or ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp" or ".ktx2";
     internal static bool Supports(string path) => IsModelDependency(path) || Path.GetExtension(path).ToLowerInvariant() is
         ".obj" or ".glb" or ".gltf" or ".fbx" or ".cgmodel" or ".cgmat" or ".cgmi" or ".cgfx" or ".cgstate" or ".cgclip" or ".cganim" or ".cgbp"
-        or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgskill" or ".cgquest" or ".cgtable" or ".cgvolume";
+        or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgskill" or ".cgquest" or ".cgtable" or ".cgvolume" or ".cgrig2d";
 
     // FileSystemWatcher may only report a parent directory when a whole folder moves.
     internal static int SyncUiChanges(string root, string[] paths, bool structural) =>

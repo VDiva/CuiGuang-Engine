@@ -318,6 +318,7 @@ internal sealed partial class ModelStudio : Window
         undo.Add(previous);
         long budget=0;
         var maps=new HashSet<ModelTexture>();
+        var engineMaps=new HashSet<Core.TextureMap>(ReferenceEqualityComparer.Instance);
         for (int i=undo.Count-1;i>=0;i--)
         {
             var m=undo[i].Model;
@@ -325,6 +326,20 @@ internal sealed partial class ModelStudio : Window
             budget+=m.Vertices.Count*68L+m.FaceCount*16L+m.Clips.Sum(c=>c.Keys.Count*(m.Bones.Count*40L+192));
             foreach (var map in m.Materials.SelectMany(material=>material.Textures()))
                 if(maps.Add(map)) budget+=map.Data.LongLength;
+            foreach (var material in m.Materials)
+                if (material.Engine is { } asset)
+                {
+                    void Count(Core.TextureMap? texture)
+                    {
+                        if (texture != null && engineMaps.Add(texture)) budget += texture.StoredByteCount;
+                    }
+                    var slot = asset.Slots[0];
+                    Count(slot.Albedo); Count(slot.Normal); Count(slot.Orm); Count(slot.EmissionMap);
+                    Count(slot.Finish?.Height); Count(asset.OriginalAlbedo.GetValueOrDefault(0));
+                    Count(slot.GraphNormalSource?.Original); Count(slot.GraphOrmSource?.Original); Count(slot.GraphEmissionSource?.Original);
+                    if (asset.Graphs.TryGetValue(0, out var graph))
+                        foreach (var node in graph.Nodes) Count(node.Texture);
+                }
             if(i<undo.Count-1 && (budget>96*1024*1024 || undo.Count-i>48))
             { undo.RemoveRange(0,i+1); break; }
         }

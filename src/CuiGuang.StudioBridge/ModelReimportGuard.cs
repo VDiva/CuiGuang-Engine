@@ -74,6 +74,20 @@ internal sealed partial class StudioDocument
             .Select(n => joints.Contains(n) ? n.Name ?? "" : null).ToArray();
     }
 
+    // Compiled shaders are rebuilt from their graph after a scene reload.
+    // Compare the editable graph separately and compare buffers by content.
+    static readonly System.Reflection.PropertyInfo[] ImportedSlotProperties = typeof(MaterialSlot).GetProperties()
+        .Where(p => p.CanRead && p.SetMethod?.IsPublic == true && p.Name != nameof(MaterialSlot.Shader)).ToArray();
+    static bool SameSlotValue(object? value, object? baseline) => Equals(value, baseline) || (value, baseline) switch
+    {
+        (TextureMap a, TextureMap b) => SceneFile.SameMap(a,b),
+        (MaterialFinish a, MaterialFinish b) => a with { Height = b.Height } == b && SceneFile.SameMap(a.Height,b.Height),
+        (System.Numerics.Vector2[] a, System.Numerics.Vector2[] b) => a.AsSpan().SequenceEqual(b),
+        _ => false
+    };
+    static bool SameImportedSlot(MaterialSlot slot, MaterialSlot baseline) =>
+        ImportedSlotProperties.All(p => SameSlotValue(p.GetValue(slot),p.GetValue(baseline)));
+
     static void GuardSlots(GameObject owner, GameObject incoming, Lazy<string?[]> sockets)
     {
         foreach (var child in owner.Children)
@@ -94,8 +108,8 @@ internal sealed partial class StudioDocument
                 (incoming.Meshes[index].Material.Name == before || !incoming.Meshes.Any(m => m.Material.Name == before)))
                 continue;
             if (owner.MaterialId == "" && original.Slots.TryGetValue(index,out var baseline) &&
-                typeof(MaterialSlot).GetProperties().Where(p => p.CanRead && p.SetMethod?.IsPublic == true)
-                    .All(p => Equals(p.GetValue(slot),p.GetValue(baseline)))) continue;
+                SameImportedSlot(slot, baseline) && SceneFile.SameModelGraph(
+                    owner.GetComponent<MaterialGraphComponent>(), original.Graphs, index)) continue;
             throw new InvalidDataException($"已编辑的材质槽被移除或换序 · {owner.Name} / {before}。请核对源模型。");
         }
     }

@@ -37,6 +37,9 @@ internal sealed partial class StudioDocument
         var references = new ReferenceChoices(Scene);
         var field = McpFields(owner, component, references).FirstOrDefault(f => f.name == name)
             ?? throw new InvalidDataException("请使用 object_get 列出的可编辑字段名。");
+        // Native file references also accept existing runtime addresses and an empty value.
+        // The same project and file checks as the inspector run before assignment.
+        if (SceneAssetField.Describe(component, name) != null && !Path.IsPathRooted(value)) return;
         if (field.options != null && !field.options.Contains(value) ||
             field.type.StartsWith("asset:", StringComparison.Ordinal) && !references.Options[field.type].Contains(value))
             throw new InvalidDataException("请使用 object_get 列出的字段选项。");
@@ -255,6 +258,11 @@ static partial class Program
                     return doc.McpObject(a.Has("id") ? Id() : doc.Selected);
                 case "asset_list": return McpAssets(a);
                 case "viewport_capture": a.Only(); return McpCapture();
+                case "rig2d_recognize": return McpPortrait(a, create: false);
+                case "rig2d_get":
+                case "rig2d_weights":
+                case "rig2d_pose":
+                case "rig2d_capture": return McpRig2D(tool, a);
             }
             if (transforming != null || placement != null || placementPointer != null || marquee != null)
                 throw new InvalidOperationException("请先完成视口中的拖动操作。");
@@ -263,6 +271,15 @@ static partial class Program
 
             switch (tool)
             {
+                case "rig2d_from_image": return McpPortrait(a, create: true);
+                case "rig2d_create":
+                case "rig2d_bind":
+                case "rig2d_weight":
+                case "rig2d_ik":
+                case "rig2d_animate":
+                case "rig2d_spine_import":
+                case "rig2d_spine_export":
+                case "rig2d_update": return McpRig2D(tool, a);
                 case "model_create":
                 case "model_open": return LaunchMcpModel(tool,a);
                 case "object_select":
@@ -323,10 +340,6 @@ static partial class Program
                     var component = node.Components[index];
                     string name = a.Text("name"), value = a.Scalar();
                     doc.ValidateMcpField(node, component, name, value);
-                    if (name == "File" && value.Length > 0 &&
-                        (component is AudioSourceComponent && Runtime.RuntimeAssets.AudioPath(doc.ProjectRoot, value) == null ||
-                         component is VideoPlayerComponent && Runtime.RuntimeAssets.VideoPath(doc.ProjectRoot, value) == null))
-                        throw new InvalidDataException("请选择项目内可用的媒体资源。");
                     Run(new { op = "property", id = target, index, name, value });
                     break;
                 case "asset_apply":
@@ -335,7 +348,7 @@ static partial class Program
                     {
                         ".prefab" => "instantiate", ".obj" or ".glb" or ".gltf" => "import",
                         ".cgmat" or ".cgmi" => "material", ".cgfx" => "effect", ".cg2d" => "stage2d", ".cs" => "attachScript",
-                        ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".cganim" or ".cgbp" or ".cgclip" or ".cgstate" or
+                        ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".cganim" or ".cgrig2d" or ".cgbp" or ".cgclip" or ".cgstate" or
                         ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable" => "applyAsset",
                         _ => throw new InvalidDataException("此资源不能直接应用到场景。")
                     };

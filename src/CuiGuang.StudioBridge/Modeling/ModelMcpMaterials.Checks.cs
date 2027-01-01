@@ -43,6 +43,15 @@ internal sealed partial class ModelStudio
             Run("model_view", new { shading = "lit", shadows = true, exposure = 0, highQuality = true });
             Reject("model_material", new { action = "remove", slot = 0 });
             Reject("model_material", new { action = "add", color = "#xyz" });
+            Reject("model_material", new { action = "add", sourceSlot = 1 });
+            Reject("model_material", new { action = "edit", slot = 0, assetPath = "Assets/../bad.cgmat" });
+            Core.MaterialAsset.Create().Save(Path.Combine(assets, "表面.cgmat"));
+            Reject("model_material", new { action = "edit", slot = 0, assetPath = "Assets/表面.cgmat", sourceSlot = 2 });
+            Run("model_material", new { action = "edit", slot = 0, assetPath = "Assets/表面.cgmat", sourceSlot = 0, roughness = .4 });
+            Require(CurrentMaterial.Engine?.Graphs[0].Roughness == .4f && CurrentMaterial.Source?.Slot == 0,
+                "project material and local overrides");
+            Run("model_undo", new { });
+            Require(version == first && CurrentMaterial.Engine == null, "undo project material");
             Reject("model_material", new { action = "add", emission = 17 });
             Run("model_material", new { action = "add", name = "蓝光", color = "#2088FF", metallic = .75,
                 roughness = .24, emission = 3, ifVersion = first });

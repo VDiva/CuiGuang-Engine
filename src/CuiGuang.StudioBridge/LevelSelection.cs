@@ -30,13 +30,15 @@ internal static class LevelSelection
         foreach (var node in scene.Objects)
         {
             if (!node.ActiveInHierarchy || node.Get<RectTransformComponent>() != null) continue;
-            if (drag.Z < drag.X && node.Meshes.Count > 0)
+            var skeleton = node.Get<Skeleton2DComponent>();
+            if (drag.Z < drag.X && (node.Meshes.Count > 0 || skeleton != null))
             {
                 var transform = node.World * viewProjection;
-                if (node.Meshes.Any(mesh => MarqueeSelection.Intersects(mesh, transform, bounds))) hits.Add(node);
+                if (node.Meshes.Any(mesh => MarqueeSelection.Intersects(mesh, transform, bounds)) ||
+                    skeleton?.Geometry is { } pose && MarqueeSelection.Intersects(pose, transform, bounds)) hits.Add(node);
                 continue;
             }
-            if (node.Meshes.Count == 0 && !World.IsCamera(node) && !World.IsLight(node)) continue;
+            if (node.Meshes.Count == 0 && skeleton == null && !World.IsCamera(node) && !World.IsLight(node)) continue;
             var p = Vector4.Transform(new Vector4(node.Bounds().Center, 1), viewProjection);
             if (p.W > 0 && p.Z >= 0 && p.Z <= p.W && p.X >= bounds.X * p.W && p.X <= bounds.Y * p.W &&
                 p.Y >= bounds.Z * p.W && p.Y <= bounds.W * p.W) hits.Add(node);

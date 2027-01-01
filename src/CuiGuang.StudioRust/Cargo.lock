@@ -842,9 +842,11 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "log",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "time",
  "windows-sys 0.61.2",
 ]
 

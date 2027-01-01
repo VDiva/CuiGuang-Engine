@@ -47,8 +47,41 @@ internal static class ParticleTests
         Check(items.Count == 2 && items[0].Age == .25f && items[0].Color == color,
             "Single-emitter preview restarts after reset");
         Console.WriteLine("PASS  Graph particle colors / live edits / mixed emitters / ribbon tails");
+        CheckLayerSampling();
         CheckSimulation();
         CheckOutput();
+    }
+
+    static void CheckLayerSampling()
+    {
+        var particles = new SceneParticles();
+        var stats = new FxStats();
+        var world = Matrix4x4.CreateRotationY(.4f) * Matrix4x4.CreateTranslation(3, 0, 2);
+        foreach (int preset in new[] { 6, 9, 10 }) // Streaks, plane hits, death-triggered bursts.
+        {
+            var graph = FxPresets.Create(preset);
+            foreach (float time in new[] { .61f, 2.4f, 1.3f, 0, float.NaN })
+            {
+                var samples = FxSampler.At(graph, time, stats).ToArray();
+                particles.Preview(graph, time, world);
+                Check(samples.Length == particles.Items.Count &&
+                    particles.PreviewStats.Live.SequenceEqual(stats.Live) &&
+                    particles.PreviewStats.Requested.SequenceEqual(stats.Requested), "Layer counts after a seek");
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    var p = samples[i];
+                    var actual = particles.Items[i];
+                    Check(actual.Seed == p.Id && actual.Layer == p.Layer && actual.Age == p.Age &&
+                        Vector3.Distance(actual.Position, Vector3.Transform(p.Position(), world)) < 1e-5f,
+                        "Layer order, event age and sampled position");
+                    if (p.Output.Style == FxStyle.Streak)
+                        Check(actual.Tail is { } tail &&
+                            Vector3.Distance(tail, Vector3.Transform(p.Position(p.Output.Tail), world)) < 1e-5f,
+                            "Trail preserves activation time across seeks");
+                }
+            }
+        }
+        Console.WriteLine("PASS  Particle layer sampling / plane hits / death bursts / seek statistics");
     }
 
     static void CheckSimulation()

@@ -140,6 +140,7 @@ static partial class Program
         File.WriteAllText(config,"""{"ColliderComponent":{"Bounce":{"showIf":"Trigger"}}}""");
         try { Change("reloadInspector",new {id=first}); throw new Exception("incomplete rule accepted"); } catch(InvalidDataException) {}
         Check(FindField().GetProperty("caption").GetString()=="工程弹性","malformed reload preserves last good schema");
+        CheckAssetFields(output);
         return 0;
     }
 }

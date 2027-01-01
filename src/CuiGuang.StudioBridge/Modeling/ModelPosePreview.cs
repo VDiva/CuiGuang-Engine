@@ -7,10 +7,11 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 // Owned by the single-threaded inspector worker. Neither the viewport renderer
 // nor live scene objects are touched while scrubbing a source animation.
-internal sealed class ModelPosePreview : IDisposable
+internal sealed class ModelPosePreview(Renderer? initialRenderer = null) : IDisposable
 {
     public const int Width = 320, Height = 180;
-    Renderer? renderer;
+    Renderer? renderer = initialRenderer;
+    bool forceSoftware = Environment.GetCommandLineArgs().Contains("--warp") || EditorPreferences.Load().SoftwareModelPreview;
     StateActor? actor;
     GameObject? imported;
     Scene? still;
@@ -19,7 +20,7 @@ internal sealed class ModelPosePreview : IDisposable
     internal sealed record View(int yaw, int pitch, int zoom, int light);
     (string? Root, string Source, long Generation) current;
 
-    internal sealed record Sample(int draws, int faces, int gpuSkin, double ms, bool software);
+    internal sealed record Sample(int draws, int faces, int gpuSkin, double ms, bool software, int? recoveredFrom);
     internal Sample? Stats { get; private set; }
 
     internal static StateActor Load(SharpGLTF.Schema2.ModelRoot model, int clip)
@@ -93,17 +94,29 @@ internal sealed class ModelPosePreview : IDisposable
         {
             1 => new Vector3(1,.38f,.35f), 2 => new Vector3(0,.42f,-1), _ => new Vector3(-.43f,.85f,.6f)
         };
-        if (renderer?.DeviceLost == true)
+        frame = frame with { SunDirection = Vector3.Normalize(light) };
+        int? recoveredFrom = null;
+        while (true)
         {
-            renderer.Dispose();
-            renderer = null;
+            var device = renderer ??= new Renderer(forceSoftware);
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                var pixels = device.Render(scene, frame);
+                Stats = new(device.DrawCalls, device.VisibleTriangleCount, device.GpuSkinnedMeshCount,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, device.IsSoftware, recoveredFrom);
+                return pixels;
+            }
+            catch (SharpGen.Runtime.SharpGenException) when (device.DeviceLost)
+            {
+                // Retry this exact pose once and keep subsequent frames on WARP.
+                renderer = null;
+                device.Dispose();
+                forceSoftware = true;
+                if (recoveredFrom != null) throw;
+                recoveredFrom = device.DeviceRemovedReason;
+            }
         }
-        renderer ??= new Renderer(Environment.GetCommandLineArgs().Contains("--warp"));
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var pixels = renderer.Render(scene, frame with { SunDirection = Vector3.Normalize(light) });
-        Stats = new(renderer.DrawCalls, renderer.VisibleTriangleCount, renderer.GpuSkinnedMeshCount,
-            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, renderer.IsSoftware);
-        return pixels;
     }
 
     public void Dispose()

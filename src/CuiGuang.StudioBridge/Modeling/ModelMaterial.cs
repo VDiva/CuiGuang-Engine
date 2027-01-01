@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text.Json.Serialization;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using CuiGuang.Editor;
@@ -33,7 +34,9 @@ internal sealed record ModelTexture(string Name, byte[] Data)
     }
 }
 
-internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metallic = 0, float Roughness = .65f,
+// The encoded channels are the portable glTF representation and the brush inputs.
+// Engine assets are immutable snapshots shared across undo states and mesh copies.
+internal sealed partial record ModelMaterial(string Name, Vector4 BaseColor, float Metallic = 0, float Roughness = .65f,
     ModelTexture? Albedo = null, ModelTexture? Normal = null, ModelTexture? MetallicRoughness = null,
     ModelTexture? Occlusion = null, bool DoubleSided = false, AlphaMode Alpha = AlphaMode.OPAQUE,
     float AlphaCutoff = .5f, float NormalScale = 1, float OcclusionStrength = 1, float Emission = 0,
@@ -53,31 +56,10 @@ internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metal
         return $"#{c.A:X2}{c.R:X2}{c.G:X2}{c.B:X2}";
     }
 
-    // Project materials can have many slots and live graph connections. Import
-    // the resolved first surface as a portable snapshot for a single GLB slot.
-    public static ModelMaterial FromAsset(string path, string? projectRoot)
-    {
-        var asset = Path.GetExtension(path).Equals(".cgmi", StringComparison.OrdinalIgnoreCase)
-            ? Core.MaterialInstanceAsset.Load(path).Resolve(projectRoot == null ? null : Core.ProjectDatabase.Open(projectRoot))
-            : Core.MaterialAsset.Load(path);
-        var slot = asset.Slots.OrderBy(pair => pair.Key).FirstOrDefault().Value ?? new Core.MaterialSlot();
-        var tint = Vector4.Clamp(slot.Tint ?? asset.Tint, Vector4.Zero, Vector4.One);
-        var color = ParseColor(ColorPicker.Hex(tint, true));
-        var orm = ModelTexture.Encode(slot.Orm);
-        var alpha = slot.AlphaMode switch
-        {
-            Core.MaterialAlphaMode.Mask => AlphaMode.MASK,
-            Core.MaterialAlphaMode.Blend => AlphaMode.BLEND,
-            Core.MaterialAlphaMode.Auto when tint.W < 1 => AlphaMode.BLEND,
-            _ => AlphaMode.OPAQUE
-        };
-        return new(Path.GetFileNameWithoutExtension(path), color,
-            Math.Max(0, slot.Metallic >= 0 ? slot.Metallic : asset.Metallic),
-            slot.Roughness >= 0 ? slot.Roughness : asset.Roughness >= 0 ? asset.Roughness : .65f,
-            ModelTexture.Encode(slot.Albedo), ModelTexture.Encode(slot.Normal), orm, orm,
-            slot.DoubleSided == true, alpha, slot.AlphaCutoff, slot.NormalStrength,
-            Emission: Math.Clamp(slot.Emission, 0, 16), Toon: slot.Toon);
-    }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Core.MaterialAsset? Engine { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MaterialSource? Source { get; init; }
 
     public IEnumerable<ModelTexture> Textures()
     {
@@ -93,6 +75,7 @@ internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metal
         if (string.IsNullOrWhiteSpace(Name) || !Unit(Metallic) || !Unit(Roughness) || !Unit(OcclusionStrength)
             || !Unit(BaseColor.X) || !Unit(BaseColor.Y) || !Unit(BaseColor.Z) || !Unit(BaseColor.W)
             || !float.IsFinite(NormalScale) || !float.IsFinite(AlphaCutoff) || AlphaCutoff < 0
+            || Source is { } link && (link.Id == Guid.Empty || link.Slot < 0 || Engine == null)
             || !(Emission is >= 0 and <= 16) || !Enum.IsDefined(Alpha) || Toon?.IsValid() == false)
             throw new InvalidDataException("材质名称、颜色或表面参数无效。");
     }

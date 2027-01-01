@@ -16,6 +16,7 @@ partial class Studio
     readonly HashSet<string> closedSections = [];
     Button componentButton = null!;
     ScrollViewer inspectorScroll = null!;
+    double inspectorBeforePreview;
     CheckBox? persistentToggle;
     bool? InspectedPersistence => playing && selected.Parent == null && SelectedObjects.Count == 1 &&
         (lockedObject == null || lockedObject == selected) ? selected.Persistent : null;
@@ -24,6 +25,7 @@ partial class Studio
     {
         ShowPane(Pane.Inspector);
         if (inspectorScroll.Content is MediaPreview { Tag: ProjectAsset current } && current == item) return;
+        if (inspectorScroll.Content == inspector) inspectorBeforePreview = inspectorScroll.VerticalOffset;
         CloseMediaPreview();
         var preview = new MediaPreview(item.Path) { Tag = item };
         // A hidden document or a dock change can remove the inspector without
@@ -44,6 +46,7 @@ partial class Studio
         if (inspectorScroll.Content is not MediaPreview preview) return;
         preview.Dispose();
         inspectorScroll.Content = inspector;
+        inspectorScroll.ScrollToVerticalOffset(inspectorBeforePreview);
     }
 
     static (string key, string color) ObjectIcon(GameObject o) => o.Source switch

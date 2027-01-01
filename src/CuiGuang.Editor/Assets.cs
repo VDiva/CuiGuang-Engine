@@ -342,7 +342,7 @@ partial class Studio
             if (e.ChangedButton != System.Windows.Input.MouseButton.Left) return;
             action(); e.Handled = true;
         };
-        if (resource != null || entry?.Extension is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff")
+        if (resource != null || entry is { IsFolder: false })
             MakeDraggable(tile, resource);
         tiles.Children.Add(tile);
     }

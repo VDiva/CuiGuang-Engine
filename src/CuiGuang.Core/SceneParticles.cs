@@ -222,95 +222,103 @@ public sealed partial class SceneParticles
 
     void Sample(FxGraph graph, float seconds, Matrix4x4 root, int sourceLayer,Scene? scene, GameObject? owner)
     {
-        int previousLayer = -1;
-        Vector3 previous = default;
-        var world=root;
-        var anchor=root;
-        Vector3 x=default,z=default,beam=default;
-        int start=particles.Count;
-        FxMotion? motion=null;
+        sampleStats.Reset();
+        if(seconds<0 || seconds>graph.Duration || !float.IsFinite(seconds))return;
         List<(int Layer,int Start,int Count,FxMotion Motion)>? interactions=null;
-        void QueueInteraction()
-        {
-            if(motion==null || particles.Count-start<2 ||
-                motion.Interaction==FxInteraction.None && particles[start].Output?.Style!=FxStyle.Fluid)return;
-            (interactions??=[]).Add((previousLayer,start,particles.Count-start,motion));
-        }
         Scene? surfaces=null;
         int surfaceMask=0;
-        bool first=true;
-        ParticleTrajectory? trajectory = null;
-        int compactLayer=-1;
-        bool Compact(int index)
+        for(int layer=0;layer<graph.Layers.Count;layer++)
         {
-            if(HasMotionHistory || !ParticleEmission.Supported(graph,index))return false;
-            var origin=AnchorWorld(graph.Layers[graph.SourceOf(index)].Emit,scene,owner,root);
-            if(!Matrix4x4.Invert(origin,out _))return false;
-            compactLayer=index;
-            return true;
-        }
-        foreach (var record in SampleScene(graph, seconds, root, scene, owner, Compact))
-        {
-            var p=record.Particle;
-            if (particles.Count >= Capacity) { BudgetExceeded = true; break; }
-            if (previousLayer != p.Layer)
+            if(!graph.Layers[layer].Draw.Enabled)continue;
+            long started=System.Diagnostics.Stopwatch.GetTimestamp();
+            var source=graph.Layers[graph.SourceOf(layer)].Emit;
+            bool sceneHit=source.ParentOutput>=0 && source.Trigger==FxTrigger.SceneHit;
+            if(sceneHit && scene==null)continue;
+            using var hits=sceneHit ? SceneHits(graph,layer,source,seconds,root,scene!,owner).GetEnumerator() : null;
+            var samples=sceneHit ? default : new FxSampler.LayerSamples(graph,layer,seconds,sampleStats);
+            int start=particles.Count;
+            bool full=false;
+            FxMotion? motion=null;
+            ParticleTrajectory? trajectory=null;
+            var world=root;
+            var anchor=root;
+            Vector3 previous=default,x=default,z=default,beam=default;
+            while(true)
             {
-                QueueInteraction();
-                start=particles.Count;
-                first=true;
-                previousLayer=p.Layer;
-                motion=p.Motion;
-                anchor=world=AnchorWorld(graph.Layers[motion.From].Emit,scene,owner,root);
-                x=Vector3.TransformNormal(Vector3.UnitX,world);
-                z=Vector3.TransformNormal(Vector3.UnitZ,world);
-                if(p.Output.Style==FxStyle.Beam)
-                    beam=Find(scene,p.Output.BeamTarget)?.WorldPosition ??
-                        Vector3.Transform(new Vector3(p.Output.BeamX,p.Output.BeamY,p.Output.BeamZ),world);
-                trajectory = record.Impact==null && !HasMotionHistory && sampleStats.Requested[p.Layer] >= 64
-                    ? ParticleTrajectory.Create(p,world) : null;
-                if(compactLayer==p.Layer && trajectory!=null)
+                FxParticle p;
+                if(hits!=null)
                 {
-                    ReserveSlots(graph,p,seconds,trajectory,sourceLayer,x,z);
-                    continue;
+                    if(!hits.MoveNext())break;
+                    p=hits.Current.Particle;
                 }
+                else if(!samples.TryNext(out p))break;
+                if(particles.Count>=Capacity)
+                {
+                    BudgetExceeded=true;
+                    full=true;
+                    break;
+                }
+                if(motion==null)
+                {
+                    motion=p.Motion;
+                    anchor=world=AnchorWorld(source,scene,owner,root);
+                    x=Vector3.TransformNormal(Vector3.UnitX,world);
+                    z=Vector3.TransformNormal(Vector3.UnitZ,world);
+                    if(p.Output.Style==FxStyle.Beam)
+                        beam=Find(scene,p.Output.BeamTarget)?.WorldPosition ??
+                            Vector3.Transform(new Vector3(p.Output.BeamX,p.Output.BeamY,p.Output.BeamZ),world);
+                    if(!sceneHit && !HasMotionHistory && sampleStats.Requested[layer]>=64)
+                    {
+                        trajectory=ParticleTrajectory.Create(p,world);
+                        if(trajectory!=null && ParticleEmission.Supported(graph,layer) && Matrix4x4.Invert(world,out _))
+                        {
+                            sampleStats.Live[layer]=Math.Min(sampleStats.Requested[layer],FxSampler.PerOutputLimit);
+                            ReserveSlots(graph,p,seconds,trajectory,sourceLayer,x,z);
+                            break;
+                        }
+                    }
+                }
+                if(!KeepAtQuality(Quality,p.Output,p.Id)) { LodCulled++;continue; }
+                if(HasMotionHistory || hits!=null)
+                {
+                    world=hits!=null ? hits.Current.Impact : ResolveBirthWorld(p,anchor);
+                    x=Vector3.TransformNormal(Vector3.UnitX,world);
+                    z=Vector3.TransformNormal(Vector3.UnitZ,world);
+                }
+                if(motion.WindInfluence!=0 || motion.CurrentInfluence!=0)
+                    p=EnvironmentVelocity(p,world,scene,seconds-p.Age);
+                var position = Vector3.Transform(trajectory == null ? p.Position() : p.Origin,world);
+                var planeX=x; var planeZ=z;
+                // The trail uses the same update stack as the head, even on a nonlinear path.
+                Vector3? tail = trajectory != null ? null : p.Output.Style switch
+                {
+                    FxStyle.Streak or FxStyle.Lightning => Vector3.Transform(p.Position(p.Output.Tail),world),
+                    FxStyle.Ribbon when particles.Count>start => previous,
+                    FxStyle.Beam => beam,
+                    _ => null
+                };
+                var velocity=Vector3.TransformNormal(p.Velocity,world);
+                if(scene!=null && (motion.Collision!=FxCollision.None || p.Output.ProjectDistance>0))
+                {
+                    if(surfaces==null || surfaceMask!=motion.CollisionMask)
+                        surfaces=CollisionScene(scene,owner,surfaceMask=motion.CollisionMask);
+                    if(!ResolveCollision(p,world,surfaces,ref position,ref planeX,ref planeZ,ref velocity,ref tail))continue;
+                }
+                particles.Add(new(position, velocity,
+                    p.Age,p.Lifetime,p.Radius * 10,GraphColor(p.Color))
+                {
+                    Layer=p.Layer, SourceLayer=sourceLayer, Opacity=p.Opacity, Tail=tail, Output=p.Output, Seed=p.Id, PlaneX=planeX, PlaneZ=planeZ,
+                    EmissionGain=1+p.Output.Emission*p.EmissionScale, Trajectory=trajectory
+                });
+                previous = position;
             }
-            if(!KeepAtQuality(Quality,p.Output,p.Id)) { LodCulled++;continue; }
-            if(HasMotionHistory || record.Impact!=null)
-            {
-                world=record.Impact??ResolveBirthWorld(p,anchor);
-                x=Vector3.TransformNormal(Vector3.UnitX,world);
-                z=Vector3.TransformNormal(Vector3.UnitZ,world);
-            }
-            p=EnvironmentVelocity(p,world,scene,seconds-p.Age);
-            var position = Vector3.Transform(trajectory == null ? p.Position() : p.Origin,world);
-            var planeX=x; var planeZ=z;
-            // The trail uses the same update stack as the head, even on a nonlinear path.
-            Vector3? tail = trajectory != null ? null : p.Output.Style switch
-            {
-                FxStyle.Streak or FxStyle.Lightning => Vector3.Transform(p.Position(p.Output.Tail),world),
-                FxStyle.Ribbon when !first => previous,
-                FxStyle.Beam => beam,
-                _ => null
-            };
-            var velocity=Vector3.TransformNormal(p.Velocity,world);
-            if(scene!=null && (p.Motion.Collision!=FxCollision.None || p.Output.ProjectDistance>0))
-            {
-                if(surfaces==null || surfaceMask!=p.Motion.CollisionMask)
-                    surfaces=CollisionScene(scene,owner,surfaceMask=p.Motion.CollisionMask);
-                if(!ResolveCollision(p,world,surfaces,ref position,ref planeX,ref planeZ,ref velocity,ref tail))continue;
-            }
-            particles.Add(new(position, velocity,
-                p.Age,p.Lifetime,p.Radius * 10,GraphColor(p.Color))
-            {
-                Layer=p.Layer, SourceLayer=sourceLayer, Opacity=p.Opacity, Tail=tail, Output=p.Output, Seed=p.Id, PlaneX=planeX, PlaneZ=planeZ,
-                EmissionGain=1+p.Output.Emission*p.EmissionScale, Trajectory=trajectory
-            });
-            first=false;
-            previous = position;
+            sampleStats.Milliseconds[layer]=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if(motion!=null && particles.Count-start>=2 &&
+                (motion.Interaction!=FxInteraction.None || particles[start].Output?.Style==FxStyle.Fluid))
+                (interactions??=[]).Add((layer,start,particles.Count-start,motion));
+            if(full)break;
         }
-        QueueInteraction();
-        // The sampler records CPU time across each iterator yield. Run the
-        // neighbour pass afterwards to charge it to its own output.
+        // Charge the neighbour pass to its own output after all layers are sampled.
         if(interactions==null)return;
         foreach(var entry in interactions)
         {

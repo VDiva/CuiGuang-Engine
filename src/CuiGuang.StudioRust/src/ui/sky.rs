@@ -198,7 +198,7 @@ impl Studio {
             }
             body = body
                 .child(buttons)
-                .child(label("可从资源管理器拖入 2∶1 全景图或六张方图", SOFT).text_size(px(11.)));
+                .child(label("拖入一张 2∶1 全景图或六张方图", SOFT).text_size(px(11.)));
         }
         for (visible, hint) in [
             (!enabled, "勾选「场景环境」后设置生效"),
@@ -210,7 +210,15 @@ impl Studio {
             }
         }
         body.when(!self.session.playing, |b| {
-            b.drag_over::<gpui::ExternalPaths>(|b, _, _, _| b.bg(rgb(CURRENT)))
+            b.drag_over::<AssetDrag>(|b, _, _, _| b.bg(rgb(CURRENT)))
+                .on_drop(cx.listener(move |s, asset: &AssetDrag, _, cx| {
+                    cx.stop_propagation();
+                    if asset.1.is_none() {
+                        s.import_sky(id, index, std::slice::from_ref(&asset.0), false);
+                    }
+                    cx.notify();
+                }))
+                .drag_over::<gpui::ExternalPaths>(|b, _, _, _| b.bg(rgb(CURRENT)))
                 .on_drop(cx.listener(move |s, files: &gpui::ExternalPaths, _, cx| {
                     cx.stop_propagation();
                     let paths = files.paths();

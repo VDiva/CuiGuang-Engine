@@ -36,6 +36,8 @@ partial class Studio : Window
             var requested = args is ["--check", "--material-startup"] ? CreateMaterialCheck() : RequestedAsset(args);
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/CuiGuang.Editor;component/Styles.xaml", UriKind.Relative) });
+            if (args is ["--check", "--rig2d", var output]) { RigEditor.Check(output); return 0; }
+            if (args is ["--check", "--rig2d-spine", var folder]) { RigEditor.CheckSpine(folder); return 0; }
             if (args is [var manifest, "--asset-host"])
             {
                 var db = manifest == "--check" ? CreateMaterialProject() : ProjectDatabase.Open(manifest);

@@ -18,6 +18,59 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
 
     readonly Dictionary<string,Dictionary<string,string>> labels = [];
     public Dictionary<string,string[]> Options { get; } = [];
+    // Avoid reading every .meta and data asset for a simple file list. Only legacy
+    // references and 2D GUIDs need the runtime address index.
+    internal sealed class AssetFiles(string root)
+    {
+        readonly Lazy<Runtime.AssetIndex> index = new(() => new(root));
+        readonly Dictionary<(string Kind,string Value),string> addresses = [];
+        readonly Dictionary<string,string[]> choices = [];
+        string[]? files;
+
+        string[] Files()
+        {
+            if (root.Length == 0) return [];
+            try
+            {
+                string assets = Path.Combine(root,"Assets");
+                if (Directory.Exists(assets) && Runtime.RuntimeAssets.LocalRoot(assets))
+                    return Runtime.RuntimeAssets.Files(assets).Select(path=>Path.GetRelativePath(root,path).Replace('\\','/'))
+                        .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            return [];
+        }
+
+        public string[] Choices(SceneAssetField field)
+        {
+            if (!choices.TryGetValue(field.Kind,out var options))
+                choices[field.Kind] = options = [None, .. (files ??= Files()).Where(field.Accepts)];
+            return options;
+        }
+
+        public string Label(SceneAssetField field, string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return None;
+            var address = (field.Kind,raw);
+            if (!addresses.TryGetValue(address,out var path))
+                addresses[address] = path = field.Resolve(raw,root,index);
+            return path;
+        }
+    }
+
+    AssetFiles? files;
+
+    public InspectorProperty Asset(SceneAssetField field, string? raw, string root)
+    {
+        string key = "asset:" + field.Kind;
+        files ??= play == null ? new(root) : play.AssetFiles ??= new(root);
+        Options.TryAdd(key,files.Choices(field));
+        return new(field.Name,files.Label(field,raw),key)
+        {
+            caption = field.Caption, assetExtensions = field.Extensions,
+            tooltip = $"支持 {string.Join("、",field.Extensions)}。"
+        };
+    }
 
     (GameObject? Light, bool Solid, bool DriveSun)? sky;
 
@@ -43,7 +96,8 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
         const string key = "asset:Texture2D";
         if (!Options.ContainsKey(key)) Options[key] = [None, .. UiPictureAsset.Names(projectRoot)];
         string label = widget.Picture == null ? None : widget.PictureName ?? "已嵌入图片";
-        return new("Picture",label,key) { tooltip="选择 Assets 下的 PNG、JPEG 或 BMP，图片副本随场景保存。最大 4 MiB，宽高各不超过 4096 像素。" };
+        return new("Picture",label,key) { assetExtensions=[".png",".jpg",".jpeg",".bmp"],
+            tooltip="选择 Assets 下的 PNG、JPEG 或 BMP，图片副本随场景保存。最大 4 MiB，宽高各不超过 4096 像素。" };
     }
     public static bool Native(string type) => type is "Transform" or "GameObject" ||
         ComponentRegistry.TryResolveType(type, out var component) && component?.Name == type;

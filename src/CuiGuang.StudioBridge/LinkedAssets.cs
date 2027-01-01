@@ -247,22 +247,45 @@ internal sealed partial class StudioDocument
 
         if (target.MaterialId.Length == 0)
         {
-            // Copy only fields that still match the previous import. Texture
-            // maps and immutable surface descriptions are shared by clones.
-            var properties = typeof(MaterialSlot).GetProperties()
-                .Where(p=>p.CanRead && p.SetMethod?.IsPublic == true).ToArray();
-            foreach (var (index, incoming) in source.MaterialSlots)
+            // Graphs own their generated shader, source maps and baked maps.
+            // Never mix a locally edited graph with another graph's output.
+            var localGraphs = target.GetComponent<MaterialGraphComponent>();
+            var incomingGraphs = source.GetComponent<MaterialGraphComponent>();
+            foreach (int index in source.MaterialSlots.Keys.Union(previous.Slots.Keys))
             {
-                if (!target.MaterialSlots.TryGetValue(index,out var local))
+                if (!SceneFile.SameModelGraph(localGraphs, previous.Graphs, index)) continue;
+                var local = target.MaterialSlots.GetValueOrDefault(index);
+                var original = previous.Slots.GetValueOrDefault(index);
+                if ((local == null) != (original == null)) continue;
+                if (source.MaterialSlots.TryGetValue(index,out var incoming))
                 {
-                    if (!previous.Slots.ContainsKey(index)) target.MaterialSlots[index] = incoming.Clone();
-                    continue;
+                    // Start from the new slot to retain its internal graph
+                    // sources, then restore only the instance's own edits.
+                    var merged = incoming.Clone();
+                    if (local != null)
+                        foreach (var property in ImportedSlotProperties)
+                        {
+                            var value = property.GetValue(local);
+                            if (!SameSlotValue(value,property.GetValue(original))) property.SetValue(merged,value);
+                        }
+                    target.MaterialSlots[index] = merged;
                 }
-                if (!previous.Slots.TryGetValue(index,out var original)) continue;
-                foreach (var property in properties)
-                    if (Equals(property.GetValue(local),property.GetValue(original)))
-                        property.SetValue(local,property.GetValue(incoming));
+                else if (local != null && SameImportedSlot(local,original!))
+                    target.MaterialSlots.Remove(index);
+                else continue;
+
+                localGraphs?.Graphs.Remove(index);
+                localGraphs?.OriginalAlbedo.Remove(index);
+                if (incomingGraphs != null && (incomingGraphs.Graphs.ContainsKey(index) || incomingGraphs.OriginalAlbedo.ContainsKey(index)))
+                {
+                    localGraphs ??= target.Add(new MaterialGraphComponent());
+                    if (incomingGraphs.Graphs.TryGetValue(index,out var graph)) localGraphs.Graphs[index] = graph.Copy();
+                    if (incomingGraphs.OriginalAlbedo.TryGetValue(index,out var originalMap))
+                        localGraphs.OriginalAlbedo[index] = originalMap;
+                }
             }
+            if (localGraphs is { Graphs.Count: 0, OriginalAlbedo.Count: 0 } && previous.Graphs != null)
+                target.Components.Remove(localGraphs);
         }
         target.Meshes.Clear();
         target.Meshes.AddRange(source.Meshes);

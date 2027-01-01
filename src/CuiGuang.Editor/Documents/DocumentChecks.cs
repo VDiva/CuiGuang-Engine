@@ -90,6 +90,18 @@ partial class Studio
         if (!SaveDocument(activePage) || !File.ReadAllText(UiPrefabScripts.Output(db.Root,"PanelCheck").Code).Contains("DemoToggle"))
             throw new InvalidOperationException("界面设计器保存或自动绑定失败。");
         UiPrefabDesigner.VerifySaved(PrefabAsset.Load(project!.At(window)!));
+        string character = Path.Combine(db.AssetRoot, "星灯.cgrig2d");
+        CreateAssetFile(character);
+        Request(character);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var tab = activePage!;
+        var initial = tab.Page;
+        if (initial.Content is not PlayViewport { Child: RigEditor } || initial.Dirty())
+            throw new InvalidOperationException("2D 骨骼角色未在工作台内打开。");
+        Rig2D.Blank().Save(character);
+        SyncProject(false);
+        if (tab.Page == initial || tab.Page.Dirty() || !SaveDocument(tab) || Rig2D.Load(character).Bones.Count != 1)
+            throw new InvalidOperationException("工作台未同步外部骨骼修改。");
         assetHostProject = null;
     }
 

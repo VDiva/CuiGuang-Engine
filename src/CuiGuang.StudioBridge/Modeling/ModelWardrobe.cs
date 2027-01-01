@@ -158,7 +158,7 @@ internal sealed partial class ModelDocument
                 hidden.UnionWith(wear.Hidden);
             }
             foreach(var m in piece.Materials)
-                result.AddMaterial(wear.Tint is {} color ? m with {BaseColor=color}:m);
+                result.AddMaterial(wear.Tint is {} color ? m.ApplyEdits(m with {BaseColor=color}):m);
             result.Vertices.AddRange(fit.Dress(piece,wear));
             result.UV.AddRange(piece.UV);
             result.Weights.AddRange(WardrobeBinding.Resolve(this,piece));

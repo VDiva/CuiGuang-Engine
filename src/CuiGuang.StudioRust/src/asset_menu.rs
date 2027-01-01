@@ -13,7 +13,7 @@ pub fn apply_op(path: &Path) -> Option<&'static str> {
         "cgmat" | "cgmi" => "material",
         "cgfx" => "effect",
         "cg2d" => "stage2d",
-        "cgvolume" | "cgclip" | "cgstate" | "cganim" | "cgbp" | "cgtimeline" | "cgui" | "cgworld"
+        "cgvolume" | "cgclip" | "cgstate" | "cganim" | "cgrig2d" | "cgbp" | "cgtimeline" | "cgui" | "cgworld"
         | "cgbt" | "cgbb" | "cgdialogue" | "cgquest" | "cgskill" | "cgtable" => "applyAsset",
         "cs" => "attachScript",
         "obj" | "glb" | "gltf" | "fbx" | "cgmodel" => "import",
@@ -83,6 +83,7 @@ pub fn items(target: Option<&Path>) -> Vec<Item> {
             Some(".prefab") => "编辑预制体",
             Some(".cgmat" | ".cgmi") => "编辑材质",
             Some(".cgfx") => "编辑特效",
+            Some(".cgrig2d") => "编辑 2D 骨骼角色",
             _ if model_studio::supported(path) && !path.is_dir() => "在模型工作台中打开",
             _ if path
                 .extension()
@@ -205,7 +206,7 @@ mod tests {
     #[test]
     fn creative_assets_apply_from_menu_and_drop_with_the_same_operation() {
         for ext in [
-            ".cgvolume", ".cgclip", ".cgstate", ".cganim", ".cgbp", ".cgtimeline", ".cgui", ".cgworld",
+            ".cgvolume", ".cgclip", ".cgstate", ".cganim", ".cgrig2d", ".cgbp", ".cgtimeline", ".cgui", ".cgworld",
             ".cgbt", ".cgbb", ".cgdialogue", ".cgquest", ".cgskill", ".cgtable",
         ] {
             let path = PathBuf::from(format!("示例 文件{}", ext.to_ascii_uppercase()));

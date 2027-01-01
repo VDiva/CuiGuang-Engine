@@ -179,6 +179,29 @@ internal sealed partial class StudioSettingsWindow
                 ItemsSource = scales.Select(f => $"{f*100:0.#}%").ToArray(),
                 SelectedIndex = Array.IndexOf(scales,pipeline.RenderScale)
             }, "降低场景内部渲染分辨率，再放大到窗口尺寸。界面、像素精确相机与高清导出保持原分辨率。");
+            int[] budgets = [0, 30, 60, 90, 120];
+            var resolutionBudget = Field("动态分辨率", new ComboBox
+            {
+                ItemsSource = new[] { "关闭", "30 FPS", "60 FPS", "90 FPS", "120 FPS" },
+                SelectedIndex = Array.IndexOf(budgets,pipeline.DynamicResolution?.TargetFps ?? 0)
+            }, "Studio 游戏视图和 Windows 播放器根据 GPU 耗时自动调整三维渲染比例。此选项不改变帧率上限。");
+            float minimum = pipeline.DynamicResolution?.MinimumScale ?? Math.Min(.75f, pipeline.RenderScale);
+            float[] minimums = scales.Append(minimum).Distinct().OrderDescending().ToArray();
+            var lowerScale = Field("最低渲染比例", new ComboBox
+            {
+                ItemsSource = minimums.Select(f => $"{f*100:0.#}%").ToArray(),
+                SelectedIndex = Array.IndexOf(minimums,minimum),
+                IsEnabled = resolutionBudget.SelectedIndex > 0
+            }, "以渲染比例为上限，GPU 负载恢复后逐档回升。");
+            void UpdateMinimum()
+            {
+                lowerScale.IsEnabled = resolutionBudget.SelectedIndex > 0;
+                if (scale.SelectedIndex >= 0 && lowerScale.SelectedIndex >= 0 &&
+                    minimums[lowerScale.SelectedIndex] > scales[scale.SelectedIndex])
+                    lowerScale.SelectedIndex = Array.IndexOf(minimums, scales[scale.SelectedIndex]);
+            }
+            resolutionBudget.SelectionChanged += (_,_) => UpdateMinimum();
+            scale.SelectionChanged += (_,_) => UpdateMinimum();
             var reflections = Field("水面反射",Toggle(pipeline.WaterReflections,"绘制水面上的场景倒影"));
             var weather = Field("天气效果",Toggle(pipeline.Weather,"启用场景中的雨雪等效果"));
             var post = Field("后处理",Toggle(pipeline.PostProcessing,"启用环境光遮蔽、泛光和景深等效果"));
@@ -274,6 +297,8 @@ internal sealed partial class StudioSettingsWindow
                         Path = (RenderPath)path.SelectedIndex, WaterReflections = reflections.IsChecked == true,
                         PerformanceMode = (RenderPerformance)performance.SelectedIndex,
                         RenderScale = scales[scale.SelectedIndex],
+                        DynamicResolution = resolutionBudget.SelectedIndex > 0
+                            ? new(budgets[resolutionBudget.SelectedIndex],minimums[lowerScale.SelectedIndex]) : null,
                         Weather = weather.IsChecked == true, PostProcessing = post.IsChecked == true,
                         LightTiles = tiles.IsChecked == true,
                         Filtering = (MaterialFiltering)filtering.SelectedIndex, SmoothCutouts = cutouts.IsChecked == true,
@@ -296,6 +321,8 @@ internal sealed partial class StudioSettingsWindow
             var interval = Field("备份间隔（秒）",Input(prefs.BackupSeconds),
                 "30 – 3600 秒。最近 10 份备份保存在项目的 Library/Backups 目录。");
             var clear = Field("控制台",Toggle(prefs.ClearOnPlay,"进入运行模式时清空日志"));
+            var preview = Field("模型预览",Toggle(prefs.SoftwareModelPreview,"使用软件渲染（WARP）"),
+                "显卡驱动不稳定时可开启。重启 Studio 后生效，仅影响资源面板的模型和动画预览，可能增加 CPU 占用。");
             SectionTitle("脚本编辑器","code","双击 C# 脚本、打开工程或定位编译错误时，使用所选的 IDE。");
             var editors = new ScriptEditorPicker(prefs.ScriptEditor);
             sections[^1].Fields.Add(("外部工具 外部编辑器 IDE C# 脚本 代码 工程 VS Code VSCode Visual Studio Rider JetBrains Cursor VSCodium",editors));
@@ -345,6 +372,7 @@ internal sealed partial class StudioSettingsWindow
                     McpEnabled = blocked ? prefs.McpEnabled : access.IsChecked == true,
                     AutoBackup = automatic.IsChecked == true, BackupSeconds = Integer(interval,"备份间隔"),
                     ClearOnPlay = clear.IsChecked == true, Grid = grid.IsChecked == true,
+                    SoftwareModelPreview = preview.IsChecked == true,
                     LookSensitivity = Number(sensitivity,"视角灵敏度"), InvertY = invert.IsChecked == true,
                     Snap = snap.IsChecked == true, MoveStep = Number(move,"移动步长"),
                     RotateStep = Number(rotate,"旋转步长"), ScaleStep = Number(scale,"缩放步长")

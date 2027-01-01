@@ -21,7 +21,7 @@ partial class Studio
             ("创建点光源", "", () => CreateLocalLight(false)),
             ("创建聚光灯", "", () => CreateLocalLight(true)),
             ("环境与后处理…", "", () => EditEnvironment()),
-            ("导入全景天空…", "", () => ImportMap(map => EditEnvironment(e => e.Panorama = map), true)),
+            ("导入全景天空…", "", ImportPanorama),
             ("所选网格的材质槽", "", () =>
             {
                 if (selected.Meshes.Count == 0) { Log("请先选中包含网格的对象"); return; }
@@ -166,7 +166,7 @@ partial class Studio
         {
             Range(body, "内锥角", cone.InnerAngle, 0, 175, v => cone.InnerAngle = v);
             Range(body, "外锥角", cone.OuterAngle, 1, 179, v => cone.OuterAngle = v);
-            Field(body, "灯光投影贴图", cone.CookiePath, v => cone.CookiePath = ((string)v).Trim());
+            InspectAsset(body, obj, cone, nameof(cone.CookiePath), cone.CookiePath);
             body.Children.Add(Text("沿局部 −Z 照射，旋转物体可改变方向", Muted, 10.5).Margin(0, 3));
         }
         if (light is RectLightComponent rectangle)
@@ -341,14 +341,14 @@ partial class Studio
     void MapField(StackPanel body, string label, TextureMap? map, Action<TextureMap?> change, bool sky = false,
         string fallback = "未指定", bool srgb = true)
     {
-        var choose = Btn(Text(map?.Name ?? (sky ? "程序天空" : fallback), map != null ? Fg : Soft, 11.5),
-            map == null ? "导入贴图，像素数据随场景保存" : $"{map.Name}  ·  {map.Width} × {map.Height}",
-            () => ImportMap(t => { Remember(); change(t); RebuildInspector(); }, sky));
-        choose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        choose.Background = B(Dark);
-        var clear = Tool("close", "清除此贴图", () => { Remember(); change(null); RebuildInspector(); }, 23);
-        clear.IsEnabled = map != null;
-        Property(body, label, Docked(null, clear, choose));
+        FileField(body, label, map?.Name, sky ? PanoramaFormats : MapFormats, path =>
+        {
+            var replacement = path == null ? null : ReadMap(path, sky);
+            Remember();
+            change(replacement);
+            RebuildInspector();
+        }, embedded: true, placeholder: sky ? "程序天空" : fallback,
+            hint: map == null ? "像素数据随场景保存" : $"{map.Width} × {map.Height}");
         if (map is not { Valid: true, Radiance: false }) return;
         if (map.Compression != TextureCompression.None)
         {
@@ -378,36 +378,41 @@ partial class Studio
         Property(body, "贴图压缩", compress);
     }
 
-    void ImportMap(Action<TextureMap> accept, bool sky = false)
+    static readonly string[] MapFormats = [".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"];
+    static readonly string[] PanoramaFormats = [".hdr", .. MapFormats];
+
+    void ImportPanorama()
     {
         var dialog = new OpenFileDialog
         {
-            Title = sky ? "选择经纬全景图 · 建议宽高 2∶1" : "选择贴图",
-            Filter = sky ? "全景图|*.hdr;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff" : "图片|*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff"
+            Title = "选择经纬全景图 · 建议宽高 2∶1",
+            Filter = "全景图|" + string.Join(";", PanoramaFormats.Select(ext => "*" + ext))
         };
         if (dialog.ShowDialog(this) != true) return;
-        try
+        ProjectAction(() =>
         {
-            using var stream = File.OpenRead(dialog.FileName);
-            if (sky && Path.GetExtension(dialog.FileName).Equals(".hdr", StringComparison.OrdinalIgnoreCase))
-            {
-                accept(RadiancePanorama.Read(stream, Path.GetFileName(dialog.FileName)));
-                return;
-            }
-            var source = new BitmapImage();
-            source.BeginInit();
-            source.StreamSource = stream;
-            source.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-            source.CacheOption = BitmapCacheOption.OnLoad;
-            source.EndInit();
-            BitmapSource image = source;
-            double scale = (sky ? 4096d : 2048d) / Math.Max(source.PixelWidth, source.PixelHeight);
-            if (scale < 1) image = new TransformedBitmap(image, new ScaleTransform(scale, scale));
-            image = new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
-            var bgra = new byte[checked(image.PixelWidth * image.PixelHeight * 4)];
-            image.CopyPixels(bgra, image.PixelWidth * 4, 0);
-            accept(new TextureMap(Path.GetFileName(dialog.FileName), image.PixelWidth, image.PixelHeight, bgra));
-        }
-        catch (Exception ex) { Report(ex); }
+            var map = ReadMap(dialog.FileName, true);
+            EditEnvironment(e => e.Panorama = map);
+        });
+    }
+
+    static TextureMap ReadMap(string path, bool sky)
+    {
+        using var stream = File.OpenRead(path);
+        if (sky && Path.GetExtension(path).Equals(".hdr", StringComparison.OrdinalIgnoreCase))
+            return RadiancePanorama.Read(stream, Path.GetFileName(path));
+        var source = new BitmapImage();
+        source.BeginInit();
+        source.StreamSource = stream;
+        source.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+        source.CacheOption = BitmapCacheOption.OnLoad;
+        source.EndInit();
+        BitmapSource image = source;
+        double scale = (sky ? 4096d : 2048d) / Math.Max(source.PixelWidth, source.PixelHeight);
+        if (scale < 1) image = new TransformedBitmap(image, new ScaleTransform(scale, scale));
+        image = new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
+        var bgra = new byte[checked(image.PixelWidth * image.PixelHeight * 4)];
+        image.CopyPixels(bgra, image.PixelWidth * 4, 0);
+        return new TextureMap(Path.GetFileName(path), image.PixelWidth, image.PixelHeight, bgra);
     }
 }

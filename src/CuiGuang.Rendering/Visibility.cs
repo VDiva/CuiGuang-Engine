@@ -103,6 +103,9 @@ public sealed partial class Renderer
         Classify(frame, input.CameraPosition);
         _groupOrder.Clear();
         _spriteGroups.Clear();
+        _opaqueOrder.Clear();
+        int shared = -1;
+        bool shareMaterials = _instancing && !_trackRigidMotion && !MaterialHeatmap && _maskFormat != ToonMaskFormat;
         int lamps = 0;
         float mirrorPriority = 0;
         for (int i = 0; i < _itemCount; ++i)
@@ -140,14 +143,24 @@ public sealed partial class Renderer
                 if ((mask & 4) != 0) _far.Add(gpu, geometry, world, (int)item.Model, cutout);
             }
             if ((mask & 1) == 0) continue;
+            // Sort on view-space depth, not radial distance. A wide or
+            // orthographic view can place a near object far from the eye axis.
+            // A character has a single depth even when the camera views the XY plane obliquely.
+            var sortCenter = item.Graphic is Skeleton2DComponent ? item.SpriteOwner!.WorldPosition : worldCenter;
+            float depth = -Vector3.Transform(sortCenter, input.View).Z;
+            if (item.Selected) frame.SceneFlags.Z = 1;
+            bool simple = shareMaterials && IsPlainInstance(item);
+            if (simple && shared >= 0 && MatchesPlainInstance(CollectionsMarshal.AsSpan(_draws)[shared], item, geometry, world))
+            {
+                _opaqueOrder.Add(new(shared, depth, i, item.Owner.Tint));
+                VisibleTriangleCount += (int)(geometry.Count / 3);
+                continue;
+            }
             var data = new ObjectData { World = world, NormalMatrix = item.Normal };
             if (item.Graphic is { } graphic)
                 data.Swell = new(_hasMasks ? graphic.SortingOrder : 0, graphic.Unlit ? 1 : 0,
                     graphic is WorldGraphic ? 1 : 0, 0);
             if (item.Selected) data.ObjectFlags.X = 1;
-            // Sort on view-space depth, not radial distance. A wide or
-            // orthographic view can place a near object far from the eye axis.
-            float depth = -Vector3.Transform(worldCenter, input.View).Z;
             var draw = MakeDraw(item, geometry, data, depth);
             if (_trackRigidMotion) TrackRigidMotion(item,draw);
             if (item.SpriteOwner != null && _hasGroups)
@@ -162,21 +175,52 @@ public sealed partial class Renderer
                     draw = BindWaterPatch(scene, input, item.Owner, flow, draw);
                 if (waterReflections) SelectWaterMirror(ref frame, draw, worldCenter, ref mirrorPriority);
             }
-            if (item.Selected) frame.SceneFlags.Z = 1;
             VisibleTriangleCount += (int)(draw.Geometry.Count / 3);
-            (draw.Data.RenderFlags.X > 0.5f ? _transparent : _draws).Add(draw);
+            if (draw.Data.RenderFlags.X > .5f) _transparent.Add(draw);
+            else
+            {
+                if (simple) shared = _draws.Count;
+                _opaqueOrder.Add(new(_draws.Count, depth));
+                _draws.Add(draw);
+            }
         }
         if (frame.WaterMirror.Y > 0) CollectWaterReflection(ref frame);
-        SortDraws(_draws, transparent: false);
-        SortDraws(_transparent, transparent: true);
+        CollectionsMarshal.AsSpan(_opaqueOrder).Sort(static (a, b) => a.Depth.CompareTo(b.Depth));
+        SortTransparent();
     }
 
-    // A draw includes two matrices, material constants and GPU references. Sort
-    // compact keys, then move each command at most once into its final slot.
+    // Only share the immutable mesh material within this frame. Components that
+    // can override lighting, baked data or surfaces stay on the full path.
+    private static bool IsPlainInstance(in Item item)
+    {
+        if (item.Slot != null || item.Graphic != null || item.SpriteOwner != null || item.Model == SurfaceModel.Water ||
+            item.Mesh.Revision != 0 || item.Owner.Tint.W < .999f || item.Owner.Meshes[item.Index] != item.Mesh.Source)
+            return false;
+        foreach (var component in CollectionsMarshal.AsSpan(item.Owner.Components))
+            if (component is not (MeshRendererComponent { ReceiveShadows: true } or LodGroupComponent)) return false;
+        return true;
+    }
+
+    private static bool MatchesPlainInstance(in DrawCommand draw, in Item item, in IndexSet geometry, in Matrix4x4 world)
+    {
+        if (draw.Mesh != item.Mesh || draw.Geometry != geometry || draw.Data.Material.W != (float)item.Model ||
+            draw.Data.ObjectFlags.X != (item.Selected ? 1 : 0)) return false;
+        var obj = item.Owner;
+        var material = item.Mesh.Source.Material;
+        return draw.Data.Material.X == (obj.Roughness < 0 ? material.Roughness : obj.Roughness) &&
+            draw.Data.Material.Y == (obj.Metallic < 0 ? material.Metallic : obj.Metallic) &&
+            draw.DoubleSided == IsDoubleSided(item, world);
+    }
+
+    // Keep the large commands in submission order. An entry with an item index
+    // borrows only material and geometry from the command, never its pose.
+    private readonly record struct OpaqueEntry(int Command, float Depth, int Item = -1, Vector4 Tint = default);
+    private readonly List<OpaqueEntry> _opaqueOrder = new();
     private (int Index, float Depth, int Layer)[] _drawOrder = [];
 
-    private void SortDraws(List<DrawCommand> draws, bool transparent)
+    private void SortTransparent()
     {
+        var draws = _transparent;
         if (draws.Count < 2) return;
         if (_drawOrder.Length < draws.Count)
             _drawOrder = new (int, float, int)[draws.Capacity];
@@ -185,13 +229,14 @@ public sealed partial class Renderer
         for (int i = 0; i < commands.Length; i++)
             order[i] = (i, commands[i].Depth, commands[i].SortingOrder);
 
-        // Preserve front-to-back Early-Z and back-to-front blending within each layer.
-        if (!transparent) order.Sort(static (a, b) => a.Depth.CompareTo(b.Depth));
-        else if (_groupOrder.Count > 0) order.Sort(CompareSpriteGroups);
+        if (_groupOrder.Count > 0) order.Sort(CompareSpriteGroups);
         else order.Sort(static (a, b) =>
         {
             int layer = a.Layer.CompareTo(b.Layer);
-            return layer != 0 ? layer : b.Depth.CompareTo(a.Depth);
+            if (layer != 0) return layer;
+            int depth = b.Depth.CompareTo(a.Depth);
+            // Preserve back-to-front slot submission for coincident sprites.
+            return depth != 0 ? depth : a.Index.CompareTo(b.Index);
         });
 
         // Follow each permutation cycle. An identity index marks a finished slot.

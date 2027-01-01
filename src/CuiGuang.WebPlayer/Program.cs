@@ -159,7 +159,8 @@ public static partial class WebPlayer
         }
     }
 
-    static void MeshDraw(Mesh mesh,Matrix4x4 world,Vector4 tint,MaterialSlot? slot,Graphic2DComponent? sprite=null)
+    static void MeshDraw(Mesh mesh,Matrix4x4 world,Vector4 tint,MaterialSlot? slot,Graphic2DComponent? sprite=null,
+        string? texture=null)
     {
         if(mesh.VertexCount==0 || mesh.Indices.Length==0) return;
         var animation = sprite == null ? slot?.Animation : null;
@@ -175,7 +176,7 @@ public static partial class WebPlayer
         }
         var map=slot?.Albedo;
         var pixels=map?.Bgra??mesh.BaseColorBgra;
-        if(sprite?.Texture is {Length:>0} name)
+        if((texture ?? sprite?.Texture) is {Length:>0} name)
         {
             if(!images.TryGetValue(name,out pixels))
             {
@@ -330,6 +331,12 @@ public static partial class WebPlayer
         foreach(var (owner,sprite) in visible.SelectMany(o=>o.Components.OfType<Graphic2DComponent>()
             .Where(g=>g.Enabled).Select(g=>(o,g))).OrderBy(t=>t.g.SortingOrder))
         {
+            if(sprite is Skeleton2DComponent skeleton)
+            {
+                foreach(var part in skeleton.Parts)
+                    MeshDraw(part.Mesh,part.Local * owner.World,sprite.Tint * owner.Tint * part.Tint,null,sprite,part.Texture);
+                continue;
+            }
             if(sprite.Geometry is not {} mesh) continue;
             var slot=new MaterialSlot();
             sprite.ApplyUV(slot);

@@ -61,6 +61,14 @@ internal sealed record ModelPart(string kind, int index, string stamp)
             obj.Meshes.AddRange(meshes);
             obj.MaterialSlots = ids.Index().Where(pair => slots.ContainsKey(pair.Item))
                 .ToDictionary(pair => pair.Index, pair => slots[pair.Item]);
+            if (obj.GetComponent<MaterialGraphComponent>() is { } graphs)
+            {
+                graphs.Graphs = ids.Index().Where(p => graphs.Graphs.ContainsKey(p.Item))
+                    .ToDictionary(p => p.Index, p => graphs.Graphs[p.Item]);
+                graphs.OriginalAlbedo = ids.Index().Where(p => graphs.OriginalAlbedo.ContainsKey(p.Item))
+                    .ToDictionary(p => p.Index, p => graphs.OriginalAlbedo[p.Item]);
+                if (graphs.Graphs.Count == 0) obj.Components.Remove(graphs);
+            }
             obj.Name = ModelInspection.Describe(model).meshes[index];
         }
         else if (index != 0) throw new InvalidDataException("无效的 OBJ 网格序号。");
@@ -94,6 +102,7 @@ internal sealed record ModelPart(string kind, int index, string stamp)
         var model = ModelInspection.LoadAnimationSource(root, source);
         var slots = Primitives(model).ToArray();
         if (slots.Length != imported.Meshes.Count) throw new InvalidDataException("材质槽与源文件不一致。");
+        var embedded = new EmbeddedMaterial.Reader();
         foreach (var material in model.LogicalMaterials)
         {
             int id = Array.FindIndex(slots, p => p.Material == material.LogicalIndex);
@@ -101,7 +110,8 @@ internal sealed record ModelPart(string kind, int index, string stamp)
             static float Gamma(float value) => MathF.Pow(Math.Clamp(value,0,1),1 / 2.2f);
             color = new(Gamma(color.X),Gamma(color.Y),Gamma(color.Z),color.W);
             string name = material.Name ?? $"Material {material.LogicalIndex + 1}";
-            if (id >= 0) yield return (name, Material(imported, id, color));
+            if (embedded.Get(material) is { } native) yield return (name, native);
+            else if (id >= 0) yield return (name, Material(imported, id, color));
             else
             {
                 var fallback = new MaterialSlot { Tint = color };

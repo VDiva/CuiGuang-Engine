@@ -606,13 +606,23 @@ public sealed class RuntimeNavMesh
         float maxY = verticalSeparation > 0f ? verticalSeparation : radius * 2.5f;
         float desiredSpeed = desiredVelocity.Length();
         var steering = desiredVelocity;
-        foreach (var other in neighbors)
+        // The live crowd query supplies a reused list. Keep its struct enumerator
+        // on the stack, including when a waypoint is crossed within the step.
+        if (neighbors is List<Vector3> list)
+        {
+            foreach (var other in list) Separate(other);
+        }
+        else
+        {
+            foreach (var other in neighbors) Separate(other);
+        }
+        void Separate(Vector3 other)
         {
             var delta = position - other;
-            if (MathF.Abs(delta.Y) > maxY) continue;
+            if (MathF.Abs(delta.Y) > maxY) return;
             delta.Y = 0f;
             float dist = delta.Length();
-            if (dist < 1e-5f || dist >= radius * 2f) continue;
+            if (dist < 1e-5f || dist >= radius * 2f) return;
             float push = (2f - dist / radius) * MathF.Max(1f, desiredSpeed);
             steering += (delta / dist) * push;
         }

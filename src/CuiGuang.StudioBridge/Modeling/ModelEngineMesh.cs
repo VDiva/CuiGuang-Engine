@@ -32,7 +32,9 @@ internal sealed partial class ModelEngineMesh
     public bool Covers(ModelMaterial m, Vector2 uv)
     {
         float alpha = m.BaseColor.W;
-        if (m.Albedo != null && images.TryGetValue(m.Albedo, out var map) && map != null)
+        var slot = m.Engine?.Slots[0];
+        var map = slot?.Albedo ?? (m.Albedo == null ? null : images.GetValueOrDefault(m.Albedo));
+        if (map != null)
         {
             static int Wrap(float v, int size) => Math.Clamp((int)((v-MathF.Floor(v))*size),0,size-1);
             int x = Wrap(uv.X,map.Width), y = Wrap(uv.Y,map.Height);
@@ -140,7 +142,6 @@ internal sealed partial class ModelEngineMesh
                 }
                 batches.Add(new(slot, sources.ToArray(), ids));
             }
-            Actor.MaterialSlots.Add(batches.Count - 1, new MaterialSlot());
         }
     }
 
@@ -161,14 +162,18 @@ internal sealed partial class ModelEngineMesh
         return packed[key] = mr == null && ao == null ? null : ModelLoader.CombineOrm(mr, ao, key.Strength);
     }
 
+    public bool Animated { get; private set; }
+
     public void RefreshMaterials(IReadOnlyList<ModelMaterial> materials)
     {
+        Animated = false;
         static Packed Key(ModelMaterial m) => new(m.MetallicRoughness, m.Occlusion, m.OcclusionStrength);
         var active = new HashSet<ModelTexture>();
         var required = new HashSet<Packed>();
         foreach (var batch in batches)
         {
             var m = materials[batch.Slot];
+            if (m.Engine != null) continue;
             active.UnionWith(m.Textures());
             if (m.MetallicRoughness != null || m.Occlusion != null) required.Add(Key(m));
         }
@@ -187,34 +192,18 @@ internal sealed partial class ModelEngineMesh
         foreach (var key in packed.Keys)
             if (!required.Contains(key)) packed.Remove(key);
 
-        // Put the same gamma-encoded factors used by ModelLoader on the slot
-        // instead of baking them into vertices. A color edit needs no mesh upload.
-        static float Gamma(float v) => MathF.Pow(Math.Clamp(v, 0, 1), 1 / 2.2f);
         for (int i = 0; i < batches.Count; i++)
         {
             var m = materials[batches[i].Slot];
-            var slot = Actor.MaterialSlots[i];
-            var c = m.BaseColor;
-            slot.Tint = new Vector4(Gamma(c.X), Gamma(c.Y), Gamma(c.Z), c.W);
-            slot.Metallic = m.Metallic;
-            slot.Roughness = m.Roughness;
-            slot.Emission = m.Emission;
+            var slot = Actor.MaterialSlots[i] = m.CreateSlot(Decode, () => Orm(Key(m)));
+            if (slot.Animation is { } motion && (motion.Scroll != Vector2.Zero || motion.Rotation != 0 || motion.PulseHz != 0) ||
+                slot.Shader != null && m.Engine?.Graphs.GetValueOrDefault(0)?.Nodes.Any(n => n.Kind is
+                    SurfaceNodeKind.Time or SurfaceNodeKind.Panner or SurfaceNodeKind.Rotator or SurfaceNodeKind.KeyTrack or
+                    SurfaceNodeKind.Custom or SurfaceNodeKind.Function) == true) Animated = true;
             var toon = m.Toon ?? ToonSettings.ForName(m.Name);
             var kind = toon.Resolve(m.Name);
             slot.Toon = m.Toon == null && kind == ToonMaterialKind.Generic ? null :
                 toon.Kind == kind ? toon : toon with { Kind = kind };
-            slot.AlphaMode = m.Alpha switch
-            {
-                AlphaMode.BLEND => MaterialAlphaMode.Blend,
-                AlphaMode.MASK => MaterialAlphaMode.Mask,
-                _ => MaterialAlphaMode.Opaque
-            };
-            slot.AlphaCutoff = m.AlphaCutoff;
-            slot.DoubleSided = m.DoubleSided;
-            slot.Albedo = Decode(m.Albedo);
-            slot.Normal = Decode(m.Normal);
-            slot.NormalStrength = m.NormalScale;
-            slot.Orm = Orm(Key(m));
         }
     }
 }

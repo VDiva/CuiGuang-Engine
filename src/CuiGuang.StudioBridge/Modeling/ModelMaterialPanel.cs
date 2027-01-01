@@ -91,7 +91,7 @@ internal sealed partial class ModelStudio
         bool assign = view.Face >= 0;
         Edit(() =>
         {
-            activeSlot = model.AddMaterial(material);
+            activeSlot = model.AddMaterial(material.AsEngine());
             if (assign) model.AssignMaterial(activeSlot, view.Face, view.PartMode);
         }, assign ? "已新建材质并分配给当前选区。" : "已新建材质。可分配给整模，或先点选网格再选此槽。");
     }
@@ -106,6 +106,7 @@ internal sealed partial class ModelStudio
     void ChangeMaterial(ModelMaterial next)
     {
         if (next == CurrentMaterial) { view.RefreshMaterials(); return; }
+        next = CurrentMaterial.ApplyEdits(next).AsEngine();
         Edit(() => model.Materials[activeSlot] = next, "已更新材质 · " + next.Name, materialOnly: true);
     }
 
@@ -113,7 +114,7 @@ internal sealed partial class ModelStudio
     void PreviewMaterial(ModelMaterial preview)
     {
         var old = CurrentMaterial;
-        try { model.Materials[activeSlot] = preview; view.RefreshMaterials(); }
+        try { model.Materials[activeSlot] = old.ApplyEdits(preview); view.RefreshMaterials(); }
         finally { model.Materials[activeSlot] = old; }
     }
 
@@ -136,18 +137,6 @@ internal sealed partial class ModelStudio
             if (e.Canceled) { view.RefreshMaterials(); RefreshPanel(); }
             else Guard(() => ChangeMaterial(change((float)slider.Value)));
         }));
-    }
-
-    void PickColor()
-    {
-        var m = CurrentMaterial;
-        string hex = ModelMaterial.Hex(m.BaseColor);
-        ModelMaterial Recolor(string value)
-        {
-            var rgb = ModelMaterial.ParseColor(value);
-            return m with { BaseColor = rgb with { W = m.BaseColor.W } };
-        }
-        PickMaterialColor("#" + hex[3..], Recolor);
     }
 
     void PickMaterialColor(string initial, Func<string,ModelMaterial> recolor)
@@ -243,12 +232,33 @@ internal sealed partial class ModelStudio
         Duo(actions,assign,Command("应用整模","", () => ApplySlot(true),tip:"应用到整模，覆盖所有面的材质分配"));
         actions.Children.Add(Note(view.Face < 0 ? "点选面或部件后，新建材质即可单独上色。" :
             $"当前选区使用「{model.Materials[model.FaceMaterials[view.Face]].Name}」。修改材质会影响共用该槽的面。"));
-        Section(actions, "表面预设");
         var m = CurrentMaterial;
+        Section(actions, "引擎材质");
+        actions.Children.Add(Command("选择材质或实例…", "import", () => ChooseMaterial(false),
+            tip: "用 .cgmat 或 .cgmi 替换当前槽，可选择源材质槽"));
+        actions.Children.Add(Wrap("从资源新增槽…", () => ChooseMaterial(true)));
+        actions.Children.Add(Command("另存为 .cgmat…", "save", SaveMaterial,
+            tip: "将当前槽和材质图保存成可在项目中复用的引擎材质"));
+        if (m.Source != null && projectRoot != null)
+        {
+            Duo(actions, Wrap("重读源槽", () => RefreshSource(false)), Command("编辑源文件…", "",
+                () => RefreshSource(true), tip:"编辑项目共享材质或实例。保存后重读当前槽，模型撤销不会撤销源文件。"));
+            actions.Children.Add(Note($"源槽 {(long)m.Source.Slot + 1} · 模型保存内嵌副本。重读会替换当前槽的本地修改。"));
+        }
+        if (!painting) QuickFinishes(m);
+        SlotPanel(m);
+    }
+
+    void QuickFinishes(ModelMaterial m)
+    {
         var presets = new UniformGrid { Columns = 2 };
         foreach (var preset in RobotModel.Finishes)
         {
-            var button = Wrap("", () => ChangeMaterial(preset with { Name = m.Name, Toon = m.Toon }));
+            var button = Wrap("", () =>
+            {
+                var next = preset with { Name = m.Name, Toon = m.Toon };
+                ChangeMaterial(next.AsEngine());
+            });
             button.Content = Row(Chip(preset.BaseColor,12),Text(preset.Name,Fg,12).Margin(4,0,0,0));
             button.ToolTip = "点击替换当前材质，或拖至模型表面应用";
             Point? pressed=null;
@@ -261,14 +271,15 @@ internal sealed partial class ModelStudio
             };
             presets.Children.Add(button);
         }
-        actions.Children.Add(presets);
-        actions.Children.Add(Command("生成旧漆磨损", "sliders", () => ChangeMaterial(ModelPatina.Weather(m)),
+        var quick = new StackPanel();
+        quick.Children.Add(presets);
+        quick.Children.Add(Command("生成旧漆磨损", "sliders", () => ChangeMaterial(ModelPatina.Weather(m)),
             tip:"用程序生成的磨损覆盖当前基础色贴图，可撤销"));
-        actions.Children.Add(Command("导入项目材质…","import", () =>
-        {
-            var dialog = new OpenFileDialog { InitialDirectory = assets, Filter = "淬光材质和实例|*.cgmat;*.cgmi" };
-            if (dialog.ShowDialog(this) == true) NewSlot(ModelMaterial.FromAsset(dialog.FileName, projectRoot));
-        }, tip:"把项目材质首槽的颜色、贴图和表面参数复制到新材质"));
+        actions.Children.Add(new Expander { Header = "快速换色与磨损", Content = quick, Foreground = B(Soft), Margin = new(4,8,4,0) });
+    }
+
+    void SlotPanel(ModelMaterial m)
+    {
         var counts = new int[model.Materials.Count];
         foreach (int index in model.FaceMaterials) counts[index]++;
         Section(inspector,$"材质槽   {model.Materials.Count}");
@@ -290,15 +301,18 @@ internal sealed partial class ModelStudio
         };
         inspector.Children.Add(slots);
         if(painting){PaintPanel();return;}
+        inspector.Children.Add(Command("打开材质编辑器…", "material", () => EditSurface(false), true,
+            "使用引擎材质图编辑当前槽。应用后可在模型中撤销，不会写入源文件。"));
         var create = Command(view.Face >= 0 ? "新建并分配" : "新建材质", "plus",
-            () => NewSlot(m with { Name = $"材质 {model.Materials.Count+1}" }), true, "复制当前材质，有选区时会自动分配");
+            () => EditSurface(true), tip:"用引擎材质编辑器创建材质，有选区时会自动分配");
         var remove = Command("移除", "trash", () => Edit(() =>
         {
             model.RemoveMaterial(activeSlot);
             activeSlot = 0;
         }, "已移除材质，受影响的面使用首个材质槽。"), tip:"移除材质，使用此槽的面将改用首槽");
         remove.IsEnabled = counts.Length > 1;
-        Duo(inspector,create,remove);
+        Duo(inspector, create, Wrap("复制当前槽", () => NewSlot(m with { Name = $"材质 {model.Materials.Count+1}" })));
+        inspector.Children.Add(remove);
         var name = Field(m.Name);
         void Rename()
         {
@@ -309,24 +323,15 @@ internal sealed partial class ModelStudio
         name.KeyDown += (_,e) => { if (e.Key == Key.Enter) { e.Handled = true; Guard(Rename); } };
         inspector.Children.Add(Docked(null, Wrap("改名",Rename), name));
 
-        if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon) ToonPanel(m);
-        Section(inspector, "表面");
-        var swatch = Wrap("",PickColor);
-        swatch.Content = Row(Chip(m.BaseColor,18), Text("#"+ModelMaterial.Hex(m.BaseColor)[3..]).Margin(9,0,0,0));
-        swatch.ToolTip = "点击调色，拖动时实时预览";
-        inspector.Children.Add(Docked(Text("基础色",Soft).Margin(4,0,16,0),null,swatch));
-        MaterialSlider("金属度",m.Metallic,v=>m with {Metallic=v});
-        MaterialSlider("粗糙度",m.Roughness,v=>m with {Roughness=v});
-        MaterialSlider("自发光",m.Emission,v=>m with {Emission=v},16);
-        var alpha = new ComboBox { ItemsSource = new[]{"不透明","透明混合","透明裁剪"}, Margin = new(2),
-            SelectedIndex = m.Alpha == AlphaMode.BLEND ? 1 : m.Alpha == AlphaMode.MASK ? 2 : 0 };
-        alpha.SelectionChanged += (_,_) => Guard(() => ChangeMaterial(m with
-            { Alpha = alpha.SelectedIndex switch { 1 => AlphaMode.BLEND, 2 => AlphaMode.MASK, _ => AlphaMode.OPAQUE } }));
-        inspector.Children.Add(Docked(null, Wrap("双面",()=>ChangeMaterial(m with { DoubleSided=!m.DoubleSided }),m.DoubleSided),alpha));
+        var graph = m.Engine?.Graphs.GetValueOrDefault(0);
+        inspector.Children.Add(Note(graph == null
+            ? "在材质编辑器中调整颜色、金属度、粗糙度、透明模式和双面渲染。"
+            : $"材质图 · {graph.Nodes.Count} 个节点{(m.Engine!.Slots[0].Shader != null ? " · 实时着色器" : "")}"));
         if (m.Alpha != AlphaMode.OPAQUE)
             MaterialSlider("不透明度",m.BaseColor.W,v=>m with {BaseColor=m.BaseColor with { W=v }});
-        if (m.Alpha == AlphaMode.MASK) MaterialSlider("裁剪阈值",m.AlphaCutoff,v=>m with {AlphaCutoff=v});
+        if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon) ToonPanel(m);
         Section(inspector,"贴图");
+        if (graph != null) inspector.Children.Add(Note("替换贴图会断开对应的材质图输出。可在材质编辑器内编辑贴图节点。"));
         TextureField("基础色",m.Albedo,t=>m with {Albedo=t},"RGB 底色，A 不透明度");
         TextureField("法线",m.Normal,t=>m with {Normal=t},"切线空间法线");
         TextureField("金属粗糙",m.MetallicRoughness,t=>m with {MetallicRoughness=t},"G 粗糙度，B 金属度");

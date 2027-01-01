@@ -76,7 +76,12 @@ public sealed partial class Renderer
     /// <summary>Blocking path for thumbnails and tests. Pixels are borrowed until the next render.</summary>
     public byte[] Render(Scene scene, RenderFrame frame)
     {
-        return ReadPixels(DrawScene(scene, frame));
+        try { return ReadPixels(DrawScene(scene, frame)); }
+        catch (SharpGen.Runtime.SharpGenException ex)
+        {
+            CheckDeviceLost(ex.ResultCode);
+            throw;
+        }
     }
 
     private byte[] ReadPixels(ID3D11Texture2D source)

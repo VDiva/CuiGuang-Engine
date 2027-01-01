@@ -7,16 +7,20 @@ public sealed partial class Physics
 {
     // A rigid body owns one transform. Solids determine mobility even when a sensor
     // precedes them in the component list. A triangle mesh is always a fixed surface.
-    internal static ColliderComponent? PrimaryCollider(GameObject obj)
+    internal static ColliderComponent? PrimaryCollider(GameObject obj) => PrimaryCollider(obj, out _);
+
+    static ColliderComponent? PrimaryCollider(GameObject obj, out bool multiple)
     {
-        ColliderComponent? sensor = null;
+        multiple = false;
+        ColliderComponent? primary = null;
         foreach (var component in obj.Components)
             if (component is ColliderComponent { Enabled: true } col)
             {
-                if (!col.Trigger) return col;
-                sensor ??= col;
+                if (primary != null) multiple = true;
+                if (primary == null || primary.Trigger && !col.Trigger) primary = col;
+                if (multiple && !primary.Trigger) break;
             }
-        return sensor;
+        return primary;
     }
 
     internal static RigidBodyComponent? MovableBody(GameObject obj)

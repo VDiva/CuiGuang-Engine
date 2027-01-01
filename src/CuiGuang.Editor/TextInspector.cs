@@ -65,18 +65,9 @@ partial class Studio
             }
             else if (field.Name == "FontFile")
             {
-                var pick = Btn(style.FontFile ?? "选择字体…",UiTextInspector.FontHint,()=>{});
-                pick.Click += (_,_) =>
-                {
-                    var root = ProjectRoot ?? "";
-                    var fonts = UiTextInspector.FontFiles(root).ToArray();
-                    if (fonts.Length == 0) { Log("请先将 TTF 或 OTF 字体放到项目 Assets 文件夹。"); return; }
-                    Menu(pick,fonts.Select(name => (name,"",(Action)(()=>ProjectAction(()=>
-                        Save(UiTextInspector.Embed(style,root,name)))))).ToArray());
-                };
-                var clear = Tool("close","移除嵌入字体",()=>Save(UiTextInspector.Embed(style,"",null)),25);
-                clear.IsEnabled = style.FontData != null;
-                Property(settings,field.Caption,Docked(null,clear,pick));
+                FileField(settings, field.Caption, style.FontFile, [".ttf", ".otf"], path =>
+                    Save(UiTextInspector.Embed(style, ProjectRoot ?? "",
+                        path == null ? null : Path.GetRelativePath(project!.AssetRoot, path))), hint: UiTextInspector.FontHint);
             }
             else
                 Field(settings,field.Caption,field.Property.GetValue(style)!,value=>hud.Typography=(UiTextStyle)value,

@@ -9,6 +9,7 @@ internal static partial class FbxWriter
     {
         readonly Dictionary<int,long> materialIds = [];
         readonly Dictionary<Image,long> textureIds = [];
+        long materialBytes;
         long MaterialId(Material? material)
         {
             int index = material?.LogicalIndex ?? -1;
@@ -49,6 +50,19 @@ internal static partial class FbxWriter
             props.Property("cuiguangAlphaMode","int",material?.Alpha switch
                 { AlphaMode.MASK => 1, AlphaMode.BLEND => 2, _ => 0 },"Integer","U");
             props.Property("cuiguangAlphaCutoff","double",(double)(material?.AlphaCutoff ?? .5f),"Number","U");
+            // FBX readers can use the standard channels above. Keep the native
+            // graph and maps as a binary user property without base64 expansion.
+            if (Core.EmbeddedMaterial.Read(material) is { } data)
+            {
+                if ((materialBytes += data.Length) > 128L << 20)
+                    throw new InvalidDataException("FBX 内嵌材质超过 128 MiB。");
+                props.Add("P", "cuiguangMaterial", "Blob", "", "U", data.Length).Add("BinaryData", data);
+                if (Core.EmbeddedMaterial.ReadSource(material) is { } link)
+                {
+                    props.Add("P", "cuiguangSourceId", "Blob", "", "U", 16).Add("BinaryData", link.Id.ToByteArray());
+                    props.Property("cuiguangSourceSlot", "int", link.Slot, "Integer", "U");
+                }
+            }
             ConnectTexture(diffuse,"DiffuseColor");
             ConnectTexture(normal,"NormalMap");
             ConnectTexture(emission,"EmissiveColor");

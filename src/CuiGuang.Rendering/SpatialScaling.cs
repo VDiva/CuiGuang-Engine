@@ -17,18 +17,37 @@ public sealed partial class Renderer
     public int InternalWidth => _width;
     public int InternalHeight => _height;
 
-    private RenderFrame PrepareScale(RenderFrame frame, RenderPipelineAsset asset)
+    private ResolutionController _resolution;
+    private bool _dynamicTiming;
+
+    private RenderFrame PrepareScale(RenderFrame frame, RenderPipelineAsset asset, bool gameView)
     {
         if (frame.Width is <1 or >16384 || frame.Height is <1 or >16384)
             throw new ArgumentOutOfRangeException(nameof(frame),"Invalid D3D11 viewport dimensions.");
         _resizeOutput = _outputWidth!=frame.Width || _outputHeight!=frame.Height;
         _outputWidth=frame.Width;
         _outputHeight=frame.Height;
-        if (asset.RenderScale>=1 || _captureOnly || _stillSample!=0 || frame.TransparentBackground ||
+        bool auto = gameView && !IsSoftware && asset.DynamicResolution != null;
+        if (!auto || _resizeOutput) _resolution = default;
+        _dynamicTiming = false;
+        if (!auto && asset.RenderScale >= 1) return frame;
+        if (_captureOnly || _stillSample!=0 || frame.TransparentBackground ||
             frame.ViewMode!=SceneViewMode.Lit || frame.Wireframe || ParticleOverdraw ||
-            _frameCamera?.Get<PixelPerfectCameraComponent>() != null) return frame;
-        int width = Math.Max(1,(int)Math.Round(frame.Width*asset.RenderScale));
-        int height = Math.Max(1,(int)Math.Round(frame.Height*asset.RenderScale));
+            _frameCamera?.Get<PixelPerfectCameraComponent>() != null)
+        {
+            _resolution = default;
+            return frame;
+        }
+        float scale = asset.RenderScale;
+        if (auto)
+        {
+            _dynamicTiming = true;
+            var sample = LastGpuTiming.GetValueOrDefault();
+            scale = _resolution.Update(asset, _frameNumber, sample.Frame, sample.Total);
+        }
+        if (scale >= 1) return frame;
+        int width = Math.Max(1,(int)Math.Round(frame.Width*scale));
+        int height = Math.Max(1,(int)Math.Round(frame.Height*scale));
         return frame with { Width=width, Height=height };
     }
 

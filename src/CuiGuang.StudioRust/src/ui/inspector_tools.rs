@@ -101,6 +101,9 @@ impl Studio {
                 let display = field.options.as_ref().zip(field.option_labels.as_ref())
                     .and_then(|(options,labels)| labels.get(options.iter().position(|item| item==&text)?))
                     .cloned().unwrap_or(text);
+                let display = if field.kind.starts_with("asset:") {
+                    asset_field::file_label(&field.kind, &display)
+                } else { display };
                 body = body.child(pair(property_caption(component,field), display));
             }
         }

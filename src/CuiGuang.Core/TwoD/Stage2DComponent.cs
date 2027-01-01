@@ -40,6 +40,7 @@ public sealed class Stage2DComponent : GameComponent
 
     public override void Start(GameObject owner)
     {
+        if (string.IsNullOrEmpty(Asset)) return;
         using var input = Resources.OpenStream(Asset);
         stage = Stage.Read(input);
         actor.Reset(stage);

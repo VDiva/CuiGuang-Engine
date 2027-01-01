@@ -340,22 +340,29 @@ internal sealed partial class ModelStudio
             try {act();}
             catch(Exception e) {Finish(true);Tell(e.GetBaseException().Message,true);}
         }
+        static string? DroppedMaterial(IDataObject data) =>
+            data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } files &&
+                System.IO.Path.GetExtension(files[0]).ToLowerInvariant() is ".cgmat" or ".cgmi" ? files[0] : null;
         view.AllowDrop=true;
         view.DragOver+=(_,e)=>
         {
-            e.Effects=stage==Stage.Material && !busy && e.Data.GetDataPresent("CuiGuang.SurfacePreset") ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effects=stage==Stage.Material && !busy && (e.Data.GetDataPresent("CuiGuang.SurfacePreset") || DroppedMaterial(e.Data) != null) ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled=true;
         };
         view.Drop+=(_,e)=>Guard(()=>
         {
-            if(stage!=Stage.Material || e.Data.GetData("CuiGuang.SurfacePreset") is not string name ||
-                view.Pick(e.GetPosition(view)) is not {} hit || !RobotModel.Finishes.Any(m=>m.Name==name))return;
-            var preset=RobotModel.Finishes.First(m=>m.Name==name);
-            Edit(()=>
+            if (stage != Stage.Material || view.Pick(e.GetPosition(view)) is not { } hit) return;
+            void Assign(ModelMaterial material) => Edit(() =>
             {
-                activeSlot=model.AddMaterial(preset);view.SelectFace(hit.Face);
-                model.AssignMaterial(activeSlot,hit.Face,view.PartMode);
-            },"已把材质预设分配给命中面或部件。");
+                activeSlot = model.AddMaterial(material);
+                view.SelectFace(hit.Face);
+                model.AssignMaterial(activeSlot, hit.Face, view.PartMode);
+            }, "已把材质分配给命中面或部件。");
+            if (DroppedMaterial(e.Data) is { } file)
+                MaterialDialog(() => { if (PickMaterial(file) is { } material) Assign(material); });
+            else if (e.Data.GetData("CuiGuang.SurfacePreset") is string name &&
+                RobotModel.Finishes.FirstOrDefault(m => m.Name == name) is { } preset)
+                Assign(preset.AsEngine());
         });
         view.MouseDown+=(_,e)=>Pointer(()=>Begin(e.GetPosition(view),e.ChangedButton));
         view.MouseUp+=(_,_)=>Pointer(()=>{if(!modalTransform)Finish(false);});

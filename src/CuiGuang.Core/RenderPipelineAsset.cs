@@ -16,6 +16,9 @@ public enum MaterialFiltering { Trilinear, Anisotropic4, Anisotropic8, Anisotrop
 [JsonConverter(typeof(JsonStringEnumConverter<RenderPipelinePreset>))]
 public enum RenderPipelinePreset { BuiltIn, URP, HDRP, Toon }
 
+/// <summary>GPU budget for native game views. RenderScale remains the upper limit.</summary>
+public sealed record DynamicResolutionSettings(int TargetFps = 60, float MinimumScale = .75f);
+
 /// <summary>Desktop pipeline settings shared by the editor viewport and Windows player.</summary>
 public sealed record RenderPipelineAsset
 {
@@ -24,6 +27,8 @@ public sealed record RenderPipelineAsset
     public RenderPerformance PerformanceMode { get; init; }
     /// <summary>Internal resolution as a fraction of output resolution. HUD and editor tools stay native.</summary>
     public float RenderScale { get; init; } = 1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DynamicResolutionSettings? DynamicResolution { get; init; }
     public bool WaterReflections { get; init; } = true;
     public bool Weather { get; init; } = true;
     public bool PostProcessing { get; init; } = true;
@@ -68,6 +73,13 @@ public sealed record RenderPipelineAsset
         if (!Enum.IsDefined(PerformanceMode)) throw new InvalidDataException("请选择有效的帧率与画质档位。");
         if (!float.IsFinite(RenderScale) || RenderScale is < .5f or > 1)
             throw new InvalidDataException("渲染比例应为 50% 到 100%。");
+        if (DynamicResolution is { } dynamic)
+        {
+            if (dynamic.TargetFps is not (30 or 60 or 90 or 120))
+                throw new InvalidDataException("动态分辨率的目标帧率应为 30、60、90 或 120。");
+            if (!float.IsFinite(dynamic.MinimumScale) || dynamic.MinimumScale < .5f || dynamic.MinimumScale > RenderScale)
+                throw new InvalidDataException("动态分辨率的下限应在 50% 与渲染比例之间。");
+        }
         if (!Enum.IsDefined(Filtering)) throw new InvalidDataException("不支持此材质过滤模式。");
     }
 }

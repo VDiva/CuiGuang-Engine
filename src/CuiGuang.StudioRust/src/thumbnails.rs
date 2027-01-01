@@ -121,6 +121,7 @@ impl Cache {
                     | "cgmat"
                     | "cgmi"
                     | "cganim"
+                    | "cgrig2d"
                     | "cgfx"
                     | "cgstate"
             )

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
@@ -291,14 +292,15 @@ internal sealed partial class UiPrefabDesigner
         {
             if (widget.Kind is UiKind.Image or UiKind.RawImage)
             {
-                properties.Children.Add(Btn(widget.PictureName ?? "选择图片…","嵌入 PNG / JPEG / BMP", () =>
+                Field("图像", new Studio.FileReference(project, "图像",
+                    widget.PictureName ?? (widget.Picture != null ? "内嵌图像" : null),
+                    [".png", ".jpg", ".jpeg", ".bmp"], path => Edit(() =>
                 {
-                    var dialog = new Microsoft.Win32.OpenFileDialog { Filter = "图像|*.png;*.jpg;*.jpeg;*.bmp",
-                        InitialDirectory = project?.AssetRoot ?? "" };
-                    if (dialog.ShowDialog(Window.GetWindow(content)) == true)
-                        Edit(() => UiPictureAsset.AssignFile(widget,dialog.FileName));
-                }));
-                if (widget.Picture != null) properties.Children.Add(Btn("移除图片", "", () => Edit(() => UiPictureAsset.Assign(widget,"",null))));
+                    if (path == null) UiPictureAsset.Assign(widget, "", null);
+                    else if (project != null && Studio.FileReference.InProject(project, path))
+                        UiPictureAsset.Assign(widget, project.Root, Path.GetRelativePath(project.AssetRoot, path));
+                    else UiPictureAsset.AssignFile(widget, path);
+                }), message => Notice(message, true), embedded: true, hint: "图像将保存在预制体中"));
             }
             foreach (string name in SceneObjectFactory.WidgetProperties(widget.Kind))
             {
@@ -347,13 +349,10 @@ internal sealed partial class UiPrefabDesigner
             if (f.Name == "FontFile")
             {
                 if (project == null) continue;
-                properties.Children.Add(Btn(style.FontFile ?? "嵌入项目字体…",UiTextInspector.FontHint, () =>
-                {
-                    var dialog = new Microsoft.Win32.OpenFileDialog { InitialDirectory=project.AssetRoot, Filter="项目字体|*.ttf;*.otf" };
-                    if (dialog.ShowDialog(Window.GetWindow(content)) == true)
-                        Edit(() => hud.Typography = UiTextInspector.Embed(style,project.Root,
-                            System.IO.Path.GetRelativePath(project.AssetRoot,dialog.FileName).Replace('\\','/')));
-                }));
+                Field(f.Caption, new Studio.FileReference(project, f.Caption, style.FontFile, [".ttf", ".otf"],
+                    path => Edit(() => hud.Typography = UiTextInspector.Embed(style, project.Root,
+                        path == null ? null : Path.GetRelativePath(project.AssetRoot, path))),
+                    message => Notice(message, true), hint: UiTextInspector.FontHint));
                 continue;
             }
             void Set(object v) => hud.Typography = UiTextInspector.Change(style,f,v);

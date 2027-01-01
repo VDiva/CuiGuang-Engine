@@ -27,7 +27,7 @@ public sealed partial class Renderer
     public IReadOnlyList<string> PassNames => _graph?.Names ?? [];
 
     private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false, bool overlay = false,
-        SceneParticles? particles = null)
+        SceneParticles? particles = null, bool gameView = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_drawing) throw new InvalidOperationException("渲染阶段不能递归提交帧。");
@@ -47,7 +47,7 @@ public sealed partial class Renderer
                 if (asset.Path == RenderPath.Forward) ReleaseDeferred();
             }
             FrameData constants = default;
-            frame = PrepareScale(frame,asset);
+            frame = PrepareScale(frame,asset,gameView);
             ID3D11DepthStencilView? waves = null;
             bool capturedDepth = false;
             foreach (var step in _graph.Steps)

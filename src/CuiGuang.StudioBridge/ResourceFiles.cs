@@ -18,7 +18,7 @@ internal static class ResourceFiles
     internal static string Create(ProjectDatabase project,string directory,string name,string ext,string? material,
         LogicAsset? template = null)
     {
-        if (ext is not (".cgs" or ".cgmat" or ".cgmi" or ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".prefab" or ".csv")
+        if (ext is not (".cgs" or ".cgmat" or ".cgmi" or ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".prefab" or ".csv" or ".cgrig2d")
             && !Logic(ext) && !Classic(ext)) throw new InvalidDataException("不支持此资源类型。");
         if (name.EndsWith(ext,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("请输入不带文件扩展名的资源名。");
         if (!string.IsNullOrEmpty(material) && ext!=".cgmi") throw new InvalidDataException("只有材质实例可指定父材质。");
@@ -154,6 +154,7 @@ internal static class ResourceFiles
             case ".cgmi": new MaterialInstanceAsset { ParentId=parent }.Save(temp); break;
             case ".cgworld": new WorldAsset(WorldPlan.Generate(73)).Save(temp); break;
             case ".cgtimeline": new TimelineAsset(new TimelineComponent()).Save(temp); break;
+            case ".cgrig2d": Rig2D.Sample().Save(temp, overwrite:false); break;
             case ".cgui": new HudAsset([new HudComponent()]).Save(temp); break;
             case ".csv":
                 using (var csv=typeof(ResourceFiles).Assembly.GetManifestResourceStream("Items.csv")!)

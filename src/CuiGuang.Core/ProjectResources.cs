@@ -642,22 +642,32 @@ public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness
 
     public void Save(string path)
     {
-        Validate();
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             using (var file = File.Create(temp))
-            using (var stream = new GZipStream(file, CompressionLevel.Fastest))
-                JsonSerializer.Serialize(stream, this, Json);
+                WriteTo(file);
             File.Move(temp, path, true);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    internal void WriteTo(Stream file)
+    {
+        Validate();
+        using var stream = new GZipStream(file, CompressionLevel.Fastest, leaveOpen: true);
+        JsonSerializer.Serialize(stream, this, Json);
     }
 
     public static MaterialAsset Load(string path)
     {
         using var file = GameFiles.OpenRead(path);
         using var stream = new GZipStream(file, CompressionMode.Decompress);
+        return ReadJson(stream);
+    }
+
+    internal static MaterialAsset ReadJson(Stream stream)
+    {
         var result = JsonSerializer.Deserialize<MaterialAsset>(stream, Json);
         return result?.Validate() ?? throw new InvalidDataException("材质文件无效。");
     }

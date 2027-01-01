@@ -1,6 +1,30 @@
 use super::*;
 
 #[cfg(any(debug_assertions, feature = "test-probes"))]
+mod asset_drag;
+#[cfg(any(debug_assertions, feature = "test-probes"))]
+pub use asset_drag::{asset_clear_probe, asset_source_probe, asset_target_probe};
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn asset_source_probe(
+    _: &Studio, _: Option<&project::Entry>, _: &Context<Studio>,
+) -> Option<gpui::AnyElement> {
+    None
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+#[inline(always)]
+pub fn asset_target_probe(
+    _: &Studio, _: &document::Property, _: &Context<Studio>,
+) -> Option<gpui::AnyElement> {
+    None
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-probes")))]
+pub use asset_target_probe as asset_clear_probe;
+
+#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn slider_probe(
     studio: &Studio,
     component: &str,
@@ -244,6 +268,12 @@ pub struct Check {
 }
 
 impl Studio {
+    fn check_create_material(&mut self) {
+        let material = project::NewAsset::Resource(".cgmat");
+        self.begin_asset(material);
+        self.create_asset(material, "陶瓷".into());
+    }
+
     // Validate the actual protocol in order. Logs and intermediate frames do
     // not count as acknowledgements of structural edits.
     // Use the measured viewport bounds and normal GPUI pointer handlers. The
@@ -725,10 +755,27 @@ impl Studio {
                 let selected = self.session.selected_asset.unwrap();
                 let folder = self.session.assets.files[selected].path.clone();
                 assert!(folder.is_dir() && folder.ends_with("功能测试"));
-                self.session.assets.go(folder);
-                let material = project::NewAsset::Resource(".cgmat");
-                self.begin_asset(material);
-                self.create_asset(material, "陶瓷".into());
+                #[cfg(any(debug_assertions, feature = "test-probes"))]
+                {
+                    asset_drag::start(self, folder);
+                    stage = 240;
+                }
+                #[cfg(not(any(debug_assertions, feature = "test-probes")))]
+                {
+                    self.session.assets.go(folder);
+                    self.check_create_material();
+                    stage = 110;
+                }
+            }
+            #[cfg(any(debug_assertions, feature = "test-probes"))]
+            (240 | 243..=246 | 249 | 251..=253, "changed" | "nodeUpdated") if !self.session.busy => {
+                asset_drag::verify(self, test.stage);
+            }
+            #[cfg(any(debug_assertions, feature = "test-probes"))]
+            (254, "changed") => {
+                assert!(!self.doc.nodes[id].components.iter().any(|c| c == "DecalProjectorComponent"));
+                self.set_detail_filter(String::new());
+                self.check_create_material();
                 stage = 110;
             }
             (110, "changed") => {
@@ -1159,6 +1206,8 @@ impl Studio {
                     report.push_str("\nWorld viewport sculpt, foliage, spline creation, re-edit, cancel, delete, block placement, undo and mode exit passed.");
                     report.push_str("\nF6 compilation diagnostics, source line, prefab apply/revert, batch activation, keep transforms, DataAsset asset creation, UI bindings and F8 frame history passed.");
                     report.push_str("\nCanvas, EventSystem, projected UI handles, button, anchor preset click and composite undo passed.");
+                    #[cfg(any(debug_assertions, feature = "test-probes"))]
+                    report.push_str("\nAudio clip selection, project-to-inspector drag, exact normal map targeting, clear and undo passed.");
                     report.push_str("\nNew folder, material and linked instance, C# template, component popup dismissal and search, RequireComponent, slider drag and undo, field editing, prefab creation and reuse passed.");
                     if self.inspector.max_offset().y > px(1.) {
                         assert!(self.inspector.offset().y < px(0.));

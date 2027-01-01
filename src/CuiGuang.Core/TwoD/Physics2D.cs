@@ -88,22 +88,30 @@ public sealed class Physics2D
         public float Project(Vector2 axis) => Math.Abs(Vector2.Dot(axis, X)) * Half.X + Math.Abs(Vector2.Dot(axis, Y)) * Half.Y;
     }
 
-    void Add(GameObject owner, int order, Rigidbody2DComponent? body, Collider2DComponent collider, Vector2 center, Vector2 size)
+    void Add(GameObject owner, int order, Rigidbody2DComponent? body, Collider2DComponent collider,
+        (Vector2 Center, Vector2 Size)[]? runs = null, float tileSize = 1)
     {
         collider.Owner = owner;
+        // All solid runs of a tilemap share the same world axes for this step.
         var matrix = owner.World;
-        var x = new Vector2(matrix.M11, matrix.M12);
-        var y = new Vector2(matrix.M21, matrix.M22);
-        var scale = new Vector2(x.Length(), y.Length());
+        var u = new Vector2(matrix.M11, matrix.M12);
+        var v = new Vector2(matrix.M21, matrix.M22);
+        var scale = new Vector2(u.Length(), v.Length());
         if (!(scale.X > 1e-6f && scale.Y > 1e-6f)) return;
-        var offset = x * center.X + y * center.Y;
-        x /= scale.X;
-        y /= scale.Y;
-        var half = Vector2.Max(Vector2.Abs(size) * scale / 2, new Vector2(.0001f));
-        var extents = Vector2.Abs(x) * half.X + Vector2.Abs(y) * half.Y;
-        if (collider.Shape == CollisionShape2D.Circle)
-            half = extents = new Vector2(Math.Max(.0001f, collider.Radius * Math.Max(scale.X, scale.Y)));
-        shapes.Add(new(owner, order, body, collider, offset, half, x, y, extents));
+        var x = u / scale.X;
+        var y = v / scale.Y;
+        int count = runs?.Length ?? 1;
+        for (int i = 0; i < count; i++)
+        {
+            var center = runs == null ? collider.Offset : runs[i].Center * tileSize;
+            var size = runs == null ? collider.Size : runs[i].Size * tileSize;
+            var offset = u * center.X + v * center.Y;
+            var half = Vector2.Max(Vector2.Abs(size) * scale / 2, new Vector2(.0001f));
+            var extents = Vector2.Abs(x) * half.X + Vector2.Abs(y) * half.Y;
+            if (collider.Shape == CollisionShape2D.Circle)
+                half = extents = new Vector2(Math.Max(.0001f, collider.Radius * Math.Max(scale.X, scale.Y)));
+            shapes.Add(new(owner, order, body, collider, offset, half, x, y, extents));
+        }
     }
 
     internal void Step(PlaySession session, float dt)
@@ -114,7 +122,14 @@ public sealed class Physics2D
         for (int i = 0; i < objects.Count; i++)
         {
             var obj = objects[i];
-            if (obj.Components.Count == 0 || !obj.ActiveInHierarchy) continue;
+            // The public list can change in a 3D contact callback, even without a
+            // scene version change. Scan it once for owners without 2D components.
+            var components = obj.Components;
+            int first = 0;
+            while (first < components.Count &&
+                components[first] is not (Rigidbody2DComponent or Collider2DComponent or TilemapComponent))
+                first++;
+            if (first == components.Count || !obj.ActiveInHierarchy) continue;
             var body = obj.Get<Rigidbody2DComponent>();
             if (body != null)
             {
@@ -123,18 +138,19 @@ public sealed class Physics2D
                     body.Velocity = (body.Velocity + Gravity * (body.GravityScale * dt)) / (1 + dt * Math.Max(0, body.Drag));
                 moving.Add((obj, body));
             }
-            foreach (var component in obj.Components)
+            for (int j = first; j < components.Count; j++)
             {
+                var component = components[j];
                 if (component is Collider2DComponent { Enabled: true } col)
-                    Add(obj, i, body, col, col.Offset, col.Size);
-                else if (component is TilemapComponent { Enabled: true } map && (uint)map.SolidLayer < map.Layers)
-                    foreach (var (center, size) in map.SolidRuns())
-                        Add(obj, i, body, map.TerrainCollider, center * map.TileSize, size * map.TileSize);
+                    Add(obj, i, body, col);
+                else if (component is TilemapComponent { Enabled: true } map && (uint)map.SolidLayer < map.Layers &&
+                    map.SolidRuns() is { Length: > 0 } runs)
+                    Add(obj, i, body, map.TerrainCollider, runs, map.TileSize);
             }
         }
         int substeps = 1;
         bool canPair = false;
-        foreach (var shape in shapes)
+        foreach (ref readonly var shape in CollectionsMarshal.AsSpan(shapes))
         {
             canPair |= shape.Body != null || shape.Trigger;
             if (shape.Body is { } body)

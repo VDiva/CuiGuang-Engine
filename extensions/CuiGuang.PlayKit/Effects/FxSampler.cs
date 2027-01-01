@@ -17,12 +17,16 @@ public readonly record struct FxParticle(int Layer, int Id, float Age, float T, 
         float d=k<.001f?t:(1-MathF.Exp(-k*t))/k;
         var force=new Vector3(Motion.Wind,Motion.Gravity,0);
         float inertia=k<.001f?t*t*.5f:(t-d)/k;
-        float travel=Curve.Travel(t/Lifetime,SpeedPick)*Lifetime;
+        // Unit speed is the default. Its integral is the normalized age, including
+        // the endpoint clamp. Keep the same multiply by Lifetime for exact seeks.
+        float normalized=t/Lifetime;
+        float travel=(Curve.SpeedTimes==null && Curve.Shapes.Count==0 && Curve.Speed is [1,1,1,1,1]
+            ? Math.Min(normalized,1) : Curve.Travel(normalized,SpeedPick))*Lifetime;
         var position=Origin+Velocity*(k<.001f?travel:(1-MathF.Exp(-k*travel))/k)+force*inertia;
         if(Motion.Curl!=0)
             position+=new Vector3(MathF.Sin(Id+4*t),0,MathF.Cos(Id-4*t))*Math.Min(1,t*3)*Motion.Curl;
         // Evaluate at the requested age, including trail samples, without integrating previous frames.
-        if(Motion.Updates.Count==0)return Motion.Warp(position, t, t/Lifetime, Id);
+        if(Motion.Updates.Count==0)return Motion.Warp(position, t, normalized, Id);
         foreach(var update in Motion.Updates)
         {
             if(!update.Enabled || (update.Strength==0 && update.Kind!=FxUpdateKind.PlaneReflect))continue;
@@ -83,7 +87,7 @@ public readonly record struct FxParticle(int Layer, int Id, float Age, float T, 
                     break;
             }
         }
-        return Motion.Warp(position, t, t/Lifetime, Id);
+        return Motion.Warp(position, t, normalized, Id);
     }
 }
 
@@ -321,9 +325,81 @@ public static class FxSampler
     }
     internal static FxParticle Animate(FxGraph graph,float seconds,FxParticle particle)=>
         new Track(graph,particle.Layer,seconds).Apply(particle);
+    // Scene simulation can pull an output directly without allocating nested
+    // iterator objects or copying the particle through an intermediate event record.
+    internal struct LayerSamples
+    {
+        readonly Emitter output, parent;
+        readonly FxLayer? parentLayer;
+        readonly Track track;
+        readonly Schedule schedule;
+        readonly FxStats? stats;
+        readonly int layer, batch, end;
+        readonly float now, eventAge;
+        readonly Hit[]? hits;
+        int next, last;
+        Vector3 origin;
+
+        public LayerSamples(FxGraph graph,int layer,float seconds,FxStats? stats)
+        {
+            this.stats=stats;
+            this.layer=layer;
+            output=new Emitter(graph,layer);
+            track=new Track(graph,layer,seconds);
+            var e=output.Source;
+            bool child=e.ParentOutput>=0;
+            if(child && e.Trigger==FxTrigger.SceneHit)return;
+            parent=child?new Emitter(graph,e.ParentOutput):output;
+            parentLayer=child?graph.Layers[e.ParentOutput]:null;
+            batch=child?e.Children:1;
+            eventAge=child && e.Trigger==FxTrigger.Death?parent.Source.Lifetime:0;
+            now=seconds-parent.Source.Delay-eventAge-(child?e.Delay:0);
+            if(now<0)return;
+            schedule=new Schedule(parent.Source);
+            if(child && e.Trigger==FxTrigger.Plane)
+                hits=planes.GetValue(e,static _=>new PlaneEvents()).At(parent,schedule,now,e,stats,layer);
+            end=(hits?.Length??schedule.Count(now))*batch;
+            next=Math.Max(0,end-PerOutputLimit);
+            last=-1;
+            if(stats!=null && hits==null)stats.Requested[layer]=end-schedule.Count(now-e.Lifetime)*batch;
+        }
+
+        public bool TryNext(out FxParticle particle)
+        {
+            while(next<end)
+            {
+                int i=next++;
+                int index=i/batch;
+                if(hits!=null)
+                {
+                    var hit=hits[index];
+                    if(stats!=null)stats.Live[layer]++;
+                    var offset=parentLayer!.Translation(parent.Source.Delay+hit.Time);
+                    particle=track.Apply(output.Sample(hit.Id*batch+i%batch,hit.Time,now-hit.Time,hit.Position+offset)
+                        with {AnchorTime=parent.Source.Delay+schedule.Birth(hit.Id)});
+                    return true;
+                }
+                float birth=schedule.Birth(index);
+                float age=now-birth;
+                if(age<0 || age>=output.Source.Lifetime)continue;
+                if(parentLayer!=null && last!=index)
+                {
+                    origin=parent.Sample(index,birth,eventAge,default).Position()+
+                        parentLayer.Translation(parent.Source.Delay+birth+eventAge);
+                    last=index;
+                }
+                if(stats!=null)stats.Live[layer]++;
+                particle=track.Apply(output.Sample(i,birth,age,origin) with {AnchorTime=parent.Source.Delay+birth});
+                return true;
+            }
+            if(stats!=null)stats.Requested[layer]=Math.Max(stats.Requested[layer],stats.Live[layer]);
+            particle=default;
+            return false;
+        }
+    }
+
     public static IEnumerable<FxParticle> At(FxGraph graph,float seconds)=>At(graph,seconds,null);
-    public static IEnumerable<FxParticle> At(FxGraph graph,float seconds,FxStats? stats)=>At(graph,seconds,stats,null);
-    internal static IEnumerable<FxParticle> At(FxGraph graph,float seconds,FxStats? stats,Func<int,bool>? compact)
+    public static IEnumerable<FxParticle> At(FxGraph graph,float seconds,FxStats? stats)
     {
         stats?.Reset();
         if(seconds<0 || seconds>graph.Duration || !float.IsFinite(seconds))yield break;
@@ -333,55 +409,8 @@ public static class FxSampler
             long started=stats==null?0:System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-            var track=new Track(graph,layer,seconds);
-            var output=new Emitter(graph,layer);
-            var e=output.Source;
-            bool child=e.ParentOutput>=0;
-            if(child && e.Trigger==FxTrigger.SceneHit)continue;
-            var parent=child?new Emitter(graph,e.ParentOutput):output;
-            int batch=child?e.Children:1;
-            float eventAge=child && e.Trigger==FxTrigger.Death?parent.Source.Lifetime:0;
-            float now=seconds-parent.Source.Delay-eventAge-(child?e.Delay:0);
-            if(now<0)continue;
-            var schedule=new Schedule(parent.Source);
-            if(child && e.Trigger==FxTrigger.Plane)
-            {
-                var hits=planes.GetValue(e,static _=>new PlaneEvents()).At(parent,schedule,now,e,stats,layer);
-                int count=hits.Length*batch;
-                for(int j=Math.Max(0,count-PerOutputLimit);j<count;j++)
-                {
-                    var hit=hits[j/batch];
-                    if(stats!=null)stats.Live[layer]++;
-                    var offset=graph.Layers[e.ParentOutput].Translation(parent.Source.Delay+hit.Time);
-                    yield return track.Apply(output.Sample(hit.Id*batch+j%batch,hit.Time,now-hit.Time,hit.Position+offset)
-                        with {AnchorTime=parent.Source.Delay+schedule.Birth(hit.Id)});
-                }
-                continue;
-            }
-            int n=schedule.Count(now)*batch;
-            int start=Math.Max(0,n-PerOutputLimit);
-            if(stats!=null)stats.Requested[layer]=n-schedule.Count(now-e.Lifetime)*batch;
-            int last=-1;
-            Vector3 origin=default;
-            bool descriptor=!child && stats!=null && stats.Requested[layer]>=64 && compact?.Invoke(layer)==true;
-            for(int i=start;i<n;i++)
-            {
-                int index=i/batch;
-                float birth=schedule.Birth(index);
-                float age=now-birth;
-                if(age<0 || age>=e.Lifetime)continue;
-                if(child && last!=index)
-                {
-                    origin=parent.Sample(index,birth,eventAge,default).Position()+
-                        graph.Layers[e.ParentOutput].Translation(parent.Source.Delay+birth+eventAge);
-                    last=index;
-                }
-                if(descriptor)stats!.Live[layer]=Math.Min(stats.Requested[layer],PerOutputLimit);
-                else if(stats!=null)stats.Live[layer]++;
-                yield return track.Apply(output.Sample(i,birth,age,origin) with {AnchorTime=parent.Source.Delay+birth});
-                if(descriptor)break;
-            }
-            if(stats!=null)stats.Requested[layer]=Math.Max(stats.Requested[layer],stats.Live[layer]);
+                var samples=new LayerSamples(graph,layer,seconds,stats);
+                while(samples.TryNext(out var particle))yield return particle;
             }
             finally
             {

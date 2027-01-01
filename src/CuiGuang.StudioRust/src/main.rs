@@ -5,6 +5,7 @@ mod checks;
 mod classic;
 mod commands;
 mod debug_tools;
+mod diagnostics;
 mod document;
 mod flight;
 mod handles;
@@ -1494,6 +1495,7 @@ impl Studio {
 }
 
 fn main() {
+    diagnostics::install();
     let mut args = std::env::args().skip(1);
     let mut path = args.next().unwrap_or_default();
     let input = std::path::Path::new(&path);

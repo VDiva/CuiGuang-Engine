@@ -174,7 +174,7 @@ static partial class Program
         }
         catch (Exception e)
         {
-            Reply(new { kind = "error", message = e.GetBaseException().Message });
+            Reply(new { kind = "error", fatal = true, message = e.GetBaseException().Message });
             return 1;
         }
     }

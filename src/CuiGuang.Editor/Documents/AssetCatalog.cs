@@ -25,6 +25,7 @@ partial class Studio
         new(".cgclip", "动画序列", "动画与演出", "play", AssetFamily.Logic),
         new(".cgstate", "动画控制器", "动画与演出", "tree", AssetFamily.Logic),
         new(".cganim", "角色动画", "动画与演出", "game", AssetFamily.Play),
+        new(".cgrig2d", "2D 骨骼角色", "动画与演出", "tree", AssetFamily.Native),
         new(".cgtimeline", "时间轴", "动画与演出", "clock", AssetFamily.Creative),
         new(".cgui", "UI 界面", "界面与特效", "panels", AssetFamily.Creative),
         new(".cg2d", "2D 工程", "界面与特效", "frame", AssetFamily.Native),
@@ -61,6 +62,7 @@ partial class Studio
         {
             case { Family: AssetFamily.Play }: CreatePlayAsset(path); break;
             case { Extension: ".cg2d" }: Create2DAsset(path); break;
+            case { Extension: ".cgrig2d" }: Rig2D.Sample().Save(path, overwrite:false); break;
             case { Extension: ".xlsx" }: CreateSheetAsset(path); break;
             default: throw new NotSupportedException("无法创建此类型的资源  " + extension);
         }
@@ -169,6 +171,7 @@ partial class Studio
                 tree.Objects.Add(root); PrefabAsset.Save(tree, root, path); break;
             case ".cs": WriteNewScript(path); break;
             case ".cg2d": Create2DAsset(path); break;
+            case ".cgrig2d": Rig2D.Sample().Save(path, overwrite:false); break;
             case ".xlsx" when project != null && ProjectTables.InFolder(project.Root, path):
                 CuiGuang.Tables.FrameworkSheet.CreateTemplate(path); break;
             case ".csv" or ".xlsx": CreateSheetAsset(path); break;
@@ -192,6 +195,7 @@ partial class Studio
         AssetFamily.Play => EditPlayAsset(item),
         _ when item.Extension == ".prefab" => EditPrefab(item),
         _ when item.Extension == ".cg2d" => Edit2DAsset(item),
+        _ when item.Extension == ".cgrig2d" => EditRig2D(item),
         _ when item.Extension is ".xlsx" or ".csv" => EditSheetAsset(item),
         _ => EditText(item)
     };

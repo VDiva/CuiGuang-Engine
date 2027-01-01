@@ -29,6 +29,7 @@ internal static class SceneAssetApplication
                 if (animation.Subject == null) return World.FindMainCamera(scene) ?? throw new InvalidDataException("场景缺少摄像机。");
                 break;
             case ".cgui": HudAsset.Load(file.Path).Apply(target); break;
+            case ".cgrig2d": Skeleton2DComponent.Attach(target, file); break;
             case ".cganim": ApplyMotion(file, target); break;
             case ".cgbp" or ".cgclip" or ".cgstate" or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable":
                 return ApplyLogicAsset(file, target);
@@ -54,6 +55,7 @@ internal static class SceneAssetApplication
             TimelineComponent => [".cgtimeline"],
             HudComponent => [".cgui"],
             Stage2DComponent => [".cg2d"],
+            Skeleton2DComponent => [".cgrig2d"],
             PostProcessVolumeComponent => [".cgvolume"],
             ParticlesComponent => [".cgfx"],
             _ => []

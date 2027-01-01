@@ -88,6 +88,7 @@ partial class Studio
         switch (AssetKindOf(file.Extension)?.Family)
         {
             case AssetFamily.Native when file.Extension == ".cg2d": Stage2DComponent.Attach(obj,file); break;
+            case AssetFamily.Native when file.Extension == ".cgrig2d": Skeleton2DComponent.Attach(obj,file); break;
             case AssetFamily.Creative: obj = ApplyCreativeAsset(file, obj); break;
             case AssetFamily.Logic: obj = SceneAssetApplication.ApplyLogicAsset(file, obj); break;
             case AssetFamily.Play: ApplyPlayAsset(file, obj); break;

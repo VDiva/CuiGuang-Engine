@@ -8,6 +8,7 @@ Console.WriteLine($"Simulation backend = {NativeEngine.Backend}");
 if (args.Contains("--require-native") && !NativeEngine.Enabled)
     throw new InvalidOperationException("Missing native library");
 PhysicsTests.Run();
+CrowdTests.Run();
 AnimationTests.Run();
 Console.WriteLine("PASS simulation correctness");
 if (args.Contains("--check")) return;
@@ -26,6 +27,27 @@ static void Measure(string name, Action action, int frames, int warmup = 100)
     allocated = (GC.GetAllocatedBytesForCurrentThread() - allocated) / frames;
     Array.Sort(times);
     Console.WriteLine($"{name} n={frames} median={times[frames / 2]:F3}ms p95={times[(int)(frames * .95)]:F3}ms alloc={allocated}B/step");
+}
+
+if (args.Contains("--crowd"))
+{
+    // Measure the initial straight paths separately from periodic path replanning.
+    foreach (var (count, spacing) in new[] { (128, 2f), (512, 2f), (1024, 2f), (512, .6f) })
+    {
+        var crowd = new Scene();
+        crowd.AddObject(new GameObject("goal") { Position = new(0, 0, 200) });
+        for (int j = 0; j < count; j++)
+        {
+            var npc = new GameObject("agent") { Position = new((j % 32 - 16) * spacing, 0, j / 32 * spacing) };
+            npc.Add(new NavAgentComponent { Target = "goal" });
+            crowd.AddObject(npc);
+        }
+        using var play = new PlaySession(crowd);
+        play.Start();
+        Measure($"Crowd {count} spacing={spacing}", () => play.Step(1f / 60), 48, warmup: 18);
+        if (crowd.Objects[1].Position.Z <= 0) throw new InvalidOperationException("Crowd did not advance");
+    }
+    return;
 }
 
 if (args.Contains("--frame"))
@@ -82,11 +104,13 @@ for (int i = 0; i < 4096; i++)
     scene.Objects.Add(obj);
 }
 var shot = new RenderSnapshot();
+// Allow tiered compilation to settle before timing these short captures.
 Measure("Render snapshot 4096 mesh owners", () =>
 {
-    scene.Objects[0].MaterialSlots[0].Roughness += .001f;
+    var slot = scene.Objects[0].MaterialSlots[0];
+    slot.Roughness = slot.Roughness >= .95f ? .6f : slot.Roughness + .001f;
     shot.Capture(scene);
-}, 240);
+}, 240, warmup: 640);
 if (shot.Scene.Objects.Count != scene.Objects.Count ||
     shot.Scene.Objects[0].MaterialSlots[0].Roughness != scene.Objects[0].MaterialSlots[0].Roughness)
     throw new InvalidOperationException("Stale render snapshot");

@@ -99,7 +99,7 @@ internal sealed class ThumbnailWorker : IDisposable
                 Modeling.ModelImports.Read(Path.GetDirectoryName(root),source));
         // Prefabs and glTF can reference external geometry. Render them again after
         // invalidation and never reuse another project's relative references.
-        bool external = ext is ".prefab" or ".gltf" or ".fbx";
+        bool external = ext is ".prefab" or ".gltf" or ".fbx" or ".cgrig2d";
         if (external) key += "|" + source;
         string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CuiGuang", "Studio", "Thumbnails");
@@ -118,6 +118,11 @@ internal sealed class ThumbnailWorker : IDisposable
         BitmapSource preview;
         if (ext is ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp") preview = Texture(source);
         else if (ext == ".cgfx") preview = Particles(FxGraph.Load(source));
+        else if (ext == ".cgrig2d")
+        {
+            var rig = Rig2D.Load(source);
+            preview = Rig2DPreview.Render(rig, Path.GetDirectoryName(root)!, rig.Clips[0], 0, rig.Slots.Count == 0, Size);
+        }
         else if (ext == ".cgstate") preview = StateGraph((StateMachineAsset)LogicAsset.Load(source));
         else
         {

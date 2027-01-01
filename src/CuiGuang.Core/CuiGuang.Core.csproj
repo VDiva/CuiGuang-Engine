@@ -15,6 +15,7 @@
     <InternalsVisibleTo Include="SimulationBench" />
     <InternalsVisibleTo Include="SteamChecks" />
     <InternalsVisibleTo Include="CuiGuang.Editor" />
+    <InternalsVisibleTo Include="CuiGuang.Art" />
     <InternalsVisibleTo Include="CuiGuang.StudioBridge" />
     <InternalsVisibleTo Include="CuiGuang.PlayKit" />
     <InternalsVisibleTo Include="CuiGuang.WebPlayer" />

@@ -9,6 +9,7 @@ internal sealed record EditorPreferences
     public bool AutoBackup { get; init; } = true;
     public int BackupSeconds { get; init; } = 90;
     public bool ClearOnPlay { get; init; }
+    public bool SoftwareModelPreview { get; init; }
     // An empty path follows auto-detection. An IDE update can move a saved executable.
     public string ScriptEditor { get; init; } = "";
     public bool Grid { get; init; }

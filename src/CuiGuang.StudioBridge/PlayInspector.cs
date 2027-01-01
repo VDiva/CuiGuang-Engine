@@ -12,6 +12,8 @@ internal sealed partial class PlayInspector
     readonly Dictionary<GameObject,int> ids;
     readonly Dictionary<GameObject, Component[]> slots;
     public HashSet<int> Touched { get; } = [];
+    // Play-mode property polling must not rescan the project on every frame.
+    public ReferenceChoices.AssetFiles? AssetFiles { get; set; }
 
     public PlayInspector(PlaySession session, int selected = -1)
     {
@@ -71,8 +73,16 @@ internal sealed partial class StudioDocument
             return;
         }
         var matches = MatchingComponents(target,group,slot);
+        if (data.TryGetProperty("importMedia",out var import) && import.GetBoolean())
+        {
+            if (play != null || ProjectRoot.Length == 0 ||
+                SceneAssetField.Describe(target.Components[slot],name) is not { Kind: "AudioClip" or "VideoClip" } media)
+                throw new InvalidOperationException("请在项目编辑模式中将媒体文件拖到音频或视频剪辑字段。");
+            // Resolve every target first and make just one copy for a multi-object edit.
+            value = media.ImportMedia(ResourceDatabase(),value);
+        }
         foreach (var (obj,component) in matches)
-            properties.Set(component,name,value,ProjectRoot,Asset,play?.Session.Scene ?? Scene,obj,play);
+            properties.Set(component,name,value,ProjectRoot,Asset,play?.Session.Scene ?? Scene,obj,play,ResourceDatabase);
         if (play != null)
             foreach (var (obj,component) in matches) TrackPlayEdit(play,obj,component,name);
     }

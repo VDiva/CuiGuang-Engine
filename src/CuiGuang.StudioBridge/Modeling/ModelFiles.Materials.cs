@@ -46,6 +46,9 @@ internal static partial class ModelFiles
             }
             if (source.Toon != null) extras["cuiguangToon"] = source.Toon.ToJson();
             if (extras.Count != 0) material.Extras = extras;
+            if (source.Source is { } link) Core.EmbeddedMaterial.WriteSource(material, link.Id, link.Slot);
+            if (source.Engine is { } asset)
+                Core.EmbeddedMaterial.Write(material, Core.EmbeddedMaterial.Encode(asset));
         }
     }
 
@@ -74,6 +77,7 @@ internal static partial class ModelFiles
             var name = string.IsNullOrWhiteSpace(image.Name) ? $"贴图 {image.LogicalIndex+1}" : image.Name;
             return images[image] = new ModelTexture(name, data.Content.ToArray());
         }
+        var embedded = new Core.EmbeddedMaterial.Reader();
         foreach (var source in glb.LogicalMaterials)
         {
             var color = source.FindChannel("BaseColor") ?? source.FindChannel("Diffuse");
@@ -84,6 +88,14 @@ internal static partial class ModelFiles
             uvSets[source.LogicalIndex] = new[] { color, normal, mr, ao }
                 .FirstOrDefault(c => c?.Texture != null)?.TextureCoordinate ?? 0;
             var name = string.IsNullOrWhiteSpace(source.Name) ? $"材质 {source.LogicalIndex+1}" : source.Name;
+            if (embedded.Get(source) is { } engine)
+            {
+                var material = ModelMaterial.FromEngine(name, engine);
+                if (Core.EmbeddedMaterial.ReadSource(source) is { } link)
+                    material = material with { Source = new(link.Id, link.Slot) };
+                doc.Materials.Add(material);
+                continue;
+            }
             var tint = color?.Color ?? Vector4.One;
             doc.Materials.Add(new(name, tint,
                 mr?.GetFactor("MetallicFactor") ?? 0, mr?.GetFactor("RoughnessFactor") ?? .65f,

@@ -54,7 +54,7 @@ internal sealed class AssetIndex
             or ".wma" or ".ogg" or ".opus" or ".glb" or ".obj" or ".gltf" or ".bin" or ".bytes"
             or ".mp4" or ".m4v" or ".wmv" or ".avi" or ".aac" or ".flac" or ".mov"
             or ".mkv" or ".webm" or ".mpeg" or ".mpg" or ".ttf" or ".otf" or ".ktx2" or ".mtl"
-            or ".cgworld" or ".cgfx" or ".cganim" or ".cgplay" or ".cgphys" or ".cgnav" or ".cg2d"
+            or ".cgworld" or ".cgfx" or ".cganim" or ".cgplay" or ".cgphys" or ".cgnav" or ".cg2d" or ".cgrig2d"
             or ".cgdisplay" or ".cgaudio" or ".cginput" or ".cgr" or ".cgw" => typeof(byte[]),
         ".asset" => typeof(DataAsset),
         ".prefab" => typeof(PrefabAsset),

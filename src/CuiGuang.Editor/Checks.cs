@@ -65,6 +65,12 @@ partial class Studio
                 return;
             }
             var dir = Path.GetFullPath("work/check"); Directory.CreateDirectory(dir);
+            if (args.Contains("--asset-fields"))
+            {
+                CheckAssetFields(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args.Contains("--still"))
             {
                 var dialog = CreateStillDialog();
@@ -265,5 +271,59 @@ partial class Studio
             Application.Current.Shutdown(0);
         }
         catch (Exception ex) { Report(ex); }
+    }
+
+    void CheckAssetFields(string dir)
+    {
+        var db = project = ProjectDatabase.Create(Path.Combine(dir, $"References-{Guid.NewGuid():N}"));
+        var clip = Path.Combine(db.Folder("Audio"), "脚步声.WAV");
+        File.WriteAllBytes(clip, [0]); // Reference check only, never decoded.
+        var image = Path.Combine(db.Folder("Textures"), "角色.png");
+        WritePng(BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4), image);
+        db.Refresh();
+        ReplaceScene(World.CreateEditorScene(), null);
+        var target = new GameObject("音频和精灵");
+        var audio = target.Add(new AudioSourceComponent());
+        var sprite = target.Add(new SpriteRendererComponent());
+        scene.AddObject(target);
+        Select(target);
+
+        FileReference Slot(string label) => (FileReference)inspector.Children.OfType<StackPanel>()
+            .SelectMany(section => section.Children.OfType<DockPanel>())
+            .Single(row => row.Children[0] is TextBlock title && title.Text == label).Children[^1];
+        void Require(bool ok, string check)
+        {
+            if (!ok) throw new InvalidDataException("Asset field: " + check);
+        }
+        string clipName = SceneAssetField.Describe(audio, nameof(audio.File))!.Value.Caption;
+        var field = Slot(clipName);
+        var png = new DataObject(DataFormats.FileDrop, new[] { image });
+        Require(field.AllowDrop && !field.Transfer(png, true) && past.Count == 0, "reject a texture without undo");
+        try
+        {
+            CuiGuang.PlayKit.ArtAssetDrag.Path = clip;
+            var data = new DataObject(DragFormat, "asset");
+            Require(field.Transfer(data, false) && audio.File == "", "hover without editing");
+            Require(field.Transfer(data, true) && Runtime.RuntimeAssets.AudioPath(db.Root, audio.File) == clip &&
+                past.Count == 1, "assign project audio");
+        }
+        finally { CuiGuang.PlayKit.ArtAssetDrag.Path = null; }
+        var controls = (DockPanel)Slot(clipName).Child;
+        Require(((Button)controls.Children[^1]).Content is TextBlock name && name.Text == Path.GetFileName(clip),
+            "show only the filename");
+        ((Button)controls.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Require(audio.File == "", "clear");
+        Require(Slot("法线贴图").Transfer(png, true) && sprite.NormalTexture == "Assets/Textures/角色.png",
+            "initially null texture");
+        History(false);
+        History(false);
+        Require(selected.Get<SpriteRendererComponent>()!.NormalTexture == null &&
+            Runtime.RuntimeAssets.AudioPath(db.Root, selected.Get<AudioSourceComponent>()!.File) == clip, "undo changes");
+        var other = Path.Combine(db.Root, Path.GetFileName(clip));
+        File.WriteAllBytes(other, [1]);
+        Require(Slot(clipName).Transfer(new DataObject(DataFormats.FileDrop, new[] { other }), true) &&
+            Runtime.RuntimeAssets.AudioPath(db.Root, selected.Get<AudioSourceComponent>()!.File) is { } imported &&
+            imported != clip && File.ReadAllBytes(imported) is [1] && File.ReadAllBytes(clip) is [0],
+            "import external audio without overwriting an existing file");
     }
 }

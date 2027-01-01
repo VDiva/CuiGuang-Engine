@@ -6,8 +6,10 @@ using CuiGuang.Rendering;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Contains("--quality")) { RenderQualityChecks.Run(); return; }
+if (args.Contains("--instances")) { InstanceChecks.Run(); return; }
 if (args.Contains("--all-quality"))
 {
+    InstanceChecks.Run();
     FrameRateChecks.Run();
     RenderQualityChecks.Run();
     PostQualityChecks.Run();

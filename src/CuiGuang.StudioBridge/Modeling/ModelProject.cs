@@ -92,8 +92,21 @@ internal sealed record ModelProject(int Format,ModelDocument Mesh,Step[] Modifie
             JsonSerializer.Serialize(w,clip,options);
         }
     }
-    static readonly JsonSerializerOptions Options=new(){
-        IncludeFields=true,IgnoreReadOnlyProperties=true,Converters={new WeightCodec(),new ClipCodec()}};
+    // Use the engine's validated .cgmat codec, including graph source maps and
+    // shader restoration. The expansion budget is local to one project read.
+    sealed class MaterialCodec : JsonConverter<Core.MaterialAsset>
+    {
+        readonly Core.EmbeddedMaterial.Reader reader = new();
+        public override Core.MaterialAsset Read(ref Utf8JsonReader r, Type type, JsonSerializerOptions options) =>
+            reader.Decode(r.GetBytesFromBase64());
+        public override void Write(Utf8JsonWriter w, Core.MaterialAsset asset, JsonSerializerOptions options) =>
+            w.WriteBase64StringValue(Core.EmbeddedMaterial.Encode(asset));
+    }
+    static JsonSerializerOptions Options() => new()
+    {
+        IncludeFields = true, IgnoreReadOnlyProperties = true,
+        Converters = { new WeightCodec(), new ClipCodec(), new MaterialCodec() }
+    };
     public static ModelProject Read(string file)
     {
         using var input=File.OpenRead(file);
@@ -101,7 +114,7 @@ internal sealed record ModelProject(int Format,ModelDocument Mesh,Step[] Modifie
         if(archive.Entries.Count!=1 || archive.GetEntry("model.json") is not {} entry ||
            entry.Length>512L<<20)throw new InvalidDataException("无效工程或解压后超过 512 MiB。");
         using var stream=entry.Open();
-        var p=JsonSerializer.Deserialize<ModelProject>(stream,Options)??throw new InvalidDataException("空工程。");
+        var p=JsonSerializer.Deserialize<ModelProject>(stream,Options())??throw new InvalidDataException("空工程。");
         if(p.Format!=1 || p.Modifiers.Length>12 || p.Modifiers.Any(s=>s.Op is not ("mirror" or "subdivision" or "decimate" or "bevel" or "catmull" or "bend" or "twist" or "taper" or "lattice")
            || !float.IsFinite(s.Value) || (s.Op=="lattice" && (uint)s.Segments>=81)) || !float.IsFinite(p.Center.LengthSquared()+p.Yaw+p.Pitch+p.Span) ||
            p.Span<=0 || p.Stage is <0 or >8 || p.Page is <0 or >7 ||
@@ -134,7 +147,7 @@ internal sealed record ModelProject(int Format,ModelDocument Mesh,Step[] Modifie
             using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write))
             using(var zip=new ZipArchive(stream,ZipArchiveMode.Create))
             using(var output=zip.CreateEntry("model.json",CompressionLevel.Fastest).Open())
-                JsonSerializer.Serialize(output,this,Options);
+                JsonSerializer.Serialize(output,this,Options());
             var check=Read(temp);
             if(check.Mesh.FaceCount!=Mesh.FaceCount || check.Mesh.Clips.Count!=Mesh.Clips.Count)
                 throw new InvalidDataException("工程回读不匹配，未替换文件。");

@@ -18,6 +18,7 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
     (".cgclip", "动画序列", "动画与演出"),
     (".cgstate", "动画控制器", "动画与演出"),
     (".cganim", "角色动画", "动画与演出"),
+    (".cgrig2d", "2D 骨骼角色", "动画与演出"),
     (".cgtimeline", "时间轴", "动画与演出"),
     (".cgui", "UI 界面", "界面与特效"),
     (".cg2d", "2D 工程", "界面与特效"),
@@ -58,7 +59,7 @@ pub(crate) fn resource_label(extension: &str) -> Option<&'static str> {
 fn resource_icon(extension: &str) -> &'static str {
     match extension {
         ".cgs" | ".cgworld" | ".cgplay" | ".cgbt" => "layers",
-        ".cgstate" => "animation",
+        ".cgstate" | ".cgrig2d" => "animation",
         ".prefab" | ".cgphys" => "wire",
         ".cgmat" | ".cgmi" => "sphere",
         ".cgclip" => "play",
@@ -749,7 +750,7 @@ mod tests {
     fn classic_resources_have_distinct_extensions_and_native_templates() {
         let mut suffixes = std::collections::HashSet::new();
         let browser = Browser::default();
-        assert_eq!(RESOURCES.len(), 28);
+        assert_eq!(RESOURCES.len(), 29);
         for &(ext, label, group) in RESOURCES {
             assert!(suffixes.insert(ext));
             assert!(ext.starts_with('.') && !label.is_empty() && !group.is_empty());

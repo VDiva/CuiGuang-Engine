@@ -17,7 +17,7 @@ static class SettingsChecks
         var file = Path.Combine(root,"Library","test-prefs.json");
         var prefs = new EditorPreferences
         {
-            AutoBackup=false, RotateStep=30, InvertY=true, McpEnabled=false,
+            AutoBackup=false, RotateStep=30, InvertY=true, McpEnabled=false, SoftwareModelPreview=true,
             ScriptEditor=Path.Combine(root,"已移走的 IDE","Code.exe")
         };
         prefs.Save(file);
@@ -25,6 +25,7 @@ static class SettingsChecks
             "personal settings round trip preserves missing IDE and other preferences");
         File.WriteAllText(file,"{}");
         var legacy = EditorPreferences.Load(out _,file);
+        Require(!legacy.SoftwareModelPreview, "legacy settings retain hardware previews");
         Require(legacy.McpEnabled,"MCP default for existing profiles");
         Require(legacy.ScriptEditor=="","existing profiles default to automatic IDE detection");
         File.WriteAllText(file,"{ bad");
@@ -133,6 +134,9 @@ static class SettingsChecks
                                 Require(Find<ComboBox>("管线预设").SelectedIndex==(int)RenderPipelinePreset.URP &&
                                     Find<ComboBox>("渲染路径").SelectedIndex==(int)RenderPath.Deferred &&
                                     Find<CheckBox>("后处理").IsChecked==false, "reopen pipeline keeps manual overrides");
+                                Require(Equals(Find<ComboBox>("动态分辨率").SelectedItem,"90 FPS") &&
+                                    Find<ComboBox>("最低渲染比例") is { IsEnabled:true, SelectedItem:"75%" },
+                                    "reopen GPU budget and minimum scale");
                                 Find<TextBox>("搜索设置").Text="碰撞矩阵";
                                 window.UpdateLayout();
                                 Require(Find<CheckBox>("层碰撞 1,2") is { IsVisible:true, IsChecked:false } &&
@@ -147,6 +151,8 @@ static class SettingsChecks
                                 Require(Find<ComboBox>("管线预设").SelectedIndex==(int)RenderPipelinePreset.BuiltIn &&
                                     Find<ComboBox>("渲染路径").SelectedIndex==(int)RenderPath.Forward &&
                                     Find<CheckBox>("后处理").IsChecked==true, "reset to built-in pipeline");
+                                Require(Find<ComboBox>("动态分辨率").SelectedIndex==0 &&
+                                    !Find<ComboBox>("最低渲染比例").IsEnabled,"reset dynamic resolution");
                                 SelectSection("层管理");
                                 Require(Find<TextBox>("层名称 1").Text=="" && Find<TextBox>("层名称 31").Text=="",
                                     "reset layer names");
@@ -227,6 +233,15 @@ static class SettingsChecks
                                     if (choice==RenderPipelinePreset.HDRP) Capture("RenderPipeline.png");
                                 }
                                 path.SelectedIndex=1;
+                                var budget = Find<ComboBox>("动态分辨率");
+                                var minimumScale = Find<ComboBox>("最低渲染比例");
+                                Require(budget.SelectedIndex==0 && !minimumScale.IsEnabled,"default fixed resolution");
+                                budget.SelectedItem="90 FPS";
+                                Require(minimumScale.IsEnabled,"enable dynamic resolution floor");
+                                minimumScale.SelectedItem="85%";
+                                Find<ComboBox>("渲染比例").SelectedItem="75%";
+                                Require(Equals(minimumScale.SelectedItem,"75%"),"limit minimum to manual scale");
+                                Find<ComboBox>("渲染比例").SelectedItem="100%";
                                 Find<CheckBox>("水面反射").IsChecked=false;
                                 Find<CheckBox>("后处理").IsChecked=false;
                                 SelectSection("层管理");
@@ -284,6 +299,7 @@ static class SettingsChecks
                                     File.ReadAllBytes(Path.Combine(root,icon.Value)).SequenceEqual(File.ReadAllBytes(external)),
                                     "save project settings and selected startup scene");
                                 Require(ProjectSettings.Load(root).RenderPipeline is { Preset:RenderPipelinePreset.URP, Path:RenderPath.Deferred,
+                                    DynamicResolution: {TargetFps:90, MinimumScale:.75f},
                                     WaterReflections:false, Weather:true, PostProcessing:false, LightTiles:true },
                                     "save render path and independent pipeline features");
                                 var layers=ProjectSettings.Load(root).PhysicsLayers;

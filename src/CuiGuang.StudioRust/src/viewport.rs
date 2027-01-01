@@ -147,6 +147,9 @@ fn spawn_bridge(handle: HWND) -> io::Result<(mpsc::Sender<Value>, async_channel:
     thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                if event["deviceReset"] == true || event["fatal"] == true {
+                    crate::diagnostics::report(event["message"].as_str().unwrap_or("视口异常"));
+                }
                 if let Some(file) = &mut trace
                     && event["kind"] == "flightFrame"
                 {
@@ -156,7 +159,11 @@ fn spawn_bridge(handle: HWND) -> io::Result<(mpsc::Sender<Value>, async_channel:
                 }
             }
         }
-        let _ = child.wait();
+        match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => crate::diagnostics::report(format_args!("视口进程异常退出，{status}")),
+            Err(error) => crate::diagnostics::report(format_args!("无法获取视口退出码，{error}")),
+        }
         let _ = events.send_blocking(json!({"kind":"disconnected"}));
     });
     Ok((send, messages))

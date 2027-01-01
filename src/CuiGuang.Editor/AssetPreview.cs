@@ -38,6 +38,9 @@ partial class Studio
             tile.ReleaseMouseCapture();
             try
             {
+                // A click may have replaced the object inspector with an audio/video preview.
+                // Bring the component fields back before looking for a drop target.
+                CloseMediaPreview();
                 projectDrag = resource is ProjectAsset entry ? Resource(entry) : resource;
                 CuiGuang.PlayKit.ArtAssetDrag.Path = (tile.Tag as ProjectAsset)?.Path;
                 DragDrop.DoDragDrop(tile, new DataObject(DragFormat, "asset"), DragDropEffects.Copy);

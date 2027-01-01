@@ -999,9 +999,14 @@ static partial class Program
             try { DrawFrame(); }
             catch (Exception) when (renderer.DeviceLost && deviceFailures < 2)
             {
+                // The UI can lose its device at the same time. Start the existing
+                // recovery snapshot before touching the pipe or recreating D3D.
+                if (session == null && transforming == null && doc.NeedsBackup &&
+                    savingBackup is not { IsCompleted: false } && EditorPreferences.Load().AutoBackup)
+                    savingBackup = WriteBackup(true, CancellationToken.None);
                 // Keep the running scene and scripts. Video textures, handles and
                 // the HWND chain are owned by the old device and must be rebuilt.
-                Reply(new { kind = "log", message = $"显卡已重置 (0x{renderer.DeviceRemovedReason:X8})，正在恢复视口。" });
+                Reply(new { kind = "log", deviceReset = true, message = $"显卡已重置 (0x{renderer.DeviceRemovedReason:X8})，正在恢复视口。" });
                 deviceFailures++;
                 video?.Dispose();
                 video = null;
@@ -1009,7 +1014,15 @@ static partial class Program
                 chain?.Dispose();
                 chain = null;
                 renderer.Dispose();
-                renderer = new Renderer(forceSoftware: deviceFailures > 1);
+                try { renderer = new Renderer(forceSoftware: deviceFailures > 1); }
+                catch (SharpGen.Runtime.SharpGenException) when (deviceFailures == 1)
+                {
+                    // The driver can still be restarting when we recreate resources.
+                    deviceFailures++;
+                    renderer = new Renderer(forceSoftware: true);
+                }
+                if (renderer.IsSoftware)
+                    Reply(new { kind = "log", deviceReset = true, message = "视口已切换至软件渲染 (WARP)。" });
                 framePending = handlesDirty = dirty = retryPresent = true;
                 history.Reset();
                 sampleStart = lastStep = Clock;

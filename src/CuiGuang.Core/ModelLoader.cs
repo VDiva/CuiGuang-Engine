@@ -112,6 +112,7 @@ public static class ModelLoader
             animator.UseImportedModel(model);
         }
         ModelPhysics.Apply(model, obj);
+        var embedded = new EmbeddedMaterial.Reader();
         Dictionary<SharpGLTF.Schema2.Image, TextureMap?> images = [];
         Dictionary<(TextureMap?, TextureMap?, float), TextureMap> packedMaps = [];
         Dictionary<(TextureMap?, Vector3), TextureMap> emissionMaps = [];
@@ -191,11 +192,15 @@ public static class ModelLoader
                 ChannelUV(emissive,MaterialSlot.SecondaryMaps.Emissive);
                 var extraUV = extraIndex<0 ? null : prim.GetVertexAccessor("TEXCOORD_" + extraIndex)?.AsVector2Array().ToArray();
                 var albedo = baseColor?.Color ?? Vector4.One;
+                // Native slots already carry the surface tint. Only bake the
+                // glTF fallback factor into vertices on ordinary imports.
+                var native = embedded.Get(prim.Material);
+                var factor = native == null ? albedo : Vector4.One;
                 var vertices = new Vertex[p.Count];
                 static float Gamma(float v) => MathF.Pow(Math.Clamp(v, 0, 1), 1 / 2.2f);
                 for (int i = 0; i < p.Count; i++)
                 {
-                    var color = albedo * (cs?[i] ?? Vector4.One);
+                    var color = factor * (cs?[i] ?? Vector4.One);
                     vertices[i] = new(Vector3.Transform(p[i], world),
                         ns == null ? Vector3.Zero : Unit(Vector3.TransformNormal(ns[i], normals)),
                         new(Gamma(color.X), Gamma(color.Y), Gamma(color.Z), color.W), uv?[i] ?? default);
@@ -210,21 +215,36 @@ public static class ModelLoader
                     mr?.GetFactor("RoughnessFactor") ?? .65f, mr?.GetFactor("MetallicFactor") ?? 0,
                     ReadEmission(prim.Material, albedo));
                 if (ns == null) MakeNormals(vertices, indices);
-                var albedoMap = Decode(baseColor);
-                var normalMap = Decode(normal);
-                var mrMap = Decode(mr);
-                var aoMap = Decode(occlusion);
-                TextureMap? orm = null;
-                if (mrMap != null || aoMap != null)
+                TextureMap? albedoMap = null;
+                var toon = native?.Slots[0].Toon ?? ReadToon(prim.Material);
+                if (native != null)
                 {
-                    float strength = Math.Clamp(Factor(occlusion), 0, 1);
-                    var key = (mrMap, aoMap, strength);
-                    if (!packedMaps.TryGetValue(key, out orm))
-                        packedMaps[key] = orm = CombineOrm(mrMap, aoMap, strength);
+                    int index = obj.Meshes.Count;
+                    var slot = obj.MaterialSlots[index] = native.Slots[0].Clone();
+                    slot.SecondaryUV = extraUV;
+                    slot.UseSecondaryUV = extraUV == null ? 0 : uvFlags;
+                    if (native.Graphs.Count != 0 || native.OriginalAlbedo.Count != 0)
+                    {
+                        var component = obj.GetComponent<MaterialGraphComponent>() ?? obj.Add(new MaterialGraphComponent());
+                        if (native.Graphs.TryGetValue(0, out var graph)) component.Graphs[index] = graph.Copy();
+                        if (native.OriginalAlbedo.TryGetValue(0, out var original))
+                            component.OriginalAlbedo[index] = original;
+                    }
                 }
-                var toon = ReadToon(prim.Material);
-                if (prim.Material is { } imported)
+                else if (prim.Material is { } imported)
                 {
+                    albedoMap = Decode(baseColor);
+                    var normalMap = Decode(normal);
+                    var mrMap = Decode(mr);
+                    var aoMap = Decode(occlusion);
+                    TextureMap? orm = null;
+                    if (mrMap != null || aoMap != null)
+                    {
+                        float strength = Math.Clamp(Factor(occlusion), 0, 1);
+                        var key = (mrMap, aoMap, strength);
+                        if (!packedMaps.TryGetValue(key, out orm))
+                            packedMaps[key] = orm = CombineOrm(mrMap, aoMap, strength);
+                    }
                     var glow = ImportGlow(imported,emissive);
                     obj.MaterialSlots[obj.Meshes.Count] = new()
                     {

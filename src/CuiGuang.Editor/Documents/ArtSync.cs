@@ -16,7 +16,7 @@ partial class Studio
     readonly Dictionary<string,(ProjectAsset File,Scene? Target)> pendingArt = [];
     readonly DispatcherTimer artRetry = new() { Interval=TimeSpan.FromMilliseconds(600) };
     static bool ArtSource(ProjectAsset file) =>
-        !file.IsFolder && file.Extension is ".cgmat" or ".cgmi" or ".cgfx";
+        !file.IsFolder && file.Extension is ".cgmat" or ".cgmi" or ".cgfx" or ".cgrig2d";
     static bool SameRevision(ProjectAsset a, ProjectAsset b) => a.Size==b.Size && a.Modified==b.Modified;
 
     void ResetArtTracking()
@@ -111,6 +111,7 @@ partial class Studio
         switch(file.Extension)
         {
             case ".cgmat": MaterialAsset.Load(file.Path);break;
+            case ".cgrig2d": Rig2D.Load(file.Path);break;
             case ".cgmi": MaterialInstanceAsset.Load(file.Path).Resolve(project);break;
             case ".cgfx":
                 if(!FxGraph.Load(file.Path).Layers.Any(l=>l.Draw.Enabled))

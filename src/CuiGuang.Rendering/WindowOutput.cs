@@ -112,7 +112,7 @@ public sealed partial class Renderer
             bool hdr = !owner.ParticleOverdraw && particles is { Items.Count: > 0 } && (data.Pipeline ?? owner.Pipeline.Asset).HdrParticles &&
                 data.ViewMode == SceneViewMode.Lit;
             var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true,
-                particles:particles);
+                particles:particles,gameView:hud != null && !Auxiliary);
             // D3D11 flip-model swap chains retain buffer 0 across presents until ResizeBuffers.
             var target = backBuffer ??= chain.GetBuffer<ID3D11Texture2D>(0);
             owner._cachedTargetRtv = backView ??= owner._device.CreateRenderTargetView(target);

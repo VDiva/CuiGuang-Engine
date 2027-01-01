@@ -16,6 +16,7 @@
     <Compile Include="../Shared/GameSurface.cs" Link="GameSurface.cs" />
     <Compile Include="../CuiGuang.StudioBridge/GameAudio.cs" Link="GameAudio.cs" />
     <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
+    <Compile Include="../Shared/RigSpine*.cs" LinkBase="Rig2D" />
     <Compile Include="../Shared/ProjectTables.cs" Link="ProjectTables.cs" />
     <Compile Include="../Shared/UiPrefabScripts.cs" Link="UiPrefabScripts.cs" />
     <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />

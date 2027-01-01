@@ -2,12 +2,34 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using CuiGuang.Core;
 using CuiGuang.PlayKit.Animation;
+using CuiGuang.Rendering;
 using SharpGLTF.Schema2;
 
 namespace CuiGuang.StudioBridge.Modeling;
 
 internal static partial class ModelInspectorWorker
 {
+    static void CheckPreviewRecovery(string root, string source)
+    {
+        // Simulate a DXGI failure during graph compilation without resetting a real device.
+        SharpGen.Runtime.Result failure = Vortice.DXGI.ResultCode.InvalidCall;
+        var device = new Renderer(forceSoftware: true) { Pipeline = new(new(), _ => failure.CheckError()) };
+        using var preview = new ModelPosePreview(device);
+        try
+        {
+            preview.Render(root, source, 1, 0, 0);
+            throw new InvalidOperationException("预览不应吞掉普通渲染错误。");
+        }
+        catch (SharpGen.Runtime.SharpGenException ex) when (ex.ResultCode == failure && !device.DeviceLost) { }
+
+        failure = Vortice.DXGI.ResultCode.DeviceReset;
+        var first = preview.Render(root, source, 1, 0, 0).ToArray();
+        if (!device.DeviceLost || preview.Stats?.software != true || preview.Stats.recoveredFrom != failure.Code ||
+            first.Length != 320 * 180 * 4 || first.SequenceEqual(preview.Render(root, source, 1, 0, 1)) ||
+            preview.Stats is not { software: true, recoveredFrom: null })
+            throw new InvalidOperationException("设备重置后没有恢复当前帧和后续动作预览。");
+    }
+
     public static void Check()
     {
         var temp = Directory.CreateTempSubdirectory("CuiGuang-TrimCheck-");
@@ -29,6 +51,7 @@ internal static partial class ModelInspectorWorker
             var first = preview.Render(root, source, 1, 0, 0).ToArray();
             if (first.Length != 320 * 180 * 4 || first.SequenceEqual(preview.Render(root, source, 1, 0, 1)))
                 throw new InvalidOperationException("动作预览没有更新。");
+            CheckPreviewRecovery(root, source);
 
             string motion = Save(root, source, stamp, 0, .2f, .7f, "测试片段", false);
             var (data, index) = AnimationPanel.ReadPlayback(motion);

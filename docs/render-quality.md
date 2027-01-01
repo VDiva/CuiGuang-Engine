@@ -26,6 +26,14 @@
 
 在同一机位用 F8 比较整帧与 GPU 耗时。60 帧/秒对应每帧约 16.7 毫秒，30 帧/秒对应约 33.3 毫秒。若降低渲染比例后帧率不变，检查限帧、垂直同步、脚本和物理耗时。
 
+### 按 GPU 负载自动调节
+
+在「项目设置 → 渲染管线」将**动态分辨率**从「关闭」改为 30、60、90 或 120 FPS，然后选择**最低渲染比例**。建议先试 60 FPS、上限 100%、下限 75%。「渲染比例」决定上限。目标值只用于计算 GPU 时间预算，窗口同步和玩家帧率上限仍然生效。
+
+此选项适用于 Windows 播放器和 Rust Studio 的游戏视图，默认关闭。只有硬件渲染且能取得 GPU 时间戳时才会自动调节。无需打开 F8。场景编辑、辅助视口、经典编辑器位图预览、离屏渲染和高清导出保留原有规则，HUD 始终按输出尺寸绘制。
+
+引擎收到连续 6 个超预算的 GPU 样本时降低一档，连续 90 个低于预算 60% 的样本时恢复一档。每次切档后跳过 30 个新样本，避免反复重建渲染目标。尺寸切换时仍可能出现短时波动。CPU 模拟耗时和垂直同步等待不会触发降档。
+
 ## 项目开关
 
 | 选项 | 影响与取舍 |
@@ -87,6 +95,7 @@ Studio 的场景显示菜单可查看粗糙度、金属度、材质遮蔽、自�
 ```powershell
 dotnet run --project tests/SceneChecks -c Release
 dotnet run --project tests/RenderBench -c Release -- --all-quality
+dotnet run --project tests/RenderBench -c Release -- --instances
 dotnet run --project tests/RenderBench -c Release -- --profiles
 dotnet run --project tests/RenderBench -c Release -- --gi
 dotnet run --project tests/RenderBench -c Release -- --water

@@ -187,6 +187,8 @@ public static class SceneObjectFactory
     public static bool ShowUIProperty(Component component, string property, bool anchored, GameObject? owner = null)
     {
         if (property == "Enabled") return true;
+        if (component is Skeleton2DComponent)
+            return property is not ("Texture" or "NormalTexture" or "AtlasColumns" or "AtlasRows");
         if (owner != null && component is RectTransformComponent &&
             owner.Parent?.Get<RectTransformComponent>() == null && owner.Components.Any(c => c is CanvasComponent))
             return property == "Pivot" || (property == "SizeDelta" && UiLayout.IsWorldRoot(owner));

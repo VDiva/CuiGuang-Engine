@@ -156,6 +156,7 @@ internal sealed partial class StudioDocument
                     foreach (var (owner,prior,next) in replacements)
                     {
                         SceneAssetApplication.Detach(owner,prior);
+                        if (next is Skeleton2DComponent skeleton) owner.AssetLinks[".cgrig2d"] = skeleton.Asset;
                         owner.Components[owner.Components.IndexOf(prior)] = next;
                     }
                 };
@@ -241,6 +242,7 @@ internal sealed partial class StudioDocument
             fresh = prior switch
             {
                 ScriptComponent c => new ScriptComponent { AssetPath = c.AssetPath, ClassName = c.ClassName },
+                Skeleton2DComponent skeleton => skeleton.Defaults(),
                 UiControllerComponent ui => SceneObjectFactory.CreateUIComponent(ui.Kind.ToString()),
                 HudComponent {Widget: { } widget} => SceneObjectFactory.CreateUIComponent(widget.Kind.ToString()),
                 HudComponent {Kind: HudKind.Label} when owner.Get<RectTransformComponent>() != null => SceneObjectFactory.CreateUIComponent("Text"),

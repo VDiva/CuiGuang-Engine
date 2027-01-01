@@ -28,6 +28,8 @@ pub struct Property {
     pub caption: Option<String>,
     #[serde(default, rename = "optionLabels")]
     pub option_labels: Option<Vec<String>>,
+    #[serde(default, rename = "assetExtensions")]
+    pub asset_extensions: Option<Vec<String>>,
     pub value: serde_json::Value,
     #[serde(rename = "type")]
     pub kind: String,

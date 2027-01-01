@@ -3,7 +3,8 @@
 param(
     [string]$Studio = "$PSScriptRoot\..\..\src\CuiGuang.StudioRust\target\release\cuiguang-studio.exe",
     [string]$Bridge = "$PSScriptRoot\..\..\src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.exe",
-    [string]$Server = $Studio
+    [string]$Server = $Studio,
+    [switch]$CheckSpineProject
 )
 $ErrorActionPreference = 'Stop'
 $Studio = (Resolve-Path -LiteralPath $Studio).Path
@@ -57,7 +58,7 @@ function Invoke-StudioTool([string]$Name, [hashtable]$Fields = @{}, [switch]$Rej
         return
     }
     if ($reply.isError) { throw "$Name failed. $($reply.content[0].text)" }
-    if ($Name -eq 'viewport_capture') { return $reply.content[0] }
+    if ($Name -in 'viewport_capture','rig2d_capture') { return $reply.content[0] }
     return $reply.structuredContent
 }
 
@@ -86,6 +87,10 @@ try {
     Invoke-McpRequest 'notifications/initialized' @{} -Notification
     $tools = (Invoke-McpRequest 'tools/list' @{}).tools
     if ($tools.Count -lt 22 -or $tools.name -notcontains 'viewport_capture') { throw 'Incomplete tool catalog' }
+    foreach ($name in 'rig2d_create','rig2d_update','rig2d_get','rig2d_pose','rig2d_capture',
+        'rig2d_bind','rig2d_weight','rig2d_weights','rig2d_ik','rig2d_animate','rig2d_spine_import','rig2d_spine_export') {
+        if ($tools.name -notcontains $name) { throw "Missing $name" }
+    }
     $first = Open-TestProject 'First'
     $second = Open-TestProject 'Second'
     Invoke-StudioTool 'scene_get' @{} -Reject
@@ -107,12 +112,66 @@ try {
     $frame = Invoke-StudioTool 'viewport_capture' @{sessionId=$first}
     if ($frame.mimeType -ne 'image/png' -or !$frame.data.StartsWith('iVBORw0KGgo')) { throw 'Expected a PNG viewport image' }
     [IO.File]::WriteAllBytes("$work\viewport.png", [Convert]::FromBase64String($frame.data))
+    $rig = @{sessionId=$first;path='Assets/星灯.cgrig2d'}
+    $demo = Invoke-StudioTool 'rig2d_create' $rig
+    if ($demo.clips.name -notcontains '挥手') { throw 'Expected a sample rig with a wave clip' }
+    $edit = $rig + @{ifVersion=$demo.version;clip=@{name='点头';duration=1;keys=@(
+        @{bone='head';time=0;curve='smooth'}, @{bone='head';time=0.5;rotation=-14;curve='smooth'}
+    )}}
+    $animated = Invoke-StudioTool 'rig2d_update' $edit
+    Invoke-StudioTool 'rig2d_update' $edit -Reject
+    $savedRig = Invoke-StudioTool 'rig2d_get' $rig
+    if ($savedRig.version -ne $animated.version -or $savedRig.rig.clips.name -notcontains '点头') { throw 'Rig write failed' }
+    $pose = $rig + @{clip='点头';time=0.5}
+    $sample = Invoke-StudioTool 'rig2d_pose' $pose
+    if ($sample.bones.name -notcontains 'head') { throw 'Expected a sampled head bone' }
+    $png = Invoke-StudioTool 'rig2d_capture' ($pose + @{showBones=$true})
+    if ($png.mimeType -ne 'image/png' -or !$png.data.StartsWith('iVBORw0KGgo')) { throw 'Expected a PNG rig image' }
+    [IO.File]::WriteAllBytes("$work\rig2d.png", [Convert]::FromBase64String($png.data))
+    $scarf = $rig + @{slot='scarf.ribbon'}
+    $bound = Invoke-StudioTool 'rig2d_bind' ($scarf + @{ifVersion=$animated.version;prefix='cloth';count=3;columns=8;rows=4})
+    if ($bound.generatedBones.Count -ne 3) { throw 'Expected a three-bone chain' }
+    $page = Invoke-StudioTool 'rig2d_weights' ($scarf + @{limit=1})
+    $v = $page.vertices[0]
+    if ($v.weights.Count -lt 2 -or $page.total -ne 45) { throw 'Expected multi-bone skinning' }
+    $stroke = @{bone=$bound.generatedBones[2];x=$v.x;y=$v.y;radius=4;strength=1}
+    $painted = Invoke-StudioTool 'rig2d_weight' ($scarf + @{ifVersion=$bound.version;strokes=@($stroke)})
+    if ($painted.painted[0] -lt 1) { throw 'Expected a painted vertex' }
+    $check = Invoke-StudioTool 'rig2d_weights' ($scarf + @{limit=1})
+    if ($check.vertices[0].weights[0].weight -ne 1) { throw 'Expected a full-weight stroke' }
+    $ik = Invoke-StudioTool 'rig2d_ik' ($rig + @{ifVersion=$painted.version;action='add';tip=$bound.generatedBones[2]})
+    $motion = Invoke-StudioTool 'rig2d_animate' ($rig + @{ifVersion=$ik.version;name='飘动';preset='bounce';bones=@($ik.ik[-1].target);amplitude=5})
+    if ($motion.clips.name -notcontains '飘动') { throw 'Missing auto-animation' }
+    $spine = 'Assets/星灯.json'
+    $null = Invoke-StudioTool 'rig2d_spine_export' ($rig + @{ifVersion=$motion.version;spine=$spine})
+    $import = Invoke-StudioTool 'rig2d_spine_import' @{sessionId=$first;path='Assets/交换.cgrig2d';spine=$spine}
+    if (!$import.ik.Count -or !$import.meshes.Count -or $import.clips.name -notcontains '飘动') { throw 'Spine interchange failed' }
+    if ($CheckSpineProject) {
+        $native = 'Assets/原生工程.spine'
+        $null = Invoke-StudioTool 'rig2d_spine_export' ($rig + @{ifVersion=$motion.version;spine=$native})
+        $project = Invoke-StudioTool 'rig2d_spine_import' @{sessionId=$first;path='Assets/工程回读.cgrig2d';spine=$native}
+        if (!$project.ik.Count -or !$project.meshes.Count -or $project.clips.name -notcontains '飘动') { throw 'Spine project loopback failed' }
+    }
+    $actor = Invoke-StudioTool 'object_create' @{sessionId=$first;shape='empty';name='星灯'}
+    $null = Invoke-StudioTool 'asset_apply' ($rig + @{id=$actor.selected})
+    $actorTarget = @{sessionId=$first;id=$actor.selected}
+    $skeleton = (Invoke-StudioTool 'object_get' $actorTarget).components | Where-Object type -eq 'Skeleton2DComponent'
+    if ($null -eq $skeleton) { throw 'Expected a Skeleton2DComponent' }
+    $null = Invoke-StudioTool 'component_set' ($actorTarget + @{index=$skeleton.index;name='Clip';value='点头'})
+    $null = Invoke-StudioTool 'object_select' ($actorTarget + @{focus=$true})
+    $scenePng = Invoke-StudioTool 'viewport_capture' @{sessionId=$first}
+    [IO.File]::WriteAllBytes("$work\rig2d-scene.png", [Convert]::FromBase64String($scenePng.data))
+    Invoke-StudioTool 'rig2d_get' @{sessionId=$second;path=$rig.path} -Reject
     $saved = Invoke-StudioTool 'scene_save' @{sessionId=$first}
     if ($saved.dirty -or !(Test-Path -LiteralPath $saved.path)) { throw 'Save failed' }
     foreach ($action in 'play','pause','step','resume','stop') {
         $mode = Invoke-StudioTool 'play_control' @{sessionId=$first;action=$action}
         if ($mode.playing -ne ($action -ne 'stop')) { throw "Unexpected mode after $action" }
-        if ($action -eq 'play') { Invoke-StudioTool 'object_delete' $target -Reject }
+        if ($action -eq 'play') {
+            Invoke-StudioTool 'object_delete' $target -Reject
+            Invoke-StudioTool 'rig2d_bind' ($scarf + @{ifVersion=$motion.version}) -Reject
+            $null = Invoke-StudioTool 'rig2d_weights' ($scarf + @{limit=1})
+        }
     }
     $unchanged = Invoke-StudioTool 'session_info' @{sessionId=$second}
     if ($unchanged.count -ne $other.count -or $unchanged.dirty) { throw 'Second editor changed' }

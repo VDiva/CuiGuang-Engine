@@ -13,6 +13,23 @@ internal static partial class ModelInspectorWorker
             if (!ok) throw new InvalidOperationException(".cgmodel · " + message);
         }
 
+        static ModelMaterial Surface(byte blue)
+        {
+            var graph = SurfaceGraph.Create();
+            graph.BakeSize = 64;
+            graph.LiveShader = true;
+            graph.Nodes[0].Rgb = 0x245500u + blue;
+            var asset = new MaterialAsset(Vector4.One,-1,-1,new() { [0] = graph.BuildSlot(null) });
+            asset.Graphs[0] = graph;
+            asset.OriginalAlbedo[0] = new("原图",1,1,[blue,85,36,255]);
+            return ModelMaterial.FromEngine("角色表面",asset);
+        }
+        static bool HasSurface(GameObject actor, byte blue) =>
+            actor.Get<MaterialGraphComponent>() is { } material &&
+            material.Graphs[0].Nodes[0].Rgb == 0x245500u + blue && material.OriginalAlbedo[0].Bgra[0] == blue &&
+            actor.MaterialSlots[0].Shader is { } shader &&
+            shader.Constants.AsSpan().SequenceEqual(material.Graphs[0].CompileShader().Constants);
+
         var mesh = new ModelDocument();
         mesh.AddPrimitive("cube", Vector3.Zero);
         mesh.AddBone(-1,Vector3.Zero,Vector3.UnitY);
@@ -48,6 +65,11 @@ internal static partial class ModelInspectorWorker
         Require(ModelInspection.Read(db.Root,trimmed).clips is [{duration:>.28f and <.32f}],
             "动作裁剪未读取原生工程。");
 
+        // Exercise live graphs on placement and reimport without making the
+        // preview timing checks depend on driver shader compilation.
+        mesh.Materials[0] = Surface(21);
+        Write(document,file);
+        source = db.RefreshFile(file)!;
         var scene = new StudioDocument();
         scene.Open(db.ProjectFile);
         var camera = new FlyCamera();
@@ -64,16 +86,22 @@ internal static partial class ModelInspectorWorker
         var original = scene.Scene.Objects[a];
         Require(a != b && scene.Object.AssetId == runtime.Id && original.AssetId == runtime.Id &&
             scene.SceneModelSource(original) == file, "实例未共享缓存或丢失源文件链接。");
+        Require(HasSurface(original,21) && HasSurface(scene.Scene.Objects[b],21), "放置时丢失材质图、原图或着色器。");
         original.Position = new(2,3,4);
         original.Rotation = new(10,15,20);
         original.Scale = new(2,1,2);
         original.Get<ColliderComponent>()!.Size = new(6,7,8);
         original.MaterialSlots[0].Roughness = .27f;
         original.Add(new ScriptComponent{ClassName="KeepInstanceScript"});
-        var revised = document with { Modifiers=[] };
+        // One instance overrides a single scalar. The other has its own graph.
+        Surface(64).Engine!.Apply(scene.Scene.Objects[b], "");
+        var revised = document with { Mesh = mesh.Clone(), Modifiers=[] };
+        revised.Mesh.Materials[0] = Surface(172);
         Write(revised,file);
         Require(scene.RefreshLinkedAssets([file],true).Length == 2,"没有刷新两个实例。");
         var updated = scene.Scene.Objects[a];
+        Require(HasSurface(updated,172) && HasSurface(scene.Scene.Objects[b],64),
+            "重导没有同步原图、节点和着色器，或覆盖了局部材质图。");
         Require(updated.Meshes.Sum(m=>m.Indices.Length/3)==mesh.FaceCount && updated.Position==new Vector3(2,3,4) &&
             updated.Rotation==new Vector3(10,15,20) && updated.Scale==new Vector3(2,1,2) &&
             updated.Get<ColliderComponent>()!.Size==new Vector3(6,7,8) && updated.MaterialSlots[0].Roughness==.27f &&
@@ -96,7 +124,9 @@ internal static partial class ModelInspectorWorker
         scene.History(false);
         Require(scene.Scene.Objects[a].AssetId == runtime.Id && File.Exists(variant),"撤销变体链接丢失工程。");
         scene.History(true);
-        Write(document,variant);
+        var decorated = document with { Mesh = mesh.Clone() };
+        decorated.Mesh.AssignMaterial(decorated.Mesh.AddMaterial(Surface(231) with { Name = "装饰" }), 0);
+        Write(decorated,variant);
         Require(scene.RefreshLinkedAssets([variant],true).SequenceEqual([a]) &&
             scene.Scene.Objects[b].Meshes.Sum(m=>m.Indices.Length/3)==mesh.FaceCount, "变体修改影响了共享模型。");
         string level = Path.Combine(db.AssetRoot,"工程实例.cgs");
@@ -105,6 +135,28 @@ internal static partial class ModelInspectorWorker
         Require(restored.Objects[a].Meshes.Sum(m=>m.Indices.Length/3)==mesh.FaceCount*2 &&
             restored.Objects[b].AssetId==runtime.Id && restored.Objects[a].Position==new Vector3(2,3,4),
             "保存或重新加载场景后模型变体丢失。");
+        Require(HasSurface(restored.Objects[a],21) && restored.Objects[a].MaterialSlots[0].Roughness == .27f &&
+            HasSurface(restored.Objects[b],64), "场景回读丢失变体材质图、原图或实例覆盖。");
+
+        // A graph-only edit must protect its slot, but the shader recompiled
+        // from an unchanged graph on load must not count as a local edit.
+        var reopened = new StudioDocument();
+        reopened.Open(level);
+        var decoration = reopened.Scene.Objects[a].Get<MaterialGraphComponent>()!.Graphs[1].Nodes[0];
+        var position = decoration.Position;
+        decoration.Position += Vector2.One;
+        Write(document,variant);
+        rejected = false;
+        try { reopened.RefreshLinkedAssets([variant],true); }
+        catch (InvalidDataException ex) when (ex.Message.Contains("材质槽")) { rejected = true; }
+        Require(rejected,"移除材质槽时未保护局部节点编辑。");
+        decoration.Position = position;
+        Require(reopened.RefreshLinkedAssets([variant],true).SequenceEqual([a]) &&
+            reopened.Scene.Objects[a].MaterialSlots.Count == 1 &&
+            reopened.Scene.Objects[a].Get<MaterialGraphComponent>() is { Graphs.Count: 1, OriginalAlbedo.Count: 1 } &&
+            HasSurface(reopened.Scene.Objects[a],21) && reopened.Scene.Objects[a].MaterialSlots[0].Roughness == .27f,
+            "场景重载后未能移除未编辑的动态材质槽，或残留材质图和原图。");
+        Console.WriteLine("PASS native model material graph, original maps, instance overrides, reimport and scene reload");
 
         string Organize(string action,string folder,string name="") =>
             JsonSerializer.SerializeToElement(scene.OrganizeAsset(JsonSerializer.SerializeToElement(

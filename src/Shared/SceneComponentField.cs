@@ -1,7 +1,138 @@
 using System.IO;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 
 namespace CuiGuang;
+
+/// <summary>Only these native strings refer to project files. Other strings (including script fields) stay editable.</summary>
+internal readonly record struct SceneAssetField(string Name, string Caption, string Kind, IReadOnlyList<string> Extensions)
+{
+    static readonly IReadOnlyList<string> Textures = [".png", ".jpg", ".jpeg", ".bmp", ".hdr", ".gif", ".tif", ".tiff"];
+
+    public static SceneAssetField? Describe(Component component, string name) => (component, name) switch
+    {
+        (AudioSourceComponent, "File") => new(name, "音频剪辑", "AudioClip", RuntimeAssets.AudioExtensions),
+        (VideoPlayerComponent, "File") => new(name, "视频剪辑", "VideoClip", RuntimeAssets.VideoExtensions),
+        (SpotLightComponent or LightComponent, "CookiePath") => new(name, "灯光投影贴图", "Texture", Textures),
+        (Graphic2DComponent, "Texture") => new(name, "图集", "Texture", Textures),
+        (VisualComponent, "Texture") => new(name, "贴图", "Texture", Textures),
+        (Graphic2DComponent or VisualComponent, "NormalTexture") => new(name, "法线贴图", "Texture", Textures),
+        (VisualComponent or LayeredMaterialComponent, "HeightMap") => new(name, "高度图", "Texture", Textures),
+        (LayeredMaterialComponent, "DetailNormalMap") => new(name, "细节法线贴图", "Texture", Textures),
+        (ReflectionProbeComponent, "PanoramaPath") => new(name, "全景贴图", "Panorama", Textures),
+        (PostProcessVolumeComponent, "ProfilePath") => new(name, "后处理配置", "VolumeProfile", [".cgvolume"]),
+        (PostProcessVolumeComponent, "LutPath") => new(name, "调色 LUT", "ColorLut", [".cube"]),
+        (Stage2DComponent, "Asset") => new(name, "2D 场景", "Stage2D", [".cg2d"]),
+        (Skeleton2DComponent, "Asset") => new(name, "2D 骨骼角色", "Skeleton2D", [".cgrig2d"]),
+        _ => null
+    };
+
+    public bool Accepts(string path) => Extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
+
+    // A legacy name must resolve to the same file in the inspector and at runtime.
+    public string Resolve(string value, string root, Lazy<AssetIndex> index)
+    {
+        string path = value.Replace('\\','/');
+        if (path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) return path;
+        if (Kind is "VolumeProfile" or "ColorLut") return "Assets/" + path;
+        bool isId = Guid.TryParse(path, out var guid);
+        try
+        {
+            if (!isId && Kind is "AudioClip" or "VideoClip")
+            {
+                string? file = Kind == "AudioClip" ? RuntimeAssets.AudioPath(root,path) : RuntimeAssets.VideoPath(root,path);
+                return file == null ? path : Path.GetRelativePath(root,file).Replace('\\','/');
+            }
+            if (index.Value.Find(typeof(byte[]),isId ? guid.ToString("N") : path) is { } entry &&
+                Accepts(entry.Relative)) return entry.Relative;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        return isId ? "引用已丢失" : path;
+    }
+
+    public string ImportMedia(ProjectDatabase db, string path)
+    {
+        if (Kind is not ("AudioClip" or "VideoClip") || !Accepts(path) || !Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("请拖入与此字段匹配的本地音频或视频文件。");
+        path = Path.GetFullPath(path);
+        if (!RuntimeAssets.LocalRoot(path) || !File.Exists(path))
+            throw new InvalidDataException("只能导入本地媒体文件。");
+        if (path.StartsWith(db.AssetRoot + Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) return path;
+        if (!RuntimeAssets.IsRuntimePath("Assets/" + Path.GetFileName(path)))
+            throw new InvalidDataException("请使用有效的媒体文件名。");
+        return db.Import(path,db.Folder(Kind == "AudioClip" ? "Audio" : "Video")).Path;
+    }
+
+    // A just-imported file may not have appeared in the last snapshot. Validate the actual file
+    // under the runtime's project rules before changing the scene or recording an undo step.
+    string ProjectPath(string root, string value)
+    {
+        string path = Path.IsPathFullyQualified(value) ? Path.GetRelativePath(root, value) : value;
+        path = path.Replace('\\','/');
+        if (Kind is "AudioClip" or "VideoClip")
+        {
+            string? file = Kind == "AudioClip" ? RuntimeAssets.AudioPath(root,path) : RuntimeAssets.VideoPath(root,path);
+            if (file == null) throw new InvalidDataException($"请选择项目内可用的{Caption}。");
+            return Path.GetRelativePath(root,file).Replace('\\','/');
+        }
+        if (!path.StartsWith("Assets/",StringComparison.Ordinal))
+        {
+            path = Kind is "VolumeProfile" or "ColorLut" ? "Assets/" + path :
+                new AssetIndex(root).Find(typeof(byte[]),path)?.Relative ?? path;
+        }
+        if (!Accepts(path) || !RuntimeAssets.IsRuntimePath(path))
+            throw new InvalidDataException($"请选择项目内的{Caption}（{string.Join("、", Extensions)}）。");
+        return path;
+    }
+
+    public Action Prepare(Component component, GameObject? owner, string? root, string value,
+        Func<ProjectDatabase>? database = null)
+    {
+        bool clear = string.IsNullOrWhiteSpace(value) || value == "无";
+        if (!clear && string.IsNullOrEmpty(root)) throw new InvalidDataException("请先打开资源所在项目。");
+        string path = clear ? "" : ProjectPath(root!, value);
+        var property = component.GetType().GetProperty(Name)!;
+        if (component is PostProcessVolumeComponent volume)
+        {
+            var candidate = (PostProcessVolumeComponent)volume.Clone();
+            property.SetValue(candidate,path);
+            if (!clear || Name == "LutPath") candidate.RefreshProfile(root);
+            return () => { volume.CopyLook(candidate); owner?.AssetLinks.Remove(".cgvolume"); };
+        }
+        if (component is Stage2DComponent or Skeleton2DComponent)
+        {
+            string extension = Extensions[0], id = "";
+            Rig2D? rig = null;
+            if (!clear)
+            {
+                using var input = RuntimeAssets.OpenStream(root!,path);
+                if (component is Skeleton2DComponent) rig = Rig2D.Read(input);
+                else _ = Studio2D.Stage.Read(input);
+                var db = database?.Invoke() ?? ProjectDatabase.Open(root!);
+                id = db.RefreshFile(Path.Combine(root!,path))?.Id ?? throw new InvalidDataException("无法索引 2D 资源。");
+            }
+            return () =>
+            {
+                if (component is Skeleton2DComponent skeleton)
+                {
+                    if (skeleton.Asset != id || rig?.Clips.Exists(c => c.Name == skeleton.Clip) != true) skeleton.Clip = "";
+                    skeleton.Asset = id;
+                    if (rig != null) skeleton.Bind(rig);
+                }
+                else ((Stage2DComponent)component).Asset = id;
+                if (owner == null) return;
+                if (clear) owner.AssetLinks.Remove(extension);
+                else owner.AssetLinks[extension] = id;
+            };
+        }
+        if (!clear && Kind is "Texture" or "Panorama")
+        {
+            using var input = RuntimeAssets.OpenStream(root!,path);
+            if (input.Length is <= 0 or > 32 * 1024 * 1024) throw new InvalidDataException("贴图必须为非空且不超过 32 MiB 的文件。");
+        }
+        return () => property.SetValue(component,path);
+    }
+}
 
 /// <summary>Captions and validation shared by the WPF and Rust inspectors.</summary>
 internal readonly record struct SceneComponentField(string Caption, string? Hint = null, (float Min, float Max)? Range = null, string? Header = null)
@@ -16,8 +147,6 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
     {
         (MeshRendererComponent, "ReceiveShadows") => new("接收主光阴影"),
         (CameraComponent, "CullingMask") => new("可见层遮罩","按位选择可见层，-1 表示全部。"),
-        (SpotLightComponent or LightComponent, "CookiePath") => new("灯光投影贴图","选择项目贴图路径。"),
-        (Graphic2DComponent, "NormalTexture") => new("法线贴图路径"),
         (Graphic2DComponent, "Unlit") => new("忽略灯光"),
         (VisualComponent or RectLightComponent or ReflectionProbeComponent or LightProbeVolumeComponent or
             PostProcessVolumeComponent or LayeredMaterialComponent or LocalFogVolumeComponent or
@@ -30,8 +159,6 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Strength" => new("强度"),
                 "Priority" => new("优先级"),
                 "Weight" => new("权重"),
-                "ProfilePath" => new("后处理配置路径", "项目内 Assets/... 路径，指向 .cgvolume 配置。"),
-                "LutPath" => new("调色 LUT 路径", "项目内 .cube 调色文件路径。"),
                 "LutStrength" => new("LUT 强度"),
                 "Exposure" => new("曝光补偿 EV"),
                 "AutoExposure" => new("自动曝光"),
@@ -63,7 +190,6 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "MidtonesTint" => new("中间调调色"),
                 "HighlightsTint" => new("高光调色"),
                 "BoxProjection" => new("盒投影校正"),
-                "PanoramaPath" => new("全景贴图路径", "可以使用项目内的 HDR 全景图。"),
                 "Grid" => new("每轴探针数"),
                 "Width" => new("宽度"),
                 "Height" => new("高度"),
@@ -74,14 +200,11 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Ambient" => new("环境光"),
                 "CastShadows" => new("投射阴影"),
                 "ReceiveShadows" => new("接收主光阴影"),
-                "HeightMap" => new("高度图", "使用项目贴图路径或 GUID，红色通道表示高度。"),
                 "ChunksX" => new("横向分块数"),
                 "ChunksZ" => new("纵向分块数"),
                 "ChunkResolution" => new("每块网格分辨率"),
                 "LodDistance" => new("细节切换距离"),
                 "TextureScale" => new("贴图平铺尺寸"),
-                "Texture" => new("贴图路径", "使用项目资源路径或 GUID。"),
-                "NormalTexture" => new("法线贴图路径", "使用项目法线贴图路径或 GUID。"),
                 "Tint" => new("着色"),
                 "ColorStrength" => new("颜色强度"),
                 "NormalStrength" => new("法线强度"),
@@ -121,7 +244,6 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Subsurface" => new("透光散射"),
                 "ScatterColor" => new("散射颜色"),
                 "DetailScale" => new("细节平铺"),
-                "DetailNormalMap" => new("细节法线贴图", "留空时复用主法线贴图。"),
                 "DetailNormal" => new("细节法线强度"),
                 "HeightScale" => new("视差高度", "高度图留空时可复用 ORM 红色通道。建议从 0.02 开始。"),
                 "Snow" => new("积雪"),
@@ -150,7 +272,6 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "OrthoHeight" => new("正交视野高度"),
                 "Shadows" => new("启用阴影"),
                 "Brightness" => new("亮度"),
-                "CookiePath" => new("灯光投影贴图"),
                 _ => null
             },
         (AudioSourceComponent, nameof(AudioSourceComponent.Bus)) => new("混音分组", "Music 音乐，Sfx 音效，Voice 语音。主音量控制全部分组。"),
@@ -215,11 +336,14 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         (ClimateComponent, nameof(ClimateComponent.DriveSun)) => new("昼夜循环", "开启后，运行时按时刻控制日照。关闭可保留场景的原有布光。"),
         (ClimateComponent, nameof(ClimateComponent.Hour)) => new("起始时刻 (时)", "开启昼夜循环后生效，按 24 小时制设置。", (0, 24)),
         (ClimateComponent, nameof(ClimateComponent.DaySeconds)) => new("一天时长 (秒)", "开启昼夜循环后生效，0 为固定时刻。"),
-        (Graphic2DComponent, "Texture") => new("图集路径", "填写项目路径或 GUID，例如 Assets/Sprites/Hero.png。"),
         (Graphic2DComponent, "AtlasColumns") => new("图集列数"),
         (Graphic2DComponent, "AtlasRows") => new("图集行数"),
         (Graphic2DComponent, "SortingOrder") => new("绘制顺序", "数值较大的精灵后绘制。"),
         (Graphic2DComponent, "Tint") => new("颜色", "红、绿、蓝、不透明度。1 为原色。"),
+        (Skeleton2DComponent, "Clip") => new("骨骼动作", "留空时使用首个动作，循环方式由动作资源决定。"),
+        (Skeleton2DComponent, "Speed") => new("播放速度", "1 为原速。", (0, 5)),
+        (Skeleton2DComponent, "PixelsPerUnit") => new("每单位像素", "角色图像的多少个像素对应一个场景单位。"),
+        (Skeleton2DComponent, "Playing") => new("播放动画"),
         (SpriteRendererComponent, "Width") => new("精灵宽度"),
         (SpriteRendererComponent, "Height") => new("精灵高度"),
         (SpriteRendererComponent, "FlipX") => new("水平翻转"),
@@ -311,7 +435,7 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
             throw new InvalidDataException("数值不能为负。");
         if (property.Name is "AtlasColumns" or "AtlasRows" && (int)value > 4096)
             throw new InvalidDataException("图集行列数不能超过 4096。");
-        if (component is TilemapComponent || property.Name == "FrameSequence")
+        if (component is TilemapComponent or Skeleton2DComponent || property.Name == "FrameSequence")
         {
             try { property.SetValue(component.Clone(), value); }
             catch (System.Reflection.TargetInvocationException error)

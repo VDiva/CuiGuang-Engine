@@ -14,6 +14,7 @@
     <InternalsVisibleTo Include="ProjectTemplateChecks" />
     <EmbeddedResource Include="Modeling/StarterCube.fbx" LogicalName="Modeling.StarterCube.fbx" />
     <Compile Include="../CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
+    <Compile Include="../CuiGuang.Editor/Rig2D/Rig2DPreview.cs" Link="Rig2DPreview.cs" />
     <Compile Include="../CuiGuang.Editor/LogicAssets/StateActor.cs" Link="LogicAssets/StateActor.cs" />
     <Compile Include="../CuiGuang.Editor/ProjectRendering.cs" Link="ProjectRendering.cs" />
     <Compile Include="../CuiGuang.Editor/Documents/EditorPage.cs" Link="EditorPage.cs" />
@@ -21,7 +22,12 @@
     <Compile Include="../CuiGuang.Editor/WorldTools/WorldMap.cs" Link="WorldMap.cs" />
     <Compile Include="../CuiGuang.Editor/Creative/CreativePanel.cs" Link="CreativePanel.cs" />
     <Compile Include="../CuiGuang.Editor/Creative/TimelinePanel.cs" Link="TimelinePanel.cs" />
+    <Compile Include="../CuiGuang.Editor/Creative/Graph*.cs;../CuiGuang.Editor/Creative/Material*.cs;../CuiGuang.Editor/Creative/EngineMaterialWorkspace.cs;../CuiGuang.Editor/Creative/InstancePanel.cs;../CuiGuang.Editor/Creative/NodePicker.cs"
+             LinkBase="Creative" />
+    <Compile Include="../../extensions/CuiGuang.PlayKit/EnginePreview*.cs;../../extensions/CuiGuang.PlayKit/Effects/GraphPaper.cs"
+             LinkBase="Creative" />
     <Compile Include="../Shared/MediaPreview.cs" Link="MediaPreview.cs" />
+    <Compile Include="../Shared/RigSpine*.cs" LinkBase="Rig2D" />
     <Compile Include="../CuiGuang.Editor/Settings/*.cs" Link="Settings/%(Filename)%(Extension)" />
     <Page Include="../CuiGuang.Editor/Styles.xaml" Link="Styles.xaml" />
     <Page Include="../CuiGuang.Editor/Settings/Controls.xaml" Link="Settings/Controls.xaml" />

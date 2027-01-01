@@ -30,7 +30,7 @@ internal sealed partial class ModelStudio
     {
         if(paintStamp!=null && pendingDabs.Count>0)return;
         if(view.Pick(point) is not {} hit || model.FaceMaterials[hit.Face]!=activeSlot)return;
-        var uv=model.PickUv(hit.Face,hit.Position);
+        var uv=view.MaterialUV(CurrentMaterial,model.PickUv(hit.Face,hit.Position),hit.Position);
         if(!Vector2IsFinite(uv))return;
         var c=ModelMaterial.ParseColor(paintHex);var rgb=Color.FromScRgb(1,c.X,c.Y,c.Z);
         if((CurrentMaterial.Paint?.Tiles??paintTiles) && (uv.X<0 || uv.X>=10 || uv.Y<0 || uv.Y>=100))throw new InvalidDataException("UDIM 坐标越界。");

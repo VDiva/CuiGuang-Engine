@@ -357,6 +357,11 @@ public sealed partial class Renderer
         return new(slot.Tiling.X, slot.Tiling.Y, offset.X, offset.Y);
     }
 
+    private static bool IsDoubleSided(in Item item, in Matrix4x4 world) =>
+        world.GetDeterminant() < 0f || (item.Slot?.DoubleSided ??
+            (item.Model is SurfaceModel.Water or SurfaceModel.Foliage || (int)item.Model == 17 ||
+                item.Mesh.Extents.X < 1e-4f || item.Mesh.Extents.Y < 1e-4f || item.Mesh.Extents.Z < 1e-4f));
+
     private DrawCommand MakeDraw(in Item item, IndexSet geometry, ObjectData data, float depth)
     {
         var obj = item.Owner;
@@ -444,9 +449,7 @@ public sealed partial class Renderer
                 data.Grain = new(1f / map.Columns, 1f / map.Rows, .5f / atlas.Width, .5f / atlas.Height);
             }
         }
-        bool doubleSided = data.World.GetDeterminant() < 0f || (slot?.DoubleSided ??
-            (model is SurfaceModel.Water or SurfaceModel.Foliage || (int)model == 17 ||
-                gpu.Extents.X < 1e-4f || gpu.Extents.Y < 1e-4f || gpu.Extents.Z < 1e-4f));
+        bool doubleSided = IsDoubleSided(item, data.World);
         ID3D11ShaderResourceView? lightmap = null;
         if (model != SurfaceModel.Water && item.Graphic == null)
         {

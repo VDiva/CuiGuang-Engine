@@ -13,6 +13,7 @@ sealed partial class GraphPanel : MaterialWorkspace
 {
     readonly Canvas board = new() { Width = 854, Height = 510 };
     readonly GameObject? target;
+    readonly bool singleSlot;
     MaterialAsset source;
     readonly Dictionary<int, SurfaceGraph> graphs = [];
     readonly HashSet<int> changed = [], committed = [];
@@ -34,21 +35,25 @@ sealed partial class GraphPanel : MaterialWorkspace
 
     public GraphPanel(GameObject owner) : this(MaterialAsset.Capture(owner), owner.Name, owner) { }
 
-    public GraphPanel(MaterialAsset material, string name, GameObject? owner = null)
+    public GraphPanel(MaterialAsset material, string name, GameObject? owner = null, bool singleSlot = false)
         : base("材质编辑器", "左键框选    ·    C 注释    ·    右键添加或平移    ·    拖线创建节点    ·    Alt + 单击断线    ·    Ctrl+D 复制    ·    P 预览    ·    F 显示全部", 384)
     {
         target = owner; source = material; graphStats.ToolTip = name;
-        originalSlots = owner != null ? Enumerable.Range(0, owner.Meshes.Count).ToArray() :
+        this.singleSlot = singleSlot;
+        originalSlots = singleSlot ? [0] : owner != null ? Enumerable.Range(0, owner.Meshes.Count).ToArray() :
             material.Slots.Keys.Union(material.Graphs.Keys).Append(0).Distinct().Order().ToArray();
-        Tools.Children.Add(Caption("material", "材质槽").Margin(6));
-        Tools.Children.Add(picker);
-        if (owner == null) Tools.Children.Add(Tool("plus", "新增下一个空材质槽", () =>
+        if (!singleSlot)
         {
-            int next = Enumerable.Range(0, slots.Length + 1).First(i => !slots.Contains(i));
-            graphs[next] = SurfaceGraph.FromSlot(source, next);
-            changed.Add(next); Switch(next); Checkpoint();
-        }));
-        Tools.Children.Add(Line());
+            Tools.Children.Add(Caption("material", "材质槽").Margin(6));
+            Tools.Children.Add(picker);
+            if (owner == null) Tools.Children.Add(Tool("plus", "新增下一个空材质槽", () =>
+            {
+                int next = Enumerable.Range(0, slots.Length + 1).First(i => !slots.Contains(i));
+                graphs[next] = SurfaceGraph.FromSlot(source, next);
+                changed.Add(next); Switch(next); Checkpoint();
+            }));
+            Tools.Children.Add(Line());
+        }
         var menu = Btn(Caption("plus", "添加节点"), "搜索材质节点    Tab", () => { });
         menu.Background = B(FocusBlue);
         menu.Click += (_, _) => OpenPicker(null, anchor: menu);
@@ -366,7 +371,7 @@ sealed partial class GraphPanel : MaterialWorkspace
         AnimationSettings(prior);
         AdvancedSettings(prior);
         ShaderReport();
-        if (target == null)
+        if (target == null && !singleSlot)
         {
             var defaults = Group("未覆盖槽的默认参数", false);
             Property(defaults, "基础色", ColorEntry(ColorPicker.Hex(source.Tint, source.Tint.W != 1), true, text =>
@@ -465,7 +470,7 @@ sealed partial class GraphPanel : MaterialWorkspace
         Switch(slot);
     }
 
-    MaterialAsset Build()
+    internal MaterialAsset Build()
     {
         var result = source with { Slots = new(source.Slots), Graphs = new(source.Graphs), OriginalAlbedo = new(source.OriginalAlbedo) };
         // Never bake an unedited legacy slot merely because it was previewed.

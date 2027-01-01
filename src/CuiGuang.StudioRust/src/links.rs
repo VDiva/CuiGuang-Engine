@@ -21,6 +21,7 @@ pub(super) fn supported(path: &Path) -> bool {
             | "cgclip"
             | "cgstate"
             | "cganim"
+            | "cgrig2d"
             | "cgbp"
             | "cgbt"
             | "cgbb"

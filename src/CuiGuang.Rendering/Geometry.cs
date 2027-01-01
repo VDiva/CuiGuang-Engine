@@ -163,36 +163,44 @@ public sealed partial class Renderer
         draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade, draw.Data.Motion, draw.Data.Glow, draw.EmissionMap, draw.Data.Layer,
         draw.Data.UvFlags,draw.SecondaryUV,draw.HeightMap,draw.DetailMap,draw.Graph);
 
-    // Build index chains backwards so the earliest (nearest) occurrence determines draw order.
-    // Shaders read the same material, rasterizer state and textures for every pose in a batch.
-    private void DrawOpaqueBatches(List<DrawCommand> draws, bool wireframe, ID3D11RasterizerState solid)
+    // Mirror and shadow passes use their original command order. The main pass
+    // addresses links by sorted position, including repeated command indices.
+    private static int CommandAt(ReadOnlySpan<OpaqueEntry> order, int i) => order.IsEmpty ? i : order[i].Command;
+
+    private void DrawOpaqueBatches(List<DrawCommand> draws, bool wireframe, ID3D11RasterizerState solid,
+        ReadOnlySpan<OpaqueEntry> order = default)
     {
         var commands = CollectionsMarshal.AsSpan(draws);
         if (commands.IsEmpty) return;
+        int length = order.IsEmpty ? commands.Length : order.Length;
         if (_instancing)
         {
-            if (_links.Length < commands.Length) Array.Resize(ref _links, Math.Max(_links.Length * 2, commands.Length));
-            for (int i = commands.Length - 1; i >= 0;)
+            if (_links.Length < length) Array.Resize(ref _links, Math.Max(_links.Length * 2, length));
+            for (int i = length - 1; i >= 0;)
             {
-                var key = KeyFor(commands[i]);
+                int command = CommandAt(order, i);
+                var key = KeyFor(commands[command]);
                 ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(_heads, key, out bool found);
-                do
+                while (true)
                 {
                     LinkInstance(i, ref head, found);
                     found = true;
-                    i--;
+                    if (--i < 0) break;
+                    int next = CommandAt(order, i);
+                    if (next == command) continue;
+                    if (commands[next].Mesh != key.Mesh || !KeyFor(commands[next]).Equals(key)) break;
+                    command = next;
                 }
-                while (i >= 0 && commands[i].Mesh == key.Mesh && KeyFor(commands[i]).Equals(key));
             }
         }
         bool batch = false;
         bool? doubleSided = wireframe ? null : false;
         ID3D11ShaderResourceView? albedo = null, normal = null, orm = null;
-        for (int i = 0; i < commands.Length; i++)
+        for (int i = 0; i < length; i++)
         {
             int count = _instancing ? _links[i].Count : 1;
             if (count == 0) continue;
-            ref readonly var draw = ref commands[i];
+            ref readonly var draw = ref commands[CommandAt(order, i)];
             if (!wireframe && doubleSided != draw.DoubleSided)
             {
                 doubleSided = draw.DoubleSided;
@@ -205,15 +213,27 @@ public sealed partial class Renderer
             }
             if (batch)
             {
-                UploadInstances(commands, i, count);
+                UploadInstances(commands, i, count, order);
                 InstancedObjects += count;
             }
             if (albedo != (draw.Albedo ?? _white)) _context.PSSetShaderResource(1, albedo = draw.Albedo ?? _white);
             if (normal != (draw.Normal ?? _white)) _context.PSSetShaderResource(4, normal = draw.Normal ?? _white);
             if (orm != (draw.Orm ?? _white)) _context.PSSetShaderResource(5, orm = draw.Orm ?? _white);
-            Draw(draw, count);
+            // A split at BatchSize can leave one shared instance on its own.
+            // The non-instanced shader takes its pose from the object constants.
+            if (!batch && !order.IsEmpty && order[i].Item >= 0) DrawSharedSingle(draw, order[i]);
+            else Draw(draw, count);
             DrawCalls++;
         }
+    }
+
+    private void DrawSharedSingle(in DrawCommand draw, in OpaqueEntry entry)
+    {
+        var data = draw.Data;
+        data.World = _bounds[entry.Item].World;
+        data.NormalMatrix = _items[entry.Item].Normal;
+        data.Tint = entry.Tint;
+        Draw(draw with { Data = data, Depth = entry.Depth });
     }
 
     // Preserve strict back-to-front order for transparent draws; batch only consecutive identical keys.
@@ -289,7 +309,8 @@ public sealed partial class Renderer
         finally { _context.Unmap(_instanceBuffer, 0); }
     }
 
-    private unsafe void UploadInstances(ReadOnlySpan<DrawCommand> draws, int index, int count)
+    private unsafe void UploadInstances(ReadOnlySpan<DrawCommand> draws, int index, int count,
+        ReadOnlySpan<OpaqueEntry> order = default)
     {
         var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
         try
@@ -297,8 +318,16 @@ public sealed partial class Renderer
             var poses = new Span<Pose>(mapped.DataPointer.ToPointer(), count);
             for (int i = 0; i < count; i++)
             {
-                ref readonly var draw = ref draws[index];
-                poses[i] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
+                if (!order.IsEmpty && order[index].Item >= 0)
+                {
+                    int item = order[index].Item;
+                    poses[i] = new Pose { World = _bounds[item].World, Normal = _items[item].Normal, Tint = order[index].Tint };
+                }
+                else
+                {
+                    ref readonly var draw = ref draws[CommandAt(order, index)];
+                    poses[i] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
+                }
                 index = _links[index].Next;
             }
         }

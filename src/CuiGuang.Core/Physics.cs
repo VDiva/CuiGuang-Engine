@@ -90,15 +90,20 @@ public sealed partial class Physics : IDisposable
     readonly List<WaterFlow.Volume> water = [];
     readonly record struct BepuConfig(ColliderComponent Collider, RigidBodyComponent? Body, int Revision,
         int Layer, float Mass, bool Gravity, float Drag, bool Character);
+    // Only a single static primitive is fully described by these mutable fields.
+    // Triggers, compound shapes and mesh-backed colliders use the full revision check.
+    readonly record struct StaticShape(ulong WorldRevision, CollisionShape Shape, Vector3 Center, Vector3 Size, float Bounce);
     sealed class BepuBinding(PhysicsBodyHandle handle, BepuConfig config, Vector3 half)
     {
         public readonly PhysicsBodyHandle Handle = handle;
         public readonly BepuConfig Config = config;
         public readonly Vector3 Half = half;
         public Vector3 Velocity;
+        public StaticShape? Static;
+        public ulong LastSeen;
     }
     readonly Dictionary<GameObject, BepuBinding> bepuHandles = [];
-    readonly HashSet<GameObject> liveObjects = [];
+    ulong syncStep;
     readonly List<(GameObject Owner, RigidBodyComponent Body, BepuBinding Binding)> actors = [];
     bool useBepu3D = ProjectSettings.DefaultUseBepu3D;
     double accumulated;
@@ -155,7 +160,6 @@ public sealed partial class Physics : IDisposable
             BepuBackend?.Dispose();
             BepuBackend = null;
             bepuHandles.Clear();
-            liveObjects.Clear();
             actors.Clear();
         }
     }
@@ -410,16 +414,15 @@ public sealed partial class Physics : IDisposable
         }
         BepuBackend.Gravity = Gravity;
 
-        liveObjects.Clear();
+        ulong stepId = ++syncStep;
         actors.Clear();
         bool moved = false;
 
         foreach (var obj in session.Scene.Objects)
         {
             if (obj.Components.Count == 0 || !obj.ActiveInHierarchy) continue;
-            var col = PrimaryCollider(obj);
-            var rb = MovableBody(obj);
-            var actor = obj.Get<CharacterComponent>();
+            var col = PrimaryCollider(obj, out bool multiple);
+            var rb = col is { Static: true, Trigger: false } ? null : MovableBody(obj);
             if (col == null)
             {
                 if (rb != null)
@@ -430,19 +433,34 @@ public sealed partial class Physics : IDisposable
                 }
                 continue;
             }
+            var actor = obj.Get<CharacterComponent>();
+            bepuHandles.TryGetValue(obj, out var cached);
+            StaticShape? simple = null;
+            if (!multiple && col.Static && !col.Trigger && col.Shape is not (CollisionShape.StaticMesh or CollisionShape.ConvexHull))
+            {
+                simple = new(obj.WorldRevision, col.Shape, col.Center, col.Size, col.Bounce);
+                if (cached != null && cached.Config.Collider == col && cached.Config.Layer == obj.Layer &&
+                    cached.Config.Character == (actor != null) && cached.Static == simple &&
+                    BepuBackend.TryGetPose(cached.Handle, out var pos, out var rotation))
+                {
+                    // The public backend permits SetPose and RemoveBody between fixed steps.
+                    SyncPose(cached.Handle, Vector3.Transform(col.Center, obj.World), obj.WorldRotation, pos, rotation);
+                    cached.LastSeen = stepId;
+                    continue;
+                }
+            }
             ExtractColliderTransform(obj, col, out var center, out var half, out _, out _);
             var rot = obj.WorldRotation;
             // Invalid script transforms can corrupt Bepu's broad phase. Leave the body out
-            // of liveObjects so a cached collider is removed until the values recover.
+            // of this step so a cached collider is removed until the values recover.
             if (!float.IsFinite(center.LengthSquared()) || !float.IsFinite(half.LengthSquared()) ||
                 !float.IsFinite(rot.LengthSquared()) || rb != null && !float.IsFinite(rb.Velocity.LengthSquared()))
                 continue;
-            liveObjects.Add(obj);
             var config = new BepuConfig(col, rb, ShapeRevision(obj), obj.Layer, rb?.Mass ?? 1,
                 rb?.Gravity ?? false, rb?.Drag ?? .04f, actor != null);
             // Recreate the shape only if its size or simulation properties changed.
             // A rotated transform can change the measured extents by a few ulps.
-            if (!bepuHandles.TryGetValue(obj, out var cached) || cached.Config != config ||
+            if (cached == null || cached.Config != config ||
                 Vector3.DistanceSquared(half, cached.Half) > 1e-10f * MathF.Max(1f, half.LengthSquared()) ||
                 !BepuBackend.TryGetPose(cached.Handle, out var oldPosition, out var oldRotation))
             {
@@ -452,20 +470,21 @@ public sealed partial class Physics : IDisposable
             }
             else
             {
-                if (Vector3.DistanceSquared(center, oldPosition) > 1e-10f ||
-                    MathF.Abs(Quaternion.Dot(rot, oldRotation)) < .9999999f)
-                    BepuBackend.SetPose(cached.Handle, center, rot);
+                SyncPose(cached.Handle, center, rot, oldPosition, oldRotation);
                 // Only forward changes from the scene. Replaying the last velocity here
                 // would cancel direct impulses applied through BepuBackend between steps.
                 if (rb != null && (actor != null || rb.Velocity != cached.Velocity))
                     BepuBackend.SetVelocity(cached.Handle, rb.Velocity, actor != null ? Vector3.Zero : null);
             }
+            cached.Static = simple;
+            cached.LastSeen = stepId;
             if (rb != null) actors.Add((obj, rb, cached));
         }
 
+        // Marking the binding avoids rebuilding and probing a second hash table every step.
         // Dictionary.Remove does not invalidate its enumerator on .NET 8.
         foreach (var (obj, cached) in bepuHandles)
-            if (!liveObjects.Contains(obj))
+            if (cached.LastSeen != stepId)
             {
                 bepuHandles.Remove(obj);
                 BepuBackend.RemoveBody(cached.Handle);
@@ -507,6 +526,13 @@ public sealed partial class Physics : IDisposable
 
         if (moved || actors.Count != 0) WorldKitComponent.SupportTerrain(session.Scene);
         FinishContacts(session);
+
+        void SyncPose(PhysicsBodyHandle handle, Vector3 center, Quaternion rotation, Vector3 oldPosition, Quaternion oldRotation)
+        {
+            if (Vector3.DistanceSquared(center, oldPosition) > 1e-10f ||
+                MathF.Abs(Quaternion.Dot(rotation, oldRotation)) < .9999999f)
+                BepuBackend.SetPose(handle, center, rotation);
+        }
     }
 
     void DispatchContact(PlaySession session, (GameObject A, GameObject B, bool Trigger) pair, bool firstSubstep)
@@ -727,16 +753,10 @@ public sealed class NavAgentComponent : GameComponent
             wait = route.Count == 0 ? .45f : 1.25f;
         }
 
-        // Collect sibling agent positions for crowd separation when enabled.
-        List<Vector3>? neighbors = null;
-        if (CrowdAvoidance)
-        {
-            foreach (var other in game.Scene.Objects)
-                if (other != owner && other.ActiveInHierarchy && other.Get<NavAgentComponent>() != null)
-                    (neighbors ??= []).Add(other.WorldPosition);
-        }
-
         float budget = Math.Max(0, speed) * dt;
+        float radius = MathF.Max(Radius, AvoidanceRadius);
+        var neighbors = CrowdAvoidance && speed > 1e-4f && budget > 0 && route.Count > 0
+            ? game.Scene.CrowdNeighbors(owner, radius, budget) : null;
         while (budget > 0 && route.TryPeek(out var point))
         {
             var position = owner.WorldPosition;
@@ -751,9 +771,9 @@ public sealed class NavAgentComponent : GameComponent
             if (distance <= stop + 1e-4f) break;
 
             var moveDir = dir / length;
-            if (neighbors != null && speed > 1e-4f)
+            if (neighbors != null)
             {
-                var steered = RuntimeNavMesh.Avoid(position, moveDir * speed, neighbors, MathF.Max(Radius, AvoidanceRadius));
+                var steered = RuntimeNavMesh.Avoid(position, moveDir * speed, neighbors, radius);
                 float sl = steered.Length();
                 if (sl > 1e-4f) moveDir = steered / sl;
             }

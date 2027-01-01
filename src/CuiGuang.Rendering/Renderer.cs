@@ -729,7 +729,7 @@ public sealed partial class Renderer : IDisposable
                 if (component is RopeComponent rope)
                     QueueRope(scene, obj, rope);
                 if (component is Graphic2DComponent graphic)
-                    QueueGraphic2D(obj, graphic, graphicIndex++, input.AssetRoot);
+                    QueueGraphic2D(obj, graphic, ref graphicIndex, input.AssetRoot);
                 if (component is VisualComponent visual)
                     _visuals.Add((obj, visual, graphicIndex++));
             }
@@ -968,7 +968,7 @@ public sealed partial class Renderer : IDisposable
     private void DrawOpaque(RenderFrame frame, in FrameData constants)
     {
         DrawCalls = InstancedObjects = 0;
-        DrawOpaqueBatches(_draws, frame.Wireframe, _solid);
+        DrawOpaqueBatches(_draws, frame.Wireframe, _solid, CollectionsMarshal.AsSpan(_opaqueOrder));
         DrawClusters(constants.ViewProjection, frame.Wireframe);
         RetireClusterPages();
     }

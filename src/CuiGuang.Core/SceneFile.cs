@@ -407,10 +407,27 @@ public static partial class SceneFile
                     animator.UseMotionLibrary(library,bytes);
                 }
         }
+        AssetIndex? rigIndex = null;
+        Dictionary<string,Rig2D>? rigs = null;
         if (!string.IsNullOrEmpty(projectRoot))
             foreach (var owner in scene.Objects)
                 foreach (var component in owner.Components)
-                    if (component is PostProcessVolumeComponent volume)
+                    if (component is Skeleton2DComponent { Asset.Length: > 0 } skeleton)
+                    {
+                        // Resolve before the first editor pick or draw. Game instances keep their own playheads.
+                        try
+                        {
+                            rigs ??= new(StringComparer.OrdinalIgnoreCase);
+                            if (!rigs.TryGetValue(skeleton.Asset, out var rig))
+                                rigs[skeleton.Asset] = rig = Skeleton2DComponent.Read(rigIndex ??= new AssetIndex(projectRoot), skeleton.Asset);
+                            skeleton.Bind(rig);
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+                        {
+                            CuiGuang.Debug.Log($"无法载入 2D 骨骼角色 {owner.Name} · {e.Message}");
+                        }
+                    }
+                    else if (component is PostProcessVolumeComponent volume)
                     {
                         try { volume.RefreshProfile(projectRoot); }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)

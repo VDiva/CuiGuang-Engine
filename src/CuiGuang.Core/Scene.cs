@@ -129,6 +129,7 @@ public partial class GameObject(string name)
     // Each consumer remembers its own last read. Resolving World on the script or
     // physics thread must not consume a change still pending for a renderer.
     internal ulong WorldRevision { get; private set; }
+    internal CrowdGrid.Member? CrowdMember;
     bool enabled = true, activeInHierarchy = true, activeDirty = true;
 
     public Vector3 Position
@@ -292,6 +293,7 @@ public partial class GameObject(string name)
         if (worldDirty) return;
         worldDirty = true;
         WorldRevision++;
+        CrowdMember?.Moved();
         if (children.Count == 0) return;
         var stack = hierarchyStack ??= new Stack<GameObject>(children.Count);
         for (int i = 0; i < children.Count; i++) stack.Push(children[i]);
@@ -301,6 +303,7 @@ public partial class GameObject(string name)
             if (node.worldDirty) continue;
             node.worldDirty = true;
             node.WorldRevision++;
+            node.CrowdMember?.Moved();
             var kids = node.children;
             for (int i = 0; i < kids.Count; i++) stack.Push(kids[i]);
         }
@@ -489,6 +492,26 @@ public partial class GameObject(string name)
     internal void IncludeGeometry(ref Vector3 min, ref Vector3 max)
     {
         var world = World;
+        // Frame skinned vertices and rigid unit quads without materializing the combined picking mesh.
+        if (Get<Skeleton2DComponent>() is { } skeleton)
+            foreach (var part in skeleton.Parts)
+            {
+                var transform = part.Local * world;
+                if (part.Dynamic)
+                {
+                    foreach (var vertex in part.Mesh.Vertices)
+                    {
+                        var point = Vector3.Transform(vertex.Position, transform);
+                        min = Vector3.Min(min, point);
+                        max = Vector3.Max(max, point);
+                    }
+                    continue;
+                }
+                var half = .5f * (Vector3.Abs(new(transform.M11, transform.M12, transform.M13)) +
+                    Vector3.Abs(new(transform.M21, transform.M22, transform.M23)));
+                min = Vector3.Min(min, transform.Translation - half);
+                max = Vector3.Max(max, transform.Translation + half);
+            }
         foreach (var mesh in Meshes)
         {
             if (mesh.Pose is { } pose)
@@ -679,6 +702,11 @@ public partial class Scene
         finally
         {
             iterationDepth--;
+            if (iterationDepth == 0)
+            {
+                updatingCrowd = false;
+                crowd?.EndUpdate();
+            }
             if (pooledObjects) objectSnapshot.Clear();
         }
         // Run one last pass when the final layout controller was disabled or removed.
@@ -687,6 +715,13 @@ public partial class Scene
 
     void UpdateComponent(GameObject owner, Component component, float dt)
     {
+        // User components can also edit the public object and component lists
+        // directly, bypassing structural notifications. Never cache across them.
+        updatingCrowd = component is NavAgentComponent or LogicAssetsComponent;
+        if (!updatingCrowd && crowd is { Ready: true } &&
+            (component is VisualLogicComponent || component.GetType().Assembly != typeof(Scene).Assembly))
+            crowd.Clear();
+
         // Also covers behaviours attached or enabled after play began.
         if (!component.Started)
         {

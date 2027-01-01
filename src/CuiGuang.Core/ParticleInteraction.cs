@@ -14,8 +14,13 @@ public sealed partial class SceneParticles
         return quality switch { FxQuality.Low => (id&3)==0, FxQuality.Medium => (id&1)==0, _=>true };
     }
 
-    static GameObject? Find(Scene? scene,string name)=>scene!=null && name.Length!=0 ?
-        scene.Objects.Find(o=>o.Name==name && o.ActiveInHierarchy) : null;
+    static GameObject? Find(Scene? scene,string name)
+    {
+        if(scene==null || name.Length==0)return null;
+        foreach(var obj in scene.Objects)
+            if(obj.Name==name && obj.ActiveInHierarchy)return obj;
+        return null;
+    }
 
     static Matrix4x4 AnchorWorld(FxEmitter emitter,Scene? scene,GameObject? owner,Matrix4x4 root)
     {

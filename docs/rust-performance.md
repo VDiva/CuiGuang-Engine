@@ -55,6 +55,12 @@ Ryzen 7 7840HS、Radeon 780M、驱动 32.0.21025.10016、.NET 8.0.28，Release�
 | 4096 个静态碰撞体与 256 个移动刚体 | 2.879 ms | 0.968 ms |
 | 3 万个蒙皮顶点与 3 万个刚性顶点 | 1.091 ms | 0.677 ms |
 
+## 当前版本的模拟与渲染检查
+
+- 场景更新时，32 个及以上的活跃导航代理共享水平空间网格。代理按当前位置查找可能影响避障的邻居，仍按场景顺序计算转向。父级变换也会更新网格。过大的查询范围、高密度人群或频繁改变成员的场景可以回退到顺序扫描。运行 `SimulationBench --crowd` 可比较稀疏与拥挤队列，计时不含初次规划和周期性重规划。
+- 单个静态基础碰撞体可复用形状检查结果，保留与物理后端的姿态同步。复合体、触发器与网格走完整检查。二维地形在每个模拟步内共用同一张瓦片地图的缩放和方向，每段仍保留独立的碰撞范围。运行默认的 `SimulationBench` 测量游戏模拟步，附加 `--frame` 可测量层级、二维物理和粒子。
+- 普通不透明网格按紧凑索引排序，同一帧中满足条件的重复实例共用材质准备结果，保留各自的变换和颜色。运行 `RenderBench --instances` 比较合批与独立绘制的像素输出。游戏窗口的可选 GPU 时间预算见[动态分辨率](render-quality.md#按-gpu-负载自动调节)。
+
 ## 构建与复测
 
 原生库位于 `src/CuiGuang.Native`，大型网格蒙皮与可见性分类复用 Rayon 工作线程。Windows x64 下，由 .NET 构建脚本使用 rustup 的 Cargo 编译并复制 `cuiguang_native.dll`。C# 通过 C ABI 同步借用数组。DLL 缺失或 ABI 版本不符时回退，状态栏和 F8 性能面板可查看当前后端。导出游戏时需保留同目录的 DLL。完整 Rust 发行包可用 `.\publish.ps1 -Rust` 生成。
@@ -67,6 +73,8 @@ dotnet run -c Release --project tests/CuiGuang.Tests -- --require-rust
 dotnet run -c Release --project tests/RenderBench -- --profiles --require-rust
 dotnet run -c Release --project tests/RenderBench -- --require-rust
 dotnet run -c Release --project tests/SimulationBench -- --require-native
+dotnet run -c Release --project tests/SimulationBench -- --require-native --crowd
+dotnet run -c Release --project tests/SimulationBench -- --require-native --frame
 dotnet run -c Release --project src/CuiGuang.Editor -- --check --motion
 .\启动.cmd --rust --check-motion work\motion-garden-01
 .\启动.cmd --rust --check-motion work\motion-sample-01 "Samples\LumenTrial\Assets\Scenes\拾光试炼.cgs"

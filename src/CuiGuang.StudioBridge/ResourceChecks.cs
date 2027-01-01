@@ -77,6 +77,7 @@ static partial class Program
             throw new InvalidDataException("Prefab inherited selection");
         _=WorldAsset.Load(Write(".cgworld","地形"));
         _=TimelineAsset.Load(Write(".cgtimeline","时间轴"));
+        _=Rig2D.Load(Write(".cgrig2d","星灯"));
         var look = Write(".cgvolume","夜色");
         (PostProcessProfile.Load(look) with { Exposure = -2 }).Save(look);
         var interior = new GameObject("Interior");

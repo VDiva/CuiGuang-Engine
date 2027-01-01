@@ -54,7 +54,12 @@ public sealed partial class PlaySession : IDisposable
         Burst = library.Detach(Burst);
         Scenes?.RemoveListeners(library);
     }
-    public GameObject? Find(string name) => Scene.Objects.FirstOrDefault(o => o.Name == name);
+    public GameObject? Find(string name)
+    {
+        foreach (var obj in Scene.Objects)
+            if (obj.Name == name) return obj;
+        return null;
+    }
 
     // Editors may suspend the action of a rule at a breakpoint. No debugger or
     // transport is installed in exported players.
@@ -162,7 +167,10 @@ public sealed partial class PlaySession : IDisposable
             case GameAction.ToggleObject when target != null && !World.IsCamera(target): target.Enabled = !target.Enabled; break;
             case GameAction.Jump when target?.Get<RigidBodyComponent>() is { } body:
                 body.AddImpulse(new Vector3(0, 6 * body.Mass, 0)); break;
-            case GameAction.PlaySound when target?.Get<AudioSourceComponent>() is { } audio: PlayAudio?.Invoke(audio); break;
+            case GameAction.PlaySound when target?.Get<AudioSourceComponent>() is { } audio:
+                try { PlayAudio?.Invoke(audio); }
+                finally { Scene.InvalidateCrowd(); }
+                break;
             case GameAction.PlayVideo: target?.Get<VideoPlayerComponent>()?.Play(); break;
             case GameAction.PauseVideo: target?.Get<VideoPlayerComponent>()?.Pause(); break;
             case GameAction.ResumeVideo: target?.Get<VideoPlayerComponent>()?.Resume(); break;

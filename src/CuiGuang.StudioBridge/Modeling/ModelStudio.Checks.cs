@@ -25,6 +25,7 @@ internal sealed partial class ModelStudio
         ModelMeshExchange.CheckBuiltIn();
         ModelMeshBoolean.CheckBuiltIn();
         ModelFiles.Check(folder);
+        ModelMaterialEditor.Check();
         CheckWorkshop(folder);
         CheckCreation(folder);
         var topology=new ModelDocument();
@@ -198,6 +199,7 @@ internal sealed partial class ModelStudio
             string projectSurface=Path.Combine(folder,"项目材质.cgmat");
             Core.MaterialAsset.Create().Save(projectSurface);
             ModelMaterial.FromAsset(projectSurface,scene.ProjectRoot).Validate();
+            w.CheckMaterialAssets(folder);
             w.History(false);
             Require(w.activeSlot==0 && w.model.Materials.Count==1 && !w.Modified,"undo new material assignment");
             w.SetStage(Stage.Mesh);

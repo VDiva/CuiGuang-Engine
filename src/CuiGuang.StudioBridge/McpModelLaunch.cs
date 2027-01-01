@@ -16,15 +16,21 @@ static partial class Program
 {
     // Resolve at both the scene and workbench boundaries. A pipe client may
     // bypass the stdio server, so never accept a raw OS destination here.
-    internal static string ModelAssetPath(string? root,string relative,bool mustExist)
+    internal static string McpProjectPath(string? root,string relative)
     {
-        if(string.IsNullOrEmpty(root)) throw new InvalidOperationException("请在项目内打开工作台。");
+        if(string.IsNullOrEmpty(root)) throw new InvalidOperationException("请先打开项目。");
         relative=relative.Replace('\\','/');
         if(!relative.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("请使用 Assets/ 开头的项目相对路径。");
-        foreach(var part in relative.Split('/')) StudioDocument.ValidateAssetName(part);
+        try { foreach(var part in relative.Split('/')) StudioDocument.ValidateAssetName(part); }
+        catch(ArgumentException e) { throw new InvalidDataException(e.Message,e); }
         var assets=ProjectDatabase.Inside(root,Path.Combine(root,"Assets"));
-        string file=ProjectDatabase.Inside(assets,Path.Combine(root,relative));
+        return ProjectDatabase.Inside(assets,Path.Combine(root,relative));
+    }
+
+    internal static string ModelAssetPath(string? root,string relative,bool mustExist)
+    {
+        string file=McpProjectPath(root,relative);
         if(Path.GetExtension(file).ToLowerInvariant() is not (".glb" or ".gltf" or ".obj" or ".fbx" or ".cgmodel"))
             throw new InvalidDataException("仅支持 .cgmodel、FBX、OBJ、GLB 和 glTF 模型。");
         if(!Directory.Exists(Path.GetDirectoryName(file))) throw new DirectoryNotFoundException("目标文件夹不存在。");

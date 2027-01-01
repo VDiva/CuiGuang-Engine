@@ -1,6 +1,6 @@
 # 让外部 AI 操作淬光 Studio
 
-同一份 MCP 配置可操作正在编辑的场景和[模型工作台](modeling-plan.md#通过-mcp-制作动作)。例如，让 AI 新建网格、绑骨、制作动画，最后将 GLB 放进场景。操作过程在对应窗口中可见。
+同一份 MCP 配置可操作正在编辑的场景、[2D 骨骼角色](#2d-骨骼角色)和[模型工作台](modeling-plan.md#通过-mcp-制作动作)。可以让 AI 设计角色、搭骨架、制作动画、截图检查，再将角色放进场景。
 
 ## 连接到正在编辑的场景
 
@@ -63,6 +63,96 @@ args = ["--mcp"]
 | 历史和保存 | `history_undo`、`history_redo` 和手工编辑共用历史。`scene_save` 会保存当前场景里包括人工操作在内的所有未保存修改。新场景需先在 Studio 指定保存位置。 |
 | 运行 | `script_diagnose` 调用 F6 脚本编译检查。`play_control` 的 `action` 支持 `play`、`pause`、`step`、`resume`、`stop`。启动游戏会执行该项目的脚本。 |
 
+## 2D 骨骼角色
+
+先打开项目场景，再给 AI 一条任务。
+
+> 在当前项目新建 Assets/星灯.cgrig2d，使用内置角色。保留原有动作，加一段一秒钟的点头动画，让头在半秒时低下 14 度再回正。给我看动作开始和半秒时的两张图。把角色挂到新的空对象上，选中点头动作，先别保存场景。
+
+每次调用都用 `session_list` 查到的**场景** `sessionId`。下表省略了这个参数。`ifVersion` 要换成最近一次读取或写入返回的顶层 `version` 字符串，`id` 要换成创建对象时返回的 `selected`。
+
+| 工具 | arguments |
+| --- | --- |
+| `rig2d_create` | `{"path":"Assets/星灯.cgrig2d","template":"demo"}` |
+| `rig2d_get` | `{"path":"Assets/星灯.cgrig2d","summary":true}` |
+| `rig2d_update` | `{"path":"Assets/星灯.cgrig2d","ifVersion":"上一步的版本","clip":{"name":"点头","duration":1,"loop":true,"keys":[{"bone":"head","time":0,"curve":"smooth"},{"bone":"head","time":0.5,"rotation":-14,"curve":"smooth"}]}}` |
+| `rig2d_pose` | `{"path":"Assets/星灯.cgrig2d","clip":"点头","time":0.5}` |
+| `rig2d_capture` | `{"path":"Assets/星灯.cgrig2d","clip":"点头","time":0}` |
+| `rig2d_capture` | `{"path":"Assets/星灯.cgrig2d","clip":"点头","time":0.5,"showBones":true}` |
+| `object_create` | `{"shape":"empty","name":"星灯"}` |
+| `asset_apply` | `{"path":"Assets/星灯.cgrig2d","id":5}` |
+
+然后用 `object_get` 查找该对象的 `Skeleton2DComponent` 组件索引和 `Clip` 字段，调用 `component_set` 选用 `点头`。未指定动作时播放第一段。
+
+**从头制作角色。** `rig2d_create` 可选 `template:"blank"` 从一根根骨开始，省略时使用示例。也可省略 `template`，直接传入完整的 `rig`。下面的角色由一个圆脑袋和一对跟着头部倾斜的眼睛组成。
+
+```json
+{
+  "path": "Assets/小蓝.cgrig2d",
+  "rig": {
+    "bones": [
+      {"name": "root", "length": 20},
+      {"name": "head", "parent": "root", "y": 50, "length": 36}
+    ],
+    "slots": [
+      {"name": "face", "bone": "head", "shape": "ellipse", "width": 100, "height": 86, "color": "#70DAF0"},
+      {"name": "left", "bone": "head", "shape": "ellipse", "x": -16, "width": 9, "height": 17, "color": "#163345"},
+      {"name": "right", "bone": "head", "shape": "ellipse", "x": 16, "width": 9, "height": 17, "color": "#163345"}
+    ],
+    "clips": [
+      {"name": "歪头", "duration": 2, "loop": true, "keys": [
+        {"bone": "head", "time": 0, "rotation": -12, "curve": "smooth"},
+        {"bone": "head", "time": 1, "rotation": 12, "curve": "smooth"}
+      ]}
+    ]
+  }
+}
+```
+
+- 骨骼 `bones` 按父骨在前、子骨在后排列，`parent` 填父骨名称。原点是父骨起点，X 向右、Y 向上，按像素定位，骨沿局部 +X 伸展，逆时针为正角度。默认 100 像素对应一个场景单位。
+- 附件 `slots` 从后往前绘制，中心相对绑定骨起点定位。`shape` 支持 `rect`、`ellipse`、`triangle` 和 `image`。图片用 `texture` 指定项目内现有 PNG，例如 `Assets/Parts/hand.png`，可先用 `asset_list` 查找。
+- 动作 `clips` 的 `duration` 和关键帧 `time` 单位为秒。每个关键帧的 `x`、`y`、`rotation` 是相对绑定姿势的增量，`scaleX`、`scaleY` 默认 1。`curve` 控制到下一帧的过渡，支持 `linear`、`smooth`、`step`。循环动作没有末帧时自动过渡回开头。
+- `rig2d_get` 默认返回完整 `rig`，加 `summary:true` 可快速查看骨名、附件名、网格大小、IK 约束和动作列表。`rig2d_update` 只替换传入的整组 `bones`、`slots`、`ik` 或 `clips`。只改一个动作时用 `clip` 传完整动作，同名替换，异名新增。单次请求上限为 256 KiB。
+- `rig2d_pose` 返回各骨的起点和终点，`rig2d_capture` 返回 PNG。默认采样第一段动作的第 0 秒。可传 `setup:true` 并省略 `clip` 和 `time` 查看绑定姿势。
+
+**保存和冲突。** 资源路径必须位于当前项目已存在的 `Assets/` 目录内。创建时同名文件和对应 `.meta` 都不能存在。工具读取磁盘上的版本，不包含编辑器中尚未保存的改动。创建和更新立即写入资源文件，版本不符时先重新读取并核对差异。`history_undo` 可撤销场景挂载，无法撤销文件写入。
+
+### 自动绑骨、刷权重与 IK
+
+> 用项目里的正面人物 PNG 做一份新角色。按图片大小建一个图片附件，自动生成正面人形骨架和网格。检查手腕附近的权重，减弱前臂对手指的影响。给左前臂加双骨 IK，移动目标骨做一秒钟的抬手动作。给我看起始和抬手时的图片及手腕坐标。
+
+下面用一条矩形布带演示完整流程。每次调用都带上目标窗口的 `sessionId`。把表中的 `V` 换成上一次成功返回的 `version`，按实际返回的 `generatedBones` 和 `ik[].target` 填写骨名。
+
+| 工具 | arguments |
+| --- | --- |
+| `rig2d_create` | `{"path":"Assets/布带.cgrig2d","rig":{"bones":[{"name":"root"}],"slots":[{"name":"cloth","bone":"root","x":60,"width":120,"height":24,"color":"#FF7040"}],"clips":[{"name":"待机","duration":1,"keys":[]}]}}` |
+| `rig2d_bind` | `{"path":"Assets/布带.cgrig2d","ifVersion":"V","slot":"cloth","prefix":"strip","count":3,"axis":"x","columns":12,"rows":4,"influences":3}` |
+| `rig2d_weights` | `{"path":"Assets/布带.cgrig2d","slot":"cloth","limit":65}` |
+| `rig2d_weight` | `{"path":"Assets/布带.cgrig2d","ifVersion":"V","slot":"cloth","strokes":[{"bone":"strip2","x":40,"y":0,"radius":12,"strength":0.25}]}` |
+| `rig2d_ik` | `{"path":"Assets/布带.cgrig2d","ifVersion":"V","action":"add","tip":"strip3","length":2,"bendPositive":true}` |
+| `rig2d_animate` | `{"path":"Assets/布带.cgrig2d","ifVersion":"V","name":"卷起","duration":1,"keys":[{"bone":"strip3.ik.target","time":0,"curve":"smooth"},{"bone":"strip3.ik.target","time":0.5,"x":-30,"y":36,"curve":"smooth"}]}` |
+| `rig2d_weights` | `{"path":"Assets/布带.cgrig2d","slot":"cloth","clip":"卷起","time":0.5,"limit":65}` |
+| `rig2d_capture` | `{"path":"Assets/布带.cgrig2d","clip":"卷起","time":0.5,"showBones":true}` |
+
+- **建骨。** `rig2d_bind` 传 `prefix` 会在附件所属骨下新建并绑定骨骼。`axis` 选 `x`、`y` 或默认的 `auto` 长边，`count` 为 1 至 32，默认 3。正面人物使用 `"axis":"humanoid"`，省略 `count`。它根据附件矩形按比例布置 15 根骨骼，使用前请裁掉多余留白，绑定后检查关节位置。
+- **校正关节。** 通过 `rig2d_get` 读取 `rig.bones`，调整骨骼的绑定位置、旋转或长度。再用 `rig2d_update` 传入完整 `bones` 数组和 `"keepMeshPose":true`，省略 `slots`。工具会重算骨骼局部坐标，保持蒙皮顶点的绑定位置。默认关闭，此时顶点会跟随骨骼移动。可在调整前后用 `rig2d_weights` 对照顶点的 `x,y`。
+- **重新分配权重。** 省略 `prefix`，用 `bones:["arm","forearm"]` 指定已有骨骼，省略 `bones` 则排除 IK 目标后使用其余全部骨骼。新网格默认横向 8 段、纵向 6 段，各可选 1 至 63。已有网格保留几何和 UV，使用 `rebuild:true` 才重建分段。两种操作都会重算权重。`influences` 控制每点参与的骨骼上限，范围 1 至 8。`falloff` 越大越偏向近骨，范围 0.1 至 8。
+- **刷权重。** `rig2d_weights` 通过 `offset` 和 `limit` 分页，默认每页 50 点，最多 200 点。画笔用绑定姿势下的角色像素坐标 `x,y`，动画中的坐标是 `posedX,posedY`。每次 `rig2d_weight` 按顺序刷 1 至 64 笔，半径 `radius` 为像素，`strength` 为 -1 至 1，负数减弱、正数增强。工具自动归一化并按笔返回 `painted` 顶点数。任一笔参数无效则整批不保存。
+- **自定义网格。** 可通过 `rig2d_create` 或 `rig2d_update` 设置附件的 `mesh`。`vertices` 最多 4096 点，左上角 UV 为 (0,0)。每点含 `u`、`v`、`weights`，每项权重含 `bone`、骨骼局部坐标 `x,y` 和正数 `weight`，各项之和为 1。`triangles` 每三个从 0 开始的顶点索引表示一个三角形。
+- **调整 IK。** `rig2d_ik` 的 `action:"add"` 可传末端骨 `tip` 和骨数 `length`（1 或 2），也可改传 `constraint:{"name":"左手","bones":["arm","forearm"],"target":"handGoal"}` 使用已有目标骨。目标骨须在受控分支外。用 `action:"edit"` 和 `name` 修改 `target`、`mix`（0 至 1）或 `bendPositive`。用 `action:"remove"` 和 `name` 删除约束，保留目标骨及其动画。
+- **生成动作。** `rig2d_animate` 可指定 `preset` 和 `bones` 生成完整循环动作，替换同名动作。按骨链顺序传入 `bones`，`wave` 依次摆动，`sway` 同步摆动，`bounce` 沿父骨局部 Y 轴平移。`duration` 默认 1 秒，`amplitude` 默认 20，摆动用度数，平移用像素。要保留已有轨道时，改传 `keys`，仅替换骨名和时间均相同的整帧。
+
+### Spine 交换
+
+| 工具 | arguments |
+| --- | --- |
+| `rig2d_spine_export` | `{"path":"Assets/布带.cgrig2d","ifVersion":"V","spine":"Assets/布带.json"}` |
+| `rig2d_spine_import` | `{"path":"Assets/布带回读.cgrig2d","spine":"Assets/布带.json","images":"Assets/布带.images"}` |
+
+`path` 总是淬光角色文件，`spine` 总是 Spine 文件。两者及图片都须位于当前项目的 `Assets` 内。JSON 导出默认使用 4.2，可加 `spine43:true` 输出 4.3。导出同时创建同名 `.images` 目录。导入默认读取 JSON 中的贴图目录，必要时用 `images` 指向独立 PNG 所在目录。输出使用新名称，文件和图片目录均不会覆盖。
+
+原生 `.spine` 工程将 `spine` 路径换成对应扩展名即可，需要本机已安装、激活的 Spine 4.2 或 4.3。工程导出还会保留同名 JSON 和 PNG。多骨架工程请先在 Spine 中按骨架分别导出 JSON。转换后检查返回的 `warnings`，再用 `rig2d_capture` 核对关键姿势。
+
 ## 模型工作台工具
 
 **选择窗口。** 已经手动打开工作台时，调用 `model_list`，按 `projectRoot`、`name` 和 `path` 核对目标。需要新窗口时，给 `model_create` 或 `model_open` 传入场景的 `sessionId`。后续工作台工具用返回的 `modelId`。同类窗口有多个时必须指定对应 ID。场景和各个工作台分别维护自己的文档和撤销记录。
@@ -98,6 +188,7 @@ args = ["--mcp"]
 
 `model_material` 的 `action: "add"` 新建并选中一个槽，返回的 `activeSlot` 就是新槽编号。其余操作都传 `slot`，编号从 0 开始，最多 256 个槽。
 
+- `add` 或 `edit` 可传 `assetPath` 读取项目内的 `.cgmat` 或 `.cgmi`，例如 `{"action":"edit","slot":0,"assetPath":"Assets/Materials/釉面.cgmi","sourceSlot":1}`。源槽从 0 开始，默认使用第一个可用槽。可以同时指定局部参数。操作只修改模型副本，保留材质图和项目源标识。`model_geometry` 的 `materials` 结果包含 `sourceId`、`sourceSlot`、`graphNodes` 和 `shader`。
 - `edit` 只修改传入的字段。新增和修改均支持 `name`、`color`（`#RRGGBB` 或 `#AARRGGBB`）、`metallic`、`roughness`、`opacity`、`emission`、`doubleSided`。金属度、粗糙度和不透明度范围为 0 到 1，自发光强度为 0 到 16。单独传入的 `opacity` 优先于颜色中的透明度。`alphaMode` 可选 `opaque`、`blend` 或 `mask`，裁剪阈值 `alphaCutoff` 为 0 到 1。传 `weathered:true` 可生成斑驳旧漆，替换对应贴图。
 - `select` 只改变当前槽。`assign` 需要指定 `mode`，用 `face` 或 `part` 给共面选区或连通部件分配材质。可指定三角面编号 `face`，省略时使用当前所选面。用 `whole` 给整模分配材质时省略面编号。
 - `remove` 移除指定槽，受影响的面改用新的首槽，至少保留一个槽。多个面共用一个槽时，编辑参数会同时改变这些面的材质。GLB 会保留槽和贴图，静态 OBJ 仅导出网格、UV 和法线。
@@ -145,5 +236,5 @@ args = ["--mcp"]
 
 在 Windows 上构建后，执行 `src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.exe --check-mcp-tools` 检查编辑命令。以下集成检查使用临时项目。
 
-- `pwsh -File tests/ProjectTemplateChecks/CheckMcp.ps1` 验证 stdio 握手、工具发现、窗口隔离、场景编辑、撤销、截图、保存和运行控制。
+- `pwsh -File tests/ProjectTemplateChecks/CheckMcp.ps1` 验证 stdio 握手、工具发现、窗口隔离、2D 自动绑骨、权重读写、IK、动作、Spine JSON 往返、截图、挂载、场景编辑、撤销、保存和运行控制。已安装并激活 Spine 时可加 `-CheckSpineProject` 验证原生工程往返。
 - `pwsh -File tests/ProjectTemplateChecks/CheckModelMcp.ps1` 验证多工作台、版本冲突、建模、绑骨、动画、文件保护和场景放置。默认检查 FBX 保存和导出。

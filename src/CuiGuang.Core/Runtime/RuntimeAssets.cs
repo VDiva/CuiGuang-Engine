@@ -59,7 +59,7 @@ public static class RuntimeAssets
         !relative.Contains(':') && !relative.Split('/').Any(p => p.Length == 0 || p.StartsWith('.') ||
             p.EndsWith(' ') || p.EndsWith('.') || Names.Equals(p,"Editor") || p.IndexOfAny(InvalidChars) >= 0);
 
-    static bool LocalRoot(string root)
+    internal static bool LocalRoot(string root)
     {
         if (!Path.IsPathFullyQualified(root) || root.StartsWith(@"\\",StringComparison.Ordinal)) return false;
         // Browser projects live on the runtime's in-memory filesystem, which has no drives.
@@ -72,11 +72,13 @@ public static class RuntimeAssets
         return true;
     }
 
-    static bool Audio(string ext) => ext is ".wav" or ".mp3" or ".m4a" or ".wma";
-    public static bool Video(string ext) => ext is
-        ".mp4" or ".m4v" or ".wmv" or ".avi" or ".mov" or ".mkv" or ".webm" or ".mpg" or ".mpeg";
+    internal static readonly IReadOnlyList<string> AudioExtensions = [".wav", ".mp3", ".m4a", ".wma"];
+    internal static readonly IReadOnlyList<string> VideoExtensions =
+        [".mp4", ".m4v", ".wmv", ".avi", ".mov", ".mkv", ".webm", ".mpg", ".mpeg"];
+    static bool Audio(string ext) => AudioExtensions.Contains(ext);
+    public static bool Video(string ext) => VideoExtensions.Contains(ext);
 
-    static IEnumerable<string> Files(string assets,string pattern = "*")
+    internal static IEnumerable<string> Files(string assets,string pattern = "*")
     {
         var options = new EnumerationOptions
         {
@@ -307,6 +309,7 @@ public static class RuntimeAssets
         }
 
         AssetIndex? stageIndex = null;
+        var validatedRigs = new HashSet<string>(Names);
         void Visit(Scene data)
         {
             foreach (var obj in data.Objects)
@@ -325,7 +328,7 @@ public static class RuntimeAssets
                         // Reject a renamed take or incompatible rig before shipping.
                         ((AnimatorComponent)animator.Clone()).UseMotionLibrary(library,MotionLibrary.Read(source.FullName));
                     }
-                    if (component is Stage2DComponent stage)
+                    if (component is Stage2DComponent { Asset.Length: > 0 } stage)
                     {
                         stageIndex ??= new AssetIndex(root);
                         var map = stageIndex.Find(typeof(byte[]),stage.Asset,true)!;
@@ -333,6 +336,14 @@ public static class RuntimeAssets
                             throw new InvalidDataException("2D 场景需要 .cg2d 资源。");
                         using var input = File.OpenRead(map.FullName);
                         _ = Studio2D.Stage.Read(input);
+                    }
+                    if (component is Skeleton2DComponent { Asset.Length: > 0 } skeleton && validatedRigs.Add(skeleton.Asset))
+                    {
+                        stageIndex ??= new AssetIndex(root);
+                        var rig = Skeleton2DComponent.Read(stageIndex, skeleton.Asset);
+                        foreach (var slot in rig.Slots)
+                            if (slot.Shape == "image")
+                                MediaFile(stageIndex.Find(typeof(byte[]), slot.Texture)?.FullName, slot.Texture, "2D 骨骼贴图");
                     }
                     if (component is AudioSourceComponent sound && !string.IsNullOrWhiteSpace(sound.File))
                         MediaFile(AudioPath(root,sound.File),sound.File,"音频");

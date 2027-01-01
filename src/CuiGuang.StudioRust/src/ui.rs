@@ -1,4 +1,5 @@
 use super::*;
+mod asset_field;
 mod color;
 mod desk;
 mod inspector_tools;
@@ -475,8 +476,12 @@ impl Studio {
             || self.session.busy
             || self.session.playing
             || target >= self.doc.nodes.len()
-            || (drag.1.is_none() && asset_menu::apply_label(&drag.0).is_none())
         {
+            return;
+        }
+        if drag.1.is_none() && asset_menu::apply_label(&drag.0).is_none() {
+            self.drop_media(target, &drag.0);
+            cx.notify();
             return;
         }
         if asset_menu::apply_op(&drag.0) != Some("attachScript") || !self.doc.group.contains(&target) {
@@ -829,7 +834,7 @@ impl Studio {
                 Some(".prefab") => control("open", "编辑预制体", Action::OpenAsset, false, edit, cx),
                 Some(".cgmat" | ".cgmi") => control("open", "编辑材质", Action::OpenAsset, false, edit, cx),
                 Some(".cgfx") => control("open", "编辑特效", Action::OpenAsset, false, edit, cx),
-                Some(".cgstate" | ".cganim" | ".cgclip") => control("animation", "编辑动画", Action::OpenAsset, false, edit, cx),
+                Some(".cgstate" | ".cganim" | ".cgrig2d" | ".cgclip") => control("animation", "编辑动画", Action::OpenAsset, false, edit, cx),
                 _ if s.layout.preset == 1 => control("plus", "UI 预制体", Action::CreateAsset(project::NewAsset::UiPrefab), false, edit && self.doc.project_explicit, cx),
                 _ if s.layout.preset == 2 => control("console", "调试窗口", Action::Desk(team::Panel::Trace), false, true, cx),
                 _ if s.layout.preset == 3 || self.doc.nodes.get(self.doc.id).is_some_and(|n| n.controller.is_some()) =>
@@ -2255,6 +2260,7 @@ impl Studio {
                 "EnvironmentComponent" => "场景环境  Environment",
                 "ClimateComponent" => "昼夜天气  Weather",
                 "SpriteRendererComponent" => "精灵渲染器  Sprite Renderer",
+                "Skeleton2DComponent" => "2D 骨骼角色  Skeleton 2D",
                 "TilemapComponent" => "瓦片地图  Tilemap",
                 "Rigidbody2DComponent" => "刚体 2D  Rigidbody 2D",
                 "Collider2DComponent" => "碰撞体 2D  Collider 2D",
@@ -2392,6 +2398,13 @@ impl Studio {
                         content = content.child(line);
                         continue;
                     }
+                    let caption = property_caption(component, prop);
+                    if prop.kind.starts_with("asset:") {
+                        let width = (self.session.right * 0.4 - 18.).clamp(70., 220.);
+                        let title = self.field_caption(i, j, 1, caption, width, field_selection.clone(), cx);
+                        content = content.child(self.asset_field(i, j, title, mixed, cx));
+                        continue;
+                    }
                     let field = Field::Property(i, j);
                     let limits = prop.range.filter(slider::Limits::valid);
                     let drag =
@@ -2410,11 +2423,9 @@ impl Studio {
                     let system_font = prop.kind == "font:system";
                     let multiline = prop.kind == "uiText";
                     let swatch = matches!(prop.kind.as_str(), "rgb" | "argb");
-                    let enum_field = options.is_some()
-                        || prop.kind.starts_with("ref:")
-                        || prop.kind.starts_with("asset:");
+                    let reference = prop.kind.starts_with("ref:");
+                    let enum_field = options.is_some() || reference;
                     let canvas = component == "CanvasComponent";
-                    let caption = property_caption(component, prop);
                     let value = if mixed && !editable && drag.is_none() {
                         label("—  多个值", GOLD).truncate().flex_1()
                     } else if boolean {
@@ -2447,7 +2458,6 @@ impl Studio {
                         .flex_1()
                     };
                     let mut details = prop.name.clone();
-                    let reference = prop.kind.starts_with("ref:");
                     if reference {
                         details.push_str("\n将层级对象拖到这里，或单击选择引用");
                     }
@@ -2467,7 +2477,6 @@ impl Studio {
                     let label_width =
                         (self.session.right * if limits.is_some() { 0.34 } else { 0.4 } - 18.)
                             .clamp(70., 220.);
-                    let object_field = reference || prop.kind.starts_with("asset:");
                     content=content.child(row().id(("field",(i<<32)|j)).pl(px(18.)).pr(px(7.)).gap_1().h(px(if multiline {74.} else {22.})).flex_none()
                         .when(!details.is_empty() && drag.is_none() && !editable, |b|b.tooltip(move|_,cx|cx.new(|_|FieldHint(details.clone())).into()))
                         .child(self.field_caption(i,j,1,caption,label_width,field_selection.clone(),cx))
@@ -2476,10 +2485,10 @@ impl Studio {
                         .child(row().min_w_0().h_full().when(multiline,|b|b.overflow_hidden())
                             .when(limits.is_some(),|b|b.w(px(62.)).flex_none())
                             .when(limits.is_none(),|b|b.flex_1())
-                            .when(!boolean,|b|b.bg(rgb(if enum_field && !object_field { 0x363636 } else { 0x191919 })).border_1().border_color(rgb(if editable{ACTIVE}else{EDGE})).rounded(px(2.)).px_1().hover(|b|b.border_color(rgb(SOFT))))
+                            .when(!boolean,|b|b.bg(rgb(if enum_field && !reference { 0x363636 } else { 0x191919 })).border_1().border_color(rgb(if editable{ACTIVE}else{EDGE})).rounded(px(2.)).px_1().hover(|b|b.border_color(rgb(SOFT))))
                             .when(swatch,|b|b.child(color::swatch(Some(i),j,prop,mixed,cx)))
                             .cursor_pointer().child(value)
-                            .when(enum_field,|b|b.child(icon(if object_field { "focus" } else { "down" },TEXT,11.)))
+                            .when(enum_field,|b|b.child(icon(if reference { "focus" } else { "down" },TEXT,11.)))
                             .when(system_font,|b|b.child(
                                 row().id(("font-pick",(i<<32)|j)).px_1().hover(|b|b.bg(rgb(HOVER))).child(icon("down",TEXT,11.))
                                     .on_mouse_down(MouseButton::Left,cx.listener(move|s,_,window,cx|{

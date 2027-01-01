@@ -82,7 +82,7 @@ internal static partial class McpCatalog
             Define("play_control", "Control game preview. Play executes scripts in the open project. Use only with trusted projects.",
                 new { action = new { type = "string", @enum = new[] { "play", "pause", "resume", "step", "stop" } } }, ["action"]),
             Define("script_diagnose", "Run Studio's F6 script compilation check and return diagnostics without starting the game."),
-            .. ModelTools().Select(t=>Define(t.Name,t.Description,t.Fields,t.Required,t.ReadOnly,t.Destructive))
+            .. Rig2DTools().Concat(ModelTools()).Select(t=>Define(t.Name,t.Description,t.Fields,t.Required,t.ReadOnly,t.Destructive))
         ];
     }
 

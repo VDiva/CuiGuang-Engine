@@ -122,7 +122,7 @@ public sealed partial class Renderer
             _context.End(_recording.Frequency);
             _recording = null;
         }
-        if (!EnableGpuProfiling || _gpuUnavailable)
+        if (!(EnableGpuProfiling || _dynamicTiming) || _gpuUnavailable)
         {
             LastGpuTiming = null;
             LastParticleGpuMs = null;
