@@ -22,6 +22,7 @@ public sealed record ProjectSettings
     public bool ForceSingleInstance { get; init; }
     public bool UsePlayerLog { get; init; } = true;
     public bool DevelopmentBuild { get; init; }
+    public bool ObfuscateScripts { get; init; } = true;
     public bool AllowUnsafeCode { get; init; }
     public string ScriptingDefineSymbols { get; init; } = "";
     public bool Shadows { get; init; } = true;
@@ -46,7 +47,7 @@ public sealed record ProjectSettings
     {
         if (string.IsNullOrWhiteSpace(root)) return new();
         var file = FilePath(root);
-        if (!File.Exists(file)) return new();
+        if (!GameFiles.Exists(file)) return new();
         try
         {
             var settings = ProjectDatabase.Read<ProjectSettings>(file);

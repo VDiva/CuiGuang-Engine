@@ -53,6 +53,51 @@ internal static class SpriteChecks
             Check(scene, false, "Disabled sprite");
             map.SetTile(0, 0, -1, 1);
             Check(scene, true, "Tile removed");
+
+            var grid = World.Create(true);
+            var env = grid.Objects[1].Add(new EnvironmentComponent());
+            for (int i = 0; i < 1024; ++i)
+            {
+                var cell = new GameObject("cell") { Position = new((i % 32 - 15.5f) / 8, (i / 32 - 15.5f) / 8, 0) };
+                cell.Add(new SpriteRendererComponent
+                {
+                    Texture = atlas, AtlasColumns = 2,
+                    Width = i % 2 == 0 ? .125f : .0625f, Height = .125f
+                });
+                grid.AddObject(cell);
+            }
+            var batched = gpu.Render(grid, frame).ToArray();
+            if (gpu.DrawCalls != 1 || gpu.InstancedObjects != 1024 || gpu.VisibleTriangleCount != 2048)
+                throw new InvalidOperationException($"Sprite grid: {gpu.DrawCalls} draws, {gpu.InstancedObjects} instances");
+            env.Instancing = false;
+            if (!gpu.Render(grid, frame).AsSpan().SequenceEqual(batched) || gpu.DrawCalls != 1024)
+                throw new InvalidOperationException("Sprite instancing changed grid pixels or ignored the off switch");
+
+            // Different UVs must break a batch. The two red sprites sandwich the green layer.
+            var layers = World.Create(true);
+            for (int i = 0; i < 3; ++i)
+            {
+                var layer = new GameObject("layer");
+                layer.Add(new SpriteRendererComponent
+                {
+                    Texture = atlas, AtlasColumns = 2, Frame = i % 2, SortingOrder = i,
+                    Width = i == 2 ? .5f : 2, Height = 1
+                });
+                layers.AddObject(layer);
+            }
+            Check(layers, false, "Foreground over different frame");
+            Check(layers, true, "Narrow foreground edge", 20);
+            if (gpu.DrawCalls != 3) throw new InvalidOperationException("Sprite sorting crossed a batch boundary");
+
+            var foreground = layers.Objects[^1].Get<SpriteRendererComponent>()!;
+            foreground.AtlasColumns = 1;
+            foreground.Width = 3;
+            Check(layers, false, "Resized left edge", -40);
+            Check(layers, true, "Resized right edge", 40);
+            foreground.FlipX = true;
+            Check(layers, true, "Flipped left edge", -40);
+            Check(layers, false, "Flipped right edge", 40);
+            Console.WriteLine("PASS WARP sprite batch, scaled and flipped quads, frame order and unbatched pixel parity");
             Console.WriteLine("PASS WARP sprite animation, immutable render snapshot, sorting, layered atlas and tile updates");
         }
         finally { folder.Delete(true); }

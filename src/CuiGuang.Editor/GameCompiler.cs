@@ -21,6 +21,7 @@ static class GameCompiler
     public record Result(byte[]? Assembly, Issue[] Issues)
     {
         public byte[]? Symbols { get; init; }
+        internal IReadOnlyDictionary<string,string>? SymbolMap { get; init; }
         internal ScriptOptions? Options { get; init; }
     }
 
@@ -202,7 +203,8 @@ static class GameCompiler
     public static Result Compile(string[] sources, bool forExport = false, bool? debug = null, string? projectRoot = null)
     {
         if (sources.Length == 0) return new(null, []);
-        var options = ScriptOptions.From(ProjectSettings.Load(projectRoot));
+        var settings = ProjectSettings.Load(projectRoot);
+        var options = ScriptOptions.From(settings);
         bool emitDebug = debug ?? (!forExport || options.DevelopmentBuild);
         // Rebuilding unchanged business code must not produce a new DLL in a resource-only patch.
         var ordered = forExport ? sources.Order(StringComparer.OrdinalIgnoreCase).ToArray() : sources;
@@ -219,6 +221,14 @@ static class GameCompiler
         var compilation = Analyze(ordered, optimization, plugins, options);
         if (forExport)
             compilation = compilation.WithAssemblyName("CuiGuangGame").WithOptions(compilation.Options.WithDeterministic(true));
+        Dictionary<string,string>? map = null;
+        // Keep original diagnostics for broken input. Only release exports change identifiers.
+        if (forExport && !emitDebug && !options.DevelopmentBuild && settings.ObfuscateScripts &&
+            !compilation.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+        {
+            map = new(StringComparer.Ordinal);
+            compilation = ScriptObfuscator.Rewrite(compilation,map);
+        }
         var networkIssues = new List<Issue>();
         compilation = NetworkMethods.Rewrite(compilation, networkIssues);
         if (networkIssues.Count != 0) return new(null, networkIssues.Take(50).ToArray());
@@ -239,7 +249,7 @@ static class GameCompiler
         if (!result.Success) return new(null, errors);
         var assemblyBytes = peStream.ToArray();
         byte[]? symbols = emitDebug ? ExtractEmbeddedPdb(assemblyBytes) : null;
-        return new(assemblyBytes, errors) { Symbols = symbols, Options = options };
+        return new(assemblyBytes, errors) { Symbols = symbols, Options = options, SymbolMap = map };
     }
 
     static byte[]? ExtractEmbeddedPdb(byte[] peBytes)

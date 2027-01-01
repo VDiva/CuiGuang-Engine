@@ -160,7 +160,7 @@ public sealed partial class Renderer
             data.Swell.W = flow.WaveLength;
             var mesh=OceanGrid(world,Math.Min(flow.WaveLength,4));
             var gpu=PrepareMesh(owner,0,mesh,false);
-            var geometry=gpu.Geometry(_device,mesh,0);
+            var geometry=gpu.Geometry(0);
             TriangleCount+=((int)geometry.Count-(int)draw.Geometry.Count)/3;
             draw=draw with { Mesh=gpu, Geometry=geometry };
         }

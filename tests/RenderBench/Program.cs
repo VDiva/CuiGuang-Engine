@@ -5,6 +5,21 @@ using CuiGuang.Core;
 using CuiGuang.Rendering;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+if (args.Contains("--quality")) { RenderQualityChecks.Run(); return; }
+if (args.Contains("--all-quality"))
+{
+    FrameRateChecks.Run();
+    RenderQualityChecks.Run();
+    PostQualityChecks.Run();
+    LightQualityChecks.Run();
+    VisualComponentsChecks.Run();
+    PipelineChecks.Run();
+    return;
+}
+if (args.Contains("--light-quality")) { LightQualityChecks.Run(); return; }
+if (args.Contains("--post-quality")) { PostQualityChecks.Run(); return; }
+if (args.Contains("--visual-components")) { VisualComponentsChecks.Run(); return; }
+if (args.Contains("--frame-modes")) { FrameRateChecks.Run(); return; }
 if (args.Contains("--pipeline"))
 {
     PipelineChecks.Run();

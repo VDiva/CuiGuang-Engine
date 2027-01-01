@@ -104,14 +104,15 @@ static class Packages
                 throw new InvalidDataException("文件清单无效或超过 64 GiB。");
             total+=f.Size;
         }
-        if(type=="game" && (!seen.Contains("Game.exe") || !seen.Contains("Game.cgs")))
-            throw new InvalidDataException("请选择包含 Game.exe 与 Game.cgs 的淬光导出目录。");
+        if(type=="game" && (!seen.Contains("Game.exe") || !seen.Contains("Game_Data/resources.cgdata") && !seen.Contains("Game.cgs")))
+            throw new InvalidDataException("请选择包含 Game.exe 和游戏数据的淬光导出目录。");
     }
     static Manifest Scan(string root,bool project,string version,Manifest? basis)
     {
         Tag(version);
-        if (!project && (!File.Exists(Path.Combine(root,"Game.exe")) || !File.Exists(Path.Combine(root,"Game.cgs"))))
-            throw new InvalidDataException("找不到 Game.exe 或 Game.cgs。请选择游戏导出目录。");
+        if (!project && (!File.Exists(Path.Combine(root,"Game.exe")) ||
+            !File.Exists(Path.Combine(root,"Game_Data","resources.cgdata")) && !File.Exists(Path.Combine(root,"Game.cgs"))))
+            throw new InvalidDataException("找不到 Game.exe 或游戏数据。请选择完整游戏导出目录。");
         List<string> folders=[];
         var files=Walk(root,project,folders).Take(CountLimit+1).Order(IgnoreCase).Select(p=>Record(root,p)).ToArray();
         var m=new Manifest(project?"project":"game",version,DateTimeOffset.Now,files,basis?.Version,basis?.Id,[..folders]);

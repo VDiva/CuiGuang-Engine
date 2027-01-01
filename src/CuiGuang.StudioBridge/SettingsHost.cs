@@ -1,6 +1,6 @@
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using CuiGuang.Editor;
@@ -10,12 +10,96 @@ namespace CuiGuang.StudioBridge;
 
 // The renderer stays on its original thread. While modal, the document and the render command
 // queue are paused, and a separate STA pumps WPF messages for the shared editor window.
-internal static partial class SettingsHost
+internal sealed partial class SettingsHost : IDisposable
 {
     [DllImport("user32.dll")] static extern nint GetParent(nint window);
     internal static nint OwnerOf(nint viewport) => GetParent(viewport);
     [DllImport("user32.dll")] static extern bool EnableWindow(nint window, bool enable);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(nint window);
+
+    readonly nint viewport;
+    readonly TaskCompletionSource<Dispatcher> ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    StudioSettingsWindow? settings;
+    WorkspaceWindow? workspace;
+    ReferenceExplorer? references;
+
+    internal SettingsHost(nint viewport)
+    {
+        this.viewport = viewport;
+        if (viewport == 0) return; // Headless bridge checks have no owner.
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(dispatcher));
+            ready.SetResult(dispatcher);
+            try
+            {
+                settings = Prepare(new StudioSettingsWindow());
+                workspace = Prepare(new WorkspaceWindow());
+                references = Prepare(new ReferenceExplorer());
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex.GetBaseException().Message); }
+            Dispatcher.Run();
+        }) { IsBackground = true, Name = "Studio tools" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    Dispatcher UI => viewport != 0 ? ready.Task.GetAwaiter().GetResult()
+        : throw new InvalidOperationException("编辑器窗口已关闭。");
+
+    T Prepare<T>(T window) where T : Window
+    {
+        new WindowInteropHelper(window) { Owner = GetParent(viewport) }.EnsureHandle();
+        return window;
+    }
+
+    T Modal<T>(JsonElement request, Func<T> edit)
+    {
+        var owner = GetParent(viewport);
+        if (owner == 0 || owner != (nint)request.GetProperty("owner").GetInt64())
+            throw new InvalidOperationException("编辑器窗口已关闭。");
+        return UI.Invoke(() =>
+        {
+            if (GetParent(viewport) != owner) throw new InvalidOperationException("编辑器窗口已关闭。");
+            // GPUI and WPF have separate dispatchers. Keep the owner disabled
+            // only while the tool has exclusive access to the live document.
+            bool disabled = !EnableWindow(owner, false);
+            try { return edit(); }
+            finally
+            {
+                if (disabled && GetParent(viewport) == owner)
+                {
+                    EnableWindow(owner, true);
+                    SetForegroundWindow(owner);
+                }
+            }
+        });
+    }
+
+    internal void ResetReferences()
+    {
+        if (viewport != 0) UI.BeginInvoke(() => references?.Reset());
+    }
+
+    internal void ShowReferences(ReferenceSnapshot snapshot,string path,Action<string> error) =>
+        UI.BeginInvoke(() =>
+        {
+            try { (references ??= Prepare(new ReferenceExplorer())).OpenOrActivate(snapshot,path); }
+            catch(Exception ex) { error(ex.GetBaseException().Message); }
+        });
+
+    public void Dispose()
+    {
+        if (viewport == 0) return;
+        UI.Invoke(() =>
+        {
+            references?.Shutdown();
+            workspace?.Close();
+            settings?.Close();
+            Dispatcher.CurrentDispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+        });
+    }
 
     internal static string? PickColor(nint owner, string initial, bool alpha, Action<string> preview)
     {
@@ -50,7 +134,7 @@ internal static partial class SettingsHost
         return result;
     }
 
-    internal static string Show(nint viewport, JsonElement request, StudioDocument doc, string? root, bool editing,
+    internal string Show(JsonElement request, StudioDocument doc, string? root, bool editing,
         out bool sceneChanged,
         Func<string,string,string,Task<string>> build,Func<string,string,string,Task<PublishedUpdate>> exportDelta)
     {
@@ -61,46 +145,12 @@ internal static partial class SettingsHost
             "layers" => SettingsPage.Layers,
             _ => throw new ArgumentException("未知的设置窗口。")
         };
-        nint owner = viewport == 0 ? 0 : GetParent(viewport);
-        if (viewport != 0 && (owner == 0 || owner != (nint)request.GetProperty("owner").GetInt64()))
-            throw new InvalidOperationException("编辑器窗口已关闭。");
-
-        string result = "";
-        CuiGuang.Core.Scene? lighting = null;
-        ExceptionDispatchInfo? failure = null;
-        var thread = new Thread(() =>
-        {
-            try
-            {
-                var window = new StudioSettingsWindow(root,doc.Scene.Name,doc.FilePath,page,build,doc.ExplicitProject,exportDelta,
-                    usedLayers: doc.Scene.Objects.Select(o => o.Layer).Distinct().ToArray(),currentScene:editing ? doc.Scene : null);
-                // WPF only disables owners on the same dispatcher. Our owner is the GPUI window.
-                if (owner != 0)
-                {
-                    new WindowInteropHelper(window).Owner = owner;
-                    EnableWindow(owner, false);
-                }
-                if(window.ShowDialog()==true) lighting = window.PendingLighting;
-                result = window.ResultMessage;
-            }
-            catch (Exception e) { failure = ExceptionDispatchInfo.Capture(e); }
-            finally
-            {
-                if (owner != 0 && GetParent(viewport) == owner)
-                {
-                    EnableWindow(owner, true);
-                    SetForegroundWindow(owner);
-                }
-                Dispatcher.CurrentDispatcher.InvokeShutdown();
-            }
-        }) { IsBackground = true, Name = "Studio settings" };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-        failure?.Throw();
-        sceneChanged = lighting != null;
-        if (lighting != null) doc.ApplyLighting(lighting);
-        return result;
+        var result = Modal(request, () => (settings ??= Prepare(new StudioSettingsWindow())).Edit(
+            root,doc.Scene.Name,doc.FilePath,page,build,doc.ExplicitProject,exportDelta,
+            doc.Scene.Objects.Select(o => o.Layer).Distinct().ToArray(),editing ? doc.Scene : null));
+        sceneChanged = result.Lighting != null;
+        if (result.Lighting != null) doc.ApplyLighting(result.Lighting);
+        return result.Message;
     }
 }
 

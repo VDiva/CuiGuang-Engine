@@ -22,6 +22,37 @@ abstract class CreativePanel : DockPanel, IDisposable
     protected readonly string Guidance;
     static readonly JsonSerializerOptions Json = new() { IncludeFields = true };
     readonly List<string> past = [], future = [];
+    internal (string[] Past,string[] Future) EditHistory()
+    {
+        CommitInput();
+        static string Caption(string json)
+        {
+            // Inspect just the document structure, never deserialize texture data.
+            try
+            {
+                using var doc=JsonDocument.Parse(json);
+                var obj=doc.RootElement;
+                if(obj.ValueKind==JsonValueKind.Object)
+                {
+                    if(obj.TryGetProperty("Changes",out var graphs)&&graphs.ValueKind==JsonValueKind.Object)
+                    {
+                        var first=graphs.EnumerateObject().FirstOrDefault();
+                        if(first.Value.ValueKind==JsonValueKind.Undefined)return "初始状态";
+                        obj=first.Value;
+                    }
+                    if(obj.ValueKind==JsonValueKind.Object && obj.TryGetProperty("Nodes",out var nodes))
+                    {
+                        var n=nodes.GetArrayLength();
+                        string rough=obj.TryGetProperty("Roughness",out var f)?$" · 粗糙度 {f.GetSingle():0.##}":"";
+                        return $"{n} 个节点"+rough;
+                    }
+                }
+            }
+            catch(JsonException){}
+            return $"材质状态 · {json.Length/1024f:0.#} KiB";
+        }
+        return (past.Select(Caption).ToArray(),future.Select(Caption).ToArray());
+    }
     string? currentSource, savedSource;
     TextBox? input;
     string? beforeInput;
@@ -53,6 +84,7 @@ abstract class CreativePanel : DockPanel, IDisposable
     protected abstract string Snapshot();
     protected abstract void Restore(string state);
     protected abstract void SaveFile(string path);
+    internal void SaveDraft(string path) => SaveFile(path);
     public virtual Action Prepare() => throw new InvalidOperationException("此文档需要保存为资源。");
     public abstract void Exercise();
     public virtual void Dispose() { }

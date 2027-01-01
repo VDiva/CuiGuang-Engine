@@ -146,8 +146,13 @@ partial class Studio
 
     void LightInspector(GameObject obj, LocalLightComponent light)
     {
-        bool spot = light is SpotLightComponent;
-        var body = GraphicsSection(obj, light, "lamp", spot ? "聚光灯" : "点光源", spot ? "Spot Light" : "Point Light");
+        var (title,english) = light switch
+        {
+            SpotLightComponent => ("聚光灯", "Spot Light"),
+            RectLightComponent => ("矩形面光源", "Rect Light"),
+            _ => ("点光源", "Point Light")
+        };
+        var body = GraphicsSection(obj, light, "lamp", title, english);
         ColorField(body, "颜色", light.Color, c => light.Color = c);
         Range(body, "亮度", light.Intensity, 0, 200, v => light.Intensity = v);
         Range(body, "范围 (m)", light.Range, .01f, 100, v => light.Range = v);
@@ -161,11 +166,18 @@ partial class Studio
         {
             Range(body, "内锥角", cone.InnerAngle, 0, 175, v => cone.InnerAngle = v);
             Range(body, "外锥角", cone.OuterAngle, 1, 179, v => cone.OuterAngle = v);
+            Field(body, "灯光投影贴图", cone.CookiePath, v => cone.CookiePath = ((string)v).Trim());
+            body.Children.Add(Text("沿局部 −Z 照射，旋转物体可改变方向", Muted, 10.5).Margin(0, 3));
+        }
+        if (light is RectLightComponent rectangle)
+        {
+            Range(body, "宽度 (m)", rectangle.Width, .01f, 100, v => rectangle.Width = v);
+            Range(body, "高度 (m)", rectangle.Height, .01f, 100, v => rectangle.Height = v);
             body.Children.Add(Text("沿局部 −Z 照射，旋转物体可改变方向", Muted, 10.5).Margin(0, 3));
         }
         if (scene.Objects.Sum(o => o.Components.OfType<LocalLightComponent>().Count(l => l.Enabled && o.ActiveInHierarchy))
             > Renderer.MaxLocalLights)
-            body.Children.Add(Text($"仅离摄像机最近的 {Renderer.MaxLocalLights} 个活动光源参与渲染", Accent, 11));
+            body.Children.Add(Text($"最多选取 {Renderer.MaxLocalLights} 个活动局部光源参与渲染", Accent, 11));
     }
 
     void EnvironmentInspector(GameObject obj, EnvironmentComponent env)

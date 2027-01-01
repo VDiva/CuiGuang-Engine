@@ -88,7 +88,7 @@ internal static class GameBuilder
         var staging = Directory.CreateDirectory(Path.Combine(folder,".cg-build-"+Guid.NewGuid().ToString("N"))).FullName;
         try
         {
-            CuiGuang.Runtime.RuntimeAssets.ExportGameData(data,root,staging,scripts);
+            var settings = CuiGuang.Runtime.GameFiles.Build(data,root,staging,scripts);
             foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","RUST-NATIVE-MIT.txt","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt"})
             {
                 string origin=Path.Combine(Distribution,notice);
@@ -106,7 +106,7 @@ internal static class GameBuilder
             }
             var executable = Path.Combine(staging,"Game.exe");
             File.Copy(player,executable);
-            WindowsGameResources.Apply(executable, ProjectSettings.Load(staging), root, data.Name);
+            WindowsGameResources.Apply(executable, settings, root, data.Name);
             string playerFolder = Path.GetDirectoryName(player)!;
             CuiGuang.Runtime.PlayerLibraries.CopyTo(playerFolder, staging);
             string? steam = string.IsNullOrWhiteSpace(root) ? null :

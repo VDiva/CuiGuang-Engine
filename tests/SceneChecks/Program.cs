@@ -2,6 +2,8 @@ using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 using CuiGuang.Networking;
+using CuiGuang.Runtime;
+using System.Numerics;
 using SM = CuiGuang.Core.SceneManager;
 using Mode = CuiGuang.Core.LoadSceneMode;
 
@@ -15,6 +17,113 @@ static bool Rejected(Action action)
 {
     try { action(); return false; }
     catch (Exception error) when (error is InvalidDataException or FileNotFoundException) { return true; }
+}
+
+static void CheckGltfLighting(DirectoryInfo temp)
+{
+    // One real triangle. A black base colour makes any albedo-dependent glow incorrect.
+    string path = Path.Combine(temp.FullName,"lighting.gltf");
+    using (var writer = new BinaryWriter(File.Create(Path.ChangeExtension(path,".bin"))))
+        foreach (float x in new float[] {
+            0,0,0, 1,0,0, 0,1,0,
+            0,0, 1,0, 0,1,
+            .25f,.25f, .75f,.25f, .5f,.75f })
+            writer.Write(x);
+    File.WriteAllText(path, """
+        {
+          "asset":{"version":"2.0"},
+          "extensionsUsed":["KHR_materials_emissive_strength"],
+          "buffers":[{"uri":"lighting.bin","byteLength":84}],
+          "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},
+                         {"buffer":0,"byteOffset":60,"byteLength":24}],
+          "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                       {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                       {"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}],
+          "images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AID/QP8GgQK/vfGHuwAAAABJRU5ErkJggg=="}],
+          "textures":[{"source":0}],
+          "materials":[{
+            "pbrMetallicRoughness":{"baseColorFactor":[0,0,0,1],"baseColorTexture":{"index":0},
+                                    "metallicRoughnessTexture":{"index":0}},
+            "occlusionTexture":{"index":0,"texCoord":1},
+            "emissiveTexture":{"index":0,"texCoord":1},"emissiveFactor":[0.125,0.25,0.5],
+            "extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":6}}
+          }],
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"material":0}]}],
+          "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+        }
+        """);
+    // On Windows exercise the default decoder. Other platforms supply the PNG's single BGRA pixel.
+    ModelLoader.DecodeImage? decode = OperatingSystem.IsWindows() ? null : _ => (new byte[] {64,255,128,255},1,1);
+    var imported = ModelLoader.Load(path,out var report,decode);
+    var mesh = imported.Meshes.Single();
+    var slot = imported.MaterialSlots[0];
+    Check(report.Triangles==1 && report.MissingImages==0 &&
+        mesh.Vertices[1].UV==new Vector2(1,0) &&
+        slot.SecondaryUV is { Length:3 } uv && uv[1]==new Vector2(.75f,.25f) &&
+        slot.UseSecondaryUV==(MaterialSlot.SecondaryMaps.Occlusion | MaterialSlot.SecondaryMaps.Emissive),
+        "glTF keeps albedo and metallic-roughness on UV0, occlusion and emission on UV1");
+    // sRGB (128,255,64) -> linear (55,255,13) times normalized tint (.25,.5,1).
+    Check(slot.Emission==3 && slot.EmissionMap is { Width:1, Height:1, Bgra:[13,128,14,255] },
+        "glTF emissive texture preserves linear RGB and KHR strength independently of black albedo");
+}
+
+static void CheckBakedChannels()
+{
+    var scene=World.Create(true);
+    var sun=World.FindPrimaryLight(scene)!;
+    sun.Rotation=new(0,180,0);
+    var env=sun.Add(new EnvironmentComponent { SunRadiance=Vector3.Zero });
+    var panel=new GameObject("Panel") { Tint=new(0,0,0,1) };
+    Vertex V(float x,float y) => new(new(x,y,0),Vector3.UnitZ,Vector4.One,new(.25f+x*.02f,.5f+y*.02f));
+    var mesh=new Mesh([V(-2,-2),V(2,-2),V(0,2)],[0,1,2],new Material("Panel"));
+    panel.Meshes.Add(mesh);
+    scene.AddObject(panel);
+    var slot=panel.MaterialSlots[0]=new MaterialSlot
+    {
+        SecondaryUV=mesh.Vertices.Select(v=>v.UV+new Vector2(.5f,0)).ToArray(),
+        EmissionMap=new("Glow",2,1,[0,0,255,255, 255,64,0,255]), Emission=3,
+        UseSecondaryUV=MaterialSlot.SecondaryMaps.Emissive
+    };
+    var anchor=new GameObject("Probe") { Position=Vector3.UnitZ };
+    var probe=anchor.Add(new ReflectionProbeComponent());
+    scene.AddObject(anchor);
+    Vector3 Sample()
+    {
+        LightBaker.Bake(scene,new(BakeQuality.Preview,ProbeGrid:0));
+        var hdr=probe.Capture!.Reflection;
+        // Sample the -Z direction, near the centre of the triangle.
+        int i=4*(hdr.Width/4+hdr.Width*(hdr.Height/2));
+        var data=hdr.Bgra;
+        return new Vector3(data[i+2],data[i+1],data[i]) * MathF.ScaleB(1,data[i+3]-136);
+    }
+    var glow=Sample();
+    slot.UseSecondaryUV=0;
+    var fallback=Sample();
+    Check(glow.Z>2.9f && glow.X<.05f && Math.Abs(glow.Y-.75f)<.04f && fallback.X>2.9f && fallback.Z<.05f,
+        "baker samples independent linear HDR emission using the selected UV even on a black surface");
+    panel.Tint=Vector4.One;
+    slot.EmissionMap=null;
+    slot.Emission=0;
+    slot.Metallic=1;
+    slot.Orm=new("ORM",2,1,[0,255,0,255, 255,64,255,255]);
+    slot.UseSecondaryUV=MaterialSlot.SecondaryMaps.Occlusion;
+    var diffuse=Sample();
+    slot.UseSecondaryUV|=MaterialSlot.SecondaryMaps.MetallicRoughness;
+    Check(diffuse.X>.14f && Sample().X<.01f,"baker samples occlusion independently of metallic and roughness");
+    env.SunRadiance=new Vector3(4);
+    slot.Roughness=1;
+    slot.Orm=new("Metal",2,1,[255,255,255,255, 255,128,255,255]);
+    slot.UseSecondaryUV=0;
+    var rough=Sample();
+    slot.UseSecondaryUV=MaterialSlot.SecondaryMaps.MetallicRoughness;
+    Check(Sample().X>rough.X+.5f,"reflection capture follows the selected roughness channel");
+    slot.Orm=null;
+    slot.Metallic=0;
+    slot.Normal=new("Normal",2,1,[255,128,128,255, 128,128,255,255]);
+    slot.UseSecondaryUV=0;
+    var flat=Sample();
+    slot.UseSecondaryUV=MaterialSlot.SecondaryMaps.Normal;
+    Check(flat.X>Sample().X+.5f,"baker uses the normal map's UV chart for tangent-space lighting");
 }
 
 static void CheckPersistentRig()
@@ -81,6 +190,9 @@ List<string> log = [];
 CuiGuang.Debug.Sink = log.Add;
 try
 {
+    CheckGltfLighting(temp);
+    CheckBakedChannels();
+    BounceChecks.Run(args.Contains("--bake-timeout"));
     CheckPlayerExport(temp);
     CheckPersistentRig();
     string script = Path.Combine(assets.FullName,"Level.cs");
@@ -230,13 +342,25 @@ try
         Check(info.ProductName==settings.ProductName && info.CompanyName==settings.CompanyName &&
             info.ProductVersion==settings.Version, "Windows product name, company and human-readable version");
     }
+    var packed = Path.Combine(target,"Game_Data","resources.cgdata");
+    var originalPack = File.ReadAllBytes(packed);
+    Check(!Directory.Exists(Path.Combine(target,"Assets")) && !Directory.Exists(Path.Combine(target,"ProjectSettings")) &&
+        !new[]{"Game.cgs","Game.scene","Scripts.dll"}.Any(f=>File.Exists(Path.Combine(target,f))) &&
+        originalPack.AsSpan().IndexOf("Assets/Levels/A.cgs"u8) < 0 && originalPack.AsSpan().IndexOf(compiled.Assembly!) < 0,
+        "release hides asset tree, settings, script bytes and entry names");
+    var damaged = originalPack.ToArray();
+    damaged[12] ^= 1;
+    File.WriteAllBytes(packed,damaged);
+    Check(Rejected(()=>GameFiles.Mount(target)), "altered archive directory rejected");
+    File.WriteAllBytes(packed,originalPack);
+    using var mount = GameFiles.Mount(target);
     Check(ProjectSettings.Load(target) == settings with { StartScene="" } && ProjectSettings.Load(root) == settings &&
-        File.ReadAllText(Path.Combine(target,"Game.scene")) == "Assets/Levels/A.cgs",
+        GameFiles.ReadAllText(Path.Combine(target,"Game.scene")) == "Assets/Levels/A.cgs",
         "player receives window and graphics settings while the selected snapshot overrides the project default");
-    Check(File.Exists(Path.Combine(target,"Assets","Levels","C.cgs")) &&
-        File.Exists(Path.Combine(target,"Assets","audio.wav")) && File.Exists(Path.Combine(target,"Assets","Resources","data.asset")) &&
-        !File.Exists(Path.Combine(target,"Assets","Resources","raw.asset")) && !File.Exists(Path.Combine(target,"Assets","Resources","other.asset")) &&
-        !File.Exists(Path.Combine(target,"Assets","Editor","Ignore.cgs")) && !File.Exists(Path.Combine(target,"Assets","Level.cs")),
+    Check(GameFiles.Exists(Path.Combine(target,"Assets","Levels","C.cgs")) &&
+        GameFiles.Exists(Path.Combine(target,"Assets","audio.wav")) && GameFiles.Exists(Path.Combine(target,"Assets","Resources","data.asset")) &&
+        !GameFiles.Exists(Path.Combine(target,"Assets","Resources","raw.asset")) && !GameFiles.Exists(Path.Combine(target,"Assets","Resources","other.asset")) &&
+        !GameFiles.Exists(Path.Combine(target,"Assets","Editor","Ignore.cgs")) && !GameFiles.Exists(Path.Combine(target,"Assets","Level.cs")),
         "export scenes, secondary audio and Resource assets without editor data or source");
     SceneHandle persistent;
     Tween retained;
@@ -339,9 +463,10 @@ try
         try { SM.LoadSceneAsync("../outside"); throw new Exception("bad path accepted"); }
         catch (ArgumentException) { }
         Check(SM.GetActiveScene().name=="C","bad path leaves current scene untouched");
-        File.WriteAllBytes(Path.Combine(target,"Assets","Levels","B.cgs"),[1,2,3]);
+        File.WriteAllBytes(packed,new byte[originalPack.Length]);
         var bad = SM.LoadSceneAsync(1);
         TickUntil(()=>bad.isDone);
+        File.WriteAllBytes(packed,originalPack);
         Check(bad.error != null && SM.GetActiveScene().name=="C","decode failure rolls back");
         CuiGuang.Debug.Sink += message =>
         {

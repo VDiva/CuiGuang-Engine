@@ -2,6 +2,8 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CuiGuang.Core;
+using CuiGuang.Modeling;
 
 namespace CuiGuang.Art;
 
@@ -10,6 +12,7 @@ internal sealed class GlbWriter
     readonly List<object> views = [], accessors = [], textures = [], images = [], materials = [], meshes = [];
     readonly Dictionary<byte[], int> encoded = [];
     readonly MemoryStream binary = new();
+    int atlasSide, atlasCell;
 
     int View<T>(T[] source) where T : unmanaged
     {
@@ -46,15 +49,31 @@ internal sealed class GlbWriter
         var mesh = owner.Meshes[index];
         var slot = MeshTools.Effective(owner, index);
         var tint = slot.Tint ?? Vector4.One;
-        var positions = mesh.Vertices.Select(v => v.Position).ToArray();
+        var vertices = mesh.Vertices;
+        var indices = mesh.Indices;
+        if (atlasSide > 0)
+        {
+            // Separate meshes can share one texture. Reserve one square per
+            // primitive and apply world scale only for projection, not export.
+            var world = owner.World;
+            var points = vertices.Select(v => Vector3.TransformNormal(v.Position, world)).ToArray();
+            var (original, uv, triangles) = SmartUv.Project(points, indices);
+            var offset = new Vector2(atlasCell % atlasSide, atlasCell / atlasSide);
+            atlasCell++;
+            vertices = original.Select((id, i) => mesh.Vertices[id] with { UV = (uv[i] + offset) / atlasSide }).ToArray();
+            indices = triangles;
+            slot.Tiling = Vector2.One;
+            slot.Offset = Vector2.Zero;
+        }
+        var positions = vertices.Select(v => v.Position).ToArray();
         var lo = positions.Aggregate(Vector3.Min);
         var hi = positions.Aggregate(Vector3.Max);
         var attributes = new
         {
             POSITION = Accessor(positions, "VEC3", Three(lo), Three(hi)),
-            NORMAL = Accessor(mesh.Vertices.Select(v => MeshTools.Normal(v.Normal)).ToArray(), "VEC3"),
-            COLOR_0 = Accessor(mesh.Vertices.Select(v => Linear(v.Color * tint)).ToArray(), "VEC4"),
-            TEXCOORD_0 = Accessor(mesh.Vertices.Select(v => v.UV * slot.Tiling + slot.Offset).ToArray(), "VEC2")
+            NORMAL = Accessor(vertices.Select(v => MeshTools.Normal(v.Normal)).ToArray(), "VEC3"),
+            COLOR_0 = Accessor(vertices.Select(v => Linear(v.Color * tint)).ToArray(), "VEC4"),
+            TEXCOORD_0 = Accessor(vertices.Select(v => v.UV * slot.Tiling + slot.Offset).ToArray(), "VEC2")
         };
         var orm = slot.Orm == null ? null : new { index = Texture(slot.Orm) };
         float glow = Math.Clamp(slot.Emission, 0, 1);
@@ -72,7 +91,7 @@ internal sealed class GlbWriter
             emissiveFactor = new[] { glow, glow, glow },
             doubleSided = true
         });
-        return new { attributes, indices = Accessor(mesh.Indices, "SCALAR"), material = materials.Count - 1 };
+        return new { attributes, indices = Accessor(indices, "SCALAR"), material = materials.Count - 1 };
     }
 
     int? Mesh(GameObject owner)
@@ -83,9 +102,10 @@ internal sealed class GlbWriter
         return meshes.Count - 1;
     }
 
-    public static void Write(Scene scene, string path)
+    public static void Write(Scene scene, string path, bool unwrap = false)
     {
         var writer = new GlbWriter();
+        if (unwrap) writer.atlasSide = (int)Math.Ceiling(Math.Sqrt(scene.Objects.Sum(o => o.Meshes.Count)));
         using var binary = writer.binary;
         var indices = scene.Objects.Select((o, i) => (o, i)).ToDictionary(p => p.o, p => p.i);
         var children = scene.Objects.ToLookup(o => o.Parent, o => indices[o]);

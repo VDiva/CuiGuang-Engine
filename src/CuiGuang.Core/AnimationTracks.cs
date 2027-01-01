@@ -156,8 +156,9 @@ public sealed partial class AnimatorComponent
         for (int i = 0; i < samples; i++)
         {
             float at = sequence.Duration * i / (samples-1);
-            var pose = sequence.Tracks[node].Sample(at);
-            for (int parent=root.Parents[node]; parent>=0; parent=root.Parents[parent]) pose *= sequence.Tracks[parent].Sample(at);
+            var locals = sequence.Sample(at);
+            var pose = locals[node];
+            for (int parent=root.Parents[node]; parent>=0; parent=root.Parents[parent]) pose *= locals[parent];
             result[i] = pose.Translation;
         }
         return result;

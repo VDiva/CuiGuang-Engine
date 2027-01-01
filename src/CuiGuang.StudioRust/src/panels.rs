@@ -9,6 +9,7 @@ impl Studio {
         }
         self.session.assets.shortcuts.folder_selected = false;
         self.session.text = None;
+        self.session.models.select_parent();
         self.session.selected_asset = index;
         if self.selected_file().is_some() {
             self.entry = None;
@@ -399,7 +400,8 @@ impl Studio {
                 } else if s.session.world.mode.is_some() || toolbar.get().iter().any(|r| r.contains(&e.event.position)) {
                     s.cancel_placement();
                 } else {
-                    s.place_asset(&e.drag(cx).0, e.event.position, e.event.modifiers.control, false);
+                    let asset = e.drag(cx);
+                    s.place_part(&asset.0, asset.1.as_ref(), e.event.position, e.event.modifiers.control, false);
                 }
             }))
             .on_drop(cx.listener(move |s, asset: &AssetDrag, w, cx| {
@@ -407,7 +409,7 @@ impl Studio {
                 if s.session.world.mode.is_some() || drop_exclusions.get().iter().any(|r| r.contains(&point)) {
                     s.cancel_placement();
                 } else {
-                    s.place_asset(&asset.0, point, w.modifiers().control, true);
+                    s.place_part(&asset.0, asset.1.as_ref(), point, w.modifiers().control, true);
                 }
                 cx.notify();
             }))
@@ -789,6 +791,7 @@ impl Render for Studio {
         let docked = !self.wide && !self.session.drawer_closed;
         self.session.assets.tree.width = self.session.assets.tree.width.min((drawer_width - 226.).max(120.));
         self.session.assets.ensure_index(cx);
+        self.sync_model_inspector(w, cx);
         let environment = std::mem::take(&mut self.session.reveal_environment).then(|| {
             let anchor = gpui::ScrollAnchor::for_handle(self.inspector.clone());
             anchor.scroll_to(w, cx);

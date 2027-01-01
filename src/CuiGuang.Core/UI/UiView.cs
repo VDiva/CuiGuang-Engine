@@ -169,7 +169,7 @@ public readonly struct UiView
     public static UiView Game(Scene scene, float width, float height)
     {
         var camera = new FlyCamera();
-        if (World.FindMainCamera(scene) is {} main) camera.Match(main);
+        if (World.FindMainCamera(scene) is {} main) camera.Match(main,(int)MathF.Round(width),(int)MathF.Round(height));
         return new(scene,width,height,camera.View,camera.Projection(width / Math.Max(1,height)),false);
     }
 
@@ -195,7 +195,7 @@ public readonly struct UiView
         if (Camera(scene,pose) is {} source)
         {
             var camera = new FlyCamera();
-            camera.Match(source);
+            camera.Match(source,(int)MathF.Round(layout.X),(int)MathF.Round(layout.Y));
             var distance = pose.Canvas!.PlaneDistance;
             float units = (camera.Orthographic ? camera.OrthoHeight : 2 * distance * MathF.Tan(camera.FieldOfView / 2)) / layout.Y;
             var center = camera.Position + camera.Forward * distance;

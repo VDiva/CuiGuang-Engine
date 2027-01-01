@@ -117,6 +117,7 @@ try
         """);
     Check(broken.Issues.Any(i => i.Line == 7 && i.Message.Contains("BadSymbol")), "Roslyn source line changed");
     Console.WriteLine("PASS  invalid network signatures, duplicate names, compiler source locations");
+    ObfuscationChecks.Run(Path.Combine(dir.FullName,"Obfuscation"));
 
     // These sources are distributed as scripts. Compiling them via MSBuild alone
     // can hide missing references and imports provided only by the .NET SDK.

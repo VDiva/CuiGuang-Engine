@@ -14,8 +14,9 @@ pub(super) fn supported(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "obj" | "glb" | "gltf" | "cgmat"
+        "obj" | "glb" | "gltf" | "fbx" | "cgmodel" | "cgmat"
             | "cgmi"
+            | "cgvolume"
             | "cgfx"
             | "cgclip"
             | "cgstate"
@@ -53,6 +54,7 @@ impl Studio {
             return;
         };
         self.session.thumbnails.changed(&paths);
+        self.session.models.changed(&paths);
         if event["structural"] == true {
             let mut selected = self
                 .selected_file()
@@ -65,6 +67,7 @@ impl Studio {
                     json!({"op":"trackRenames","root":self.doc.project_root,"renames":moves}),
                 );
                 for [old, new] in moves {
+                    self.doc.remap_model_sources(&old, &new);
                     let a = &mut self.session.assets;
                     a.shortcuts.relocated(&old, &new);
                     if let Ok(relative) = a.folder.strip_prefix(&old) {
@@ -73,7 +76,7 @@ impl Studio {
                     if let Some(path) = selected.as_mut()
                         && let Ok(relative) = path.strip_prefix(&old)
                     {
-                        *path = new.join(relative);
+                        *path = if relative.as_os_str().is_empty() { new.clone() } else { new.join(relative) };
                     }
                 }
             }
@@ -144,6 +147,7 @@ mod tests {
             "arch.GLB",
             "rock.obj",
             "tree.gltf",
+            "tree.FBX",
         ] {
             assert!(supported(Path::new(path)));
         }

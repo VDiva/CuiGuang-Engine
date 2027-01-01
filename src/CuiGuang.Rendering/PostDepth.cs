@@ -11,8 +11,9 @@ public sealed partial class Renderer
 
     private void ResizePostDepth(uint width, uint height)
     {
-        if (_depthPS == null)
+        if (Samples == 1)
         {
+            _postDepthTarget = null;
             _postDepthView = _depthView;
             return;
         }
@@ -28,7 +29,7 @@ public sealed partial class Renderer
     private void PreparePostDepth(ID3D11ShaderResourceView? source = null)
     {
         source ??= _depthView;
-        if (_depthPS == null)
+        if (Samples == 1)
         {
             _postDepthView = source;
             return;

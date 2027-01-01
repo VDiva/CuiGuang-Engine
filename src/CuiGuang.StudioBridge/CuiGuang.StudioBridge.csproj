@@ -14,6 +14,7 @@
     <InternalsVisibleTo Include="ProjectTemplateChecks" />
     <EmbeddedResource Include="Modeling/StarterCube.fbx" LogicalName="Modeling.StarterCube.fbx" />
     <Compile Include="../CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
+    <Compile Include="../CuiGuang.Editor/LogicAssets/StateActor.cs" Link="LogicAssets/StateActor.cs" />
     <Compile Include="../CuiGuang.Editor/ProjectRendering.cs" Link="ProjectRendering.cs" />
     <Compile Include="../CuiGuang.Editor/Documents/EditorPage.cs" Link="EditorPage.cs" />
     <Compile Include="../CuiGuang.Editor/WorldTools/WorldDesigner.cs" Link="WorldDesigner.cs" />
@@ -34,6 +35,7 @@
     <Compile Include="../Shared/UiPrefabScripts.cs" Link="UiPrefabScripts.cs" />
     <Compile Include="../Shared/XlsxCode.cs" Link="XlsxCode.cs" />
     <Compile Include="../CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
+    <Compile Include="../CuiGuang.Editor/ScriptObfuscator.cs" Link="ScriptObfuscator.cs" />
     <Compile Include="../CuiGuang.Editor/ScriptTemplate.cs" Link="ScriptTemplate.cs" />
     <Compile Include="../CuiGuang.Editor/BehaviourCompiler.cs" Link="BehaviourCompiler.cs" />
     <Compile Include="../Shared/ComponentCatalog.cs" Link="ComponentCatalog.cs" />
@@ -55,5 +57,6 @@
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
   </ItemGroup>
   <Import Project="../Shared/VlcMedia.props" />
+  <Import Project="../Shared/ModelExchange.props" />
   <Import Project="../Shared/GameBuilder.props" />
 </Project>

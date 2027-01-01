@@ -7,7 +7,7 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 // This actor belongs only to the workbench's render scene. Keep the engine's
 // stream key (actor, mesh index) and index arrays stable while posing/sculpting.
-internal sealed class ModelEngineMesh
+internal sealed partial class ModelEngineMesh
 {
     public GameObject Actor { get; } = new("模型预览") { Source = "model" };
 
@@ -95,8 +95,9 @@ internal sealed class ModelEngineMesh
             for (int i = 0; i < batch.Sources.Length; i++)
             {
                 var w = weights[batch.Sources[i]];
-                float head = (heads[w.Joint0] ? w.Weight0 : 0) + (heads[w.Joint1] ? w.Weight1 : 0);
-                byte value = (byte)MathF.Round(head * 255);
+                float head = 0;
+                for (int j = 0; j < w.Count; j++) if (heads[w.Joint(j)]) head += w.Weight(j);
+                byte value = (byte)MathF.Round(Math.Clamp(head, 0, 1) * 255);
                 if (value != 0) (batch.HeadWeights ??= new byte[batch.Sources.Length])[i] = value;
             }
         }

@@ -36,6 +36,7 @@ partial class Studio
     EditorPage EditPlayAsset(ProjectAsset item)
     {
         var asset = PlayType(item.Path).Edit(item.Path);
+        if (asset.Panel is EffectsPanel particles) particles.ScenePreviewSource = () => PreviewSelection();
         if (asset.Panel is Workshop campaign) campaign.CanPlay = () => session == null;
         if (asset.Panel is SettingsPanel) asset.Panel.MaxWidth = 760;
         var host = new ContentControl

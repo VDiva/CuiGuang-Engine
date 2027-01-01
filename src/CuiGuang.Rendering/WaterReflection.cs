@@ -60,7 +60,7 @@ public sealed partial class Renderer
                 foreach (var part in _clusterRanges) _mirrorDraws.Add(MakeDraw(item, part, data, 0));
                 continue;
             }
-            var geometry = item.Mesh.Geometry(_device, item.Owner.Meshes[item.Index], _masks[i] >> 3);
+            var geometry = item.Mesh.Geometry(_masks[i] >> 3);
             _mirrorDraws.Add(MakeDraw(item, geometry, data, 0));
         }
         // The shader already supplies the sky, so no target is needed for empty views.

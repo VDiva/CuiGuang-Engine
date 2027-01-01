@@ -11,6 +11,15 @@ internal static class SceneAssetApplication
     {
         switch (file.Extension)
         {
+            case ".cgvolume":
+                var root = SceneFile.InferProjectRoot(file.Path) ?? throw new InvalidDataException("请打开后处理配置所在的项目。");
+                var previous = target.Components.OfType<PostProcessVolumeComponent>().FirstOrDefault();
+                var volume = previous == null ? new PostProcessVolumeComponent() : (PostProcessVolumeComponent)previous.Clone();
+                volume.ProfilePath = Path.GetRelativePath(root,file.Path).Replace('\\','/');
+                volume.RefreshProfile(root);
+                if (previous == null) target.Add(volume);
+                else previous.CopyLook(volume);
+                break;
             case ".cgworld": return WorldAsset.Load(file.Path).Apply(scene, target);
             case ".cgtimeline":
                 var animation = TimelineAsset.Load(file.Path);
@@ -45,6 +54,7 @@ internal static class SceneAssetApplication
             TimelineComponent => [".cgtimeline"],
             HudComponent => [".cgui"],
             Stage2DComponent => [".cg2d"],
+            PostProcessVolumeComponent => [".cgvolume"],
             ParticlesComponent => [".cgfx"],
             _ => []
         };

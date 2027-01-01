@@ -2,6 +2,7 @@ using System.IO;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -15,11 +16,20 @@ partial class Studio
 {
     const int FolderPage = 6;
     readonly Dictionary<ProjectAsset, object> resourceCache = [];
+    ReferenceExplorer? referenceGraph;
     string? activeFolder;
     Border projectBody = null!, projectTree = null!;
     string CurrentFolder => project!.Find(activeFolder)?.Path ?? project!.AssetRoot;
     string ChosenFolder(string category) => assetPage == FolderPage ? CurrentFolder : project!.Folder(category);
     sealed record ScriptAsset(string Path);
+
+    ReferenceExplorer PrepareReferenceGraph()
+    {
+        if (referenceGraph != null) return referenceGraph;
+        var window = new ReferenceExplorer { Owner = this };
+        new WindowInteropHelper(window).EnsureHandle();
+        return referenceGraph = window;
+    }
 
     void BrowseFolder(string directory)
     {
@@ -57,6 +67,10 @@ partial class Studio
 
     void EnableProjectDrops()
     {
+        Loaded += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+        {
+            if (!closingWorkspace && IsVisible && !args.Contains("--check")) PrepareReferenceGraph();
+        });
         projectBody.AllowDrop = true;
         projectBody.PreviewDragOver += (_, e) =>
         {
@@ -181,7 +195,7 @@ partial class Studio
             string folder = ChosenFolder("Materials");
             string path = project.Destination(folder, name + ".cgmat", true);
             MaterialAsset.Capture(fromSelection ? selected : primitives[0]).Save(path);
-            project.Refresh();
+            project.RefreshFile(path);
             if (fromSelection) { Remember(); selected.MaterialId = project.At(path)!.Id; RebuildInspector(); }
             BrowseFolder(folder);
             Log("已保存材质  ·  " + Path.GetFileName(path));
@@ -296,7 +310,7 @@ partial class Studio
         {
             if (ModelStudioAvailable)
             {
-                _ = LaunchModelStudio(project, item);
+                LaunchModelStudio(project, item);
                 return;
             }
             if (item.Extension == ".fbx") Log("当前安装未包含模型工作台。请在完整版 Studio 中打开 FBX。");
@@ -350,7 +364,7 @@ partial class Studio
             {
                 if (project == null) return;
                 var snapshot = new ReferenceSnapshot(project.Root, filePath, scene.Clone());
-                new ReferenceExplorer(snapshot, item.Path) { Owner = this }.Show();
+                PrepareReferenceGraph().OpenOrActivate(snapshot, item.Path);
             })));
         }
         if (item != null)

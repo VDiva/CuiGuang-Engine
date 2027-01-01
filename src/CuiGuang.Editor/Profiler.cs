@@ -66,6 +66,7 @@ partial class Studio
             : "";
         var gpuMetrics = timing is { } gpu
             ? $"最近 GPU 帧 {gpu.Frame}   /   {gpu.Total:F2} ms     阴影 {gpu.Shadows:F2}     不透明 {gpu.Opaque:F2}\n" +
+              $"  准备与反射 {gpu.SceneSetupAndReflections:F2}    几何 {gpu.Geometry:F2}    延迟光照 {gpu.DeferredLighting:F2}    天空与扩展 {gpu.SkyAndOpaquePasses:F2}\n" +
               $"透明 {gpu.Transparent:F2}     后期 {gpu.Post:F2}     叠加 {gpu.Overlay:F2}      单位 ms\n"
             : "暂无已完成的 GPU 时间戳\n";
         if (resources is { } r)

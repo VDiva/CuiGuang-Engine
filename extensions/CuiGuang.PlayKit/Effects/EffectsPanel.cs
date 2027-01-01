@@ -20,8 +20,14 @@ public sealed partial class EffectsPanel : UserControl
     static readonly Brush[] Accents=[Ink(241,181,92),Ink(106,185,249),Ink(134,213,164),Ink(196,151,245)];
     static readonly string[] Stages=["发射器","运动","生命周期","渲染"];
     static readonly string[] Shapes=["点","球面","圆锥","立方体","网格表面","圆环","线段"];
-    static readonly string[] Paths=["固定","环绕","挥砍"];
-    static readonly string[] Styles=["辉光","烟雾","速度拖尾","连续飘带","地面贴花","冲击波","晶体溶解","星芒"];
+    static readonly string[] Paths=["固定","环绕","挥砍","样条曲线"];
+    static readonly string[] Styles=["辉光","烟雾","速度拖尾","连续飘带","地面贴花","冲击波","晶体溶解","星芒","闪电","扭曲","网格晶体",
+        "光束","体积烟雾","流体","屏幕特效"];
+    readonly Grid previewHost=new();
+    readonly ContextMenu previewOptions=new();
+    partial void InitEnginePreview();
+    partial void UpdateEnginePreview();
+    string? assetPath;
     readonly FxView view=new();
     readonly ComboBox presets=new(){ MinWidth=110 };
     readonly Canvas nodes=new(){ Width=4*NodePitch };
@@ -41,7 +47,7 @@ public sealed partial class EffectsPanel : UserControl
     readonly Button play,showStack,graphTab,tracksTab,global,add,remove;
     readonly ScrollViewer flow=new(){Background=Back, HorizontalScrollBarVisibility=ScrollBarVisibility.Auto, VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     readonly bool assetMode;
-    byte[] saved=[];
+    Draft saved=null!;
     bool? dirty;
     FxGraph graph=null!;
     int row, column, solo=-1;
@@ -87,7 +93,7 @@ public sealed partial class EffectsPanel : UserControl
         ToolTip="拖动调整面板大小"
     };
     public EffectsPanel() : this((FxGraph?)null) { }
-    public EffectsPanel(string path) : this(FxGraph.Load(path)) { }
+    public EffectsPanel(string path) : this(FxGraph.Load(path)) { assetPath=System.IO.Path.GetFullPath(path); }
     EffectsPanel(FxGraph? asset)
     {
         assetMode=asset!=null;
@@ -140,15 +146,9 @@ public sealed partial class EffectsPanel : UserControl
         Content=BuildWorkspace();
         SetTimeline(true);
         tracks.SizeChanged+=(_,_)=>DrawTracks();
-        tracks.MouseLeftButtonDown+=(_,e)=>{
-            var point=e.GetPosition(tracks);
-            int lane=(int)Math.Floor((point.Y-24)/32);
-            if((uint)lane<graph.Layers.Count)Choose(lane,0);
-            if(point.X<TrackStart)return;
-            tracks.CaptureMouse(); Scrub(point.X); e.Handled=true;
-        };
-        tracks.MouseMove+=(_,e)=>{if(tracks.IsMouseCaptured)Scrub(e.GetPosition(tracks).X);};
-        tracks.MouseLeftButtonUp+=(_,_)=>tracks.ReleaseMouseCapture();
+        ConfigureTimeline();
+        InitEnginePreview();
+        ConfigurePreview();
 
         if(asset==null) presets.SelectedIndex=0;
         else
@@ -156,14 +156,24 @@ public sealed partial class EffectsPanel : UserControl
             presets.SelectedIndex=FxPresets.Names.Count;
             SetGraph(asset);
         }
-        saved=graph.Snapshot(); dirty=false; ClearHistory();
+        saved=Draft.Capture(graph); dirty=false; ClearHistory();
         timer.Tick+=(_,_)=>{
             float dt=(float)time.Elapsed.TotalSeconds; time.Restart();
             float next=view.Seconds+Math.Min(.12f,dt)*speed;
-            if(next>=graph.Duration)
+            if(LoopingRange)
+            {
+                if(next<loopFrom)next=loopFrom;
+                if(next>=loopTo)next=loopFrom+(next-loopFrom)%(loopTo-loopFrom);
+            }
+            else if(next>=graph.Duration)
             {
                 if(repeat) next%=graph.Duration;
                 else {next=graph.Duration; playing=false;State();}
+            }
+            if(graph.Markers.Count>0 && flow.Content==tracks)
+            {
+                foreach(var item in graph.CrossedMarkers(view.Seconds,next,LoopingRange?loopFrom:0,LoopingRange?loopTo:null))
+                    status.Text=$"⚑   {item.Label}    {item.Time:0.###} s";
             }
             Seek(next);
         };
@@ -173,17 +183,42 @@ public sealed partial class EffectsPanel : UserControl
     }
 
     // Only graph edits invalidate the cached comparison. Scrubbing, zooming and playback are view state.
-    public bool IsDirty => dirty ??= !saved.AsSpan().SequenceEqual(graph.Snapshot());
+    public bool IsDirty => dirty ??= !saved.Matches(Draft.Capture(graph));
     public static void CreateAsset(string path)=>FxPresets.Create(0).WriteFile(path,false);
     public void SaveAsset(string path)
     {
-        saved=graph.WriteFile(path,true);
+        var full=System.IO.Path.GetFullPath(path);
+        var changes=new List<(FxOutput Output,string Material,string Texture)>();
+        try
+        {
+            if(!string.Equals(full,assetPath,StringComparison.OrdinalIgnoreCase))
+            {
+                var directory=System.IO.Path.GetDirectoryName(full)!;
+                foreach(var layer in graph.Layers)
+                {
+                    var output=layer.Draw;
+                    changes.Add((output,output.MaterialPath,output.TexturePath));
+                    if(output.MaterialPath.Length!=0)output.MaterialPath=System.IO.Path.GetRelativePath(directory,AssetFile(output.MaterialPath));
+                    if(output.TexturePath.Length!=0)output.TexturePath=System.IO.Path.GetRelativePath(directory,AssetFile(output.TexturePath));
+                }
+            }
+            var draft=Draft.Capture(graph);
+            graph.WriteFile(path,true);
+            saved=draft;
+        }
+        catch
+        {
+            foreach(var item in changes)(item.Output.MaterialPath,item.Output.TexturePath)=(item.Material,item.Texture);
+            throw;
+        }
+        assetPath=full;
         gesture=null;
         dirty=false;
     }
     public void OpenGraph(string path)
     {
         var data=FxGraph.Load(path);
+        assetPath=System.IO.Path.GetFullPath(path);
         int custom=FxPresets.Names.Count;
         if(!assetMode)
         {
@@ -191,7 +226,7 @@ public sealed partial class EffectsPanel : UserControl
             if(presets.Items.Count==custom) presets.Items.Add("我的效果");
         }
         presets.SelectedIndex=custom; SetGraph(data);
-        saved=graph.Snapshot(); dirty=false; ClearHistory();
+        saved=Draft.Capture(graph); dirty=false; ClearHistory();
         status.Text="已载入  ·  "+System.IO.Path.GetFileName(path);
     }
     public void SaveGraph(string path)=>SaveAsset(path);
@@ -202,6 +237,7 @@ public sealed partial class EffectsPanel : UserControl
     }
     void SetGraph(FxGraph data)
     {
+        laneSelection.Clear();loopFrom=loopTo=0;trackZoom=1;tracks.Width=double.NaN;
         manualView=false;
         graph=view.Graph=data; row=0; column=0; updateIndex=0; solo=-1;
         Seek(Math.Min(.74f,data.Duration*.3f)); Refresh();
@@ -233,13 +269,15 @@ public sealed partial class EffectsPanel : UserControl
                 {
                     var motion=graph.Layers[i].Move;
                     if(motion.Updates.Contains(soloUpdate))
-                        view.Graph.Layers[i].Move=new FxMotion { From=motion.From,Gravity=motion.Gravity,Drag=motion.Drag,
-                            Wind=motion.Wind,Curl=motion.Curl,Updates=[soloUpdate] };
+                        view.Graph.Layers[i].Move=motion.WithUpdate(soloUpdate);
                 }
         }
         string scope=solo<0?"":$"独显 {graph.Layers[solo].Name}    ";
         if(soloUpdate!=null) scope+=$"{UpdateName(soloUpdate.Kind)}    ";
-        counter.Text=$"{scope}{view.RefreshParticles()} 粒子";
+        view.SelectedEmitter=column<0?null:graph.Layers[column==0?row:column==1?graph.Layers[row].Move.From:
+            column==2?graph.Layers[graph.Layers[row].Life.From].Move.From:graph.SourceOf(row)].Emit;
+        UpdateEnginePreview();
+        UpdateStats(scope);
         duration.Text=$"{view.Seconds:0.00} / {graph.Duration:0.00} s";
         if(flow.Content==tracks) MovePlayhead();
     }
@@ -255,13 +293,12 @@ public sealed partial class EffectsPanel : UserControl
         ShowOverview(false);
         // Solo is a preview mask. Keep original input indices, including links across rows.
         if(soloUpdate!=null && !graph.Layers.Any(l=>l.Move.Updates.Contains(soloUpdate) && soloUpdate.Enabled)) soloUpdate=null;
-        view.Graph=solo<0 && soloUpdate==null ? graph : new FxGraph
-        {
-            Layers=graph.Layers.Select((layer,i)=>new FxLayer
+        view.Graph=solo<0 && soloUpdate==null ? graph : graph.WithLayers(graph.Layers.Select((layer,i)=>new FxLayer
             {
-                Emit=layer.Emit, Move=layer.Move, Life=layer.Life, Draw=solo<0 || i==solo ? layer.Draw : new FxOutput{Enabled=false}
-            }).ToList()
-        };
+                Name=layer.Name, Keys=layer.Keys, Group=layer.Group,
+                Emit=layer.Emit, Move=layer.Move, Life=layer.Life, Draw=solo<0 || i==solo ? layer.Draw : Hidden(layer.Draw)
+            }).ToList());
+        static FxOutput Hidden(FxOutput source){var copy=source.Copy();copy.Enabled=false;return copy;}
         DrawStack(); ShowSelectedStack(); DrawGraph(); DrawTracks(); Inspect(); inspector.ScrollToTop(); Preview(); Hint();
     }
     void ShowOverview(bool open)
@@ -274,13 +311,14 @@ public sealed partial class EffectsPanel : UserControl
     }
     void Choose(int layer,int stage,int update=0)
     {
+        if(!laneSelection.Any(i=>i<graph.Layers.Count && graph.SourceOf(i)==layer))laneSelection.Clear();
         row=layer; column=stage; updateIndex=update;
         Refresh(false);
     }
     void Reveal()
     {
         if(flow.Content==graphView) RevealNode();
-        else tracks.BringIntoView(new Rect(0,24+row*32,90,32));
+        else tracks.BringIntoView(new Rect(0,LaneTop+row*32,90,32));
     }
     void ShowSelectedStack()
     {
@@ -296,29 +334,31 @@ public sealed partial class EffectsPanel : UserControl
         Refresh();
         ShowOverview(keepOpen);
     }
-    void Step(int direction)
+    internal void PauseAt(float seconds)
     {
-        playing=false; State(); Seek(view.Seconds+direction/30f);
+        playing=false; State(); Seek(seconds);
     }
+    void Step(int direction)=>PauseAt(view.Seconds+direction/30f);
     void Hint()=>status.Text=flow.Content==tracks
-        ? "拖动定位    ·    尾段表示剩余寿命    ·    30 帧 / 秒"
+        ? "Ctrl 多选轨道    ·    Shift 拖标尺设循环    ·    Alt 取消吸附"
         : "拖动右侧圆点连接下一列    ·    Alt + 单击恢复本行输入    ·    滚轮缩放    ·    右键平移";
     void SetTimeline(bool active)
     {
         flow.HorizontalScrollBarVisibility=flow.VerticalScrollBarVisibility=active?ScrollBarVisibility.Auto:ScrollBarVisibility.Disabled;
         flow.Content=active?tracks:graphView;
         graphTools.Visibility=active?Visibility.Collapsed:Visibility.Visible;
+        trackTools.Visibility=active?Visibility.Visible:Visibility.Collapsed;
         tracksTab.Background=active?Pane:Brushes.Transparent; tracksTab.BorderBrush=active?Mint:Brushes.Transparent;
         graphTab.Background=active?Brushes.Transparent:Pane; graphTab.BorderBrush=active?Brushes.Transparent:Mint;
         if(graph!=null){if(active)DrawTracks(); else DrawGraph();}
         flow.ScrollToHome(); Hint();
         if(!active)graphView.Focus();
     }
-    const double TrackStart=86;
+    const double TrackStart=106;
     double TrackWidth=>Math.Max(tracks.MinWidth,tracks.ActualWidth)-TrackStart-18;
     void Scrub(double x)
     {
-        playing=false; State(); Seek((float)((x-TrackStart)/TrackWidth*graph.Duration));
+        PauseAt((float)((x-TrackStart)/TrackWidth*graph.Duration));
     }
     void MovePlayhead()
     {
@@ -329,12 +369,13 @@ public sealed partial class EffectsPanel : UserControl
     {
         if(flow.Content!=tracks)return;
         tracks.Children.Clear();
-        tracks.Height=24+graph.Layers.Count*32;
+        tracks.Height=LaneTop+graph.Layers.Count*32;
         void Place(UIElement el,double x,double y)
         {
             Canvas.SetLeft(el,x); Canvas.SetTop(el,y); tracks.Children.Add(el);
         }
-        Place(Label("发射器",Dim,11),8,1);
+        laneSelection.RemoveWhere(i=>i>=graph.Layers.Count);
+        Place(Label(laneSelection.Count>1?$"已选 {laneSelection.Count} 轨":"输出 / 发射源",Dim,11),8,1);
         double step=Math.Pow(10,Math.Floor(Math.Log10(graph.Duration*60/TrackWidth)));
         if(step*TrackWidth/graph.Duration<60)step*=2;
         if(step*TrackWidth/graph.Duration<60)step*=2.5;
@@ -350,40 +391,9 @@ public sealed partial class EffectsPanel : UserControl
             }
             else Place(new Line{Y2=4,Stroke=Edge},x,19);
         }
-        for(int i=0;i<graph.Layers.Count;i++)
-        {
-            var layer=graph.Layers[i];
-            double y=24+i*32;
-            var accent=Accents[i%Accents.Length];
-            Place(new Border{Width=TrackStart-1,Height=31,Background=row==i?Active:Pane,
-                BorderBrush=accent,BorderThickness=new Thickness(3,0,0,0)},0,y);
-            var label=Label(layer.Name,White);
-            label.MaxWidth=TrackStart-14; label.ToolTip=layer.Name; Place(label,8,y+3);
-            var emission=layer.Emit;
-            if(emission.Delay>graph.Duration || emission.Burst==0 && emission.Rate==0)continue;
-            double x=TrackStart+TrackWidth*emission.Delay/graph.Duration;
-            double span=emission.Rate>0?Math.Min(emission.Duration,graph.Duration-emission.Delay):0;
-            double total=Math.Min(span+emission.Lifetime,graph.Duration-emission.Delay);
-            Place(new Border{Background=accent,Opacity=.14,Height=24,Width=total*TrackWidth/graph.Duration},x,y+4);
-            var band=new Border
-            {
-                Background=accent,Height=24,
-                Width=Math.Max(3,span*TrackWidth/graph.Duration),
-                Opacity=row==i?.36:.2,
-                ToolTip=$"{layer.Name}    延迟 {emission.Delay:0.##} s    发射 {span:0.##} s    爆发 {emission.Burst}"
-            };
-            Place(band,x,y+4);
-            Place(new Border{Background=accent,Height=2,Width=band.Width,IsHitTestVisible=false},x,y+4);
-            if(band.Width>95)
-            {
-                var info=Label($"{emission.Rate:0.##} / s    ·    {span:0.##} s",White,11);
-                info.IsHitTestVisible=false; info.MaxWidth=band.Width-12;
-                Place(info,x+6,y+6);
-            }
-            if(emission.Burst>0)
-                Place(new CurvePath{Data=Geometry.Parse("M0,-5 L5,0 L0,5 L-5,0 Z"),Fill=accent,
-                    ToolTip=$"瞬间爆发   {emission.Burst}"},x,y+16);
-        }
+        DrawPhases(Place);
+        for(int i=0;i<graph.Layers.Count;i++)DrawLane(i,Place);
+        DrawAnnotations(Place);
         playhead.Y2=tracks.Height; MovePlayhead(); tracks.Children.Add(playhead); tracks.Children.Add(marker);
     }
 
@@ -578,18 +588,19 @@ public sealed partial class EffectsPanel : UserControl
             Number("循环时长 (s)",graph.Duration,.25,30,n=>{graph.Duration=n; Seek(view.Seconds);});
             Number("随机种子",graph.Seed,0,9999,n=>graph.Seed=(int)n,true);
             Add(Act(assetMode?"还原已保存版本":"重置当前预设",()=>{
-                if(assetMode){BeforeEdit();SetGraph(FxGraph.Restore(saved));return;}
+                if(assetMode){BeforeEdit();SetGraph(saved.Open());return;}
                 int i=presets.SelectedIndex;
                 if((uint)i>=FxPresets.Names.Count) {status.Text="当前是自定义文件，请重新打开原文件。";return;}
                 BeforeEdit();SetGraph(drafts[i]=FxPresets.Create(i));
             }));
+            AddSimulationControls(null,-1,Add,t=>Heading(t),Field,Number);
             return;
         }
         var item=graph.Layers[row];
         Heading(column==0?"发射源":"模块输入");
         if(column>0)
-            Select(Stages[column-1], graph.Layers.Select((l,i)=>$"{i+1:00}   {l.Name}").ToArray(),item.Source(column),
-                i=>graph.Connect(row,column,i));
+            Field(Stages[column-1],Choices(graph.Layers.Select((l,i)=>$"{i+1:00}   {l.Name}").ToArray(),item.Source(column),
+                i=>ConnectInput(row,column,i)));
         if(column==0)
         {
             var e=item.Emit;
@@ -615,10 +626,29 @@ public sealed partial class EffectsPanel : UserControl
                 })));
             Select("发射轨迹",Paths,(int)e.Path,i=>e.Path=(FxPath)i);
             Heading("生成");
-            Number("每秒发射",e.Rate,0,300,n=>e.Rate=n);
-            Number("瞬间爆发",e.Burst,0,500,n=>e.Burst=(int)n,true);
+            Field("事件来源",ParentPicker(e));
             Number("延迟 (s)",e.Delay,0,30,n=>e.Delay=n);
-            Number("持续发射 (s)",e.Duration,0,30,n=>e.Duration=n);
+            if(e.ParentOutput>=0)
+            {
+                Select("触发时机",["父粒子出生","父粒子消亡","首次碰撞平面","场景碰撞"],(int)e.Trigger,i=>e.Trigger=(FxTrigger)i);
+                if(e.Trigger==FxTrigger.SceneHit)Add(Label("请在游戏渲染的场景预览中检查碰撞。",Dim,11));
+                if(e.Trigger==FxTrigger.Plane)
+                {
+                    var parent=graph.Layers[e.ParentOutput].Draw;
+                    var motion=graph.Layers[graph.Layers[parent.From].Life.From].Move;
+                    if(motion.Updates.FirstOrDefault(u=>u.Enabled && u.Kind==FxUpdateKind.PlaneReflect) is {} plane)
+                        Add(Label($"使用父粒子反射平面 Y = {plane.Y:0.###}",Dim,11));
+                    else Number("平面高度 Y",e.TriggerHeight,-10,10,n=>e.TriggerHeight=n);
+                }
+                Number("每次生成",e.Children,1,64,n=>e.Children=(int)n,true);
+            }
+            else
+            {
+                Number("每秒发射",e.Rate,0,300,n=>e.Rate=n);
+                Number("瞬间爆发",e.Burst,0,500,n=>e.Burst=(int)n,true);
+                Number("持续发射 (s)",e.Duration,0,30,n=>e.Duration=n);
+                Add(BurstList(e));
+            }
             Heading("粒子初始状态");
             Number("粒子寿命 (s)",e.Lifetime,.05,10,n=>e.Lifetime=n);
             Number("初速度",e.Speed,0,20,n=>e.Speed=n);
@@ -687,16 +717,15 @@ public sealed partial class EffectsPanel : UserControl
                 DockItem(bar,field);Add(bar);Change();
             }
             ColorEntry("起始色",l.Start,c=>l.Start=c); ColorEntry("结束色",l.End,c=>l.End=c);
+            Add(GradientEditor(l));
             Heading("生命周期曲线");
-            void Curve(string caption,float[] values,float maximum)
-            {
-                Add(CurveEditor(caption,values,maximum));
-            }
-            Curve("大小   0 – 2 倍",l.Size,2);
-            Curve("透明度   0 – 100%",l.Opacity,1);
-            Curve("速度   0 – 2 倍",l.Speed,2);
-            Curve("颜色过渡   起始色 → 结束色",l.ColorMix,1);
-            Add(Label("拖动控制点，或输入各时间点的精确值。",Dim,11));
+            Select("插值方式",["线性","平滑贝塞尔","缓入","缓出"],(int)l.Easing,i=>l.Easing=(FxEasing)i);
+            Add(Act("打开曲线工作台…",()=>OpenCurveStudio(FxChannel.Size),true));
+            Add(CurveEditor("大小   0 – 2 倍",l,FxChannel.Size));
+            Add(CurveEditor("透明度   0 – 100%",l,FxChannel.Opacity));
+            Add(CurveEditor("速度   0 – 2 倍",l,FxChannel.Speed));
+            Add(CurveEditor("颜色过渡",l,FxChannel.ColorMix));
+            Add(Label("双击添加，拖动调节时间和值，右键删除。",Dim,11));
         }
         if(column==3)
         {
@@ -704,9 +733,32 @@ public sealed partial class EffectsPanel : UserControl
             Heading("渲染输出");
             Select("绘制模式",Styles,(int)d.Style,i=>d.Style=(FxStyle)i);
             Number("尺寸",d.Scale,.01,5,n=>d.Scale=n);
-            if(d.Style==FxStyle.Streak) Number("拖尾（秒）",d.Tail,0,1,n=>d.Tail=n);
+            if(d.Style is FxStyle.Streak or FxStyle.Lightning) Number("拖尾（秒）",d.Tail,0,1,n=>d.Tail=n);
             Add(Act(d.Enabled?"关闭该输出":"启用该输出",()=>ToggleOutput(row)));
+            Heading("材质与贴图");
+            Add(OutputAssets(d));
+            if(d.ParticleGraph!=null)
+            {
+                Select("着色模式",["实时材质图 · D3D11","烘焙贴图"],d.BakedOnly?1:0,i=>d.BakedOnly=i==1);
+                if(!d.BakedOnly)
+                {
+                    Number("材质时速",d.MaterialTimeScale,-10,10,n=>d.MaterialTimeScale=n);
+                    Number("数据 X",d.MaterialX,-10,10,n=>d.MaterialX=n);
+                    Number("数据 Y",d.MaterialY,-10,10,n=>d.MaterialY=n);
+                    Number("数据 Z",d.MaterialZ,-10,10,n=>d.MaterialZ=n);
+                    Add(Label("在游戏渲染里查看，数据接入「自定义数据」节点。",Dim,11));
+                }
+            }
+            Select("混合模式",["透明","叠加发光","正片叠底"],(int)d.Blend,i=>d.Blend=(FxBlend)i);
+            Number("自发光",d.Emission,0,16,n=>d.Emission=n);
+            Number("柔和度",d.Softness,0,1,n=>d.Softness=n);
+            Heading("序列帧");
+            Number("列数",d.Columns,1,64,n=>d.Columns=(int)n,true);
+            Number("行数",d.Rows,1,64,n=>d.Rows=(int)n,true);
+            Number("帧 / 秒",d.Fps,0,120,n=>d.Fps=n);
+            Add(Label("0 按寿命播放一遍，其他值循环播放。",Dim,11));
         }
+        AddSimulationControls(item,column,Add,t=>Heading(t),Field,Number);
     }
     internal const string ControlStyles="""
         <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

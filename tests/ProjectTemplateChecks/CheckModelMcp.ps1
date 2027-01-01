@@ -3,8 +3,7 @@
 param(
     [string]$Studio = "$PSScriptRoot\..\..\src\CuiGuang.StudioRust\target\release\cuiguang-studio.exe",
     [string]$Bridge = "$PSScriptRoot\..\..\src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.exe",
-    [string]$Server = $Studio,
-    [switch]$Blender
+    [string]$Server = $Studio
 )
 $ErrorActionPreference = 'Stop'
 $Studio = (Resolve-Path -LiteralPath $Studio).Path
@@ -237,16 +236,14 @@ try {
     if ($image.mimeType -ne 'image/png' -or !$image.data.StartsWith('iVBORw0KGgo')) { throw 'Expected a PNG workbench image' }
     [IO.File]::WriteAllBytes("$work\model.png", [Convert]::FromBase64String($image.data))
 
-    if ($Blender) {
-        $null = Invoke-StudioTool 'model_save' $first
-        Assert-Fbx $fbx
-        if ((Get-FileHash -LiteralPath "$project\$fbx").Hash -eq $starter -or (Invoke-StudioTool 'model_get' $first).dirty) {
-            throw 'FBX save did not commit the edited mesh'
-        }
-        $copy = 'Assets/Models/导出.fbx'
-        $null = Invoke-StudioTool 'model_export' ($first + @{path=$copy})
-        Assert-Fbx $copy
+    $null = Invoke-StudioTool 'model_save' $first
+    Assert-Fbx $fbx
+    if ((Get-FileHash -LiteralPath "$project\$fbx").Hash -eq $starter -or (Invoke-StudioTool 'model_get' $first).dirty) {
+        throw 'FBX save did not commit the edited mesh'
     }
+    $copy = 'Assets/Models/导出.fbx'
+    $null = Invoke-StudioTool 'model_export' ($first + @{path=$copy})
+    Assert-Fbx $copy
     $null = Invoke-StudioTool 'model_save' ($first + @{path=$glb})
     $saved = Invoke-StudioTool 'model_get' $first
     if ($saved.dirty -or ($saved.path -replace '\\','/') -ne $glb) { throw 'GLB save failed' }
@@ -309,7 +306,7 @@ try {
     Test-ManualWorkbench
     $client.StandardInput.Close()
     if (!$client.WaitForExit(10000) -or $client.ExitCode) { throw 'stdio server did not exit cleanly' }
-    Write-Host "PASS Model MCP $($hello.protocolVersion), two workbenches, mesh, rig, keys, PNG, GLB, OBJ, scene placement. Blender=$Blender. $work"
+    Write-Host "PASS Model MCP $($hello.protocolVersion), two workbenches, mesh, rig, keys, PNG, GLB, OBJ, FBX, scene placement. $work"
 }
 finally {
     # Reverse launch order. Every process was started here or tied to a verified workbench in this project.

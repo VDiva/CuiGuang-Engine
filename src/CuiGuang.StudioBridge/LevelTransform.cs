@@ -89,12 +89,31 @@ internal sealed class LevelTransform
 
 internal sealed partial class StudioDocument
 {
-    State? dragBefore;
-    public void BeginTransform() => dragBefore = Capture(true);
-    public void EndTransform(bool changed)
+    TransformState? dragBefore;
+    public void BeginTransform() => dragBefore = CaptureTransforms([Selected]);
+
+    public void BeginTransform(GameObject[] targets)
     {
-        if (changed && dragBefore is {} before) Commit(before);
+        if (targets.Length == 1 && targets[0] == Object)
+        {
+            BeginTransform();
+            return;
+        }
+        var pending = targets.ToHashSet();
+        var ids = new int[pending.Count];
+        for (int i = 0, found = 0; i < Scene.Objects.Count && found < ids.Length; i++)
+            if (pending.Remove(Scene.Objects[i])) ids[found++] = i;
+        if (pending.Count != 0) throw new InvalidOperationException("所选变换已改变。");
+        dragBefore = CaptureTransforms(ids);
+    }
+
+    public int[] EndTransform(bool changed)
+    {
+        var before = dragBefore;
         dragBefore = null;
+        if (!changed || before == null) return [];
+        Commit(before);
+        return Array.ConvertAll(before.Values, value => value.Index);
     }
 }
 
@@ -117,13 +136,15 @@ static partial class Program
             if (cancel) transforming.Reset();
             bool changed = transforming.Changed;
             transforming = null;
-            doc.EndTransform(changed);
+            var ids = doc.EndTransform(changed);
             handlesDirty = dirty = viewDirty = true;
-            if (!changed) return;
-            var selected = Selection.ToHashSet();
-            var updates = doc.Scene.Objects.Select((o,id) => (o,id)).Where(p => selected.Contains(p.o))
-                .Select(p => new { p.id, values = new[] { p.o.Position.X,p.o.Position.Y,p.o.Position.Z,
-                    p.o.Rotation.X,p.o.Rotation.Y,p.o.Rotation.Z,p.o.Scale.X,p.o.Scale.Y,p.o.Scale.Z } });
+            if (ids.Length == 0) return;
+            var updates = ids.Select(id =>
+            {
+                var o = doc.Scene.Objects[id];
+                return new { id, values = new[] { o.Position.X,o.Position.Y,o.Position.Z,
+                    o.Rotation.X,o.Rotation.Y,o.Rotation.Z,o.Scale.X,o.Scale.Y,o.Scale.Z } };
+            });
             Reply(new {kind="moved", updates, canUndo=doc.CanUndo,canRedo=doc.CanRedo,dirty=doc.Dirty});
         }
 
@@ -139,9 +160,10 @@ static partial class Program
                 FinishTransform(false);
                 var targets = Selection.Where(o => !hidden.Contains(o)).ToArray();
                 if (targets.Length == 0 || hidden.Contains(doc.Object)) return;
-                transforming = new LevelTransform(targets, doc.Object,
+                var drag = new LevelTransform(targets, doc.Object,
                     centerPivot ? HandleCenter() : doc.Object.WorldPosition, centerPivot, localAxes);
-                doc.BeginTransform();
+                doc.BeginTransform(targets);
+                transforming = drag;
             }
             if (transforming == null) return;
             try

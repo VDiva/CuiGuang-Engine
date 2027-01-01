@@ -70,7 +70,11 @@ internal sealed class Player : IDisposable
             arg.StartsWith("--net-", StringComparison.Ordinal))) return null;
         var root = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         ProjectSettings installed;
-        try { installed = ProjectSettings.Load(root); }
+        try
+        {
+            using var mounted = CuiGuang.Runtime.GameFiles.Mount(root);
+            installed = ProjectSettings.Load(root);
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException &&
             UpdateSession.IsConfigured(root))
         {
@@ -209,7 +213,8 @@ internal sealed class Player : IDisposable
             double interval = minimized ? .05 : check || settings.FrameRate == 0 ? 0 : 1d / settings.FrameRate;
             if (now + .0005 < nextFrame)
             {
-                NativeWindow.Wait((int)((nextFrame - now) * 1000));
+                if (minimized) NativeWindow.Wait((int)((nextFrame - now) * 1000));
+                else window.WaitForFrame(clock, nextFrame);
                 continue;
             }
             nextFrame = (now >= nextFrame + interval ? now : nextFrame) + interval;
@@ -277,14 +282,15 @@ internal sealed class Player : IDisposable
     bool Present(int width, int height)
     {
         var scene = game.Scene;
-        camera.Match(World.FindMainCamera(scene) ?? throw new InvalidDataException("场景缺少主摄像机。"));
+        var mainCamera = World.FindMainCamera(scene) ?? throw new InvalidDataException("场景缺少主摄像机。");
+        camera.Match(mainCamera,width,height);
         audio?.Sync(camera, game.Paused);
         var sun = World.FindPrimaryLight(scene);
         bool lit = sun?.ActiveInHierarchy == true;
         var frame = new RenderFrame(width, height, camera.View, camera.Projection((float)width / height),
             camera.Position, lit ? World.Sun(sun!) : -Vector3.UnitZ, lit ? scene.SunIntensity : 0,
             game.Elapsed, settings.Shadows && scene.Shadows, false, false, null)
-            { AssetRoot = update.DataRoot, Pipeline = settings.RenderPipeline };
+            { AssetRoot = update.DataRoot, Pipeline = settings.RenderPipeline, CameraOverride = mainCamera };
         video ??= new GameVideo(game, update.DataRoot, output);
         video.Tick(game: true, paused: false);
         return output.Present(scene, frame, game, particles: particles);

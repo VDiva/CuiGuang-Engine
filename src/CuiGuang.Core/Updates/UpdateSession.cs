@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 using static CuiGuang.Updates.UpdateFormat;
 
 namespace CuiGuang.Updates;
@@ -18,7 +19,11 @@ public sealed class UpdateSession : IDisposable
         long Highest = 0,
         long FailedRevision = 0,
         int FailedAttempts = 0);
-    sealed record Installation(string Root, Release? Manifest, FileStream? Lease = null);
+    sealed record Installation(string Root, Release? Manifest, FileStream? Lease = null,
+        FileStream? ProtectedData = null, IDisposable? Mount = null) : IDisposable
+    {
+        public void Dispose() { Mount?.Dispose(); ProtectedData?.Dispose(); Lease?.Dispose(); }
+    }
     readonly string original;
     string cache = "";
     Bootstrap bootstrap = null!;
@@ -47,6 +52,7 @@ public sealed class UpdateSession : IDisposable
         try
         {
             if (IsConfigured(session.original)) await session.Prepare(progress, token).ConfigureAwait(false);
+            else session.current = new(session.original,null,Mount:GameFiles.Mount(session.original));
             return session;
         }
         catch { session.Dispose(); throw; }
@@ -142,7 +148,7 @@ public sealed class UpdateSession : IDisposable
                 fallback = current;
                 current = candidate;
             }
-            catch { candidate.Lease?.Dispose(); throw; }
+            catch { candidate.Dispose(); throw; }
         }
         catch (Exception error) when (Recoverable(error))
         {
@@ -155,6 +161,7 @@ public sealed class UpdateSession : IDisposable
     {
         string root = revision == 0 ? original : Local(cache, "version-" + revision);
         FileStream? lease = null;
+        FileStream? data = null;
         try
         {
             var release = bootstrap.Installed.Release;
@@ -166,15 +173,18 @@ public sealed class UpdateSession : IDisposable
                     throw new InvalidDataException("缓存版本号与清单不匹配。");
             }
             var size = release.Files.Sum(f => f.Length);
+            // Keep the verified bytes locked against replacement until the game releases this version.
+            if (release.Format == 2) data = File.OpenRead(GameArchive.Location(root));
             VerifyTree(root, release, done => progress?.Report(new("正在校验 " + release.Version, done, size)));
-            return new(root, release, lease);
+            return new(root, release, lease,data,data == null ? null : GameFiles.Mount(root));
         }
-        catch { lease?.Dispose(); throw; }
+        catch { data?.Dispose(); lease?.Dispose(); throw; }
     }
 
     public byte[]? ReadScripts()
     {
         string path = Local(DataRoot, "Scripts.dll");
+        if (current.Mount != null) return GameFiles.Exists(path) ? GameFiles.ReadAllBytes(path) : null;
         if (current.Manifest == null) return File.Exists(path) ? File.ReadAllBytes(path) : null;
         var row = current.Manifest.Files.SingleOrDefault(f => f.Path == "Scripts.dll");
         if (row == null) return null;
@@ -205,7 +215,7 @@ public sealed class UpdateSession : IDisposable
             FailedRevision = 0,
             FailedAttempts = 0
         });
-        fallback.Lease?.Dispose();
+        fallback.Dispose();
         fallback = null;
         Unlock();
     }
@@ -213,7 +223,7 @@ public sealed class UpdateSession : IDisposable
     public bool Rollback(string reason)
     {
         if (fallback == null) return false;
-        current.Lease?.Dispose();
+        current.Dispose();
         current = fallback;
         fallback = null;
         Notice = "新版本启动失败，已恢复上一版。" + reason;
@@ -238,8 +248,8 @@ public sealed class UpdateSession : IDisposable
     void Unlock() { updateLock?.Dispose(); updateLock = null; }
     public void Dispose()
     {
-        current.Lease?.Dispose();
-        fallback?.Lease?.Dispose();
+        current.Dispose();
+        fallback?.Dispose();
         Unlock();
     }
 }

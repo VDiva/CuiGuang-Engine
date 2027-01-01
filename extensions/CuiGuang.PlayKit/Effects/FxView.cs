@@ -1,8 +1,10 @@
 using System.Numerics;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Input;
 using System.Windows.Controls;
+using Vector=System.Windows.Vector;
 
 namespace CuiGuang.PlayKit.Effects;
 
@@ -38,11 +40,24 @@ internal sealed class FxView : FrameworkElement
     public FxGraph Graph = null!;
     public float Seconds;
     public bool GridVisible=true;
+    public readonly FxStats Stats=new();
+    public FxEmitter? SelectedEmitter;
+    public Brush? Backdrop;
+    public bool ShowHandles;
+    public Action? BeforeMove,Moved,MoveEnded;
+    int axis=-1;
+    Point origin;
+    readonly Vector[] projected=new Vector[3];
+    float start;
+    bool moved;
+    public void SetCamera(double yaw,double pitch){angle=yaw;tilt=pitch;zoom=1;InvalidateVisual();}
     readonly List<FxParticle> particles=[];
+    readonly CuiGuang.Core.SceneParticles localSolver=new();
     public int RefreshParticles()
     {
         particles.Clear();
-        particles.AddRange(FxSampler.At(Graph,Seconds));
+        particles.AddRange(FxSampler.At(Graph,Seconds,Stats));
+        localSolver.CorrectLocalPreview(particles,Stats);
         InvalidateVisual();
         return particles.Count;
     }
@@ -57,13 +72,31 @@ internal sealed class FxView : FrameworkElement
         MouseLeftButtonDown+=(_,e)=>
         {
             if (e.ClickCount==2){ angle=.31; tilt=.44; zoom=1; InvalidateVisual(); }
-            prev=e.GetPosition(this); CaptureMouse();
+            prev=e.GetPosition(this);
+            if(ShowHandles && SelectedEmitter is {} em && e.ClickCount==1)
+                for(int i=0;i<3;i++)
+                    if(projected[i].Length>1 && (prev-(origin+projected[i]*(44/projected[i].Length))).Length<10)
+                    {
+                        axis=i;moved=false;start=i==0?em.X:i==1?em.Y:em.Z;
+                        break;
+                    }
+            CaptureMouse();
         };
+        LostMouseCapture+=(_,_)=>{axis=-1;if(moved){moved=false;MoveEnded?.Invoke();}};
         MouseLeftButtonUp+=(_,_)=>ReleaseMouseCapture();
         MouseMove+=(_,e)=>
         {
             if (!IsMouseCaptured) return;
-            var p=e.GetPosition(this); angle+=(p.X-prev.X)*.011;
+            var p=e.GetPosition(this);
+            if(axis>=0 && SelectedEmitter is {} em)
+            {
+                var v=projected[axis];
+                float value=Math.Clamp(start+(float)(Vector.Multiply(p-prev,v)/Math.Max(1,v.LengthSquared)),-10,10);
+                if(!moved){BeforeMove?.Invoke();moved=true;}
+                if(axis==0)em.X=value;else if(axis==1)em.Y=value;else em.Z=value;
+                Moved?.Invoke();return;
+            }
+            angle+=(p.X-prev.X)*.011;
             tilt=Math.Clamp(tilt+(p.Y-prev.Y)*.008,.02,1.53);
             prev=p; InvalidateVisual();
         };
@@ -73,7 +106,7 @@ internal sealed class FxView : FrameworkElement
     protected override void OnRender(DrawingContext dc)
     {
         double w=ActualWidth,h=ActualHeight;
-        dc.DrawRectangle(Stage,null,new Rect(RenderSize));
+        dc.DrawRectangle(Backdrop??Stage,null,new Rect(RenderSize));
         if (w<1 || h<1 || Graph==null) return;
         double k=Math.Min(w/8,h/5.8)*zoom;
         double ca=Math.Cos(angle),sa=Math.Sin(angle),ct=Math.Cos(tilt),st=Math.Sin(tilt);
@@ -81,9 +114,23 @@ internal sealed class FxView : FrameworkElement
         if (GridVisible)
         {
             DrawFloor(dc,Project,k,st);
-            dc.DrawRectangle(Haze,null,new Rect(RenderSize));
+            if(Backdrop==null)dc.DrawRectangle(Haze,null,new Rect(RenderSize));
         }
-        painter.Render(dc,particles,Seconds,_=>default,p=>Project(p),_=>k);
+        painter.Render(dc,particles,Seconds,_=>default,p=>Project(p),_=>k,RenderSize);
+        if(ShowHandles && SelectedEmitter is {} em)
+        {
+            var center=new Vector3(em.X,em.Y,em.Z);
+            origin=Project(center);
+            void Handle(int i,Vector3 direction,Pen pen)
+            {
+                var v=projected[i]=Project(center+direction)-origin;
+                if(v.Length<=1)return;
+                Point end=origin+v*(44/v.Length);
+                dc.DrawLine(pen,origin,end);dc.DrawEllipse(pen.Brush,null,end,5,5);
+            }
+            Handle(0,Vector3.UnitX,AxisX);Handle(1,Vector3.UnitY,AxisY);Handle(2,Vector3.UnitZ,AxisZ);
+            dc.DrawEllipse(Brushes.White,null,origin,3,3);
+        }
         if(GridVisible && w>=200 && h>=140)
         {
             // Match the live projection, but keep the widget independent of camera zoom.
@@ -151,6 +198,24 @@ internal sealed class FxView : FrameworkElement
 internal sealed class FxPainter
 {
     readonly Dictionary<(uint,int,bool),Brush> palette=new();
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<FxImage,BitmapSource> images=new();
+    readonly Dictionary<(FxImage,int,int,int),ImageBrush> tiles=[];
+    ImageBrush Tile(FxParticle p,FxImage image)
+    {
+        var d=p.Output;
+        int frame=d.Frame(p.Age,p.T);
+        var key=(image,d.Columns,d.Rows,frame);
+        if(tiles.TryGetValue(key,out var tile))return tile;
+        if(tiles.Count>=256)tiles.Clear();
+        var bitmap=images.GetValue(image,static texture=>{
+            var data=BitmapSource.Create(texture.Width,texture.Height,96,96,PixelFormats.Bgra32,null,texture.Bgra,texture.Width*4);
+            data.Freeze();return data;
+        });
+        tile=new ImageBrush(bitmap){ViewboxUnits=BrushMappingMode.RelativeToBoundingBox,Stretch=Stretch.Fill,
+            Viewbox=new Rect((frame%d.Columns)/(double)d.Columns,(frame/d.Columns)/(double)d.Rows,1d/d.Columns,1d/d.Rows)};
+        tile.Freeze();
+        return tiles[key]=tile;
+    }
     public Brush Paint(uint rgb,float opacity,bool glow=false)
     {
         int alpha=Math.Clamp((int)(opacity*32),0,32);
@@ -165,12 +230,27 @@ internal sealed class FxPainter
     }
 
     public void Render(DrawingContext dc,IReadOnlyList<FxParticle> particles,float seconds,
-        Func<FxParticle,Vector3> offset,Func<Vector3,Point?> project,Func<Vector3,double> scale)
+        Func<FxParticle,Vector3> offset,Func<Vector3,Point?> project,Func<Vector3,double> scale,Size viewport=default)
     {
         Point? previous=null;
         int last=-1,complex=0;
         foreach (var p in particles)
         {
+            if(p.Output.Style==FxStyle.Screen)
+            {
+                if(viewport.Width<=0 || viewport.Height<=0)continue;
+                dc.PushOpacity(p.Opacity);
+                Brush mask;
+                if(p.Output.Texture is {} screen)mask=Tile(p,screen);
+                else
+                {
+                    var tint=((SolidColorBrush)Paint(p.Color,.55f+.35f*MathF.Cos(6*p.Age))).Color;
+                    mask=new RadialGradientBrush(Color.FromArgb(0,tint.R,tint.G,tint.B),tint);
+                }
+                dc.DrawRectangle(mask,null,new Rect(viewport));
+                dc.Pop();
+                continue;
+            }
             var origin=offset(p);
             var pos=p.Position()+origin;
             if(project(pos) is not Point center){previous=null;continue;}
@@ -178,8 +258,74 @@ internal sealed class FxPainter
             if(r<.08 || p.Opacity<.01f) continue;
             var brush=Paint(p.Color,p.Opacity);
             var style=p.Output.Style;
+            if(p.Output.Texture is {} image && style is not (FxStyle.Beam or FxStyle.Ribbon or FxStyle.Streak))
+            {
+                var bounds=new Rect(x-r,y-r,2*r,2*r);
+                var texture=Tile(p,image);
+                dc.PushOpacity(p.Opacity);
+                dc.DrawRectangle(texture,null,bounds);
+                dc.PushOpacityMask(texture);
+                dc.DrawRectangle(Paint(p.Color,.3f),null,bounds);
+                dc.Pop();dc.Pop();
+                continue;
+            }
             switch(style)
             {
+                case FxStyle.Beam:
+                    if(project(origin+new Vector3(p.Output.BeamX,p.Output.BeamY,p.Output.BeamZ)) is Point beam)
+                    {
+                        dc.DrawLine(new Pen(Paint(p.Color,p.Opacity*.3f),Math.Max(1,r*1.5)),center,beam);
+                        dc.DrawLine(new Pen(brush,Math.Max(1,r*.8)),center,beam);
+                        dc.DrawLine(new Pen(Paint(0xFFFFFF,p.Opacity),Math.Max(.6,r*.22)),center,beam);
+                    }
+                    break;
+                case FxStyle.Fluid:
+                    dc.DrawEllipse(Paint(p.Color,p.Opacity*.8f),null,center,r,r);
+                    dc.DrawEllipse(Paint(0xFFFFFF,p.Opacity*.75f,true),null,new(x-r*.3,y-r*.4),r*.35,r*.29);
+                    break;
+                case FxStyle.VolumeSmoke:
+                    dc.DrawEllipse(Paint(p.Color,Math.Min(1,p.Opacity*p.Output.Density*.7f),true),null,center,r,r);
+                    for(int j=0;j<3;j++)
+                    {
+                        double a=j*2.1+p.Id+seconds*.6;
+                        dc.DrawEllipse(Paint(p.Color,.35f*p.Opacity,true),null,
+                            new(x+Math.Cos(a)*r*.35,y+Math.Sin(a)*r*.35),r*.65,r*.65);
+                    }
+                    break;
+                case FxStyle.Lightning:
+                    if(project(origin+p.Position(p.Output.Tail)) is Point endpoint)
+                    {
+                        var delta=endpoint-center;
+                        var normal=new Vector(-delta.Y,delta.X);
+                        var line=new StreamGeometry();
+                        using(var path=line.Open())
+                        {
+                            path.BeginFigure(center,false,false);
+                            for(int j=1;j<8;j++)path.LineTo(center+delta*(j/8d)+
+                                normal*(.055*Math.Sin(p.Id*17+j*23+Math.Floor(seconds*23))),true,false);
+                            path.LineTo(endpoint,true,false);
+                        }
+                        dc.DrawGeometry(null,new Pen(brush,Math.Max(1,r)),line);
+                        dc.DrawGeometry(null,new Pen(Paint(0xFFFFFF,p.Opacity),Math.Max(.6,r*.3)),line);
+                    }
+                    break;
+                case FxStyle.Mesh:
+                    var body=new StreamGeometry();
+                    Point top=new(x,y-r),bottom=new(x,y+r);
+                    using(var path=body.Open())
+                    {
+                        path.BeginFigure(top,true,true);
+                        path.LineTo(new(x+r*.65,y),true,false);path.LineTo(bottom,true,false);
+                        path.LineTo(new(x-r*.65,y),true,false);
+                    }
+                    dc.DrawGeometry(brush,null,body);
+                    var seam=new Point(x+Math.Sin(p.Age*Math.Tau*p.Output.Spin+p.Id)*r*.65,y);
+                    var rimPen=new Pen(Paint(0xFFFFFF,p.Opacity*.6f),.8);
+                    dc.DrawLine(rimPen,top,seam);dc.DrawLine(rimPen,seam,bottom);
+                    break;
+                case FxStyle.Distortion:
+                    dc.DrawEllipse(null,new Pen(Paint(p.Color,p.Opacity*.35f),Math.Max(.5,r*.06)),center,r,r);
+                    break;
                 case FxStyle.Glow:
                 case FxStyle.Smoke:
                     dc.DrawEllipse(Paint(p.Color,p.Opacity,true),null,center,r,r);
@@ -256,50 +402,5 @@ internal sealed class FxPainter
                     break;
             }
         }
-    }
-}
-
-internal sealed class FxCurve(float[] values,float max,Action beforeEdit,Action update) : FrameworkElement
-{
-    readonly Brush background=new SolidColorBrush(Color.FromRgb(23,25,29));
-    readonly Pen grid=new(new SolidColorBrush(Color.FromRgb(52,58,68)),1);
-    readonly Pen curve=new(new SolidColorBrush(Color.FromRgb(105,189,252)),1.7);
-    int drag=-1;
-    Point Key(int i)=>new(6+(ActualWidth-12)*i/4,6+(ActualHeight-12)*(1-values[i]/max));
-    protected override void OnRender(DrawingContext context)
-    {
-        context.DrawRoundedRectangle(background,null,new Rect(RenderSize),3,3);
-        for(int i=0;i<values.Length;i++)
-        {
-            double x=Key(i).X, y=6+(ActualHeight-12)*i/4;
-            context.DrawLine(grid,new(x,6),new(x,ActualHeight-6));
-            context.DrawLine(grid,new(6,y),new(ActualWidth-6,y));
-        }
-        for(int i=1;i<values.Length;i++) context.DrawLine(curve,Key(i-1),Key(i));
-        for(int i=0;i<values.Length;i++)
-            context.DrawEllipse(IsMouseCaptured && i==drag?Brushes.White:background,curve,Key(i),3.5,3.5);
-    }
-    void Adjust(Point p)
-    {
-        float value=max*(float)Math.Clamp(1-(p.Y-6)/Math.Max(1,ActualHeight-12),0,1);
-        if(values[drag]==value)return;
-        if(!edited) { beforeEdit(); edited=true; }
-        values[drag]=value;
-        InvalidateVisual(); update();
-    }
-    bool edited;
-    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
-    {
-        edited=false;
-        var p=e.GetPosition(this);
-        drag=(int)Math.Clamp(Math.Round((p.X-6)*4/Math.Max(1,ActualWidth-12)),0,4);
-        CaptureMouse(); Adjust(p);
-    }
-    protected override void OnMouseMove(MouseEventArgs e){ if(IsMouseCaptured) Adjust(e.GetPosition(this)); }
-    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)=>ReleaseMouseCapture();
-    protected override void OnLostMouseCapture(MouseEventArgs e)
-    {
-        base.OnLostMouseCapture(e);
-        InvalidateVisual();
     }
 }

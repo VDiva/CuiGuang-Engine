@@ -12,6 +12,7 @@ mod input;
 mod layout;
 mod level;
 mod links;
+mod model_inspector;
 mod model_studio;
 mod motion;
 mod native_menu;
@@ -28,6 +29,7 @@ mod ui;
 mod viewport;
 mod views;
 mod view_tools;
+mod workbenches;
 mod world;
 
 use checks::Check;
@@ -271,6 +273,7 @@ struct Studio {
     saving: bool,
     reqs: ReqTracker,
     classic: Option<classic::Editor>,
+    workbenches: workbenches::Workbenches,
     open_after_save: bool,
     close_after_save: bool,
     preferences: Preferences,
@@ -330,6 +333,7 @@ struct Session {
     profile: Option<Profile>,
     assets: project::Browser,
     thumbnails: thumbnails::Cache,
+    models: model_inspector::State,
     links: links::Pending,
     component_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     picker: ui::picker::Picker,
@@ -501,6 +505,7 @@ impl Studio {
                 s.session.docking = None;
                 s.session.resize = None;
                 s.session.slider = None;
+                s.session.models.pause();
                 s.dismiss_component_picker(w, cx);
             } else if s.accepts_game_input() {
                 s.session.cursor.capture(&s.viewport);
@@ -537,6 +542,7 @@ impl Studio {
             saving: false,
             reqs: ReqTracker::new(Some(initial_req)),
             classic: classic::Editor::detect(),
+            workbenches: Default::default(),
             open_after_save: false,
             close_after_save: false,
             preferences: Preferences::default(),
@@ -701,6 +707,7 @@ impl Studio {
                         self.session.handles.clear();
                         self.session.ui_rect = None;
                         self.doc = doc;
+                        self.prepare_workbenches(cx);
                         if self.doc.project_explicit
                             && !self.doc.project_file.as_os_str().is_empty()
                         {
@@ -751,6 +758,7 @@ impl Studio {
                             }
                         }
                         self.session.assets.load(&self.doc);
+                        self.session.models.changed(&[]);
                         self.session.thumbnails.changed(&[]);
                         self.session.links.reset();
                         self.check_recovery_backup();
@@ -769,6 +777,7 @@ impl Studio {
                     == Some(self.doc.project_root.as_path()) && !self.session.assets.embedded
                 {
                     self.session.thumbnails.changed(&[]);
+                    self.session.models.changed(&[]);
                     self.refresh_assets();
                 }
             }
@@ -1143,6 +1152,7 @@ impl Studio {
                 self.doc.project_file =
                     PathBuf::from(message["projectFile"].as_str().unwrap_or_default());
                 self.doc.project_explicit = message["projectExplicit"].as_bool().unwrap_or(false);
+                self.prepare_workbenches(cx);
                 if self.doc.project_explicit && !self.doc.project_file.as_os_str().is_empty() {
                     self.last_scene_path = self.doc.project_file.to_string_lossy().into_owned();
                 } else if !self.doc.path.as_os_str().is_empty() {

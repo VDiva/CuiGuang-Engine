@@ -54,7 +54,7 @@ partial class Studio
             var type = AssetKindOf(item.Extension);
             var page = type == null ? PreviewFile(item) : EditAsset(type, item);
             found = new(item.Extension, type?.Label ?? "文件预览", page, item, null)
-            { Writable = !page.ReadOnly && (type != null || IsTextFile(item)) };
+            { Writable = !page.ReadOnly && (type != null || IsTextFile(item)), AnimationSource = animationSource };
             AddDocument(found);
         }
         else ActivatePage(found);
@@ -71,8 +71,8 @@ partial class Studio
         {
             if (d.Builtin == null) left.Children.Add(Btn(Caption("save", "保存"), "保存当前标签  Ctrl+S", () => SaveDocument(d)));
             left.Children.Add(Btn(d.Owner == null ? "另存为" : "另存为资源", "在当前项目目录新建副本  Ctrl+Shift+S", () => SaveAsAsset(d)));
-            if (d.Page.Undo != null) left.Children.Add(Tool("undo", "撤销  Ctrl+Z", d.Page.Undo));
-            if (d.Page.Redo != null) left.Children.Add(Tool("redo", "重做  Ctrl+Y", d.Page.Redo));
+            if (d.Page.Undo != null) left.Children.Add(Tool("undo", "撤销  Ctrl+Z", () => d.Page.Undo?.Invoke()));
+            if (d.Page.Redo != null) left.Children.Add(Tool("redo", "重做  Ctrl+Y", () => d.Page.Redo?.Invoke()));
         }
         if (d.Asset != null)
         {
@@ -93,11 +93,21 @@ partial class Studio
         var right = Row(Tool("panels", "与另一标签并排", () => SplitPage(d)), Tool("expand", "浮动 / 停靠", () => FloatPage(d)),
             Tool("close", "关闭标签  Ctrl+W", () => ClosePage(d)));
         var bar = Box(Docked(left, right, d.Caption), Header, 36);
-        var page = d.Page.Content;
+        d.View = new ScrollViewer { Content = DocumentContent(d.Extension,d.Page), HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
+        d.View.SizeChanged += (_, _) => ScaleDocument(d.View);
+        d.Frame = Below(bar, d.View);
+        d.Frame.ClipToBounds = true;
+        documents.Add(d); ActivatePage(d);
+    }
+
+    static FrameworkElement DocumentContent(string extension,EditorPage editor)
+    {
+        var page = editor.Content;
         // Keep the graph and preview in view. Only the details and node list scroll.
-        bool graph = d.Extension is ".cgstate" or ".cgbp";
+        bool graph = extension is ".cgstate" or ".cgbp";
         if (page is MaterialWorkspace || graph) page = new PlayViewport { Child = page };
-        page.MinWidth = Math.Max(page.MinWidth, d.Extension switch
+        page.MinWidth = Math.Max(page.MinWidth, extension switch
         {
             ".cgmat" or ".cgmi" or ".cgfx" => 630,
             ".cgstate" => 260,
@@ -105,17 +115,15 @@ partial class Studio
             _ => 920
         });
         page.MinHeight = Math.Max(page.MinHeight, graph ? 210 : 480);
-        var view = new ScrollViewer { Content = page, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false };
-        view.SizeChanged += (_, e) =>
-        {
-            double scale = Math.Clamp((e.NewSize.Width - 2) / page.MinWidth, .70, 1);
-            if (page.LayoutTransform is ScaleTransform prior && Math.Abs(prior.ScaleX - scale) < .001) return;
-            page.LayoutTransform = new ScaleTransform(scale, scale);
-        };
-        d.Frame = Below(bar, view);
-        d.Frame.ClipToBounds = true;
-        documents.Add(d); ActivatePage(d);
+        return page;
+    }
+
+    static void ScaleDocument(ScrollViewer view)
+    {
+        if (view.Content is not FrameworkElement page || view.ActualWidth <= 0) return;
+        double scale = Math.Clamp((view.ActualWidth - 2) / page.MinWidth, .70, 1);
+        if (page.LayoutTransform is ScaleTransform prior && Math.Abs(prior.ScaleX - scale) < .001) return;
+        page.LayoutTransform = new ScaleTransform(scale, scale);
     }
 
     ProjectAsset CurrentFile(Document d)
@@ -152,6 +160,7 @@ partial class Studio
                 d.Page.Save(file.Path);
                 SyncProject();
                 d.Asset = CurrentFile(d);
+                AcknowledgeArtSave(d.Asset);
                 try { RefreshInstances(d.Asset); }
                 catch (Exception ex)
                 {

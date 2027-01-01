@@ -36,6 +36,8 @@ public sealed class AnimationPanel : UserControl
         SourceName: sourceName, Glb: modelBytes);
     public bool IsDirty => saved != Snapshot();
     public static void CreateAsset(string path) => PanelAssets.Write(path, new Asset(), false);
+    internal static void CreateClip(string path, string sourceName, byte[] glb) =>
+        PanelAssets.Write(path, new Asset(SourceName: sourceName, Glb: glb), false);
     public void SaveAsset(string path)
     {
         if (busy) throw new InvalidOperationException("请等动作采样完成后再保存。");

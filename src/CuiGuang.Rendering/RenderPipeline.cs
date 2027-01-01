@@ -146,7 +146,7 @@ public sealed class RenderGraph
         BuiltIn(Operation.Shadows);
         Insert(RenderStage.Shadows);
         BuiltIn(Operation.BeginScene);
-        if (Asset.WaterReflections) BuiltIn(Operation.WaterReflection);
+        if (Asset.WaterReflections && Asset.PerformanceMode != RenderPerformance.Performance) BuiltIn(Operation.WaterReflection);
         if (Asset.Path == RenderPath.Deferred)
         {
             BuiltIn(Operation.GBuffer);

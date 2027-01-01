@@ -261,4 +261,6 @@ public sealed class ReadItems : Behaviour
 
 自定义宿主使用 `session.Start(library, projectRoot)`，传入包含 `Assets` 的项目根目录。工具可用 `RuntimeAssets.InspectAssets(projectRoot)` 列出已识别的路径、类型和 GUID。运行时资源索引按扩展名收集文件，跳过脚本源码、工作簿、隐藏目录和链接目录。项目脚本由编译器单独打包。
 
-导出后缺少资源时，先确认完整地址和类型，再检查资源扩展名、工作簿生成结果及对应的 `.meta` 文件。可参考[资源索引与导出测试](../tests/FrameWorkChecks/Program.cs)、[配表生成测试](../tests/ProjectTemplateChecks/WorkbookChecks.cs)和[脚本指南](compatibility.md)。
+Windows 独立游戏会自动挂载[加密资源包](player.md#游戏资源包)。自定义宿主若使用构建目录，可在读取启动场景前调用 `using var mount = GameFiles.Mount(gameRoot);`，保持挂载直到会话结束。游戏脚本通过 `Resources` 访问包内内容。
+
+导出后缺少资源时，先确认完整地址和类型，再在源项目检查资源扩展名、工作簿生成结果及对应的 `.meta` 文件。可参考[资源索引与导出测试](../tests/FrameWorkChecks/Program.cs)、[配表生成测试](../tests/ProjectTemplateChecks/WorkbookChecks.cs)和[脚本指南](compatibility.md)。

@@ -37,7 +37,7 @@ internal sealed record ModelMaterial(string Name, Vector4 BaseColor, float Metal
     ModelTexture? Albedo = null, ModelTexture? Normal = null, ModelTexture? MetallicRoughness = null,
     ModelTexture? Occlusion = null, bool DoubleSided = false, AlphaMode Alpha = AlphaMode.OPAQUE,
     float AlphaCutoff = .5f, float NormalScale = 1, float OcclusionStrength = 1, float Emission = 0,
-    Core.ToonSettings? Toon = null)
+    Core.ToonSettings? Toon = null, SurfacePaint? Paint = null)
 {
     public static ModelMaterial Default { get; } = new("默认材质", new(.48f, .55f, .62f, 1));
 
@@ -110,6 +110,11 @@ internal sealed partial class ModelDocument
             FaceMaterials.Any(i => (uint)i >= Materials.Count))
             throw new InvalidDataException("材质槽数量或面材质索引无效。");
         foreach (var material in Materials) material.Validate();
+        foreach(var m in Materials)
+            if(m.Paint is {} p && (p.Resolution is not (512 or 1024 or 2048 or 4096 or 8192) || p.Layers.Length is <1 or >16 || p.Layers.Any(l=>l.Dabs.Length>60000 || l.Blend is <0 or >2 ||
+                l.Opacity is <0 or >1 || l.Dabs.Any(d=>!float.IsFinite(d.UV.LengthSquared()) || d.Radius is <=0 or >.25f || d.Channel is <0 or >5 || d.Opacity is <0 or >1 ||
+                d.Metallic is <0 or >1 || d.Rough is <0 or >1 || d.Relief is <-2 or >2 || !float.IsFinite(d.Rgb.LengthSquared())))))
+                throw new InvalidDataException("绘制图层数据无效。");
         if (Materials.SelectMany(m => m.Textures()).Distinct().Sum(t => t.Data.LongLength) > 128L << 20)
             throw new InvalidDataException("模型贴图总量超过 128 MiB。");
     }

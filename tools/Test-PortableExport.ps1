@@ -21,7 +21,6 @@ $folder = (New-Item -Path $Output -ItemType Directory).FullName
 $source = Join-Path $folder 'LumenTrial'
 Copy-Item -LiteralPath $example -Destination $source -Recurse
 $project = Join-Path $source 'LumenTrial.cgproject'
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.Drawing
 $metadata = @{
     ProductName = 'Lumen & <Trial> "Player''s"'
@@ -55,14 +54,36 @@ function Assert-GameFile([string]$Path) {
         throw "Missing or empty file $Path"
     }
 }
+function Assert-GamePackage([string]$Root, [string]$Relative, [string]$Magic) {
+    foreach ($loose in 'Assets','ProjectSettings','Game.cgs','Game.scene','Scripts.dll','game.zip') {
+        if (Test-Path -LiteralPath (Join-Path $Root $loose)) { throw "Found loose game data $Root/$loose" }
+    }
+    $path = Join-Path $Root $Relative
+    Assert-GameFile $path
+    $content = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+    if (!$content.StartsWith($Magic) -or $content.Contains('Assets/') -or $content.Contains('Game.cgs') -or
+        $content.Contains('Scripts.dll') -or $content.Contains('Player.json')) { throw "Invalid game package $path" }
+}
+$compiledScript = $null
 foreach ($platform in 'Web','Linux','Android','iOS','Windows') {
     $json = & $bridge --export-game $project $platform $folder
     if ($LASTEXITCODE -ne 0) { throw "$platform build failed $json" }
     $result = $json | ConvertFrom-Json
     if (!$result.ok) { throw $result.message }
     $game = $result.path
+    # Each export should produce the same obfuscated script without shipping the local map.
+    $maps = @(Get-ChildItem -LiteralPath "$source/Library/BuildReports/ScriptSymbols" -Filter '*.json' -File)
+    if ($maps.Count -ne 1 -or !(Select-String -LiteralPath $maps[0].FullName -SimpleMatch 'F:Spark.original' -Quiet)) {
+        throw "$platform failed to obfuscate the private Spark field"
+    }
+    if ($compiledScript -and $compiledScript -ne $maps[0].Name) { throw "$platform changed the script binary" }
+    $compiledScript = $maps[0].Name
+    if (Get-ChildItem -LiteralPath $game -Recurse -File -Filter $compiledScript) { throw "$platform exposed a script symbol map" }
+    # Archive this test copy so the next platform has to generate its own map.
+    Rename-Item -LiteralPath $maps[0].FullName -NewName "$platform.symbols"
     if ($platform -eq 'Windows') {
-        foreach ($file in 'Game.exe','Scripts.dll','Game.cgs','Game.scene') { Assert-GameFile (Join-Path $game $file) }
+        Assert-GameFile (Join-Path $game 'Game.exe')
+        Assert-GamePackage $game 'Game_Data/resources.cgdata' 'CGDATA01'
         $info = [Diagnostics.FileVersionInfo]::GetVersionInfo("$game\Game.exe")
         if ($info.ProductName -ne $metadata.ProductName -or $info.CompanyName -ne $metadata.CompanyName -or
             $info.ProductVersion -ne $metadata.Version) { throw 'Invalid Windows version resources' }
@@ -77,7 +98,8 @@ foreach ($platform in 'Web','Linux','Android','iOS','Windows') {
         } finally { $launcher.Dispose() }
     } else {
         $web = if ($platform -eq 'Web') { $game } else { Join-Path $game 'wwwroot' }
-        foreach ($file in 'index.html','player.js','controls.js','saves.js','_framework/dotnet.js','game.zip') { Assert-GameFile (Join-Path $web $file) }
+        foreach ($file in 'index.html','player.js','controls.js','saves.js','game-data.js','_framework/dotnet.js') { Assert-GameFile (Join-Path $web $file) }
+        Assert-GamePackage $web 'game.cgdata' 'CGWEB001'
         $html = Get-Content -LiteralPath "$web/index.html" -Raw -Encoding UTF8
         $title = [Net.WebUtility]::HtmlEncode($metadata.ProductName)
         if (!$html.Contains("<title>$title</title>") -or !$html.Contains('href="icon.png"')) { throw "Invalid $platform title or favicon" }
@@ -90,13 +112,6 @@ foreach ($platform in 'Web','Linux','Android','iOS','Windows') {
             }
         }
         if (!(Get-ChildItem -LiteralPath "$web/_framework" -Filter 'dotnet.native*.wasm')) { throw "Missing WebAssembly runtime" }
-        $zip = [IO.Compression.ZipFile]::OpenRead("$web/game.zip")
-        try {
-            foreach ($file in 'Game.cgs','Game.scene','Scripts.dll') {
-                if (!$zip.GetEntry($file).Length) { throw "Missing archive entry $file" }
-            }
-            if ($zip.Entries.FullName -match '(^|/)Editor/|\.cs$') { throw 'Found editor content in game.zip' }
-        } finally { $zip.Dispose() }
         switch ($platform) {
             'Linux' {
                 Assert-GameFile "$game/Game.py"

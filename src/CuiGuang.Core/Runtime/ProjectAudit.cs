@@ -75,6 +75,8 @@ public static class ProjectAudit
                     else Add(Finding.Link,kind,name,"对象引用");
                 }
                 Reference(item.AssetId,"模型",a=>a.IsModel);
+                if (item.GetComponent<AnimatorComponent>()?.MotionLibrary is { } direct)
+                    Reference(direct.Asset,"引用动作",a=>a.Extension is ".glb" or ".gltf" or ".cganim",false);
                 Reference(item.MaterialId,"材质",a=>a.Extension is ".cgmat" or ".cgmi");
                 foreach (var (extension, id) in item.AssetLinks)
                     Reference(id,extension,a=>a.Extension==extension);
@@ -84,6 +86,22 @@ public static class ProjectAudit
                 {
                     switch (c)
                     {
+                        case PostProcessVolumeComponent volume:
+                            foreach (var (name, ext) in new[] { (volume.ProfilePath, ".cgvolume"), (volume.LutPath, ".cube") })
+                            {
+                                if (string.IsNullOrWhiteSpace(name)) continue;
+                                string? location = null;
+                                try
+                                {
+                                    if (root != null) location = Path.Combine(root,PostProcessVolumeComponent.AssetPath(name,ext))
+                                        .Replace('/',Path.DirectorySeparatorChar);
+                                }
+                                catch (InvalidDataException) { }
+                                if (location != null && byPath.ContainsKey(location))
+                                    Add(Finding.Link,"后处理",Short(location),"资源引用",location);
+                                else Add(Finding.Warning,"后处理",name,"源文件失联，沿用场景内嵌配置");
+                            }
+                            break;
                         case ScriptComponent s:
                             Reference(s.AssetPath,"脚本",a=>a.Extension==".cs",false);
                             if (string.IsNullOrWhiteSpace(s.ClassName)) Add(Finding.Error,"脚本","—","缺少脚本类名");
@@ -176,6 +194,7 @@ public static class ProjectAudit
                 }
                 else if (referencesOnly && file.Extension != ".cgmi") continue;
                 else if (file.Extension==".cgmat") _=MaterialAsset.Load(file.Path);
+                else if (file.Extension==".cgvolume") _=PostProcessProfile.Load(file.Path);
                 else if (file.Extension == ".cgmi")
                 {
                     var id = MaterialInstanceAsset.Load(file.Path).ParentId;

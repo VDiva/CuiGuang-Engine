@@ -18,6 +18,8 @@ VideoLAN 在这两个 NuGet 包中均声明采用 LGPL 2.1 或更高版本。Win
 
 ## NuGet 依赖
 
+模型工作台和独立美术工具使用 [Ufbx.NET 0.23.0-alpha.0.4](https://www.nuget.org/packages/Ufbx.NET/0.23.0-alpha.0.4) 导入 FBX。该库是 ufbx 的 C# 移植版，Copyright (c) 2020 Samuli Raivio，采用 MIT 许可。许可全文随组件放在 Licenses/Ufbx.NET.txt。
+
 StudioBridge 的 MCP 服务使用 [ModelContextProtocol.Core 2.5.0](https://www.nuget.org/packages/ModelContextProtocol.Core/2.5.0)，© Model Context Protocol a Series of LF Projects, LLC. 许可见 [Apache 2.0](https://licenses.nuget.org/Apache-2.0) 和发布目录的 `bridge/Licenses/Apache-2.0.txt`。间接依赖 Microsoft.Extensions.AI.Abstractions 11.1.0、Microsoft.Extensions.DependencyInjection.Abstractions、Microsoft.Extensions.Logging.Abstractions 和 System.Diagnostics.DiagnosticSource 11.0.1，© Microsoft Corporation 和 .NET Foundation 贡献者，适用下方 MIT 许可。
 
 | 组件 | 版本 | 引用方式 | 对应版本的许可证 |

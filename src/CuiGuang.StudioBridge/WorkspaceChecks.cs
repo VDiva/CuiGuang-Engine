@@ -1,8 +1,10 @@
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 
@@ -10,6 +12,53 @@ namespace CuiGuang.StudioBridge;
 
 static partial class Program
 {
+    static void CheckToolWindows()
+    {
+        static WindowInteropHelper Warm(Window window)
+        {
+            window.ShowActivated = false;
+            window.ShowInTaskbar = false;
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            window.Left = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth + 30;
+            var helper = new WindowInteropHelper(window);
+            helper.EnsureHandle();
+            if (window.IsVisible) throw new InvalidOperationException("预热显示了工具窗口。");
+            return helper;
+        }
+        var settings = new StudioSettingsWindow();
+        var handle = Warm(settings);
+        var id = handle.Handle;
+        foreach (var page in new[] { SettingsPage.Preferences, SettingsPage.Build, SettingsPage.Project })
+        {
+            bool accept = page == SettingsPage.Preferences;
+            settings.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                if (accept) settings.DialogResult = true;
+                else settings.Close();
+            });
+            var result = settings.Edit(null,"测试场景",null,page,(_,_,_) => throw new NotSupportedException(),
+                false,(_,_,_) => throw new NotSupportedException(),[],null);
+            if (settings.IsVisible || handle.Handle != id || result.Saved != accept || result.Lighting != null)
+                throw new InvalidOperationException("设置窗口未复用或保留了旧的保存状态。");
+        }
+        settings.Close();
+        if (handle.Handle != 0) throw new InvalidOperationException("未释放设置窗口。");
+
+        var workspace = new SettingsHost.WorkspaceWindow();
+        handle = Warm(workspace);
+        id = handle.Handle;
+        foreach (var mode in new[] { "matrix","sequence","matrix" })
+        {
+            using var draft = new EditorPage(new TextBlock { Text = mode }, () => false, _ => {});
+            workspace.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, workspace.Close);
+            if (workspace.Edit(mode,draft) || workspace.IsVisible || handle.Handle != id || draft.Content.Parent != null)
+                throw new InvalidOperationException("场景工具窗口未复用或未释放上个草稿。");
+        }
+        workspace.Close();
+        if (handle.Handle != 0) throw new InvalidOperationException("未释放场景工具窗口。");
+        Console.WriteLine("PASS hidden tool prewarm, settings result reset, workspace draft detachment and shutdown");
+    }
+
     static int CheckWorkspaces(string folder)
     {
         Directory.CreateDirectory(folder);
@@ -18,6 +67,7 @@ static partial class Program
         {
             try
             {
+                CheckToolWindows();
                 var doc=new StudioDocument();
                 doc.Open("",true);
                 var camera=new FlyCamera();

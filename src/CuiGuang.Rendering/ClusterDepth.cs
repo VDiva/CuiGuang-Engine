@@ -7,7 +7,7 @@ namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
-    private ID3D11ComputeShader? _depthTilesCS, _depthReduceCS;
+    private ID3D11ComputeShader? _depthTilesCS, _singleDepthTilesCS, _depthReduceCS;
     private ClusterDepthPyramid? _clusterDepth;
     private long _clusterDepthBytes;
 
@@ -54,11 +54,12 @@ public sealed partial class Renderer
     // The caller unbinds the scene DSV first and restores the OM targets afterwards.
     private ID3D11ShaderResourceView BuildClusterDepth()
     {
-        _depthTilesCS ??= Own(_device.CreateComputeShader(
+        ref var tiles = ref (Samples == 1 ? ref _singleDepthTilesCS : ref _depthTilesCS);
+        tiles ??= Own(_device.CreateComputeShader(
             ShaderLibrary.Get("ClusterDepth", "CSDepthTiles", samples: Samples).Span));
         _depthReduceCS ??= Own(_device.CreateComputeShader(ShaderLibrary.Get("ClusterDepth", "CSDepthReduce").Span));
         var depth = _clusterDepth ??= new ClusterDepthPyramid(this);
-        _context.CSSetShader(_depthTilesCS);
+        _context.CSSetShader(tiles);
         _context.CSSetShaderResource(0, _depthView);
         _context.CSSetUnorderedAccessView(0, depth.Writes[0], uint.MaxValue);
         _context.Dispatch(depth.Width, depth.Height, 1);

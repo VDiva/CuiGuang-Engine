@@ -1,4 +1,5 @@
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 using static CuiGuang.Updates.UpdateFormat;
 
 namespace CuiGuang.Updates;
@@ -9,7 +10,15 @@ internal static class UpdateInstaller
         string installed,Release current,IProgress<UpdateProgress>? progress,CancellationToken token)
     {
         var release=signed.Release;
-        var sources = current.Files.DistinctBy(x=>x.Hash).ToDictionary(x=>x.Hash,x=>Local(installed,x.Path));
+        if (current.Format != release.Format) throw new InvalidDataException("更新需要重新安装新版播放器。");
+        var sources = new Dictionary<string,(string Path,long Offset)>();
+        if (current.Format == 2)
+        {
+            var archive = new GameArchive(installed);
+            foreach (var (row,record) in current.Files.Zip(archive.Records))
+                sources[row.Hash] = (archive.PathOnDisk,record.Start);
+        }
+        else foreach (var row in current.Files) sources[row.Hash] = (Local(installed,row.Path),0);
         var downloads = release.Files.Where(f=>!sources.ContainsKey(f.Hash)).DistinctBy(f=>f.Hash).ToArray();
         var partials = Local(cache,"downloads");
         Directory.CreateDirectory(partials);
@@ -35,7 +44,7 @@ internal static class UpdateInstaller
                 File.Delete(partial);
                 if (attempt!=0) throw new InvalidDataException("下载文件校验失败 · "+file.Path);
             }
-            sources.Add(file.Hash,partial);
+            sources.Add(file.Hash,(partial,0));
             done+=file.Length;
         }
 
@@ -47,14 +56,28 @@ internal static class UpdateInstaller
         {
             File.WriteAllBytes(Local(stage,"version.lock"),[]);
             int count = 0;
-            foreach (var file in release.Files)
+            using (var pack = release.Format == 2 ? new GameArchive.Writer(stage) : null)
             {
-                token.ThrowIfCancellationRequested();
-                string target=Local(stage,file.Path);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(sources[file.Hash],target,false);
-                if (file.Guid!="") ProjectDatabase.Write(target+".meta",new {Guid=file.Guid},false);
-                progress?.Report(new("正在安装 "+release.Version,++count,release.Files.Length));
+                foreach (var file in release.Files)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var (path,offset) = sources[file.Hash];
+                    if (pack != null)
+                    {
+                        using var input = File.OpenRead(path);
+                        input.Position = offset;
+                        pack.Copy(input,file.Length);
+                    }
+                    else
+                    {
+                        string target=Local(stage,file.Path);
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        File.Copy(path,target,false);
+                        if (file.Guid!="") ProjectDatabase.Write(target+".meta",new {Guid=file.Guid},false);
+                    }
+                    progress?.Report(new("正在安装 "+release.Version,++count,release.Files.Length));
+                }
+                pack?.Finish();
             }
             File.WriteAllBytes(Local(stage, ManifestFile), SerializeSigned(signed));
             token.ThrowIfCancellationRequested();

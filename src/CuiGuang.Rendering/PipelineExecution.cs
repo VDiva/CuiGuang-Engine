@@ -9,6 +9,7 @@ public sealed partial class Renderer
     private RenderGraph? _graph;
     private ID3D11DeviceContext? _passCommands;
     private bool _drawing;
+    private GameObject? _frameCamera;
 
     public RenderPipeline Pipeline
     {
@@ -25,7 +26,8 @@ public sealed partial class Renderer
     /// <summary>Compiled execution order for the current camera, including custom passes.</summary>
     public IReadOnlyList<string> PassNames => _graph?.Names ?? [];
 
-    private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false, bool overlay = false)
+    private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false, bool overlay = false,
+        SceneParticles? particles = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_drawing) throw new InvalidOperationException("渲染阶段不能递归提交帧。");
@@ -33,30 +35,51 @@ public sealed partial class Renderer
         try
         {
             var asset = frame.Pipeline ?? Pipeline.Asset;
+            _frameCamera = frame.CameraOverride ?? World.FindMainCamera(scene);
+            // One frozen simulation instant, including any secondary cameras.
+            if (!_captureOnly && _stillSample <= 1) UpdateCaptures(scene, frame, asset, particles);
+            if (_frameCamera?.Get<CameraComponent>() is { CullingMask: not -1 } cam)
+                frame = frame with { CullingMask = frame.CullingMask & cam.CullingMask };
+            _particleLayerMask = frame.CullingMask;
             if (_graph == null || _graph.Asset != asset)
             {
                 _graph = Pipeline.Compile(asset);
                 if (asset.Path == RenderPath.Forward) ReleaseDeferred();
             }
             FrameData constants = default;
+            frame = PrepareScale(frame,asset);
             ID3D11DepthStencilView? waves = null;
             bool capturedDepth = false;
             foreach (var step in _graph.Steps)
             {
                 switch (step.Op)
                 {
-                    case Op.Prepare: PrepareFrame(scene, frame, asset, out constants); break;
+                    case Op.Prepare:
+                        _particleLights=particles;
+                        try { PrepareFrame(scene, frame, asset, out constants); }
+                        finally { _particleLights=null; }
+                        break;
                     case Op.Shadows: DrawShadows(ref constants); break;
                     case Op.BeginScene: BeginScene(frame); break;
                     case Op.WaterReflection:
                         if (constants.WaterMirror.Y > 0) DrawWaterReflection(constants);
                         break;
                     case Op.GBuffer:
-                        BeginDeferred();
+                        MarkGpu(2);
+                        BeginDeferred(frame.ViewMode == SceneViewMode.Lit);
                         DrawOpaque(frame, constants);
+                        MarkGpu(3);
                         break;
-                    case Op.DeferredLighting: ShadeDeferred(); break;
-                    case Op.ForwardOpaque: DrawOpaque(frame, constants); break;
+                    case Op.DeferredLighting:
+                        ShadeDeferred(asset.AdaptiveShading);
+                        MarkGpu(4);
+                        break;
+                    case Op.ForwardOpaque:
+                        MarkGpu(2);
+                        DrawOpaque(frame, constants);
+                        MarkGpu(3);
+                        MarkGpu(4);
+                        break;
                     case Op.Sky: DrawSky(); break;
                     case Op.Transparent: DrawTransparent(frame, out waves, out capturedDepth); break;
                     case Op.Weather: DrawWeather(constants); break;
@@ -64,6 +87,12 @@ public sealed partial class Renderer
                         bool needDepth = uiDepth || _graph.NeedsDepth ||
                             (asset.PostProcessing && frame.ViewMode == SceneViewMode.Lit && frame.Time >= -5 && !frame.Wireframe);
                         ResolveScene(constants, needDepth, waves, capturedDepth);
+                        if (!ParticleOverdraw && particles is { Items.Count: > 0 } && asset.HdrParticles && frame.ViewMode == SceneViewMode.Lit)
+                        {
+                            DrawParticleLayer(_resolved ?? _color, frame, particles, true, constants.ViewProjection);
+                            _context.VSSetShader(_skyVS);
+                            _context.IASetInputLayout(null);
+                        }
                         break;
                     case Op.PostProcess: PostProcess(ref constants, asset.PostProcessing); break;
                     case Op.Custom:
@@ -75,11 +104,18 @@ public sealed partial class Renderer
                     default: throw new InvalidOperationException(step.Name);
                 }
             }
-            MarkGpu(4);
+            var image = _postColor;
+            if (IsScaled)
+            {
+                if (!asset.HdrParticles && particles is { Items.Count: > 0 })
+                    DrawParticleLayer(image,frame,particles);
+                image = ScaleScene();
+            }
+            MarkGpu(7);
             if (!overlay) EndGpuFrame();
-            return _postColor;
+            return image;
         }
-        finally { _drawing = false; }
+        finally { _frameCamera = null; _drawing = false; }
     }
 
     private void ExecutePass(RenderGraph.Step step, Scene scene, RenderFrame frame,

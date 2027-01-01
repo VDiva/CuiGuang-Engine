@@ -2,6 +2,9 @@ use super::*;
 use gpui::{linear_color_stop, linear_gradient};
 use std::path::Path;
 
+#[path = "project_clips.rs"]
+mod clips;
+
 const ROW: f32 = 21.;
 const GRID: u32 = 0x191919;
 const TILE_GAP: f32 = 8.;
@@ -76,6 +79,9 @@ impl Studio {
         self.session.assets.shortcuts.folder_selected = false;
         self.session.selected_asset = None;
         let a = &mut self.session.assets;
+        if a.filter.is_empty() != term.is_empty() || a.embedded {
+            a.tree.expanded_models.clear();
+        }
         a.filter = term;
         a.tree.restore_selection = None;
         a.scroll = UniformListScrollHandle::new();
@@ -124,6 +130,11 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> bool {
         let a = &self.session.assets;
+        let clip = self.selected_model_part();
+        if clip.is_some() && matches!((control, k), (true, "c") | (false, "enter")) {
+            self.status = "这是模型子资源。要操作源文件，请先选中模型。".into();
+            return true;
+        }
         if control {
             match k {
                 "f" => self.begin_text(Field::Asset, a.filter.clone()),
@@ -147,8 +158,31 @@ impl Studio {
             "delete" => self.act(Action::OrganizeAsset(project::AssetOp::Trash),w,cx),
             "f2" => self.act(Action::OrganizeAsset(project::AssetOp::Rename),w,cx),
             "up" | "down" | "right" | "left" if !a.embedded => {
+                if (a.single_tree() || a.tree.zoom < 0.1)
+                    && let Some(file) = self.session.selected_asset
+                    && let Some(model) = self.selected_file().filter(|e| e.icon == "cube")
+                {
+                    let expanded = a.tree.expanded_models.contains_key(&model.path);
+                    if (k == "left" && clip.is_some())
+                        || (k == "right" && expanded && clip.is_none()
+                            && self.model_part_count(&model.path) != 0)
+                    {
+                        if a.single_tree() {
+                            a.reveal_path(&model.path);
+                        } else {
+                            a.reveal.set(Some(file));
+                        }
+                        self.pick_asset_row(file, (k == "right").then_some(0));
+                        return true;
+                    }
+                    if (k == "right" && !expanded) || (k == "left" && expanded) {
+                        self.fold_model(file, expanded);
+                        return true;
+                    }
+                }
                 if !a.single_tree() && (self.selected_file().is_some() || !a.filter.is_empty()) {
                     let hits = self.asset_matches();
+                    let rows = self.clip_rows(Some(&hits));
                     let current = hits
                         .iter()
                         .position(|&i| Some(i) == self.session.selected_asset);
@@ -159,10 +193,10 @@ impl Studio {
                         _ => 1,
                     };
                     if !hits.is_empty() {
-                        let pos = current
-                            .map_or(0, |p| p.saturating_add_signed(shift))
-                            .min(hits.len() - 1);
-                        self.select_asset(Some(hits[pos]));
+                        let (pos, child) = current.map_or((0, None), |p| {
+                            rows.step(rows.display(p, clip), shift, hits.len())
+                        });
+                        self.pick_asset_row(hits[pos], child);
                         self.session.assets.reveal.set(Some(hits[pos]));
                     }
                     return true;
@@ -173,22 +207,27 @@ impl Studio {
                 let Some(node) = rows.get(i) else {
                     return true;
                 };
+                let projected = self.clip_rows(None);
                 let next = match k {
                     "left" if node.expanded => None,
                     "right" if node.branch && !node.expanded => None,
                     "left" => rows
                         .iter()
                         .rposition(|r| Some(r.path.as_path()) == node.path.parent())
-                        .or(Some(i)),
-                    "right" if !node.expanded => Some(i),
-                    "up" => Some(i.saturating_sub(1)),
-                    _ => Some((i + 1).min(rows.len() - 1)),
+                        .or(Some(i))
+                        .map(|slot| (slot, None)),
+                    "right" if !node.expanded => Some((i, clip)),
+                    _ => Some(projected.step(
+                        projected.display(i, clip),
+                        if k == "up" { -1 } else { 1 },
+                        rows.len(),
+                    )),
                 };
-                if let Some(next) = next {
+                if let Some((next, child)) = next {
                     let row = &rows[next];
                     a.reveal_path(&row.path);
                     if let Some(index) = row.file {
-                        self.select_asset(Some(index));
+                        self.pick_asset_row(index, child);
                     } else {
                         let path = row.path.clone();
                         self.select_tree_folder(path, false);
@@ -334,7 +373,7 @@ impl Studio {
             .child(button("reset", "", Action::Refresh, false, cx))
     }
 
-    fn folder_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn folder_row(&self, i: usize, clip: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
         let a = &self.session.assets;
         let header = a.header_rows();
         let base = row()
@@ -448,7 +487,10 @@ impl Studio {
         let node = &a.tree.rows[i - header];
         let indent = 3. + node.depth as f32 * 14.;
         if let Some(file) = node.file {
-            return self.asset_item(file, true, 14., 0., indent + 14., cx);
+            if let Some(index) = clip {
+                return self.clip_item(file, index, true, 14., indent + 22., cx);
+            }
+            return self.asset_item(file, true, 14., 0., indent + 16., cx);
         }
         let path = node.path.clone();
         let title = path
@@ -518,7 +560,20 @@ impl Studio {
 
     fn folder_tree(&self, cx: &mut Context<Self>) -> Div {
         let a = &self.session.assets;
-        let len = a.header_rows() + a.tree.rows.len();
+        let header = a.header_rows();
+        let rows = self.clip_rows(None);
+        let len = header + rows.display(a.tree.rows.len(), None);
+        if let Some(i) = a.tree.reveal.take()
+            && let Some(node) = a.tree.rows.get(i)
+        {
+            let clip = if node.file == self.session.selected_asset {
+                self.selected_model_part()
+            } else {
+                None
+            };
+            a.tree.scroll
+                .scroll_to_item(header + rows.display(i, clip), ScrollStrategy::Nearest);
+        }
         div()
             .min_h_0()
             .overflow_hidden()
@@ -529,8 +584,15 @@ impl Studio {
                 gpui::uniform_list(
                     "project-tree",
                     len,
-                    cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
-                        range.map(|i| s.folder_row(i, cx)).collect::<Vec<_>>()
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|i| {
+                            if i < header {
+                                s.folder_row(i, None, cx)
+                            } else {
+                                let (slot, clip) = rows.resolve(i - header);
+                                s.folder_row(header + slot, clip, cx)
+                            }
+                        }).collect::<Vec<_>>()
                     }),
                 )
                 .size_full()
@@ -550,11 +612,14 @@ impl Studio {
         let a = &self.session.assets;
         let embedded = a.embedded;
         let entry = (!embedded).then(|| &a.entries()[i]);
+        let model = entry.is_some_and(|e| e.icon == "cube");
+        let expanded = model && entry.is_some_and(|e| a.tree.expanded_models.contains_key(&e.path));
         let (symbol, title, selected, tip) = if let Some(e) = entry {
             (
                 e.icon,
                 e.display_name().to_owned(),
-                self.session.selected_asset == Some(i),
+                self.session.selected_asset == Some(i)
+                    && (!expanded || self.selected_model_part().is_none()),
                 e.path.display().to_string(),
             )
         } else {
@@ -592,13 +657,13 @@ impl Studio {
                     && e.icon != "folder"
                     && asset_menu::apply_op(&e.path).is_some()
             })
-            .map(|e| AssetDrag(e.path.clone()));
+            .map(|e| AssetDrag(e.path.clone(), None));
         let tip = match drag.as_ref().and_then(|a| asset_menu::apply_op(&a.0)) {
-            Some("import") => format!("{tip}\n双击打开模型工作台 · 拖入关卡视口或右键添加到场景"),
+            Some("import") => format!("{tip}\n单击查看模型和动画 · 双击打开模型工作台 · 拖入关卡视口或右键添加到场景"),
             Some("instantiate") => format!("{tip}\n拖入关卡视口放置 · Ctrl 吸附 · Esc 取消"),
             Some("material") => format!("{tip}\n拖到视口中的模型上应用材质 · Esc 取消"),
             _ if !self.session.playing && entry.is_some_and(|e| e.icon == "cube") =>
-                format!("{tip}\n双击打开模型工作台 · 保存为 GLB 后可拖入关卡视口"),
+                format!("{tip}\n单击查看模型和动画 · 双击打开模型工作台 · 保存为 GLB 后可拖入关卡视口"),
             _ => tip,
         };
         let body = if list {
@@ -664,7 +729,9 @@ impl Studio {
                     )
                 })
         };
-        body.id(("project-item", i))
+        body.relative()
+            .when(model, |b| b.child(self.model_arrow(i, expanded, list, indent, cx)))
+            .id(("project-item", i))
             .flex_none()
             .overflow_hidden()
             .when(!selected, |b| {
@@ -711,12 +778,7 @@ impl Studio {
                         }
                     } else if let Some(file) = s.session.assets.entries().get(i) {
                         s.status = file.path.display().to_string();
-                        if s.session.assets.single_tree()
-                            && let Some(folder) = file.path.parent()
-                        {
-                            s.session.assets.folder = folder.to_owned();
-                        }
-                        s.select_asset(Some(i));
+                        s.pick_asset_row(i, None);
                         if e.click_count == 2 {
                             s.open_selected(w, cx);
                         }
@@ -855,12 +917,13 @@ impl Studio {
             ((width - TILE_GAP) / (card_width + TILE_GAP)).max(1.) as usize
         };
         a.tree.columns.set(columns);
-        let count = hits.len();
+        let rows = self.clip_rows(Some(&hits));
+        let count = rows.display(hits.len(), None);
         if let Some(i) = a.reveal.take()
             && let Some(pos) = hits.iter().position(|&v| v == i)
         {
-            a.scroll
-                .scroll_to_item(pos / columns, ScrollStrategy::Nearest);
+            let display = rows.display(pos, self.selected_model_part());
+            a.scroll.scroll_to_item(display / columns, ScrollStrategy::Nearest);
         }
         let mut grid = column().flex_1().min_w_0().bg(rgb(GRID));
         let content = div()
@@ -902,20 +965,21 @@ impl Studio {
                             range
                                 .map(|line| {
                                     let mut cards = row()
+                                        .when(list, |b| b.w(px(width.max(1.))))
                                         .items_start()
                                         .gap(px(TILE_GAP))
                                         .h(px(if list { ROW } else { size + CAPTION + TILE_GAP }));
-                                    for &i in
-                                        &hits[line * columns..((line + 1) * columns).min(count)]
-                                    {
-                                        cards = cards.child(s.asset_item(
-                                            i,
-                                            list,
-                                            if list { 14. } else { size },
-                                            card_width,
-                                            8.,
-                                            cx,
-                                        ));
+                                    for slot in line * columns..((line + 1) * columns).min(count) {
+                                        let (source, clip) = rows.resolve(slot);
+                                        let file = hits[source];
+                                        cards = cards.child(if let Some(clip) = clip {
+                                            s.clip_item(file, clip, list, size, 31., cx)
+                                        } else {
+                                            s.asset_item(
+                                                file, list, if list { 14. } else { size },
+                                                card_width, 24., cx,
+                                            )
+                                        });
                                     }
                                     cards
                                 })
@@ -963,7 +1027,7 @@ impl Studio {
         let a = &self.session.assets;
         let base = a.root.parent().unwrap_or(&a.root);
         let path = self.selected_file().map_or(&a.folder, |e| &e.path);
-        let name = if a.embedded {
+        let mut name = if a.embedded {
             "场景网格".into()
         } else {
             path.strip_prefix(base)
@@ -971,6 +1035,12 @@ impl Studio {
                 .to_string_lossy()
                 .replace('\\', "/")
         };
+        if let Some(index) = self.selected_model_part()
+            && let Some(clip) = self.session.models.info(path).and_then(|info| info.part(index))
+        {
+            name.push_str("  /  ");
+            name.push_str(&clip.name);
+        }
         let left = std::rc::Rc::new(std::cell::Cell::new(0f32));
         let origin = left.clone();
         row()

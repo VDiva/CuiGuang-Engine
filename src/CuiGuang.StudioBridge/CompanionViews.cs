@@ -45,15 +45,16 @@ static partial class Program
             public nint Handle;
             public int Width, Height;
             public bool Preview;
+            public bool Pending;
             public Renderer.WindowOutput? Output;
             public FlyCamera View = new();
-            public void Release() { Output?.Dispose(); Output=null; }
+            public void Release() { Output?.Dispose(); Output=null; Pending=false; }
         }
 
         readonly Auxiliary[] panes = [new(),new(),new()];
         readonly FlyCamera pipCamera = new();
         Renderer? auxiliaryRenderer;
-        bool auxDirty=true, auxFailure, previewEnabled=true, planInitialized;
+        bool auxDirty=true, auxPending, auxFailure, previewEnabled=true, planInitialized;
         int readyViews;
         double nextLivePreview;
         GameObject? pinnedCamera;
@@ -140,6 +141,7 @@ static partial class Program
         void CloseAuxiliary()
         {
             readyViews=0;
+            auxPending=false;
             foreach(var pane in panes) pane.Release();
             auxiliaryRenderer?.Dispose();
             auxiliaryRenderer=null;
@@ -170,7 +172,9 @@ static partial class Program
             var command=data.GetProperty("action").GetString();
             if (before2D!=null && command is not ("preview" or "pin")) return;
             int slot=data.TryGetProperty("slot",out var id) ? id.GetInt32() : 0;
-            dirty=auxDirty=true;
+            // Orthographic zoom changes just one lens. Swaps, picks and other
+            // edits can change overlays and the main view, so still redraw all.
+            if (command!="zoom") dirty=auxDirty=true;
             if (command is "set" or "go" or "clear")
             {
                 if ((uint)slot>=bookmarks.Length) return;
@@ -217,6 +221,7 @@ static partial class Program
                 if(!float.IsFinite(delta)) return;
                 if(view.Orthographic) view.OrthoHeight=Math.Clamp(view.OrthoHeight*MathF.Exp(-.2f*delta),.015f,65536);
                 else view.Position+=view.Forward*(delta*NavigationScale);
+                panel.Pending=auxPending=true;
             }
             else if(command=="pick")
             {
@@ -250,7 +255,7 @@ static partial class Program
 
         void RefreshEditViews(Scene viewScene, double now)
         {
-            if(game || session!=null || brush!=null) { auxDirty=false; return; }
+            if(game || session!=null || brush!=null) { auxDirty=auxPending=false; return; }
             if (pinnedCamera!=null && !scene!.Objects.Contains(pinnedCamera))
             {
                 // Undo and region reload can replace object references.
@@ -277,10 +282,11 @@ static partial class Program
             }
             // Keep animated skies, water and particles moving in a pinned lens without
             // making the main viewport wait for a second full-rate render.
-            bool refreshPreview=live && target!=null && previewEnabled && now>=nextLivePreview &&
+            bool refreshPreview=(live || previewEmitter!=null) && target!=null && previewEnabled && now>=nextLivePreview &&
                 panes.Any(p=>p.Handle!=0 && p.Preview);
-            if((!auxDirty && !refreshPreview) || auxFailure) { auxDirty=false; return; }
-            auxDirty=false;
+            if((!auxDirty && !auxPending && !refreshPreview) || auxFailure) { auxDirty=auxPending=false; return; }
+            bool refreshAll=auxDirty;
+            auxDirty=auxPending=false;
             try
             {
                 int presented=0;
@@ -288,9 +294,16 @@ static partial class Program
                 {
                     if(p.Handle==0 || (!p.Preview && !quad)) continue;
                     if(p.Preview && (!previewEnabled || target==null)) continue;
+                    // A retry or a live picture-in-picture frame must not redraw
+                    // the other panes, or drop their already-presented ready state.
+                    if (!refreshAll && !p.Pending && !(p.Preview && refreshPreview) && p.Output!=null)
+                    {
+                        presented+=p.Preview ? 8 : 1;
+                        continue;
+                    }
                     if(p.Preview)
                     {
-                        pipCamera.Match(target!);
+                        pipCamera.Match(target!,p.Width,p.Height);
                         nextLivePreview=now+1.0/30;
                     }
                     var view=p.Preview?pipCamera:p.View;
@@ -307,8 +320,9 @@ static partial class Program
                     // A skipped present or pending geometry needs another draw even if
                     // the main scene is idle. Only acknowledge panes with a real frame.
                     if(!p.Output.Present(viewScene,frame,previewUi:p.Preview && hasRects,
-                        particles:p.Preview ? particles : null)) { auxDirty=true; continue; }
-                    auxDirty |= auxiliaryRenderer.HasPendingGeometry;
+                        particles:p.Preview ? particles : null)) { p.Pending=auxPending=true; continue; }
+                    p.Pending=auxiliaryRenderer.HasPendingGeometry;
+                    auxPending |= p.Pending;
                     presented+=p.Preview ? 8 : 1;
                 }
                 if(presented!=readyViews)

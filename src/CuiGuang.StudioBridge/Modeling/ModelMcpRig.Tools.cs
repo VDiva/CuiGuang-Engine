@@ -26,10 +26,11 @@ internal static partial class McpCatalog
             new
             {
                 mode = new { type = "string", @enum = new[] { "quick", "auto", "rigid", "part" } },
+                influences = new { type = "integer", @enum = new[] { 4, 8 }, description = "Max influences per vertex in auto mode. Defaults to 4." },
                 bone, face = new { type = "integer", minimum = 0, maximum = ModelDocument.MaxFaces - 1 }
             }, ["mode"], Destructive: true);
         yield return new("model_weight",
-            "Paint one weight stroke in model space. Supply exactly one of center or an ordered list of points. Positive strength adds weight and negative strength removes it. Requires at least two bones. Each vertex keeps at most two influences.",
+            "Paint one weight stroke in model space. Supply exactly one of center or an ordered list of points. Positive strength adds weight and negative strength removes it. Requires at least two bones. Each vertex keeps at most eight influences.",
             new
             {
                 bone, center = vector, points = new { type = "array", items = vector, minItems = 1, maxItems = 128 },
@@ -37,14 +38,15 @@ internal static partial class McpCatalog
                 strength = new { type = "number", minimum = -1, maximum = 1, not = new { @const = 0 } }
             }, ["bone", "radius", "strength"]);
         yield return new("model_keyframe",
-            "Set or delete a full pose key. For set, supply bone and absolute local XYZ rotation in degrees to edit one bone at the target frame. Omitting rotation copies the current playhead pose. Delete accepts only action and frame.",
-            new { action = new { type = "string", @enum = new[] { "set", "delete" } }, frame, bone, rotation = vector },
+            "Set or delete a full pose key. Supply bone with any of XYZ translation offset, local XYZ rotation in degrees, or scale factor relative to the rest pose. Omitting all transforms copies the current playhead pose. Delete accepts only action and frame.",
+            new { action = new { type = "string", @enum = new[] { "set", "delete" } }, frame, bone, rotation = vector, translation = vector, scale = vector },
             ["action", "frame"], Destructive: true);
         yield return new("model_animation",
-            "Control workbench preview. seek requires frame. play takes an optional start frame. pause takes no other fields. settings requires fps or endFrame and accepts frame. The range must include all keys.",
+            "Control workbench preview. select takes the zero-based clip index from model_get. seek requires frame. play takes an optional start frame. pause takes no other fields. settings requires fps or endFrame and accepts frame. The range must include all keys.",
             new
             {
-                action = new { type = "string", @enum = new[] { "seek", "play", "pause", "settings" } }, frame,
+                action = new { type = "string", @enum = new[] { "select", "seek", "play", "pause", "settings" } }, frame,
+                clip = new { type = "integer", minimum = 0 },
                 fps = new { type = "integer", minimum = 1, maximum = 240 },
                 endFrame = new { type = "integer", minimum = 1, maximum = ModelDocument.MaxFrame }
             }, ["action"]);

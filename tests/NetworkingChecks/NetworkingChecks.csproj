@@ -10,6 +10,7 @@
     <Compile Remove="Prediction/PredictedAvatar.cs" />
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Include="../../src/CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
+    <Compile Include="../../src/CuiGuang.Editor/ScriptObfuscator.cs" Link="ScriptObfuscator.cs" />
     <Compile Include="../../src/CuiGuang.Editor/BehaviourCompiler.cs" Link="BehaviourCompiler.cs" />
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />

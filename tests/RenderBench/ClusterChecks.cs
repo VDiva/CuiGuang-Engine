@@ -38,6 +38,66 @@ internal static class ClusterChecks
             Vector3.Normalize(new Vector3(1, 2, 3)), 1, 0, false, false, false, null);
     }
 
+    static void StaticResidency(Renderer renderer)
+    {
+        var scene = World.Create(true);
+        var view = Camera(6, 32, 32);
+        renderer.Render(scene, view);
+        var empty = renderer.GetResourceStats();
+        var obj = new GameObject("Offscreen") { Position = new(1000, 0, 0) };
+        var mesh = Relief(8);
+        obj.Meshes.Add(new Mesh(mesh.Vertices, mesh.Indices, mesh.Material)
+        {
+            BaseColorBgra = [255, 255, 255, 255], TextureWidth = 1, TextureHeight = 1
+        });
+        scene.AddObject(obj);
+        bool Cold()
+        {
+            var stats = renderer.GetResourceStats();
+            return stats.GeometryBytes == empty.GeometryBytes && stats.TextureBytes == empty.TextureBytes;
+        }
+        bool Resident()
+        {
+            var stats = renderer.GetResourceStats();
+            return stats.GeometryBytes > empty.GeometryBytes && stats.TextureBytes > empty.TextureBytes;
+        }
+        renderer.Render(scene, view);
+        Check(renderer.DrawCalls == 0 && Cold(), "Culled mesh allocated geometry or base colour");
+        renderer.Prewarm(obj);
+        Check(Resident(), "Explicit static prewarm ignored");
+        for (int i = 0; i < 90; i++) renderer.Render(scene, view);
+        Check(Resident(), "Prewarmed buffers retired too early");
+        renderer.Render(scene, view);
+        Check(Cold(), "Culled mesh kept prewarmed resources alive");
+
+        obj.Position = new(8, 0, 0);
+        renderer.Render(scene, view with { Shadows = true });
+        Check(renderer.VisibleTriangleCount == 0 && renderer.ShadowDrawCalls > 0 && Resident(),
+            "Offscreen caster lost its first shadow or alpha mask");
+        obj.Position = Vector3.Zero;
+        var visible = renderer.Render(scene, view).ToArray();
+        Check(renderer.VisibleTriangleCount == mesh.Indices.Length / 3, "First visible frame lost geometry");
+        obj.Position = new(1000, 0, 0);
+        for (int i = 0; i < 91; i++) renderer.Render(scene, view);
+        Check(Cold(), "Culled mesh kept visible resources alive");
+        obj.Position = Vector3.Zero;
+        Check(renderer.Render(scene, view).SequenceEqual(visible), "Mesh changed after cold upload");
+
+        // Neither the camera nor the sun sees this object. Its first draw belongs
+        // exclusively to a spot shadow, collected after the main draw lists.
+        var local = new GameObject("LocalCaster") { Position = new(1000, 0, 0) };
+        local.Meshes.Add(Relief(4));
+        var lamp = new GameObject("Spot") { Position = new(1000, 0, 4) };
+        lamp.Add(new LightComponent { Kind = LightKind.Spot, Range = 10, Intensity = 1, CastShadows = true });
+        obj.Enabled = false;
+        scene.AddObject(local);
+        scene.AddObject(lamp);
+        renderer.Render(scene, view with { Shadows = true });
+        Check(renderer.VisibleTriangleCount == 0 && renderer.LocalShadowUpdates == 1 && renderer.ShadowDrawCalls == 1,
+            "Offscreen local shadow caster lost its first draw");
+        Console.WriteLine("PASS deferred static upload, prewarm, offscreen shadows and eviction");
+    }
+
     public static void Run(bool million, bool timings)
     {
         var mesh = Relief(million ? 768 : 256);
@@ -56,6 +116,7 @@ internal static class ClusterChecks
         foreach (bool software in new[] { false, true })
         {
             using var renderer = new Renderer(software) { EnableGpuProfiling = true };
+            StaticResidency(renderer);
             lod.Enabled = true;
             lod.VirtualGeometry = false;
             var original = renderer.Render(scene, near).ToArray();

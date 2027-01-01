@@ -69,6 +69,27 @@ fn remap(path: &mut PathBuf, from: &Path, to: &Path) {
     }
 }
 
+impl Document {
+    // Organizer commands return only the changed paths. Keep the scene's edit
+    // links up to date until the next full inspector message arrives.
+    pub(crate) fn remap_model_sources(&mut self, from: &Path, to: &Path) {
+        if from.as_os_str().is_empty() {
+            return;
+        }
+        for node in &mut self.nodes {
+            if let Some(path) = &mut node.model_source
+                && path.starts_with(from)
+            {
+                if to.as_os_str().is_empty() {
+                    node.model_source = None;
+                } else {
+                    remap(path, from, to);
+                }
+            }
+        }
+    }
+}
+
 impl Shortcuts {
     pub fn load(root: &Path) -> Self {
         let Some(home) = std::env::var_os("LOCALAPPDATA") else {
@@ -281,6 +302,10 @@ impl Studio {
             }
             return;
         }
+        if self.selected_model_part().is_some() && matches!(op, Rename | Cut | Duplicate | Trash) {
+            self.error("这是模型子资源，请先选中模型本身。");
+            return;
+        }
         let Some(path) = self.asset_target() else {
             return;
         };
@@ -368,6 +393,7 @@ impl Studio {
         a.pending = None;
         a.shortcuts.rename = None;
         if matches!(action, "move" | "rename" | "trash") {
+            self.doc.remap_model_sources(&source, &path);
             a.shortcuts.relocated(&source, &path);
             if action == "move" {
                 a.shortcuts.clip = None;

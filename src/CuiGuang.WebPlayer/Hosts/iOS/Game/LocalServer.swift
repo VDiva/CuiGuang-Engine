@@ -111,7 +111,7 @@ final class LocalServer {
     private static let mime = [
         "html": "text/html; charset=utf-8", "js": "text/javascript", "mjs": "text/javascript",
         "wasm": "application/wasm", "css": "text/css", "json": "application/json",
-        "zip": "application/zip", "png": "image/png", "jpg": "image/jpeg",
+        "cgdata": "application/octet-stream", "png": "image/png", "jpg": "image/jpeg",
         "jpeg": "image/jpeg", "svg": "image/svg+xml", "webp": "image/webp",
         "ico": "image/x-icon", "woff2": "font/woff2"
     ]

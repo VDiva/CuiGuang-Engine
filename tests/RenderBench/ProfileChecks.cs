@@ -28,8 +28,15 @@ internal static class ProfileChecks
             // passes populates the post-processing depth cache.
             renderer.Render(scene, frame with { Time = -8, Width = 124, Height = 70 });
             renderer.Render(scene, frame with { Wireframe = true });
-            if (!renderer.Render(scene, frame).SequenceEqual(reference))
-                throw new InvalidOperationException($"{profile}: inconsistent frame after viewport resize.");
+            var resized = renderer.Render(scene, frame);
+            if (!resized.SequenceEqual(reference))
+            {
+                var delta = reference.Zip(resized,(a,b) => Math.Abs(a-b)).ToArray();
+                int offset = Array.IndexOf(delta,delta.Max());
+                throw new InvalidOperationException($"{profile}: inconsistent frame after viewport resize. " +
+                    $"{delta.Count(d=>d!=0)} channels changed, peak at ({offset/4%frame.Width},{offset/4/frame.Width}) " +
+                    $"channel {offset%4}: {reference[offset]} -> {resized[offset]}");
+            }
             Console.WriteLine($"PASS  {renderer.DeviceName} {renderer.Samples}x {profile} resize / preview / wireframe");
         }
     }

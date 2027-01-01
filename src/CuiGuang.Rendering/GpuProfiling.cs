@@ -12,6 +12,11 @@ public sealed partial class Renderer
         double Post, double Overlay)
     {
         public double Total => Shadows + Opaque + Transparent + Post + Overlay;
+        // Breakdown of Opaque. Preserve the original totals and deconstruction.
+        public double SceneSetupAndReflections { get; init; }
+        public double Geometry { get; init; }
+        public double DeferredLighting { get; init; }
+        public double SkyAndOpaquePasses { get; init; }
     }
 
     public readonly record struct ResourceStats(int Meshes, int Textures, long GeometryBytes,
@@ -22,6 +27,17 @@ public sealed partial class Renderer
 
     public bool EnableGpuProfiling { get; set; }
     public GpuTiming? LastGpuTiming { get; private set; }
+    public double? LastParticleGpuMs { get; private set; }
+    void BeginParticleTiming()
+    {
+        if(_recording is {} q)_context.End(q.ParticleStart);
+    }
+    void EndParticleTiming()
+    {
+        if(_recording is not {} q)return;
+        _context.End(q.ParticleEnd);
+        q.Particles=true;
+    }
     public int FrameNumber => _frameNumber;
     private readonly GpuTiming[] _completedTimings = new GpuTiming[256];
     public GpuTiming? TimingFor(int frame)
@@ -33,11 +49,15 @@ public sealed partial class Renderer
     private sealed class TimestampSet
     {
         public readonly ID3D11Query Frequency;
-        public readonly ID3D11Query[] Marks = new ID3D11Query[6];
+        public readonly ID3D11Query ParticleStart,ParticleEnd;
+        public bool Particles;
+        public readonly ID3D11Query[] Marks = new ID3D11Query[9];
         public int Frame;
         public TimestampSet(Renderer owner)
         {
             Frequency = owner.Own(owner._device.CreateQuery(QueryType.TimestampDisjoint, QueryFlags.None));
+            ParticleStart=owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
+            ParticleEnd=owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
             for (int i = 0; i < Marks.Length; i++)
                 Marks[i] = owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
         }
@@ -59,7 +79,7 @@ public sealed partial class Renderer
 
     private void PollGpuTimings()
     {
-        Span<ulong> ticks = stackalloc ulong[6];
+        Span<ulong> ticks = stackalloc ulong[9];
         while (_queryCount > 0)
         {
             var q = _querySlots[_queryHead]!;
@@ -73,11 +93,19 @@ public sealed partial class Renderer
                     if (i > 0 && ticks[i] < ticks[i - 1]) ordered = false;
                 }
                 double scale = 1000d / clock.Frequency;
+                LastParticleGpuMs=q.Particles && TryReadQuery(q.ParticleStart,out ulong start) &&
+                    TryReadQuery(q.ParticleEnd,out ulong end) && end>=start ? (end-start)*scale : null;
                 if (ordered && q.Frame > 0)
                 {
                     LastGpuTiming = new GpuTiming(q.Frame, (ticks[1] - ticks[0]) * scale,
-                        (ticks[2] - ticks[1]) * scale, (ticks[3] - ticks[2]) * scale,
-                        (ticks[4] - ticks[3]) * scale, (ticks[5] - ticks[4]) * scale);
+                        (ticks[5] - ticks[1]) * scale, (ticks[6] - ticks[5]) * scale,
+                        (ticks[7] - ticks[6]) * scale, (ticks[8] - ticks[7]) * scale)
+                    {
+                        SceneSetupAndReflections = (ticks[2] - ticks[1]) * scale,
+                        Geometry = (ticks[3] - ticks[2]) * scale,
+                        DeferredLighting = (ticks[4] - ticks[3]) * scale,
+                        SkyAndOpaquePasses = (ticks[5] - ticks[4]) * scale
+                    };
                     _completedTimings[q.Frame & 255]=LastGpuTiming.Value;
                 }
             }
@@ -97,6 +125,7 @@ public sealed partial class Renderer
         if (!EnableGpuProfiling || _gpuUnavailable)
         {
             LastGpuTiming = null;
+            LastParticleGpuMs = null;
             _queryCount = 0;
             return;
         }
@@ -111,6 +140,7 @@ public sealed partial class Renderer
             return;
         }
         _recording.Frame = _frameNumber;
+        _recording.Particles=false;
         _context.Begin(_recording.Frequency);
         MarkGpu(0);
     }
@@ -124,7 +154,7 @@ public sealed partial class Renderer
     private void EndGpuFrame()
     {
         if (_recording == null) return;
-        MarkGpu(5);
+        MarkGpu(8);
         _context.End(_recording.Frequency);
         _recording = null;
         _queryCount++;
@@ -188,7 +218,8 @@ public sealed partial class Renderer
         // HDR + selection/SSR + depth, their optional resolves, BGRA output, and shadow arrays.
         long sceneBytes = _maskFormat == ToonMaskFormat ? 16 : 14;
         long targets = (long)_width * _height * (sceneBytes * (Samples + (Samples > 1 ? 1 : 0)) + 4);
-        targets += _clusterDepthBytes + DeferredTargetBytes;
+        targets += _clusterDepthBytes + DeferredTargetBytes + PostTargetBytes;
+        if (_scaledColor != null) targets += (long)_outputWidth * _outputHeight * 4;
         targets += _near.TargetBytes + _farDepth.TargetBytes + (_farReflective?.TargetBytes ?? 0);
         if (_localShadowView != null) targets += 4L * MaxLocalShadowFaces * LocalShadowSize * LocalShadowSize;
         if (_mirrorTarget != null) targets += 12L * ((_width + 1) / 2) * ((_height + 1) / 2);

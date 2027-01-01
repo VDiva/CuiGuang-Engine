@@ -25,11 +25,16 @@ public sealed record ReleaseReview(string Platform, PackageFile[] Files, string[
         try { old=LastBuild(root,target)?.Bytes; }
         catch(JsonException) { }
         PackageFile[] files;
-        if (target=="Windows") files=Inventory(output);
+        if (target=="Windows")
+        {
+            using var mount=GameFiles.Mount(output);
+            files=Inventory(output);
+        }
         else
         {
             var web=target=="Web"?output:Path.Combine(output,"wwwroot");
-            using var archive=ZipFile.OpenRead(Path.Combine(web,"game.zip"));
+            using var content=PortablePackage.Read(Path.Combine(web,"game.cgdata"));
+            using var archive=new ZipArchive(content,ZipArchiveMode.Read);
             files=archive.Entries.Where(e=>e.FullName.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase) &&
                 !e.FullName.EndsWith(".meta",StringComparison.OrdinalIgnoreCase) && e.Name.Length>0)
                 .Select(e=>new PackageFile(e.FullName,e.Length)).OrderByDescending(f=>f.Size).ToArray();
@@ -47,7 +52,7 @@ public sealed record ReleaseReview(string Platform, PackageFile[] Files, string[
     }
 
     public static PackageFile[] Inventory(string root) => RuntimeAssets.Enumerate(root)
-        .Select(a=>new PackageFile(a.Relative,new FileInfo(a.FullName).Length))
+        .Select(a=>new PackageFile(a.Relative,GameFiles.Length(a.FullName)))
         .OrderByDescending(f=>f.Size).ThenBy(f=>f.Path,StringComparer.Ordinal).ToArray();
 
     public static void RecordBuild(string root,string target,PackageFile[] files)

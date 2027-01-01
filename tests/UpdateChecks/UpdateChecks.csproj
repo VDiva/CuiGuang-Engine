@@ -10,6 +10,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Include="../../src/CuiGuang.Editor/GameCompiler.cs" Link="GameCompiler.cs" />
+    <Compile Include="../../src/CuiGuang.Editor/ScriptObfuscator.cs" Link="ScriptObfuscator.cs" />
     <Compile Include="../../src/CuiGuang.Editor/BehaviourCompiler.cs" Link="BehaviourCompiler.cs" />
     <Compile Include="../../src/CuiGuang.Editor/Settings/GameExport.cs" Link="GameExport.cs" />
     <Compile Include="../../src/CuiGuang.Editor/Settings/PortableGameBuilder.cs" Link="PortableGameBuilder.cs" />

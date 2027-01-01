@@ -1,6 +1,6 @@
 global using System.IO;
-global using CuiGuang.Core;
-using System.Numerics;
+using CuiGuang.Core;
+using CuiGuang.Modeling;
 
 namespace CuiGuang.Art;
 
@@ -43,18 +43,19 @@ public static class ArtPipeline
             return new(summary, [prefab]);
         }
         string glb = job.File("scene.glb");
-        GlbWriter.Write(scene, glb);
+        GlbWriter.Write(scene, glb, unwrap: task == ArtTask.Unwrap);
         _ = SharpGLTF.Schema2.ModelRoot.Load(glb);
         string export = glb;
-        if (task is ArtTask.Blend or ArtTask.Fbx or ArtTask.Unwrap)
+        if (task == ArtTask.Unwrap) name += "-UV";
+        if (task == ArtTask.Fbx)
         {
-            export = job.File(task switch { ArtTask.Blend => "result.blend", ArtTask.Fbx => "result.fbx", _ => "unwrap.glb" });
-            Blender.Convert(job, blender, glb, export, task == ArtTask.Unwrap);
-            if (task == ArtTask.Unwrap)
-            {
-                _ = SharpGLTF.Schema2.ModelRoot.Load(export);
-                name += "-UV";
-            }
+            export = job.File("result.fbx");
+            FbxWriter.Write(glb, export);
+        }
+        if (task == ArtTask.Blend)
+        {
+            export = job.File("result.blend");
+            Blender.Convert(job, blender, glb, export);
         }
         return new(summary, [Publish(destination, name + Path.GetExtension(export), path => File.Copy(export, path))]);
     }
@@ -83,11 +84,14 @@ public static class ArtPipeline
                 }
                 return scene;
             case ".obj": return new Scene { Objects = { ModelLoader.Load(source) } };
-            case ".blend":
             case ".fbx":
                 var converted = job.File("converted.glb");
-                Blender.Convert(job, blender, source, converted, false);
+                File.WriteAllBytes(converted, FbxReader.Read(source));
                 return StaticImport.Read(converted, job);
+            case ".blend":
+                var imported = job.File("imported.glb");
+                Blender.Convert(job, blender, source, imported);
+                return StaticImport.Read(imported, job);
             case ".gltf":
             case ".glb": return StaticImport.Read(source, job);
             default: throw new InvalidDataException("支持 .glb、.gltf、.fbx、.blend、.obj、.cgs 和 .prefab 文件。");

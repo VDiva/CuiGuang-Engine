@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
 
@@ -362,7 +363,7 @@ public static partial class SceneFile
 
     public static Scene Load(string path, string? projectRoot)
     {
-        using var file = File.OpenRead(path);
+        using var file = GameFiles.OpenRead(path);
         var full = Path.GetFullPath(path);
         var result = ReadCore(file, null, projectRoot ?? InferProjectRoot(full), out _);
         result.SourcePath = full;
@@ -371,7 +372,7 @@ public static partial class SceneFile
 
     internal static Scene LoadPrefabScene(string path, out bool isLegacyCgs1)
     {
-        using var file = File.OpenRead(path);
+        using var file = GameFiles.OpenRead(path);
         var full = Path.GetFullPath(path);
         var result = ReadCore(file, null, InferProjectRoot(full), out isLegacyCgs1);
         result.SourcePath = full;
@@ -387,13 +388,38 @@ public static partial class SceneFile
         int read = file.ReadAtLeast(header, 2, throwOnEndOfStream: false);
         if (read < 2) throw new InvalidDataException("无法识别的场景版本。");
         using var stream = new PrefixedReadStream(header, read, file);
-        if (header[0] == 0x1F && header[1] == 0x8B)
+        isLegacyCgs1 = header[0] == 0x1F && header[1] == 0x8B;
+        var scene = isLegacyCgs1 ? ReadBinaryCgs1(stream, progress) : ReadTextJson(stream, progress, projectRoot);
+        if (isLegacyCgs1 && !string.IsNullOrEmpty(projectRoot))
         {
-            isLegacyCgs1 = true;
-            return ReadBinaryCgs1(stream, progress);
+            // The standalone Game.cgs snapshot embeds target models but keeps
+            // source motions in the mounted asset archive, once per source.
+            Dictionary<string,string>? files = null;
+            Dictionary<string,byte[]> curves = [];
+            foreach (var item in scene.Objects)
+                if (item.GetComponent<AnimatorComponent>() is { MotionLibrary: { } library } animator)
+                {
+                    files ??= BuildGuidToFullPathMap(projectRoot);
+                    if (!files.TryGetValue(library.Asset,out var path))
+                        throw new InvalidDataException($"找不到引用的动作 · {item.Name} · {library.Asset}");
+                    if (!curves.TryGetValue(library.Asset,out var bytes))
+                        curves[library.Asset] = bytes = MotionLibrary.Read(path);
+                    animator.UseMotionLibrary(library,bytes);
+                }
         }
-        isLegacyCgs1 = false;
-        return ReadTextJson(stream, progress, projectRoot);
+        if (!string.IsNullOrEmpty(projectRoot))
+            foreach (var owner in scene.Objects)
+                foreach (var component in owner.Components)
+                    if (component is PostProcessVolumeComponent volume)
+                    {
+                        try { volume.RefreshProfile(projectRoot); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+                        {
+                            // Linked looks have a complete embedded fallback, even in standalone archives.
+                            CuiGuang.Debug.Log($"后处理体积 {owner.Name} 沿用内嵌配置。{e.Message}");
+                        }
+                    }
+        return scene;
     }
 
     static Scene ReadBinaryCgs1(Stream file, Action<float>? progress)
@@ -458,6 +484,7 @@ public static partial class SceneFile
                     BaseColorBgra = w == 0 ? null : Buffer<byte>(w * h * 4), ToonHeadWeights = weights });
                 unique.Add(o.Meshes[^1]);
             }
+            o.RestoreSurfaceShaders();
             scene.Objects.Add(o);
             progress?.Invoke((i + 1f) / Math.Max(1, objects));
         }
@@ -524,6 +551,13 @@ public static partial class SceneFile
             var primitiveMeshes = new Dictionary<(string Shape,int Id),Mesh>();
             Dictionary<string, string>? guidToFull = null;
             var models = new Dictionary<string,GameObject>(StringComparer.OrdinalIgnoreCase);
+            var motionData = new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
+            byte[] MotionFile(string path)
+            {
+                if (!motionData.TryGetValue(path,out var bytes))
+                    motionData[path] = bytes = MotionLibrary.Read(path);
+                return bytes;
+            }
             string? ResolveAssetFile(string? relative, string? guid)
             {
                 if (string.IsNullOrWhiteSpace(projectRoot)) return null;
@@ -537,7 +571,7 @@ public static partial class SceneFile
                 if (!string.IsNullOrWhiteSpace(relative))
                 {
                     string path = ProjectDatabase.Inside(Path.Combine(projectRoot,"Assets"),Path.Combine(projectRoot,relative));
-                    if (File.Exists(path)) return path;
+                    if (GameFiles.Exists(path)) return path;
                 }
                 return null;
             }
@@ -592,7 +626,8 @@ public static partial class SceneFile
                                 elem.GetProperty("Components")[c].TryGetProperty("ExternalAnimation",out var flag) &&
                                 flag.ValueKind == JsonValueKind.True)
                                 animator.Data = model.GetComponent<AnimatorComponent>()?.Data ??
-                                    throw new InvalidDataException($"模型缺少动画 · {modelFile}");
+                                    (animator.MotionLibrary != null ? MotionFile(modelFile) :
+                                        throw new InvalidDataException($"模型缺少动画 · {modelFile}"));
                     }
                     else if (elem.TryGetProperty("ExternalMesh",out var external) && external.ValueKind == JsonValueKind.True)
                         throw new InvalidDataException($"找不到外链模型 · {relPath ?? o.AssetId}");
@@ -602,6 +637,14 @@ public static partial class SceneFile
                     o.Meshes.AddRange(World.Primitive(o.Source).Meshes);
                 }
 
+                if (projectRoot != null)
+                    foreach (var animator in o.Components.OfType<AnimatorComponent>())
+                        if (animator.MotionLibrary is { } library)
+                        {
+                            var motionPath = ResolveAssetFile(null,library.Asset) ??
+                                throw new InvalidDataException($"找不到引用的动作 · {o.Name} · {library.Asset}");
+                            animator.UseMotionLibrary(library,MotionFile(motionPath));
+                        }
                 if (elem.TryGetProperty("ExternalSlots", out var slots) && slots.ValueKind == JsonValueKind.True)
                 {
                     if (ResolveAssetFile(null, o.MaterialId) is not { } surface || !surface.EndsWith(".cgmat",StringComparison.OrdinalIgnoreCase))
@@ -619,6 +662,7 @@ public static partial class SceneFile
                     }
                 }
 
+                o.RestoreSurfaceShaders();
                 scene.Objects.Add(o);
                 i++;
                 progress?.Invoke((float)i / Math.Max(1, count));
@@ -689,11 +733,12 @@ public static partial class SceneFile
         }
     }
 
-    static string? InferProjectRoot(string? path)
+    internal static string? InferProjectRoot(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
         try
         {
+            if (GameFiles.RootFor(path) is { } root) return root;
             var dir = new DirectoryInfo(Path.GetDirectoryName(Path.GetFullPath(path)) ?? "");
             for (; dir != null; dir = dir.Parent)
             {
@@ -721,6 +766,13 @@ public static partial class SceneFile
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(projectRoot)) return map;
+        if (GameFiles.At(projectRoot) != null)
+        {
+            foreach (var entry in RuntimeAssets.Enumerate(projectRoot))
+                if (entry.Id.Length != 0 && !map.TryAdd(entry.Id, entry.FullName))
+                    throw new InvalidDataException($"资源 GUID 重复 · {entry.Relative}");
+            return map;
+        }
         string assets = Path.Combine(projectRoot, "Assets");
         if (!Directory.Exists(assets)) return map;
         var opts = new EnumerationOptions

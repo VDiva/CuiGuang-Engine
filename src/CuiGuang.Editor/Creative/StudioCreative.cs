@@ -31,7 +31,19 @@ partial class Studio
         var owner = lockedObject ?? selected;
         if (owner.Meshes.Count == 0) { Log("请先选择带有网格的对象，再打开节点材质。"); return; }
         var extension = project?.Find(owner.MaterialId)?.Extension == ".cgmi" ? ".cgmi" : ".cgmat";
-        ShowInlinePage(extension, owner, "节点材质", () => new GraphPanel(owner).Page(ApplyDraft));
+        ShowInlinePage(extension, owner, "节点材质", () =>
+            new GraphPanel(owner) { ScenePreviewSource = () => PreviewSelection(owner) }.Page(ApplyDraft));
+    }
+
+    // Resolve the scene lazily. A standalone material tab should not load the project
+    // scene until the artist explicitly switches to a scene preview.
+    (Scene Scene, GameObject Target) PreviewSelection(GameObject? owner = null)
+    {
+        var live = scene;
+        int i = live.Objects.IndexOf(owner ?? lockedObject ?? selected);
+        if (i < 0) throw new InvalidOperationException("请选择场景对象后重试。");
+        var snapshot = live.Clone();
+        return (snapshot, snapshot.Objects[i]);
     }
 
     void ApplyDraft(Action change)
@@ -58,8 +70,8 @@ partial class Studio
     {
         return item.Extension switch
         {
-            ".cgmat" => new GraphPanel(MaterialAsset.Load(item.Path), item.Name).Page(),
-            ".cgmi" => new InstancePanel(MaterialInstanceAsset.Load(item.Path), project).Page(),
+            ".cgmat" => new GraphPanel(MaterialAsset.Load(item.Path), item.Name) { ScenePreviewSource = () => PreviewSelection() }.Page(),
+            ".cgmi" => new InstancePanel(MaterialInstanceAsset.Load(item.Path), project) { ScenePreviewSource = () => PreviewSelection() }.Page(),
             ".cgworld" => WorldPage(item.Name, WorldAsset.Load(item.Path)),
             ".cgtimeline" => new TimelinePanel(scene, selected, camera, renderer.IsSoftware, TimelineAsset.Load(item.Path)).Page(),
             ".cgui" => new HudPanel(scene, selected, renderer, HudAsset.Load(item.Path)).Page(),

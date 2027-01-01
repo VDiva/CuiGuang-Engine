@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace CuiGuang.Player;
 
@@ -74,6 +75,11 @@ internal sealed partial class NativeWindow
     [DllImport(User)] static extern bool TranslateMessage(ref MessageData msg);
     [DllImport(User)] static extern nint DispatchMessageW(ref MessageData msg);
     [DllImport(User)] static extern uint MsgWaitForMultipleObjectsEx(uint count, nint handles, uint timeout, uint wake, uint flags);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern SafeWaitHandle CreateWaitableTimerExW(nint attributes, nint name, uint flags, uint access);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern bool SetWaitableTimer(SafeWaitHandle timer, in long dueTime, int period,
+        nint completionRoutine, nint argument, bool resume);
     [DllImport(User)] internal static extern nint SendMessageW(nint hwnd, uint message, nint w, nint l);
     [DllImport(User)] internal static extern bool EnableWindow(nint hwnd, bool enable);
 }

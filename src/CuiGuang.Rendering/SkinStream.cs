@@ -69,33 +69,36 @@ public sealed partial class Renderer
             Key = key;
             HasVertexAlpha = Array.Exists(pose.Source.Vertices, v => v.Color.W < 1f);
             int fallback = pose.Bones.Length;
-            var influences = new Influence[pose.Positions.Length];
-            Span<uint> ids = stackalloc uint[4];
-            for (int i = 0; i < influences.Length; i++)
+            int count=pose.Positions.Length;
+            var attributes=pose.Attributes;
+            bool extra=attributes.ExtraWeights!=null && fallback>0;
+            var influences=new Influence[checked(count*(extra?2:1))];
+            Span<uint> ids=stackalloc uint[8];
+            for(int i=0;i<count;i++)
             {
-                var p = pose.Positions[i];
-                Vector4 weights = default;
-                float sum = 0;
+                Vector4 first=default,second=default;
+                float sum=0;
                 ids.Clear();
-                if (fallback > 0)
-                {
-                    for (int j = 0; j < 4; j++)
+                if(fallback>0)
+                    for(int j=0;j<(extra?8:4);j++)
                     {
-                        int id = pose.Joints![4*i + j];
-                        float weight = pose.Weights![i][j];
-                        if ((uint)id >= (uint)fallback || !(weight > 0)) continue;
-                        ids[j] = (uint)id;
-                        weights[j] = weight;
-                        sum += weight;
+                        int id=(j<4?pose.Joints:attributes.ExtraJoints)![4*i+(j&3)];
+                        float weight=(j<4?pose.Weights:attributes.ExtraWeights)![i][j&3];
+                        if((uint)id>=(uint)fallback || !(weight>0))continue;
+                        ids[j]=(uint)id;
+                        if(j<4)first[j]=weight;else second[j-4]=weight;
+                        sum+=weight;
                     }
-                }
-                if (sum > 0) weights /= sum;
-                else
+                if(sum>0){ first/=sum;second/=sum; }
+                else { ids[0]=(uint)fallback;first=Vector4.UnitX; }
+                // Valid palette indices are always nonnegative Int32. Signal
+                // the second contiguous block using the unused high bit.
+                if(second!=default)
                 {
-                    ids[0] = (uint)fallback;
-                    weights = Vector4.UnitX;
+                    ids[0]|=0x80000000u;
+                    influences[i+count]=new(){A=ids[4],B=ids[5],C=ids[6],D=ids[7],Weights=second};
                 }
-                influences[i] = new() { A = ids[0], B = ids[1], C = ids[2], D = ids[3], Weights = weights };
+                influences[i]=new(){A=ids[0],B=ids[1],C=ids[2],D=ids[3],Weights=first};
             }
 
             using var joints = device.CreateBuffer(influences, BindFlags.ShaderResource,

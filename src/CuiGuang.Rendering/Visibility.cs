@@ -24,11 +24,11 @@ public sealed partial class Renderer
 
     private readonly record struct Item(GameObject Owner, int Index, GpuMesh Mesh, bool Selected, Matrix4x4 Normal,
         MaterialSlot? Slot, SurfaceModel Model, Graphic2DComponent? Graphic, float Swell,
-        ClusterData? Clusters, float PixelError);
+        ClusterData? Clusters, float PixelError, GameObject? SpriteOwner);
     private Item[] _items = [];
     private BoundsInput[] _bounds = [];
     private BoundsInput[] _lastBounds = [];
-    private Matrix4x4 _lastCamera, _lastNear, _lastFar;
+    private Matrix4x4 _lastCullingCamera, _lastNear, _lastFar;
     private Vector3 _lastEye;
     private int _validBounds;
     private byte[] _masks = [];
@@ -49,13 +49,13 @@ public sealed partial class Renderer
         if (NativeEngine.Enabled)
         {
             if (sizeof(BoundsInput) != 104 || sizeof(Views) != 300) throw new InvalidOperationException("Visibility ABI mismatch");
-            bool unchanged = frame.ViewProjection == _lastCamera && frame.LightViewProjection == _lastNear
+            bool unchanged = frame.ViewProjection == _lastCullingCamera && frame.LightViewProjection == _lastNear
                 && frame.FarLightViewProjection == _lastFar && eye == _lastEye;
             fixed (BoundsInput* input = _bounds)
             fixed (BoundsInput* cache = _lastBounds)
             fixed (byte* output = _masks)
                 Cull(&views, input, cache, output, (nuint)_itemCount, unchanged ? (nuint)_validBounds : 0);
-            _lastCamera = frame.ViewProjection;
+            _lastCullingCamera = frame.ViewProjection;
             _lastNear = frame.LightViewProjection;
             _lastFar = frame.FarLightViewProjection;
             _lastEye = eye;
@@ -78,7 +78,7 @@ public sealed partial class Renderer
 
     private void QueueMesh(GameObject owner, int index, GpuMesh mesh, bool selected, in Matrix4x4 world,
         in Matrix4x4 normal, LodGroupComponent? lod, uint flags, MaterialSlot? slot, SurfaceModel model,
-        Graphic2DComponent? graphic = null, float swell = 0, ClusterData? clusters = null)
+        Graphic2DComponent? graphic = null, float swell = 0, ClusterData? clusters = null, GameObject? spriteOwner = null)
     {
         if (_itemCount == _items.Length)
         {
@@ -89,7 +89,7 @@ public sealed partial class Renderer
             Array.Resize(ref _masks, size);
         }
         _items[_itemCount] = new(owner, index, mesh, selected, normal, slot, model, graphic, swell,
-            clusters, lod?.PixelError ?? 0);
+            clusters, lod?.PixelError ?? 0, spriteOwner);
         _bounds[_itemCount++] = new BoundsInput
         {
             World = world, Center = mesh.Center, Extents = mesh.Extents,
@@ -101,6 +101,8 @@ public sealed partial class Renderer
     private void CollectDraws(Scene scene, RenderFrame input, bool waterReflections, ref FrameData frame)
     {
         Classify(frame, input.CameraPosition);
+        _groupOrder.Clear();
+        _spriteGroups.Clear();
         int lamps = 0;
         float mirrorPriority = 0;
         for (int i = 0; i < _itemCount; ++i)
@@ -129,9 +131,8 @@ public sealed partial class Renderer
                 if ((mask & 4) != 0) ClusterShadow(item, world, frame.FarLightViewProjection, _far);
                 continue;
             }
-            var mesh = item.Owner.Meshes[item.Index];
             // Ocean detail is camera-relative. Never simplify the grid against the source quad.
-            var geometry = gpu.Geometry(_device, mesh, item.Swell > 0 ? 0 : mask >> 3);
+            var geometry = gpu.Geometry(item.Swell > 0 ? 0 : mask >> 3);
             if ((mask & 6) != 0)
             {
                 var cutout = CasterMask(item.Owner, item.Index, gpu, _near.Reflective);
@@ -140,11 +141,17 @@ public sealed partial class Renderer
             }
             if ((mask & 1) == 0) continue;
             var data = new ObjectData { World = world, NormalMatrix = item.Normal };
+            if (item.Graphic is { } graphic)
+                data.Swell = new(_hasMasks ? graphic.SortingOrder : 0, graphic.Unlit ? 1 : 0,
+                    graphic is WorldGraphic ? 1 : 0, 0);
             if (item.Selected) data.ObjectFlags.X = 1;
             // Sort on view-space depth, not radial distance. A wide or
             // orthographic view can place a near object far from the eye axis.
             float depth = -Vector3.Transform(worldCenter, input.View).Z;
             var draw = MakeDraw(item, geometry, data, depth);
+            if (_trackRigidMotion) TrackRigidMotion(item,draw);
+            if (item.SpriteOwner != null && _hasGroups)
+                AddSpriteGroup(item.SpriteOwner,_transparent.Count,input.View);
             if (item.Model == SurfaceModel.Water && draw.Data.Grain.W != 0 && !input.Wireframe)
             {
                 // The cel pass compares the front wave to the opaque depth at the same sample.
@@ -180,6 +187,7 @@ public sealed partial class Renderer
 
         // Preserve front-to-back Early-Z and back-to-front blending within each layer.
         if (!transparent) order.Sort(static (a, b) => a.Depth.CompareTo(b.Depth));
+        else if (_groupOrder.Count > 0) order.Sort(CompareSpriteGroups);
         else order.Sort(static (a, b) =>
         {
             int layer = a.Layer.CompareTo(b.Layer);

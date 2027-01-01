@@ -23,6 +23,9 @@ internal sealed class GameSurface : Grid, IDisposable
     readonly Canvas movies = new() { IsHitTestVisible = false, ClipToBounds = true };
     readonly Dictionary<VideoPlayerComponent,VideoFrame> video = [];
     readonly Effects effects = new() { IsHitTestVisible = false };
+    // The 3D viewport draws these with the actual scene depth. A raster 2D
+    // stage covers the viewport, so only that case keeps its WPF overlay.
+    internal SceneParticles? SceneEffects => stageImage.Source == null ? effects.Particles : null;
     readonly List<HudControl> hud = [];
     readonly List<HudControl> visibleHud = [];
     SdfFontCache? textFonts;
@@ -269,6 +272,7 @@ internal sealed class GameSurface : Grid, IDisposable
         if (game == null || ActualWidth <= 1 || ActualHeight <= 1) return;
         audio?.Sync(camera, game.Paused || dt <= 0);
         DrawStage(game.Scene);
+        effects.Visibility = stageImage.Source == null ? Visibility.Collapsed : Visibility.Visible;
         if (hudVersion != PlaySession.UiVersion) BindHud(game.Scene);
         foreach (var (clip,frame) in video)
         {
@@ -806,6 +810,7 @@ internal sealed class GameSurface : Grid, IDisposable
     sealed class Effects : FrameworkElement
     {
         readonly SceneParticles particles = new();
+        public SceneParticles Particles => particles;
         readonly Dictionary<string, Brush> colors = [];
         Matrix4x4 vp;
 
@@ -816,7 +821,7 @@ internal sealed class GameSurface : Grid, IDisposable
             vp = viewProjection;
             bool redraw = particles.Items.Count != 0;
             particles.Step(scene,dt);
-            if (redraw || particles.Items.Count > 0) InvalidateVisual();
+            if (IsVisible && (redraw || particles.Items.Count > 0)) InvalidateVisual();
         }
         protected override void OnRender(DrawingContext dc)
         {

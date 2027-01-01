@@ -20,16 +20,22 @@ sealed partial class GraphPanel : MaterialWorkspace
     readonly int[] originalSlots;
     int[] slots = [];
     SurfaceGraph graph = null!;
-    SurfaceNode? selected, dragging;
+    SurfaceNode? primary, dragging;
+    SurfaceNode? selected
+    {
+        get => primary;
+        set { primary = value; additional.Clear(); }
+    }
     int slot, linking;
     Vector2 grip;
-    const float CardWidth = 182, CardHeight = 124, OutputWidth = 200, OutputHeight = 184;
-    const float EndX = 656, EndY = 142;
+    const float CardWidth = 182, CardHeight = 124, OutputWidth = 200, OutputHeight = 344;
+    const float EndX = 656, EndY = 90;
+    partial void AnimationSettings(MaterialSlot? prior);
 
     public GraphPanel(GameObject owner) : this(MaterialAsset.Capture(owner), owner.Name, owner) { }
 
     public GraphPanel(MaterialAsset material, string name, GameObject? owner = null)
-        : base("材质编辑器", "右键添加或平移    ·    拖线到空白处添加节点    ·    Alt + 单击断线    ·    Ctrl+D 复制    ·    P 预览    ·    F 显示全部", 384)
+        : base("材质编辑器", "左键框选    ·    C 注释    ·    右键添加或平移    ·    拖线创建节点    ·    Alt + 单击断线    ·    Ctrl+D 复制    ·    P 预览    ·    F 显示全部", 384)
     {
         target = owner; source = material; graphStats.ToolTip = name;
         originalSlots = owner != null ? Enumerable.Range(0, owner.Meshes.Count).ToArray() :
@@ -51,16 +57,18 @@ sealed partial class GraphPanel : MaterialWorkspace
         Tools.Children.Add(Line());
         var preset = Btn(Caption("rotate", "预设"), "替换当前槽的草稿，可撤销", () => { });
         preset.Click += (_, _) => Menu(preset,
+            ("浏览材质库…", "缩略图", OpenMaterialGallery),
             ("重置为棋盘格", "", () => ReplaceGraph(SurfaceGraph.Create())),
             ("铜绿斑驳", "多通道", () => ReplaceGraph(Patina())),
             ("釉面砖", "遮罩混合", () => ReplaceGraph(GlazedBricks())));
         Tools.Children.Add(preset);
+        AuthoringMenu();
         BuildWorkspace();
         board.MouseMove += (_, e) =>
         {
             if (dragging == null || e.LeftButton != MouseButtonState.Pressed) return;
             var p = e.GetPosition(board);
-            MoveNode(dragging, Vector2.Clamp(new Vector2((float)p.X, (float)p.Y) - grip, new(-10000), new(10000)));
+            ShiftSelection(new Vector2((float)p.X, (float)p.Y) - grip - dragging.Position);
         };
         board.MouseLeftButtonUp += (_, _) => board.ReleaseMouseCapture();
         board.LostMouseCapture += (_, e) =>
@@ -136,12 +144,17 @@ sealed partial class GraphPanel : MaterialWorkspace
         int next = Enumerable.Range(1, 65).First(i => graph.Nodes.All(n => n.Id != i));
         int a = selected?.Id ?? graph.Output;
         var node = duplicate?.Copy() ?? new SurfaceNode { Kind = kind };
+        if (duplicate != null) node.Parameter = null;
         node.Id = next;
         node.Position = Vector2.Clamp(position ?? FreePosition(), new(-10000), new(10000));
         if (duplicate == null)
         {
             if (kind.ValueRange() is { } range) node.Value = range.Default;
             if (kind == SurfaceNodeKind.Radial) node.Frequency = 1;
+            if (kind == SurfaceNodeKind.Panner) node.UVScale = new(.12f, 0);
+            if (kind == SurfaceNodeKind.Reroute) node.Collapsed = true;
+            if (kind == SurfaceNodeKind.Custom) node.Expression = "lerp(a,b,0.5+0.5*sin(time))";
+            if (kind == SurfaceNodeKind.Function) node.FunctionName = graph.Functions.FirstOrDefault()?.Name;
             if (kind.InputCount() >= 1) node.A = a;
             if (kind.InputCount() >= 2) node.B = graph.Nodes.FirstOrDefault(n => n.Id != a)?.Id ?? a;
         }
@@ -153,6 +166,11 @@ sealed partial class GraphPanel : MaterialWorkspace
     void Duplicate()
     {
         if (selected is not { } node) return;
+        if (additional.Count > 0)
+        {
+            PasteNodes(CopyNodes(), atCursor: false);
+            return;
+        }
         var position = node.Position + new Vector2(0, CardHeight + 24);
         bool occupied = graph.Nodes.Any(n => Math.Abs(n.Position.X - position.X) < CardWidth + 8 &&
             Math.Abs(n.Position.Y - position.Y) < CardHeight + 8);
@@ -163,8 +181,9 @@ sealed partial class GraphPanel : MaterialWorkspace
     void Remove()
     {
         if (selected == null) return;
-        if (solo == selected) solo = null;
-        graph.Remove(selected.Id); selected = graph.Nodes.LastOrDefault(); linking = 0;
+        if (IsPicked(solo)) solo = null;
+        foreach (var node in Selection()) graph.Remove(node.Id);
+        selected = graph.Nodes.LastOrDefault(); linking = 0;
         Update();
     }
 
@@ -182,7 +201,7 @@ sealed partial class GraphPanel : MaterialWorkspace
         try
         {
             node.Rgb = Convert.ToUInt32(hex[1..], 16);
-            RefreshPreview(source.Slots.GetValueOrDefault(slot));
+            RefreshPreview(source.Slots.GetValueOrDefault(slot), dragging: true);
         }
         finally
         {
@@ -219,9 +238,36 @@ sealed partial class GraphPanel : MaterialWorkspace
         graphStats.Cursor = graphError == null ? Cursors.Arrow : Cursors.Hand;
         graphStats.Foreground = B(graphError == null ? Soft : "#FFAE89");
         context.Text = selected == null ? "材质输出" : $"{Info(selected.Kind).Name}   #{selected.Id}";
-        if (selected is { } n)
+        SelectionTools();
+        PinnedFields();
+        LayerFields();
+        if (selected is { } n && additional.Count == 0)
         {
             var node = Group("节点参数");
+            if (n.Kind is SurfaceNodeKind.Color or SurfaceNodeKind.Scalar)
+                node.Children.Add(Btn(n.Pinned ? "★ 取消收藏" : "☆ 收藏此参数", "放到细节顶部，随材质保存",
+                    () => { n.Pinned = !n.Pinned; Update(); }));
+            if (n.Kind is SurfaceNodeKind.Scalar or SurfaceNodeKind.Color)
+            {
+                var parameter = Entry(n.Parameter ?? "", text =>
+                {
+                    var name = text.Trim();
+                    if (name != "" && graph.Nodes.Any(other => other != n && other.Parameter == name))
+                    {
+                        Rebuild();
+                        Error("此槽已使用这个参数名，请换一个名称。");
+                        return;
+                    }
+                    n.Parameter = name == "" ? null : name;
+                    Update();
+                });
+                parameter.MaxLength = 64;
+                parameter.ToolTip = "填写名称后，可在材质实例中单独调整该节点。留空可取消暴露。";
+                Property(node, "实例参数名", parameter);
+                ParameterSettings(node, n);
+            }
+            if (n.Kind is SurfaceNodeKind.Texture or SurfaceNodeKind.TextureUV) TextureSettings(node, n);
+            ShaderFields(node, n);
             if (n.Kind == SurfaceNodeKind.Color)
             {
                 Property(node, "颜色", ColorEntry($"#{n.Rgb:X6}", false,
@@ -244,9 +290,12 @@ sealed partial class GraphPanel : MaterialWorkspace
                     SurfaceNodeKind.Scalar => "数值", SurfaceNodeKind.Dots => "直径占比",
                     SurfaceNodeKind.Bricks => "砖缝宽度", SurfaceNodeKind.Power => "指数",
                     SurfaceNodeKind.Posterize => "色阶数", SurfaceNodeKind.Hue => "色相 (°)",
+                    SurfaceNodeKind.Time => "时间倍率", SurfaceNodeKind.Rotator => "转速 圈/秒",
+                    SurfaceNodeKind.SmoothStep => "上限", SurfaceNodeKind.Fresnel => "边缘指数",
                     _ => Info(n.Kind).Name
                 };
-                Property(node, label, LiveNumber(n.Value, v => n.Value = v, range.Min, range.Max, range.Whole));
+                Property(node, label, LiveNumber(n.Value, v => n.Value = v, range.Min, range.Max, range.Whole,
+                    control: n.Kind == SurfaceNodeKind.Scalar ? n.Control : null));
             }
             if (n.Kind == SurfaceNodeKind.Mix)
             {
@@ -254,7 +303,7 @@ sealed partial class GraphPanel : MaterialWorkspace
                 else Property(node, "遮罩", Btn($"节点 #{n.Mask}", "选中遮罩节点", () => Input(n, Port.Mask)),
                     Tool("close", "断开遮罩并恢复混合系数", () => SetSource(n, Port.Mask, 0), 25));
             }
-            if (n.Kind.InputCount() > 0)
+            if (n.Kind.InputCount() > 0 || n.Kind >= SurfaceNodeKind.UV)
             {
                 var hint = Text(Info(n.Kind).Hint, Soft, 11.5);
                 hint.TextWrapping = TextWrapping.Wrap;
@@ -266,19 +315,39 @@ sealed partial class GraphPanel : MaterialWorkspace
             var watch = Btn(Caption("eye", solo == n ? "退出预览" : "预览节点"), "仅预览此节点    P", () => ToggleSolo(n));
             Highlight(watch, solo == n);
             node.Children.Add(Row(watch, connect.Margin(6)).Margin(0, 5, 0, 0));
+            NodeAppearance(node);
         }
         var surfaceFields = Group("表面参数");
         SurfaceField(surfaceFields, Port.Metallic, graph.Metallic, v => graph.Metallic = v);
         SurfaceField(surfaceFields, Port.Roughness, graph.Roughness, v => graph.Roughness = v);
         SurfaceField(surfaceFields, Port.Emission, graph.Emission, v => graph.Emission = v);
-        bool tintOnly = graph.TintOutput && graph.Nodes.Any(n => n.Id == graph.Output && n.Kind == SurfaceNodeKind.Color);
-        surfaceFields.Children.Add(Text(tintOnly ? "颜色输出保留原始贴图" : "保存时烘焙 256 × 256 底色贴图", Muted, 11).Margin(0, 6));
+        bool tintOnly = graph.TintSource != null;
+        var mode = graph.AlphaMode ?? prior?.AlphaMode ?? MaterialAlphaMode.Auto;
+        Property(surfaceFields, "透明模式", Choice(["自动", "不透明", "裁剪", "混合"], (int)mode,
+            i => { graph.AlphaMode = (MaterialAlphaMode)i; Update(); }));
+        if (mode is MaterialAlphaMode.Auto or MaterialAlphaMode.Mask)
+            Property(surfaceFields, "裁剪阈值", LiveNumber(graph.AlphaCutoff ?? prior?.AlphaCutoff ?? .5f,
+                v => graph.AlphaCutoff = v, 0, 1));
+        if (mode == MaterialAlphaMode.Opaque && graph.AlphaInput != 0)
+            surfaceFields.Children.Add(Text("不透明模式会忽略不透明度连线。", Gold, 11));
+        int[] sizes = [64, 128, 256, 512, 1024, 2048];
+        Property(surfaceFields, "烘焙尺寸", Choice(sizes.Select(s => $"{s} × {s}").ToArray(),
+            Array.IndexOf(sizes, graph.BakeSize), i => { graph.BakeSize = sizes[i]; Update(); }));
+        if (tintOnly) surfaceFields.Children.Add(Text("颜色输出保留原始贴图", Muted, 11).Margin(0, 6));
         if (OriginalTexture(slot) is { } original)
         {
             surfaceFields.Children.Add(Text($"原图   {original.Name}   {original.Width} × {original.Height}", Soft, 11));
-            if (!tintOnly) surfaceFields.Children.Add(Btn("恢复原图", "切换到底色叠乘原图", () =>
+            if (!tintOnly) surfaceFields.Children.Add(Btn("恢复原图", "只重连底色，保留其他通道、节点和设置", () =>
             {
-                graphs[slot] = SurfaceGraph.FromSlot(source, slot); changed.Add(slot); Switch(slot); Checkpoint();
+                try
+                {
+                    graph.RestoreAlbedo(SurfaceGraph.FromSlot(source, slot).Nodes[0].Rgb, FreePosition());
+                    selected = graph.Nodes.First(n => n.Id == graph.Output);
+                    solo = null;
+                    Update();
+                    FitGraph();
+                }
+                catch (InvalidDataException ex) { Error(ex.Message); }
             }));
         }
         var texture = Group("纹理设置", false);
@@ -288,12 +357,15 @@ sealed partial class GraphPanel : MaterialWorkspace
         Property(texture, "平铺 V", Number(tiling.Y, v => { graph.Tiling = new(tiling.X, v); Update(); }, .01f, 16));
         Property(texture, "偏移 U", Number(offset.X, v => { graph.Offset = new(v, offset.Y); Update(); }, -1, 1));
         Property(texture, "偏移 V", Number(offset.Y, v => { graph.Offset = new(offset.X, v); Update(); }, -1, 1));
-        if (prior?.Normal != null)
+        if (prior?.Normal != null || graph.NormalInput != 0)
         {
-            Property(texture, "法线强度", Number(graph.NormalStrength ?? prior.NormalStrength, v => { graph.NormalStrength = v; Update(); }, 0, 3));
-            texture.Children.Add(Text("法线   " + prior.Normal.Name, Soft, 11));
+            Property(texture, "法线强度", Number(graph.NormalStrength ?? prior?.NormalStrength ?? 1, v => { graph.NormalStrength = v; Update(); }, 0, 3));
+            if (prior?.Normal != null) texture.Children.Add(Text("法线   " + prior.Normal.Name, Soft, 11));
         }
         if (prior?.Orm != null) texture.Children.Add(Text("ORM   " + prior.Orm.Name, Soft, 11));
+        AnimationSettings(prior);
+        AdvancedSettings(prior);
+        ShaderReport();
         if (target == null)
         {
             var defaults = Group("未覆盖槽的默认参数", false);
@@ -322,35 +394,68 @@ sealed partial class GraphPanel : MaterialWorkspace
     }
 
     TextureMap? OriginalTexture(int i) => source.OriginalAlbedo.GetValueOrDefault(i)
-        ?? (!source.Graphs.TryGetValue(i, out var prior) || prior.TintOutput &&
-            prior.Nodes.Any(n => n.Id == prior.Output && n.Kind == SurfaceNodeKind.Color)
+        ?? (!source.Graphs.TryGetValue(i, out var prior) || prior.TintSource != null && prior.AlphaInput == 0
             ? source.Slots.GetValueOrDefault(i)?.Albedo : null);
 
-    MaterialSlot BuildSlot(int i)
+    MaterialSlot BuildSlot(int i, bool dragging = false)
     {
         var prior = source.Slots.GetValueOrDefault(i)?.Clone() ?? new MaterialSlot();
         prior.Tint ??= source.Tint;
-        if (OriginalTexture(i) is { } original) prior.Albedo = original;
+        prior.Albedo = OriginalTexture(i);
         var graph = graphs[i];
-        var result = graph.BuildSlot(prior);
-        if (graph.TintOutput && result.Albedo == prior.Albedo)
+        var result = graph.BuildSlot(prior, dragging ? Math.Min(graph.BakeSize, 128) : graph.BakeSize);
+        if (graph.TintSource is { } tint)
         {
             // Editing a legacy slot's roughness or UV should not quantize its inherited HDR tint.
             var originalTint = SurfaceGraph.FromSlot(source, i).Nodes[0].Rgb;
-            if (graph.Nodes.First(n => n.Id == graph.Output).Rgb == originalTint)
+            if (tint.Rgb == originalTint)
                 result.Tint = source.Slots.GetValueOrDefault(i)?.Tint;
         }
         return result;
     }
 
-    sealed record State(Dictionary<int, SurfaceGraph> Changes, Vector4 Tint, float Metallic, float Roughness);
-    protected override string Snapshot() => Pack(new State(changed.ToDictionary(i => i, i => graphs[i]),
-        source.Tint, source.Metallic, source.Roughness));
+    // Text history stores identifiers only. Never copy image data into every slider checkpoint.
+    readonly List<TextureMap> images = [];
+    sealed record ImageRef(int Slot, int Node, int Index);
+    sealed record State(Dictionary<int, SurfaceGraph> Changes, Vector4 Tint, float Metallic, float Roughness,
+        List<ImageRef> Textures);
+    protected override string Snapshot()
+    {
+        var changes = changed.ToDictionary(i => i, i => graphs[i].Copy());
+        var textures = new List<ImageRef>();
+        void Retain(int index,int nodeId,TextureMap map)
+        {
+            int id = images.FindIndex(image => ReferenceEquals(image, map));
+            if (id < 0) { id = images.Count; images.Add(map); }
+            textures.Add(new(index, nodeId, id));
+        }
+        foreach (var (index, draft) in changes)
+        {
+            if(draft.Finish?.Height is {} height)
+            {
+                Retain(index,0,height);
+                draft.Finish=draft.Finish with {Height=null};
+            }
+            foreach (var node in draft.Nodes)
+            {
+                if (node.Texture is not { } map) continue;
+                Retain(index,node.Id,map);
+                node.Texture=null;
+            }
+        }
+        return Pack(new State(changes, source.Tint, source.Metallic, source.Roughness, textures));
+    }
     protected override void Restore(string state)
     {
         graphs.Clear();
         changed.Clear();
         var restored = Unpack<State>(state);
+        foreach (var reference in restored.Textures)
+        {
+            var restoredGraph=restored.Changes[reference.Slot];
+            if(reference.Node==0)restoredGraph.Finish=restoredGraph.Finish! with {Height=images[reference.Index]};
+            else restoredGraph.Nodes.Single(n => n.Id == reference.Node).Texture = images[reference.Index];
+        }
         source = source with { Tint = restored.Tint, Metallic = restored.Metallic, Roughness = restored.Roughness };
         foreach (var (i, draft) in restored.Changes)
         {
@@ -370,7 +475,7 @@ sealed partial class GraphPanel : MaterialWorkspace
             {
                 result.Slots[i] = BuildSlot(i);
                 result.Graphs[i] = graphs[i].Copy();
-                if (OriginalTexture(i) is { } original && original != result.Slots[i].Albedo) result.OriginalAlbedo[i] = original;
+                if (OriginalTexture(i) is { } original && !ReferenceEquals(original, result.Slots[i].Albedo)) result.OriginalAlbedo[i] = original;
                 else result.OriginalAlbedo.Remove(i);
             }
             catch (InvalidDataException e)
@@ -485,5 +590,110 @@ sealed partial class GraphPanel : MaterialWorkspace
         if (mix.Mask != mask) throw new InvalidOperationException("未能重新连接混合遮罩。");
         Connect(hue, Port.BaseColor);
         graph.Validate();
+        ExerciseSurfaceEditing();
+    }
+
+    void ExerciseSurfaceEditing()
+    {
+        var sample = new MaterialSlot { AlphaMode = MaterialAlphaMode.Mask, AlphaCutoff = .4f };
+        if (MaterialPreview.PixelOpacity(sample, .5f, .7f) != 0 || MaterialPreview.PixelOpacity(sample, .5f, .8f) != 1)
+            throw new InvalidOperationException("透明裁剪未使用贴图透明度。");
+        sample.AlphaMode = MaterialAlphaMode.Blend;
+        if (MaterialPreview.PixelOpacity(sample, .5f, .8f) != .4f)
+            throw new InvalidOperationException("混合模式未叠乘颜色和贴图透明度。");
+
+        var brick = graph.Nodes.First(n => n.Kind == SurfaceNodeKind.Bricks);
+        var before = thumbnails[brick.Id];
+        var first = graph.Nodes.First(n => n.Kind == SurfaceNodeKind.Color);
+        first.Rgb ^= 0x0000FF;
+        Update();
+        if (thumbnails[brick.Id] != before) throw new InvalidOperationException("无关分支的预览被重新烘焙。");
+        SelectNodes([brick, graph.Nodes.Single(n => n.Id == brick.A)]);
+        MakeComment();
+        var count = graph.Nodes.Count;
+        Duplicate();
+        var copied = Selection();
+        if (graph.Nodes.Count != count + 2 || graph.Comments.Count != 2 ||
+            copied.Single(n => n.Kind == SurfaceNodeKind.Bricks).A != copied.Single(n => n.Kind == SurfaceNodeKind.Scalar).Id)
+            throw new InvalidOperationException("批量复制未保留注释和组内连线。");
+        ShiftSelection(new Vector2(28, 36));
+        Remove();
+        if (graph.Nodes.Count != count || graph.Comments.Count != 1) throw new InvalidOperationException("批量删除遗留注释。");
+        Add(SurfaceNodeKind.Texture);
+        selected!.Texture = new("透明", 1, 1, [1, 2, 3, 4]);
+        selected.SampleAlpha = true;
+        Connect(selected, Port.Alpha);
+        var snapshot = Snapshot();
+        Restore(snapshot);
+        if (BuildSlot(slot).Albedo?.Bgra[3] != 4 || graph.Comments.Count != 1)
+            throw new InvalidOperationException("撤销快照丢失采样纹理或注释。");
+        int previous = graph.Output;
+        InsertAtInput(null, Port.BaseColor, new Point(400, 160), SurfaceNodeKind.Invert);
+        if (selected == null || selected.A != previous || graph.Output != selected.Id)
+            throw new InvalidOperationException("插入节点时未保持原始输入。");
+        InsertAtInput(null, Port.Emission, new Point(400, 300), SurfaceNodeKind.Scalar);
+        if (selected == null || selected.Id != graph.EmissionInput)
+            throw new InvalidOperationException("悬空输入未连接新建的标量。");
+        SelectNodes(graph.Nodes);
+        var clip = CopyNodes();
+        var text = NodeHeader + Pack(new Transfer(clip.Nodes, clip.Comments));
+        if (DecodeClip(text)?.Nodes.Length != graph.Nodes.Count || DecodeClip(NodeHeader + "{}") != null)
+            throw new InvalidOperationException("节点剪贴板未保留全部节点或未拒绝空数据。");
+        graph.Validate();
+        var state = Snapshot();
+        ReplaceGraph(SurfaceGraph.Create());
+        AddCoat("砂尘", 0xB39573, 0, .93f);
+        if (graph.Layers.Count != 1 || graph.Nodes.Select(n => n.Position).Distinct().Count() != graph.Nodes.Count)
+            throw new InvalidOperationException("添加材质层后没有正确整理节点。");
+        graph.CaptureVariant("原始");
+        Restore(Snapshot());
+        if (graph.Variants.Count != 1 || graph.Layers.Count != 1)
+            throw new InvalidOperationException("快照丢失材质层或参数变体。");
+        var exportRoot = Directory.CreateTempSubdirectory("CuiGuangPBR-");
+        try
+        {
+            var material = Build();
+            System.Threading.Tasks.Task.Run(() => WriteMaps(exportRoot.FullName, material, slot, 16, 0, true, false, .1f, default))
+                .GetAwaiter().GetResult();
+            if (exportRoot.GetFiles("*.png").Length != 8 || exportRoot.GetFiles("*.json").Length != 1 ||
+                ReadImage(exportRoot.GetFiles("*_ORM.png").Single().FullName).Width != 16)
+                throw new InvalidOperationException("PBR 贴图组的数量或尺寸不正确。");
+            var path = Path.Combine(exportRoot.FullName, "wave.cgfunc");
+            SaveFunction(path, new("波形","sin(time)"));
+            var destination = SurfaceGraph.Create();
+            destination.Functions.Add(new("波形","cos(time)"));
+            var imported = ImportFunction(path, destination);
+            if (imported.Name == "波形" || imported.Expression != "sin(time)" || ImportFunction(path, destination) != imported ||
+                destination.Functions.Count != 2) throw new InvalidOperationException("材质函数跨图导入失败。");
+            File.WriteAllText(path, Pack(new SurfaceFunction("无效","a;return b")));
+            try { ImportFunction(path, destination); throw new InvalidOperationException("接受了无效的材质函数。"); }
+            catch (InvalidDataException) { }
+        }
+        finally
+        {
+            foreach (var file in exportRoot.GetFiles()) file.Delete();
+            exportRoot.Delete();
+        }
+        preview.InspectTiling(3);
+        if (!preview.IsFlat || preview.Repeat != 3) throw new InvalidOperationException("未启用平铺预览。");
+        preview.InspectTiling(1);
+        preview.ToggleSurface();
+        ReplaceGraph(MaterialTemplates().Single(t => t.Title == "潮汐波面").Graph);
+        if (BuildSlot(slot).Shader is not { Dynamic: true, HasVertex: true } || selected?.FunctionName != "波形")
+            throw new InvalidOperationException("动态材质没有生成顶点与表面程序。");
+        ToggleFold();
+        if (!selected.Collapsed || cards[selected].Height >= CardHeight)
+            throw new InvalidOperationException("未折叠函数节点。");
+        minimapShown = true;
+        DrawMinimap();
+        if (minimap.Source == null) throw new InvalidOperationException("未生成材质图小地图。");
+        minimapShown = null;
+        var original = selected.FunctionName;
+        selected.FunctionName = "缺失";
+        Rebuild(true);
+        if (errorNode != selected.Id) throw new InvalidOperationException("函数错误未定位到调用节点。");
+        selected.FunctionName = original;
+        Restore(state);
+        Checkpoint();
     }
 }

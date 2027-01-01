@@ -6,8 +6,14 @@ namespace CuiGuang.Core;
 public enum RigMotion { Inherit, Disabled, Extract, Apply }
 public sealed record FootPlant(string Bone, float FootHeight=.06f, float Probe=.4f, float Weight=1, int Layers=-1);
 public sealed record BodyGoal(string Bone,string Target,int ChainLength=4,float Weight=1);
+public sealed record SpringTail(float X, float Y, float Z);
 public sealed record BoneSpring(string Bone,float Stiffness=65,float Damping=9,float Gravity=5,
-    float MaxAngle=50,string ClothGroup="",float Radius=.01f);
+    float MaxAngle=50,string ClothGroup="",float Radius=.01f)
+{
+    // Older scene springs swing a parent towards its child's head. A modeled tail can
+    // also drive the named bone directly, including leaves with no child node.
+    public SpringTail? LocalTail {get;init;}
+}
 public sealed record MotionReference(int State,string Asset,int Clip,float TranslationScale=1,float Weight=1);
 
 /// <summary>Character-specific settings on a .cgstate file. All distances except translation scale are world units.</summary>
@@ -48,7 +54,8 @@ public sealed class RigDynamics
         foreach(var s in Springs)
             if(s==null || !ValidBone(s.Bone) || !seen.Add(s.Bone) || s.Stiffness is not (>=0 and <=1000) ||
                 s.Damping is not (>=0 and <=100) || s.Gravity is not (>=-100 and <=100) ||
-                s.MaxAngle is not (>=0 and <=180) || s.Radius is not (>=0 and <=1) || s.ClothGroup==null)
+                s.MaxAngle is not (>=0 and <=180) || s.Radius is not (>=0 and <=1) || s.ClothGroup==null ||
+                s.LocalTail is {} t && new Vector3(t.X,t.Y,t.Z).LengthSquared() is not (>1e-12f and <1e10f))
                 throw new InvalidDataException("请检查弹簧骨骼、刚度、阻尼、重力、摆角和碰撞半径。");
         var states=new HashSet<int>();
         foreach(var r in Library)
@@ -212,7 +219,7 @@ public sealed partial class AnimatorComponent
         }
     }
 
-    void Plant(GameObject owner,PlaySession game,FootPlant plant,Matrix4x4 inverse)
+    void Plant(GameObject owner,PlaySession game,FootPlant plant,Matrix4x4 inverse,float? modelScale=null)
     {
         if (plant.Weight<=0 || !root!.NodesByName.TryGetValue(plant.Bone,out int tip)) return;
         int mid=root.Parents[tip];
@@ -222,15 +229,26 @@ public sealed partial class AnimatorComponent
         var b=frameNodeWorld[mid];
         var c=frameNodeWorld[tip];
         var point=Vector3.Transform(c.Translation,owner.World);
-        var origin=point+Vector3.UnitY*plant.Probe;
-        if (!Physics.RaycastIgnoring(game.Scene,origin,-Vector3.UnitY,out var hit,plant.Probe*2+plant.FootHeight,
+        float probe=plant.Probe*(modelScale??1), height=plant.FootHeight*(modelScale??1);
+        if (!(probe>0)) return;
+        var origin=point+Vector3.UnitY*probe;
+        if (!Physics.RaycastIgnoring(game.Scene,origin,-Vector3.UnitY,out var hit,probe*2+height,
             plant.Layers,false,owner) || hit.Normal.Y<.35f) return;
-        var target=Vector3.Transform(hit.Point+Vector3.UnitY*plant.FootHeight,inverse);
+        var contact=hit.Point+Vector3.UnitY*height;
+        float weight=plant.Weight;
+        if (modelScale.HasValue)
+        {
+            // Fade out as the foot lifts, so a step or jump is not pinned.
+            float t=Math.Clamp(((point.Y-contact.Y)/probe-.15f)/.85f,0,1);
+            weight*=1-t*t*(3-2*t);
+            if (weight<=1e-4f) return;
+        }
+        var target=Vector3.Transform(contact,inverse);
         var normal=Vector3.TransformNormal(hit.Normal,inverse);
         var align=FromToRotation(Vector3.TransformNormal(Vector3.UnitY,inverse),normal);
         Quaternion? angle=Matrix4x4.Decompose(c,out _,out var rot,out _) ? align*rot : null;
         var pole=b.Translation+(b.Translation-(a.Translation+c.Translation)*.5f)*2;
-        SolveTwoBoneIk(ref a,ref b,ref c,target,pole,angle,plant.Weight);
+        SolveTwoBoneIk(ref a,ref b,ref c,target,pole,angle,weight);
         PropagateBoneDelta(hip,frameNodeWorld[hip],a,mid);
         PropagateBoneDelta(mid,frameNodeWorld[mid],b,tip);
         PropagateBoneDelta(tip,frameNodeWorld[tip],c);
@@ -249,11 +267,14 @@ public sealed partial class AnimatorComponent
         foreach(var s in rig.Springs)
         {
             if(!root!.NodesByName.TryGetValue(s.Bone,out int tip)) continue;
-            int parent=root.Parents[tip];
+            int parent=s.LocalTail==null?root.Parents[tip]:tip;
             if(parent<0) continue;
             var old=frameNodeWorld[parent];
             var pivot=Vector3.Transform(old.Translation,owner.World);
-            var goal=Vector3.Transform(frameNodeWorld[tip].Translation,owner.World);
+            var localTip=s.LocalTail is {} tail ? new Vector3(tail.X,tail.Y,tail.Z) : Vector3.Zero;
+            var endpoint=Vector3.Transform(localTip,frameNodeWorld[tip]);
+            var animated=Vector3.Transform(localTip,copy[tip]);
+            var goal=Vector3.Transform(endpoint,owner.World);
             var rest=goal-pivot;
             float length=rest.Length();
             if(length<1e-5f) continue;
@@ -272,7 +293,7 @@ public sealed partial class AnimatorComponent
                     float gap=side.Length();
                     if(gap>1e-6f)
                     {
-                        float spacing=Vector3.TransformNormal(copy[tip].Translation-neighbor.Bind,owner.World).Length();
+                        float spacing=Vector3.TransformNormal(animated-neighbor.Bind,owner.World).Length();
                         p.Position-=side*((gap-spacing)/gap*.5f);
                     }
                 }
@@ -302,9 +323,9 @@ public sealed partial class AnimatorComponent
                 }
                 p.Velocity-=hit.Normal*Math.Min(0,Vector3.Dot(p.Velocity,hit.Normal));
             }
-            if(s.ClothGroup.Length>0) cloth[s.ClothGroup]=(p.Position,copy[tip].Translation);
+            if(s.ClothGroup.Length>0) cloth[s.ClothGroup]=(p.Position,animated);
             var target=Vector3.Transform(p.Position,inverse);
-            var turn=FromToRotation(frameNodeWorld[tip].Translation-old.Translation,target-old.Translation);
+            var turn=FromToRotation(endpoint-old.Translation,target-old.Translation);
             PropagateBoneDelta(parent,old,old*Around(old.Translation,turn));
         }
     }

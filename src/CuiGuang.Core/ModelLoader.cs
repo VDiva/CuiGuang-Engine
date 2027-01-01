@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Numerics;
+using CuiGuang.Runtime;
 using SharpGLTF.Schema2;
 using SharpGLTF.Validation;
 
@@ -51,8 +52,7 @@ public static class ModelLoader
         catch (System.Text.Json.JsonException) { return null; }
     }
 
-    // The engine modulates albedo by a scalar emission. Recover that scalar
-    // exactly for our own files and approximate a separately tinted glTF glow.
+    // Legacy previews use scalar emission. Imported slots also carry independent linear RGB.
     internal static float ReadEmission(SharpGLTF.Schema2.Material? material, Vector4 baseColor)
     {
         if (material?.Extras is System.Text.Json.Nodes.JsonObject extras &&
@@ -66,17 +66,40 @@ public static class ModelLoader
         return Math.Clamp(peak * channel.GetFactor("EmissiveStrength") / Math.Max(.001f, albedo), 0, 16);
     }
 
+    internal static ModelRoot ReadGltf(string path, ValidationMode validation)
+    {
+        if (GameFiles.RootFor(path) is not { } root)
+            return ModelRoot.Load(path, new ReadSettings { Validation = validation });
+
+        // External buffers and textures can live in sibling folders inside the same package.
+        var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        var context = ReadContext.Create(uri =>
+        {
+            string name = Uri.UnescapeDataString(uri);
+            if (Path.IsPathRooted(name) || name.Contains(':'))
+                throw new InvalidDataException("glTF 外部引用必须位于游戏资源包内。");
+            string target = Path.GetFullPath(name, folder);
+            string relative = Path.GetRelativePath(root, target).Replace('\\','/');
+            if (!RuntimeAssets.IsRuntimePath(relative) || !GameFiles.IsPacked(target))
+                throw new InvalidDataException("glTF 外部引用必须位于游戏资源包内。");
+            return new ArraySegment<byte>(GameFiles.ReadAllBytes(target));
+        });
+        context.Validation = validation;
+        using var input = GameFiles.OpenRead(path);
+        return context.ReadSchema2(input);
+    }
+
     static void LoadGltf(string path, GameObject obj, DecodeImage? decode, out bool repaired, out int missing, out int clips)
     {
         ModelRoot model;
         repaired = false;
-        try { model = ModelRoot.Load(path); }
+        try { model = ReadGltf(path, ValidationMode.Strict); }
         catch (DataException e) when (e.Message.Contains(" TANGENT[", StringComparison.Ordinal) ||
                                       e.Message.Contains(" NORMAL[", StringComparison.Ordinal))
         {
             // Some exporters emit zero tangents at degenerate UVs. Never edit the user's file
             // or bypass validation. The serializer also validates the repaired asset.
-            model = ModelRoot.Load(path, new ReadSettings { Validation = ValidationMode.TryFix });
+            model = ReadGltf(path, ValidationMode.TryFix);
             if (model.LogicalAnimations.Count == 0) model.WriteGLB();
             repaired = true;
         }
@@ -88,8 +111,38 @@ public static class ModelLoader
             var animator = obj.Add(new AnimatorComponent { Data = model.WriteGLB().ToArray() });
             animator.UseImportedModel(model);
         }
+        ModelPhysics.Apply(model, obj);
         Dictionary<SharpGLTF.Schema2.Image, TextureMap?> images = [];
         Dictionary<(TextureMap?, TextureMap?, float), TextureMap> packedMaps = [];
+        Dictionary<(TextureMap?, Vector3), TextureMap> emissionMaps = [];
+        (TextureMap? Map,float Strength) ImportGlow(SharpGLTF.Schema2.Material? source, MaterialChannel? channel)
+        {
+            if (channel == null || source?.Extras is System.Text.Json.Nodes.JsonObject extras &&
+                extras["cuiguangEmission"] != null) return (null,-1);
+            var c=channel.Value.Color;
+            float peak=Math.Max(c.X,Math.Max(c.Y,c.Z));
+            if (!(peak>0)) return (null,-1);
+            var tint=new Vector3(c.X,c.Y,c.Z)/peak;
+            float strength=Math.Min(65504,peak*channel.Value.GetFactor("EmissiveStrength"));
+            var map=Decode(channel);
+            if (emissionMaps.TryGetValue((map,tint),out var cached)) return (cached,strength);
+            byte[] src=map?.Bgra ?? [255,255,255,255];
+            byte[] dst=new byte[src.Length];
+            static byte Linear(byte value,float gain)
+            {
+                float x=value/255f;
+                float linear=x<=.04045f ? x/12.92f : MathF.Pow((x+.055f)/1.055f,2.4f);
+                return (byte)Math.Clamp((int)MathF.Round(linear*gain*255),0,255);
+            }
+            for (int i=0;i<src.Length;i+=4)
+            {
+                dst[i]=Linear(src[i],tint.Z); dst[i+1]=Linear(src[i+1],tint.Y);
+                dst[i+2]=Linear(src[i+2],tint.X); dst[i+3]=255;
+            }
+            var result=new TextureMap("glTF Emission",map?.Width ?? 1,map?.Height ?? 1,dst);
+            emissionMaps.Add((map,tint),result);
+            return (result,strength);
+        }
         TextureMap? Decode(MaterialChannel? channel)
         {
             var image = channel?.Texture?.PrimaryImage;
@@ -120,9 +173,23 @@ public static class ModelLoader
                 var mr = prim.Material?.FindChannel("MetallicRoughness");
                 var normal = prim.Material?.FindChannel("Normal");
                 var occlusion = prim.Material?.FindChannel("Occlusion");
-                int texCoord = new[] { baseColor, normal, mr, occlusion }
+                var emissive = prim.Material?.FindChannel("Emissive");
+                int texCoord = new[] { baseColor, normal, mr, occlusion, emissive }
                     .FirstOrDefault(c => c?.Texture != null)?.TextureCoordinate ?? 0;
                 var uv = prim.GetVertexAccessor("TEXCOORD_" + texCoord)?.AsVector2Array();
+                int extraIndex = -1;
+                MaterialSlot.SecondaryMaps uvFlags=0;
+                void ChannelUV(MaterialChannel? channel, MaterialSlot.SecondaryMaps flag)
+                {
+                    if (channel?.Texture == null || channel.Value.TextureCoordinate == texCoord) return;
+                    if (extraIndex==-1) extraIndex=channel.Value.TextureCoordinate;
+                    if (extraIndex==channel.Value.TextureCoordinate) uvFlags|=flag;
+                }
+                ChannelUV(normal,MaterialSlot.SecondaryMaps.Normal);
+                ChannelUV(occlusion,MaterialSlot.SecondaryMaps.Occlusion);
+                ChannelUV(mr,MaterialSlot.SecondaryMaps.MetallicRoughness);
+                ChannelUV(emissive,MaterialSlot.SecondaryMaps.Emissive);
+                var extraUV = extraIndex<0 ? null : prim.GetVertexAccessor("TEXCOORD_" + extraIndex)?.AsVector2Array().ToArray();
                 var albedo = baseColor?.Color ?? Vector4.One;
                 var vertices = new Vertex[p.Count];
                 static float Gamma(float v) => MathF.Pow(Math.Clamp(v, 0, 1), 1 / 2.2f);
@@ -158,9 +225,12 @@ public static class ModelLoader
                 var toon = ReadToon(prim.Material);
                 if (prim.Material is { } imported)
                 {
+                    var glow = ImportGlow(imported,emissive);
                     obj.MaterialSlots[obj.Meshes.Count] = new()
                     {
                         Toon = toon,
+                        EmissionMap = glow.Map, Emission = glow.Strength,
+                        SecondaryUV = extraUV, UseSecondaryUV = extraUV == null ? 0 : uvFlags,
                         Normal = normalMap, NormalStrength = Factor(normal), Orm = orm,
                         AlphaMode = imported.Alpha switch
                         {
@@ -193,16 +263,19 @@ public static class ModelLoader
         var joints = prim.GetVertexAccessor("JOINTS_0")?.AsVector4Array();
         var weights = prim.GetVertexAccessor("WEIGHTS_0")?.AsVector4Array();
         if (joints == null || weights == null || joints.Count != count || weights.Count != count) return null;
+        var extraJoints = prim.GetVertexAccessor("JOINTS_1")?.AsVector4Array();
+        var extraWeights = prim.GetVertexAccessor("WEIGHTS_1")?.AsVector4Array();
+        bool extra = extraJoints?.Count == count && extraWeights?.Count == count;
         byte[]? mask = null;
         for (int i = 0; i < count; i++)
         {
             var ids = joints[i];
             var w = weights[i];
             float head = 0;
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < (extra ? 8 : 4); k++)
             {
-                int id = (int)ids[k];
-                if ((uint)id < heads.Length && heads[id]) head += w[k];
+                int id = (int)(k < 4 ? ids[k] : extraJoints![i][k - 4]);
+                if ((uint)id < heads.Length && heads[id]) head += k < 4 ? w[k] : extraWeights![i][k - 4];
             }
             byte value = (byte)MathF.Round(Math.Clamp(head, 0, 1) * 255);
             if (value != 0) (mask ??= new byte[count])[i] = value;
@@ -262,7 +335,7 @@ public static class ModelLoader
             vertices.Add(new(points[a], c < 0 ? Vector3.Zero : Unit(normals[c]), Vector4.One, b < 0 ? default : uvs[b]));
             return vertices.Count - 1;
         }
-        foreach (var line in File.ReadLines(path))
+        foreach (var line in GameFiles.ReadLines(path))
         {
             var parts = line.Split('#')[0].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length < 3) continue;

@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace CuiGuang.Player;
 
@@ -166,6 +168,42 @@ internal sealed partial class NativeWindow : IDisposable
     public static void Wait(int milliseconds) =>
         MsgWaitForMultipleObjectsEx(0, 0, (uint)Math.Max(1, milliseconds), 0x04ff, 4);
 
+    SafeWaitHandle? frameTimer;
+    bool timerUnavailable;
+    double armedDeadline;
+
+    // An integer millisecond timeout can slip past the next refresh on systems
+    // with a coarse clock. Use a one-shot timer only for visible, capped games.
+    // Input still wakes the message pump without restarting the frame budget.
+    public unsafe void WaitForFrame(Stopwatch clock, double deadline)
+    {
+        if (!timerUnavailable)
+        {
+            const uint highResolution = 2, synchronizeAndModify = 0x100002;
+            frameTimer ??= CreateWaitableTimerExW(0, 0, highResolution, synchronizeAndModify);
+            double left = deadline - clock.Elapsed.TotalSeconds;
+            if (left <= 0) return;
+            long relative = -(long)Math.Ceiling(left * TimeSpan.TicksPerSecond);
+            if (!frameTimer.IsInvalid && (armedDeadline == deadline ||
+                SetWaitableTimer(frameTimer, in relative, 0, 0, 0, false)))
+            {
+                armedDeadline = deadline;
+                nint handle = frameTimer.DangerousGetHandle();
+                uint result = MsgWaitForMultipleObjectsEx(1, (nint)(&handle), (uint)(left * 1000) + 16, 0x04ff, 4);
+                GC.KeepAlive(frameTimer);
+                if (result == 1) return; // The timer remains armed while messages are dispatched.
+                armedDeadline = 0;
+                if (result != uint.MaxValue) return;
+            }
+            // Older Windows versions do not support CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+            timerUnavailable = true;
+            frameTimer.Dispose();
+            frameTimer = null;
+        }
+        double remaining = deadline - clock.Elapsed.TotalSeconds;
+        if (remaining > 0) Wait((int)(remaining * 1000));
+    }
+
     static readonly string?[] KeyNames = BuildKeyNames();
     static string?[] BuildKeyNames()
     {
@@ -239,6 +277,7 @@ internal sealed partial class NativeWindow : IDisposable
 
     public void Dispose()
     {
+        frameTimer?.Dispose();
         if (Handle != 0) DestroyWindow(Handle);
         Handle = 0;
         UnregisterClassW(className, instance);

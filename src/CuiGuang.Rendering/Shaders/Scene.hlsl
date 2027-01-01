@@ -34,7 +34,7 @@ cbuffer Frame : register(b0)
     float4 TileScale;
     uint4 TileLights[72];
     float4 PipelineStyle; // x: lightweight shadows, y: filmic, z: cel shading, w: cel wave depth
-    float4 ViewMode;      // x: SceneViewMode (0 lit, 1 unlit, 2 world normals), y: external background, z: ink radius in pixels
+    float4 ViewMode;      // x: SceneViewMode, y: external background, z: ink radius, w: specular AA
 };
 cbuffer ObjectData : register(b1)
 {
@@ -55,10 +55,16 @@ cbuffer ObjectData : register(b1)
     float4 BakeOrigin, BakeScale, ProbeAmbient;
     float4 Toon; // material kind, shadow threshold, feather, highlight
     float4 ToonShade, ToonDeepShade; // sRGB multipliers, w: use custom color
+    float4 SurfaceMotion; // sin, cos - 1, project world XZ, dissolve threshold
+    float4 SurfaceGlow;   // rim strength, exponent, pulse, independent emission map
+    float4 CoatParams, ScatterParams, DetailParams, GlassParams, RimParams, DisplayParams, LayerMaps;
+    float4 UvFlags;
 };
+Texture2D<float4> EmissionMap : register(t28);
 // Mirrors ToonMaterialKind. Zero selects the unmodified generic path.
 static const float TOON_SKIN = 2, TOON_FACE = 3, TOON_HAIR = 4, TOON_CLOTH = 5, TOON_METAL = 6;
 Buffer<float> HeadWeights : register(t27);
+Buffer<float2> SecondaryUV : register(t71);
 struct Pose
 {
     row_major float4x4 World;
@@ -82,7 +88,23 @@ Texture2D<float4> NearReflectors : register(t19);
 Texture2D<float4> FarReflectors : register(t20);
 Texture2DArray<float> LocalShadowMap : register(t14);
 Texture2D<float4> LightAtlas : register(t25);
-Texture2D<float4> ReflectionProbe : register(t26);
+cbuffer LightQuality : register(b5)
+{
+    float4 ProbeCounts; // sky, automatic probes, reflection boxes, SH volumes
+    float4 SkySH[9];
+    float4 LightAxes[128]; // local right and up, w is half extent for a rectangular emitter
+    float4 ProbeGrid[32];
+    float4 ReflectionBoxes[24];
+    float4 ProbeVolumes[12];
+    float4 VolumeSH[1500]; // 4 volumes x 125 samples x 3 colour channels
+};
+Texture2DArray<float4> SpecularAtlas : register(t40);
+Texture2D<float2> EnvironmentBRDF : register(t41);
+Texture2D<float4> LightCookie0 : register(t42);
+Texture2D<float4> LightCookie1 : register(t43);
+Texture2D<float4> LightCookie2 : register(t44);
+Texture2D<float4> LightCookie3 : register(t45);
+SamplerState ProbeSampler : register(s5);
 
 struct Vertex
 {
@@ -101,6 +123,7 @@ struct Surface
     float2 UV : TEXCOORD3;
     float Compression : TEXCOORD4;
     float FaceWeight : TEXCOORD5;
+    float2 UV2 : TEXCOORD6;
     float WaterClip : SV_ClipDistance0;
 };
 struct SceneOutput
@@ -126,6 +149,117 @@ float3 environment(float3 direction, float roughness)
                        acos(clamp(direction.y,-1,1)) * .31830989);
     uv.y = clamp(uv.y,.0005,.9995);
     return Panorama.SampleLevel(BaseColorSampler,uv,roughness * max(0,SceneFlags.x-2)).rgb;
+}
+
+float3 skyDirection(float3 d)
+{
+    return float3(Sky.y*d.x-Sky.x*d.z, d.y, Sky.x*d.x+Sky.y*d.z);
+}
+
+float3 skyIrradiance(float3 d)
+{
+    return max(0, SkySH[0].rgb + SkySH[1].rgb*d.x + SkySH[2].rgb*d.y + SkySH[3].rgb*d.z +
+        SkySH[4].rgb*(d.x*d.y) + SkySH[5].rgb*(d.y*d.z) + SkySH[6].rgb*(d.z*d.x) +
+        SkySH[7].rgb*(d.x*d.x-d.y*d.y) + SkySH[8].rgb*(3*d.z*d.z-1));
+}
+
+float3 prefiltered(float3 d, float rough, uint layer)
+{
+    float2 uv = float2(.5+atan2(d.x,-d.z)*.15915494, acos(clamp(d.y,-1,1))*.31830989);
+    return SpecularAtlas.SampleLevel(ProbeSampler,float3(uv,layer),rough*5).rgb;
+}
+
+float regionWeight(float3 delta, float4 halfSize, float gain)
+{
+    float3 edge = halfSize.xyz-abs(delta);
+    return gain*smoothstep(0,halfSize.w,min(edge.x,min(edge.y,edge.z)));
+}
+
+// At equal priority all overlapping boxes blend continuously. The residual weight
+// passes to lower-priority regions and then the global environment.
+float localEnvironment(float3 p, float3 n, float3 r, float rough, inout float3 ambient, inout float3 env)
+{
+    [branch] if (ProbeCounts.y>0)
+    {
+        float3 a=0, e=0;
+        float total=0;
+        [loop] for (uint i=0;i<(uint)ProbeCounts.y;i++)
+        {
+            float3 delta=p-ProbeGrid[2*i].xyz;
+            float w=rcp(.04+dot(delta,delta));
+            w*=w;
+            a+=ProbeGrid[2*i+1].rgb*w;
+            e+=prefiltered(r,rough,1+i)*w;
+            total+=w;
+        }
+        ambient=lerp(ambient,a/max(total,1e-20),ProbeGrid[0].w);
+        env=lerp(env,e/max(total,1e-20),ProbeGrid[0].w);
+    }
+    float3 sum=0;
+    float weights=0, priority=0, remaining=1;
+    float3 layers=0;
+    [loop] for (uint j=0;j<(uint)ProbeCounts.z;j++)
+    {
+        float4 center=ReflectionBoxes[3*j], extents=ReflectionBoxes[3*j+1];
+        float2 options=ReflectionBoxes[3*j+2].xy;
+        float3 delta=p-center.xyz;
+        float w=regionWeight(delta,extents,center.w);
+        if (w<=0) continue;
+        if (weights>0 && priority!=options.y)
+        {
+            layers+=remaining*sum/max(1,weights);
+            remaining*=1-saturate(weights);
+            if (remaining<=0) break;
+            weights=0; sum=0;
+        }
+        priority=options.y;
+        float3 ray=r;
+        if (options.x>0)
+        {
+            float3 t=(extents.xyz-delta*sign(r))/max(abs(r),.000001);
+            ray=normalize(delta+r*min(t.x,min(t.y,t.z)));
+        }
+        sum+=prefiltered(ray,rough,17+j)*w;
+        weights+=w;
+    }
+    env=layers+remaining*(sum/max(1,weights)+(1-saturate(weights))*env);
+    float coverage=1-remaining*(1-saturate(weights));
+    sum=0; weights=0; remaining=1; layers=0;
+    [loop] for (uint k=0;k<(uint)ProbeCounts.w;k++)
+    {
+        float4 center=ProbeVolumes[3*k], extents=ProbeVolumes[3*k+1];
+        float2 params=ProbeVolumes[3*k+2].xy;
+        float3 delta=p-center.xyz;
+        float w=regionWeight(delta,extents,center.w);
+        if (w<=0) continue;
+        if (weights>0 && priority!=params.y)
+        {
+            layers+=remaining*sum/max(1,weights);
+            remaining*=1-saturate(weights);
+            if (remaining<=0) break;
+            weights=0; sum=0;
+        }
+        priority=params.y;
+        uint grid=(uint)params.x;
+        float3 at=saturate(.5+.5*delta/extents.xyz)*(grid-1);
+        uint3 cell=min((uint3)at,grid-2);
+        float3 blend=at-cell;
+        float3 light=0;
+        [loop] for (uint corner=0;corner<8;corner++)
+        {
+            uint3 offset=(corner>>uint3(0,1,2))&1;
+            uint3 ijk=cell+offset;
+            float3 factor=lerp(1-blend,blend,offset);
+            uint index=3*(125*k+ijk.x+grid*(ijk.y+grid*ijk.z));
+            float4 basis=float4(n,1);
+            light+=float3(dot(basis,VolumeSH[index]),dot(basis,VolumeSH[index+1]),
+                dot(basis,VolumeSH[index+2]))*(factor.x*factor.y*factor.z);
+        }
+        sum+=max(0,light)*w;
+        weights+=w;
+    }
+    ambient=layers+remaining*(sum/max(1,weights)+(1-saturate(weights))*ambient);
+    return coverage;
 }
 
 float3 display(float3 c)
@@ -306,6 +440,7 @@ float3 toneMap(float3 c)
 }
 
 // CG_WEATHER_FUNCTIONS
+// CG_RENDER_QUALITY
 
 SceneOutput PSSky(SkyVertex input)
 {
@@ -337,6 +472,7 @@ SceneOutput PSSky(SkyVertex input)
 #endif
     }
     if (ViewMode.x < .5 && Background.w < .5) sky = weatherSky(sky,r);
+    [branch] if (ViewMode.x < .5 && Background.w < .5 && AirProfile.w>0) sky = qualitySky(sky,r);
     // Front/back orthographic views use the sprite plane. Orthographic
     // input.Ray contains a per-pixel world offset, not a view direction.
     if (Flags.z > .5 && EyeAxis.w > .5 && abs(r.z) > .999)
@@ -364,13 +500,33 @@ struct ShadowVertex
     float4 Color : COLOR;
     float3 WorldPos : TEXCOORD1;
 };
+float2 materialUV(float2 uv, float3 position)
+{
+    if (SurfaceMotion.z > .5) uv = position.xz;
+    float2 delta = uv - .5;
+    uv += delta * SurfaceMotion.y + float2(-delta.y, delta.x) * SurfaceMotion.x;
+    return uv * UVTransform.xy + UVTransform.zw;
+}
+
+float dissolveEdge(float2 uv)
+{
+    [branch] if (SurfaceMotion.w > 0)
+    {
+        float threshold = SurfaceMotion.w;
+        float d = noise(uv * 17) * .73 + noise(uv * 55) * .27 - threshold;
+        clip(d - .00001);
+        return 1 - smoothstep(0, .045, d);
+    }
+    return 0;
+}
+
 ShadowVertex shadowVertex(Vertex v, float4x4 world, float4x4 light)
 {
     ShadowVertex o;
     float4 p = mul(float4(framePosition(v),1), world);
     o.WorldPos = p.xyz;
     o.Position = mul(p, light);
-    o.UV = v.UV * UVTransform.xy + UVTransform.zw;
+    o.UV = materialUV(v.UV,p.xyz);
     o.Color = saturate(v.Color);
     o.Color.a = saturate(v.Color.a * Tint.a);
     return o;
@@ -378,6 +534,7 @@ ShadowVertex shadowVertex(Vertex v, float4x4 world, float4x4 light)
 
 void PSShadowMask(ShadowVertex s)
 {
+    dissolveEdge(s.UV);
     float alpha = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler,s.UV).a : 1;
     clip(s.Color.a * alpha - RenderFlags.y);
 }
@@ -396,6 +553,7 @@ float4 PSReflector(ShadowVertex s) : SV_TARGET
     n /= max(dot(abs(n),1.0),1e-12);
     float2 oct = n.z < 0 ? octFold(n.xy) : n.xy;
     float4 tex = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler,s.UV) : 1;
+    dissolveEdge(s.UV);
     clip(s.Color.a * tex.a - RenderFlags.y);
     float metal = saturate(Material.y);
     if (ObjectFlags.w > 0) metal *= PackedORM.Sample(BaseColorSampler,s.UV).b;
@@ -425,6 +583,7 @@ ShadowVertex VSFarShadowBatch(Vertex v, uint id : SV_InstanceID)
     return shadowVertex(v,Instances[id].World,FarLightViewProjection);
 }
 
+// CG_GRAPH_PROGRAM
 Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instanceTint, uint vertexId)
 {
     Surface o;
@@ -436,6 +595,10 @@ Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instance
     [branch] if (Swell.w > 0) spacing=oceanCoordinates(v,world);
     float4 p = mul(float4(framePosition(v),1), world);
     o.Normal = mul(float4(v.Normal,0), normal).xyz;
+#ifdef CG_VERTEX_OFFSET
+    CgValues graph = CgEvaluate(materialUV(v.UV,p.xyz),p.xyz,normalize(o.Normal),normalize(CameraTime.xyz-p.xyz));
+    p.xyz += graph.offsetWS;
+#endif
     [branch] if (Swell.w > 0)
     {
         float3 wave = 0;
@@ -465,7 +628,9 @@ Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instance
     o.WorldPos = p.xyz;
     o.Color = float4(fromSRGB(saturate(v.Color.rgb)) * fromSRGB(saturate(instanceTint.rgb)), saturate(v.Color.a * instanceTint.a));
     o.LocalPos = surfaceCoordinates(v,world);
-    o.UV = v.UV * UVTransform.xy + UVTransform.zw;
+    o.UV = materialUV(v.UV,p.xyz);
+    o.UV2 = o.UV;
+    [branch] if (any(UvFlags>0)) o.UV2=materialUV(SecondaryUV[vertexId],p.xyz);
     return o;
 }
 
@@ -484,9 +649,17 @@ StructuredBuffer<Bone> Palette : register(t13);
 Vertex skinVertex(Vertex v, uint id)
 {
     Influence inf = Influences[id];
-    float4x4 m = Palette[inf.joints.x].transform * inf.weights.x;
+    float4x4 m = Palette[inf.joints.x & 0x7fffffffu].transform * inf.weights.x;
     [unroll] for (int i=1; i<4; i++)
         if (inf.weights[i] > 0) m += Palette[inf.joints[i]].transform * inf.weights[i];
+    [branch] if ((inf.joints.x & 0x80000000u) != 0)
+    {
+        uint count, stride;
+        Influences.GetDimensions(count, stride);
+        Influence more = Influences[id + count / 2];
+        [unroll] for (int j=0; j<4; j++)
+            if (more.weights[j] > 0) m += Palette[more.joints[j]].transform * more.weights[j];
+    }
     v.Position = mul(float4(v.Position,1),m).xyz;
     // Inverse-transpose up to a uniform scale. Preserve the determinant sign
     // for mirrored or non-uniform bone scaling, as in the CPU implementation.
@@ -542,12 +715,35 @@ float visibility(float3 p, float nl)
     [branch] if (split >= 1) return distantVisibility(p,nl);
     if (edge > 1) return 1;
     float depth = pos.z - max(.00006, (1-nl)*.0003);
-    [branch] if (PipelineStyle.x > .5)
+    [branch] if (PipelineStyle.x > .5 || CloudProfile.w >= 1.5)
     {
         // One hardware-filtered comparison instead of the five-tap shadow kernel.
         float nearVis = ShadowMap.SampleCmpLevelZero(ShadowSampler,uv,depth);
         if (split > 0) return lerp(nearVis,distantVisibility(p,nl),split);
         return nearVis;
+    }
+    // Contact-hardening PCF. Measure blocker separation in the near orthographic
+    // depth map, then widen the penumbra only on receivers far from their casters.
+    [branch] if (PipelineStyle.y>.5 && CloudProfile.w < .5)
+    {
+        float separation=0, blockers=0;
+        float2 disk=float2(1,0);
+        [unroll] for (int k=0;k<6;k++)
+        {
+            float gap=depth-ShadowMap.SampleLevel(PostSampler,uv+disk*(2.5*Flags.x),0);
+            if (gap>.00045) { separation+=gap; blockers+=1; }
+            disk=float2(.5*disk.x-.8660254*disk.y,.8660254*disk.x+.5*disk.y);
+        }
+        float radius=Flags.x*(1+min(3.8,36*separation/max(1,blockers)));
+        float filtered=0;
+        disk=float2(.96126,.27564);
+        [unroll] for (int j=0;j<12;j++)
+        {
+            float2 offset=disk*radius*sqrt((j+.5)/12);
+            filtered+=ShadowMap.SampleCmpLevelZero(ShadowSampler,uv+offset,depth);
+            disk=float2(-.73737*disk.x-.67549*disk.y,.67549*disk.x-.73737*disk.y);
+        }
+        return lerp(filtered/12,split>0 ? distantVisibility(p,nl) : 1,split);
     }
     float2 o = Flags.x * float2(.38, 1.12);
     float vis = ShadowMap.SampleCmpLevelZero(ShadowSampler, uv, depth) * 2;
@@ -575,12 +771,16 @@ float3 gatherSun(float3 q, float3 n, float4x4 light, float texel,
     float2 center = q.xy*float2(.5,-.5)+.5;
     float3 irradiance = 0;
     // A fixed golden-angle spiral in light space stays still as the camera moves.
-    const int count = 24;
+    // Use the full disk in every mode. Each tap represents 1, 2 or 3 of
+    // the original radial sectors, with the same phase in both cascades.
+    int count = CloudProfile.w > 1.5 ? 8 : (CloudProfile.w > .5 ? 12 : 24);
+    float sectors = count == 8 ? 3.0 : (count == 12 ? 2.0 : 1.0);
     const float radius = 5;
+    float radialStep = (radius/24)*sectors;
     float2 dir = float2(.8,.6);
     [loop] for (int i = 0; i < count; ++i)
     {
-        float r = (i+.5)*(radius/count);
+        float r = (i+.5)*radialStep;
         float2 uv = center + dir * r * scale;
         dir = float2(-.737369*dir.x-.675490*dir.y,.675490*dir.x-.737369*dir.y);
         if (any(uv < 0) || any(uv >= 1)) continue;
@@ -591,19 +791,24 @@ float3 gatherSun(float3 q, float3 n, float4x4 light, float texel,
         float3 delta = x*d.x+y*d.y+z*(depth-q.z);
         float dist2 = max(dot(delta,delta),1e-5);
         float3 wi = delta*rsqrt(dist2);
+        // Keep all depth taps, but skip the reflector fetch and normal decode
+        // when the receiver cosine or the distance falloff is already zero.
+        float receiver = saturate(dot(n,wi)-.025);
+        [branch] if (receiver <= 0 || dist2 >= 49) continue;
         float4 data = reflectors.Load(at);
         float2 oct = data.zw*2-1;
         float3 source = float3(oct,1-abs(oct.x)-abs(oct.y));
         if (source.z < 0) source.xy = octFold(source.xy);
-        float cosine = saturate(dot(n,wi)-.025)*saturate(-dot(normalize(source),wi)-.025);
+        float cosine = receiver*saturate(-dot(normalize(source),wi)-.025);
         uint bits = (uint)round(data.x*255) | ((uint)round(data.y*255) << 8);
         float3 albedo = float3(bits >> 11,(bits >> 5) & 63,bits & 31)/float3(31,63,31);
-        // Sector area divided by pi. A finite footprint bounds near-field energy.
-        float area = 2*r*radius/count;
+        // Keep the near-field softening footprint fixed across modes.
+        // Scale integrated area only, so fewer samples don't darken the bounce.
+        float area = 2*r*radius/24;
         float weight = cosine * area/(dist2+area*.65) * saturate(1-dist2/49);
         irradiance += albedo*albedo*weight;
     }
-    return irradiance;
+    return irradiance * sectors;
 }
 
 float3 bouncedSun(float3 p, float3 n)
@@ -641,19 +846,32 @@ float3 directBRDF(float3 diffuse, float3 f0, float rough, float3 n, float3 v, fl
 }
 
 // Reconstruct tangents from gradients so OBJ/glTF meshes need no extra tangent vertex stream.
-float3 mappedNormal(Surface s, float3 n)
+float3 mappedNormal(Surface s, float3 n, float3 liveNormal)
 {
+    if (UvFlags.x>0) s.UV=s.UV2;
     float3 dx = ddx(s.WorldPos), dy = ddy(s.WorldPos);
     float2 du = ddx(s.UV), dv = ddy(s.UV);
     float det = du.x * dv.y - dv.x * du.y;
-    float3 map = NormalMap.Sample(BaseColorSampler,s.UV).xyz*2-1;
+    float3 map = ObjectFlags.z>0 ? NormalMap.Sample(MaterialSampler,s.UV).xyz*2-1 : float3(0,0,1);
+    map.xy *= ObjectFlags.z;
+#ifdef CG_GRAPH_NORMAL
+    map = liveNormal * 2-1;
+#endif
+    [branch] if (DetailParams.y>0)
+    {
+        float2 detailUV=s.UV*DetailParams.x;
+        float3 detail = (LayerMaps.y>0 ? DetailTexture.Sample(MaterialSampler,detailUV).xyz
+            : NormalMap.Sample(MaterialSampler,detailUV).xyz)*2-1;
+        map.xy += detail.xy*DetailParams.y;
+        map=normalize(map);
+    }
     float3 t = (dx * dv.y - dy * du.y) * sign(det);
     t -= n * dot(t,n);
     if (dot(t,t) < 1e-22) return n;
     t = normalize(t);
     float3 b = cross(n,t);
     b *= sign(dot(b,(dy * du.x - dx * dv.x) * sign(det)));
-    return normalize((t*map.x + b*map.y) * ObjectFlags.z + n*max(map.z,.001));
+    return normalize(t*map.x + b*map.y + n*max(map.z,.001));
 }
 
 float localVisibility(LocalLight source, float3 p, float3 d, float nl)
@@ -673,6 +891,19 @@ float localVisibility(LocalLight source, float3 p, float3 d, float nl)
     float2 uv = q.xy * float2(.5,-.5) + .5;
     float z = q.z - max(.000035, (1 - nl) * .00025);
     float2 stepUV = float2(.54,.33) * source.Shadow.y;
+    [branch] if (PipelineStyle.y>.5 || source.Shadow.w>0)
+    {
+        float radius=source.Shadow.y*(1.35+min(2,source.Shadow.w));
+        float2 disk=float2(1,0);
+        float filtered=0;
+        [unroll] for (int j=0;j<8;j++)
+        {
+            filtered+=LocalShadowMap.SampleCmpLevelZero(ShadowSampler,
+                float3(uv+disk*radius*sqrt((j+.5)/8),slice),z);
+            disk=float2(-.73737*disk.x-.67549*disk.y,.67549*disk.x-.73737*disk.y);
+        }
+        return filtered/8;
+    }
     return .5 * (LocalShadowMap.SampleCmpLevelZero(ShadowSampler,float3(uv+stepUV,slice),z) +
                  LocalShadowMap.SampleCmpLevelZero(ShadowSampler,float3(uv-stepUV,slice),z));
 }
@@ -685,7 +916,6 @@ struct SurfaceMaterial
     float4 Shade, DeepShade;
     float Face;
     float4 StaticAmbient;
-    float4 LocalReflection;
     float3 Base;
     float3 Normal;
     float Roughness;
@@ -693,6 +923,7 @@ struct SurfaceMaterial
     float AO;
     float3 Transmission;
     float Emission;
+    float3 IndependentGlow;
     float Kind;
     bool Selected;
 };
@@ -710,6 +941,17 @@ float3 celGlint(SurfaceMaterial m, float3 v, float3 l)
     float intensity = m.Cel.x > 0 ? 2*m.Cel.w : 1;
     if (m.Cel.x == TOON_CLOTH) intensity *= .22;
     return tint * (mask * gloss * smoothstep(.12,.78,gloss) * intensity * (1-m.Face));
+}
+
+float3 sampleCookie(uint id, float2 uv)
+{
+    if (any(uv<0) || any(uv>1)) return 0;
+    float4 cookie;
+    [branch] if (id==1) cookie=LightCookie0.SampleLevel(PostSampler,uv,0);
+    else if (id==2) cookie=LightCookie1.SampleLevel(PostSampler,uv,0);
+    else if (id==3) cookie=LightCookie2.SampleLevel(PostSampler,uv,0);
+    else cookie=LightCookie3.SampleLevel(PostSampler,uv,0);
+    return cookie.rgb*cookie.a;
 }
 
 float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
@@ -748,8 +990,32 @@ float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
             float att = fade*fade / max(.05,d2);
             if (source.AxisOuter.w > -1)
                 att *= smoothstep(source.AxisOuter.w,source.RadianceInner.w,dot(-l,source.AxisOuter.xyz));
+            [branch] if (source.Shadow.z>0 && att>0)
+            {
+                float c=source.AxisOuter.w;
+                float radius=max(.00001,dot(-d,source.AxisOuter.xyz)*sqrt(saturate(1-c*c))/max(.0001,c));
+                float2 uv=.5+.5*float2(dot(-d,LightAxes[2*i].xyz),dot(d,LightAxes[2*i+1].xyz))/radius;
+                source.RadianceInner.rgb*=sampleCookie((uint)source.Shadow.z,uv);
+            }
             [branch] if (source.Shadow.x > 0 && att > 0)
                 att *= localVisibility(source,p,d,dot(l,n));
+            // Four-point Gaussian quadrature over the emitting plane. Preserve
+            // integrated intensity as the artist changes the rectangle's size.
+            [branch] if (source.Shadow.w>0 && !cel)
+            {
+                float4 right=LightAxes[2*i], up=LightAxes[2*i+1];
+                float3 integrated=0;
+                [unroll] for (uint k=0;k<4;k++)
+                {
+                    float3 ray=d+.57735027*(right.xyz*right.w*((k&1)!=0?1:-1)+up.xyz*up.w*((k&2)!=0?1:-1));
+                    float distance2=max(.000001,dot(ray,ray));
+                    ray*=rsqrt(distance2);
+                    float weight=saturate(dot(-ray,source.AxisOuter.xyz))/max(.05,distance2);
+                    integrated+=directBRDF(diffuse,f0,m.Roughness,n,v,ray)*weight;
+                }
+                sum+=integrated*source.RadianceInner.rgb*(.25*att*max(.05,d2));
+                continue;
+            }
             [branch] if (cel)
             {
                 // Keep the lamp's hue and distance falloff, with a soft limit
@@ -766,12 +1032,16 @@ float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
     return sum;
 }
 
+// CG_VISUAL_COMPONENTS
 SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
 {
     SurfaceMaterial result = (SurfaceMaterial)0;
     nl = 0;
+    [branch] if(DisplayParams.z>0) s.UV=reliefUV(s,v);
     float4 texSample;
-    if (RenderFlags.z > 1.5)
+    if (RenderFlags.z > .5 && Swell.z == 0 && SpriteAmbient.w > 0)
+        texSample = ObjectFlags.y > .5 ? BaseColorTexture.SampleLevel(SpritePoint,s.UV,0) : 1;
+    else if (RenderFlags.z > 1.5)
     {
         // Keep bilinear filtering inside each cell. Lower mip levels of
         // tightly packed atlases also contain colours from adjacent tiles.
@@ -780,8 +1050,20 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
         float2 uv = clamp(s.UV, cell + inset, cell + Grain.xy - inset);
         texSample = BaseColorTexture.SampleLevel(BaseColorSampler, uv, 0);
     }
+    else if(RenderFlags.z>.5)
+        texSample = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler,s.UV) : 1;
     else
-        texSample = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler, s.UV) : float4(1, 1, 1, 1);
+        texSample = ObjectFlags.y > .5 ? BaseColorTexture.Sample(MaterialSampler, s.UV) : float4(1, 1, 1, 1);
+#ifdef CG_GRAPH
+    CgValues graph = CgEvaluate(s.UV,s.WorldPos,normalize(s.Normal),v);
+#ifdef CG_GRAPH_COLOR
+    texSample.rgb = fromSRGB(saturate(graph.color));
+#endif
+#ifdef CG_GRAPH_ALPHA
+    texSample.a = saturate(graph.alpha);
+#endif
+#endif
+    float edgeGlow = dissolveEdge(s.UV);
     float3 base = s.Color.rgb * texSample.rgb;
     alpha = s.Color.a * texSample.a;
     bool transparent = RenderFlags.x > .5;
@@ -791,28 +1073,49 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
     }
     else
     {
-        clip(alpha - RenderFlags.y);
+        if (!useCoverage()) clip(alpha - RenderFlags.y);
     }
     if (RenderFlags.z > .5 || ViewMode.x == 1)
     {
         result.Base = base;
         result.Normal = normalize(s.Normal);
+        if (RenderFlags.z > .5) shadeSprite(s,result.Base,alpha,result.Normal);
+        else if (VisualCount.x > 0 && !surfaceIsWater())
+        {
+            float unusedRough = 1;
+            projectDecals(s.WorldPos,result.Normal,result.Base,unusedRough);
+        }
         return result;
     }
     float3 p = s.WorldPos;
     float3 n = normalize(s.Normal);
     if (dot(n,v) < 0) n = -n;
-    [branch] if (ObjectFlags.z > 0) n = mappedNormal(s,n);
+#ifdef CG_GRAPH_NORMAL
+    n = mappedNormal(s,n,graph.normalTS);
+#else
+    [branch] if (ObjectFlags.z > 0 || LayerMaps.y>0) n = mappedNormal(s,n,0);
+#endif
     nl = saturate(dot(n,SunIntensity.xyz));
     float rough = clamp(Material.x,.095,1), metal = saturate(Material.y);
     float materialAO = 1;
     [branch] if (ObjectFlags.w > 0)
     {
-        float3 orm = PackedORM.Sample(BaseColorSampler,s.UV).rgb;
+        float3 orm = PackedORM.Sample(MaterialSampler,UvFlags.z>0 ? s.UV2 : s.UV).rgb;
+        [branch] if(UvFlags.y!=UvFlags.z)
+            orm.r=PackedORM.Sample(MaterialSampler,UvFlags.y>0 ? s.UV2 : s.UV).r;
         materialAO = orm.r;
         rough = max(.095,rough * orm.g);
         metal *= orm.b;
     }
+    #ifdef CG_GRAPH_ROUGH
+        rough = clamp(graph.rough,.095,1);
+    #endif
+    #ifdef CG_GRAPH_METAL
+        metal = saturate(graph.metal);
+    #endif
+    #ifdef CG_GRAPH_AO
+        materialAO = saturate(graph.ao);
+    #endif
     [branch] if (!surfaceIsWater())
     {
         surfaceDetail(s.LocalPos,p,v,n,base,rough);
@@ -827,7 +1130,29 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
             float filter = smoothstep(10,40,length(CameraTime.xyz-p));
             rough = lerp(rough,min(rough,.25+rough*.15+.11*filter),wet);
         }
+        [branch] if (VisualCount.x > 0)
+        {
+            projectDecals(p,n,base,rough);
+            nl = saturate(dot(n,SunIntensity.xyz));
+        }
         weatherSurface(p,n,base,rough,metal);
+        [branch] if (DetailParams.z+DetailParams.w>0)
+        {
+            float snow=DetailParams.z*smoothstep(.25,.76,n.y+.28*(noise(p.xz*3)-.5));
+            base=lerp(base*(1-.28*DetailParams.w),float3(.81,.89,.97),snow);
+            rough=lerp(lerp(rough,min(rough,.14),DetailParams.w),.78,snow);
+            metal*=1-snow;
+        }
+        // Filter the GGX lobe in slope space before writing the G-buffer.
+        // Take derivatives on the original primitive, never across depth edges.
+        [branch] if (ViewMode.w > 0)
+        {
+            float3 dx = ddx(n), dy = ddy(n);
+            float variance = dot(dx,dx) + dot(dy,dy);
+            float a = rough * rough;
+            float kernel = min(.008, .16 * variance);
+            rough = kernel > 1e-8 ? sqrt(sqrt(saturate(a*a + kernel))) : rough;
+        }
     }
     result.Base = base;
     result.Normal = n;
@@ -835,7 +1160,19 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
     result.Metallic = metal;
     result.AO = materialAO;
     result.Transmission = Transmission.rgb;
-    result.Emission = Material.z;
+    result.Emission = Material.z * SurfaceGlow.z;
+    [branch] if (SurfaceGlow.w > .5)
+    {
+        result.IndependentGlow = EmissionMap.Sample(MaterialSampler,UvFlags.w>0 ? s.UV2 : s.UV).rgb * result.Emission;
+        result.Emission = 0;
+    }
+#ifdef CG_GRAPH_EMISSION
+    result.IndependentGlow = max(graph.emission,0)*SurfaceGlow.z;
+    result.Emission = 0;
+#endif
+    [branch] if (SurfaceGlow.x > 0)
+        result.Emission += SurfaceGlow.x * pow(1 - saturate(dot(n,v)), SurfaceGlow.y) * SurfaceGlow.z;
+    result.Emission += edgeGlow * 3;
     result.Kind = Material.w;
     result.Selected = ObjectFlags.x > .5;
     result.Cel = Toon;
@@ -946,16 +1283,30 @@ float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float 
         float skyMix = smoothstep(-.18-rough*.22,.03+rough*.32,refl.y);
         float3 env = lerp(float3(.06,.059,.063),float3(.66,.83,.98),skyMix);
         env += float3(1,.59,.232)*exp2(-abs(refl.y)*6);
-        [branch] if (SceneFlags.x > 0)
+        [branch] if (ProbeCounts.x>0)
+        {
+            ambient=skyIrradiance(skyDirection(n))*Sky.z;
+            env=prefiltered(skyDirection(refl),rough,0);
+            if (rough<.2) env=lerp(environment(refl,0),env,smoothstep(.04,.2,rough));
+            env*=Sky.z;
+        }
+        else if (SceneFlags.x > 0)
         {
             ambient = environment(n,.89)*Sky.z;
             env = environment(refl,rough)*Sky.z;
         }
+        float localWeight=0;
+        [branch] if (any(ProbeCounts.yzw>0)) localWeight=localEnvironment(p,n,refl,rough,ambient,env);
         ambient = lerp(ambient,m.StaticAmbient.rgb,m.StaticAmbient.a);
-        env = lerp(env,m.LocalReflection.rgb,m.LocalReflection.a);
         float edge = pow5(1 - saturate(dot(n,v)));
         float3 fresnel = f0 + (max(1-rough,f0) - f0) * edge;
         float3 IBL = diffuse * ambient + fresnel * env * (1 - .85*rough);
+        [branch] if (any(ProbeCounts.xy>0) || localWeight>0)
+        {
+            float2 brdf = EnvironmentBRDF.SampleLevel(PostSampler,float2(saturate(dot(n,v)),rough),0);
+            float3 spec = saturate(f0*brdf.x+brdf.y);
+            IBL = lerp(IBL,diffuse*(1-spec)*ambient + spec*env,saturate(ProbeCounts.x+ProbeCounts.y+localWeight));
+        }
         IBL *= (.74 + .26 * vis) * materialAO * Sky.w;
         float3 direct = directBRDF(diffuse,f0,rough,n,v,l);
         float3 sun = SunColor.rgb * SunIntensity.w;
@@ -976,7 +1327,7 @@ float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float 
     }
     [branch] if (SceneFlags.y > 0)
         color += localLighting(m,p,v,pixel);
-    color = surfaceAtmosphere(color,base,p,v,l,m.Kind,m.Emission,flow);
+    color = surfaceAtmosphere(color + m.IndependentGlow,base,p,v,l,m.Kind,m.Emission,flow);
     color = weatherHaze(color,p);
     if (m.Selected)
         color = lerp(color, fromSRGB(float3(1,.72,.32)), .048);
@@ -985,31 +1336,37 @@ float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float 
     return max(color,0);
 }
 
-SceneOutput PSMain(Surface s)
+SceneOutput shadeForward(Surface s, SurfaceMaterial m, float3 v, float alpha, float nl)
 {
     float3 p = s.WorldPos;
-    float3 v = EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p);
-    float alpha, nl;
-    SurfaceMaterial m = readMaterial(s,v,alpha,nl);
     SceneOutput output;
     [branch] if (ViewMode.x > .5 || RenderFlags.z > .5)
     {
         float3 rgb = ViewMode.x > 1.5 ? .5 + .5*m.Normal : m.Base;
+        if (ViewMode.x == 3) rgb=m.Roughness;
+        if (ViewMode.x == 4) rgb=m.Metallic;
+        if (ViewMode.x == 5) rgb=m.AO;
+        if (ViewMode.x == 6) rgb=encodeSRGB(saturate(m.IndependentGlow+m.Emission*m.Base));
+        if (ViewMode.x == 7)
+        {
+            float3 q = mul(float4(p,1),LightViewProjection).xyz;
+            rgb = max(abs(q.x),abs(q.y))<1 && q.z>0 && q.z<1 ? float3(.27,.81,.51)
+                 : SceneFlags.w>0 ? float3(.27,.56,.97) : .19;
+        }
+        if (ViewMode.x == 8)
+        {
+            float3 a=0, b=0;
+            localEnvironment(p,m.Normal,reflect(-v,m.Normal),m.Roughness,a,b);
+            rgb=encodeSRGB(saturate(a+b));
+        }
         if (Flags.z > .5 && RenderFlags.z < .5 && m.Normal.y > .625)
             rgb = grid(rgb, p.xz);
         output.Color = float4(rgb, RenderFlags.x > .5 || RenderFlags.z > .5 ? alpha : 1);
         output.Mask = float4(ObjectFlags.x,0,0,0);
         return output;
     }
-    float vis = visibility(p,nl);
-    [branch] if (ProbeAmbient.w > 0)
-    {
-        float3 r = reflect(-v,m.Normal);
-        float2 at = float2(.5+atan2(r.z,r.x)/6.2831853, .5-asin(clamp(r.y,-1,1))/3.14159265);
-        at.y = clamp(at.y,.001,.999);
-        m.LocalReflection = float4(ReflectionProbe.SampleLevel(BaseColorSampler,at,m.Roughness*4).rgb,ProbeAmbient.w);
-        m.StaticAmbient = ProbeAmbient;
-    }
+    float vis = DisplayParams.w>0 ? 1 : visibility(p,nl);
+    if (PipelineStyle.z>.5) m.StaticAmbient=ProbeAmbient;
     [branch] if (BakeOrigin.w > 0)
     {
         float3 q = saturate((p-BakeOrigin.xyz)*BakeScale.xyz);
@@ -1020,17 +1377,28 @@ SceneOutput PSMain(Surface s)
         float2 uv = (chart + (coord*(BakeOrigin.w-1)+.5)/BakeOrigin.w) / float2(3,2);
         float4 baked = LightAtlas.SampleLevel(BaseColorSampler,uv,0);
         m.StaticAmbient = float4(baked.rgb,1);
-        if (BakeScale.w > 0) vis = min(vis,baked.a);
+        if (BakeScale.w > 0 && DisplayParams.w==0) vis = min(vis,baked.a);
     }
     float3 water = 0;
     [branch] if (surfaceIsWater())
         water = surfaceWater(p,v,vis,m.Base,s.LocalPos,s.Position.xy,s.Compression,m.Normal);
     float3 color = shadeMaterial(m,p,v,s.Position.xy,vis,water,Grain.w);
+    [branch] if (layered())
+        color = layerLighting(color,m.Base,m.Normal,v,p,s.UV,s.Position.xy*WaterMirror.zw,vis);
     output.Color = float4(color, RenderFlags.x > .5 ? alpha : 1.0);
     float cover = RenderFlags.x > .5 ? alpha : 1;
     output.Mask = float4(m.Selected ? 1.0 : 0.0, saturate(surfaceReflection(m.Roughness,m.Metallic)),
                          m.Cel.x == TOON_HAIR ? cover : 0, m.Face*cover);
     return output;
+}
+
+SceneOutput PSMain(Surface s, out uint mask : SV_Coverage)
+{
+    float3 v = EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-s.WorldPos);
+    float alpha, nl;
+    SurfaceMaterial m = readMaterial(s,v,alpha,nl);
+    mask = coverageMask(alpha);
+    return shadeForward(s,m,v,alpha,nl);
 }
 
 #ifndef SAMPLES
@@ -1094,6 +1462,64 @@ float occlusion(float2 pixel, float2 texel, float3 p, float range, float3 normal
     return saturate(sum / 14);
 }
 
+cbuffer PostSettings : register(b8)
+{
+    float4 PostMeter;    // min EV, max EV, adaptation fraction, automatic weight
+    float4 PostFilter;   // linear tint, display LUT strength
+    float4 PostGlow;     // bloom tint, linear threshold
+    float4 PostControls; // scatter, FXAA, sharpness, temporal history weight
+    float4 PostScreen;   // inverse viewport, manual exposure, previous meter valid
+    row_major float4x4 PostReprojection;
+    float4 PostPreviousLook;
+    float4 PostLensFX, PostShadowsTint, PostMidtonesTint, PostHighlightsTint;
+    row_major float4x4 PostCameraMotion;
+};
+Texture2D<float> PostExposure : register(t30);
+Texture2D<float4> PostBloom : register(t33);
+Texture2D<float> AmbientOcclusion : register(t34);
+Texture2D<float4> ColorLut : register(t35);
+Texture2D<float4> PreviousColorLut : register(t36);
+
+float PSAmbientOcclusion(float4 position : SV_POSITION) : SV_TARGET
+{
+    float2 texel = WaterMirror.zw;
+    float3 p = reconstruct(position.xy,texel);
+    float range = length(p-CameraTime.xyz);
+    if (range >= lerp(20,84,saturate(SunColor.w))) return 0;
+    return occlusion(position.xy,texel,p,max(range,.01),surfaceNormal(position.xy,texel,p));
+}
+
+float filterOcclusion(float2 pixel, float2 texel, float3 p, float3 normal, float range)
+{
+    // Reject neighbours across silhouettes and strong changes of surface plane.
+    float weighted = AmbientOcclusion.Load(int3(pixel,0))*2;
+    float total = 2;
+    float2 d = float2(1,0);
+    [unroll] for (int i=0;i<4;i++)
+    {
+        float2 q = clamp(pixel + d, .5, 1/texel-.5);
+        float3 delta = reconstruct(q,texel)-p;
+        float radius = max(.002,range*texel.y);
+        float weight = exp2(-2*abs(dot(normal,delta))/radius - dot(delta,delta)/(.001+16*radius*radius));
+        weighted += weight*AmbientOcclusion.Load(int3(q,0));
+        total += weight;
+        d = float2(-d.y,d.x);
+    }
+    return weighted/total;
+}
+
+float3 applyColorLut(Texture2D<float4> lut, float3 color)
+{
+    uint width, height;
+    lut.GetDimensions(width,height);
+    float3 coord = saturate(color)*(height-1);
+    float slice = floor(coord.b);
+    float2 uv = (coord.rg+.5+float2(slice*height,0))/float2(width,height);
+    float3 a = lut.SampleLevel(PostSampler,uv,0).rgb;
+    float3 b = lut.SampleLevel(PostSampler,uv+float2(1.0/height,0),0).rgb;
+    return lerp(a,b,frac(coord.b));
+}
+
 float3 traceReflection(float3 color, float3 p, float3 normal, float3 view, float2 texel, float amount)
 {
     float3 dir = reflect(-view,normal);
@@ -1101,6 +1527,7 @@ float3 traceReflection(float3 color, float3 p, float3 normal, float3 view, float
     float stride = .09;
     [loop] for (int i=0; i<24; ++i)
     {
+        float3 previous = pointOnRay;
         pointOnRay += dir*stride;
         stride *= 1.19;
         float4 clip = mul(float4(pointOnRay,1),ViewProjection);
@@ -1112,7 +1539,20 @@ float3 traceReflection(float3 color, float3 p, float3 normal, float3 view, float
         float gap = dot(hit-pointOnRay,EyeAxis.xyz);
         if (gap > .012 && gap < .07 + stride*.88)
         {
+            // Refine the crossing before reading colour. This avoids jumps of
+            // a whole march step in moving reflections at grazing angles.
+            [unroll] for(int k=0;k<4;k++)
+            {
+                float3 mid = (previous+pointOnRay)*.5;
+                float4 projected = mul(float4(mid,1),ViewProjection);
+                float2 at = projected.xy/projected.w*float2(.5,-.5)+.5;
+                float diff = dot(reconstruct(at/texel,texel)-mid,EyeAxis.xyz);
+                if (diff > 0) { pointOnRay = mid; uv = at; gap = diff; }
+                else previous = mid;
+            }
+            border = min(uv,1-uv);
             float fade = smoothstep(0,.14,min(border.x,border.y)) * (1-i/24.0);
+            fade *= 1-smoothstep(.04,.15+stride*.2,gap);
             float fresnel = .26+.74*pow5(1-saturate(dot(view,normal)));
             float3 reflection = PostColor.SampleLevel(PostSampler,uv,0).rgb;
             return lerp(color,reflection,saturate(amount*fade*fresnel));
@@ -1268,11 +1708,28 @@ float4 PSPost(SkyVertex s) : SV_TARGET
         return float4(lerp(color,selectionColor,edge), coverage);
     }
     if (Lens.z > .5) return float4(lerp(toneMap(color * Effects.x), selectionColor, edge), coverage);
+    float exposure = Effects.x;
+    [branch] if (PostMeter.w > 0) exposure *= exp2(PostExposure.Load(int3(0,0,0))*PostMeter.w);
     float3 p = reconstruct(s.Position.xy,texel);
+    [branch] if (QualityOptions.y>0 && PipelineStyle.z<.5 && distance(p,CameraTime.xyz)<32)
+    {
+        float3 normal=surfaceNormal(s.Position.xy,texel,p);
+        float block=0;
+        [loop] for (int j=1;j<=8;++j)
+        {
+            float3 pos=p+normal*.012+SunIntensity.xyz*(.038*j);
+            float4 c=mul(float4(pos,1),ViewProjection);
+            float2 at=c.xy/c.w*float2(.5,-.5)+.5;
+            if (any(at<=0) || any(at>=1) || c.w<=0) break;
+            float delta=dot(reconstruct(at/texel,texel)-pos,EyeAxis.xyz);
+            if (delta>.016 && delta<.105) { block=1-j/10.0; break; }
+        }
+        color*=1-.42*block*saturate(dot(normal,SunIntensity.xyz))*(1-smoothstep(20,32,distance(p,CameraTime.xyz)));
+    }
+    [branch] if (QualityOptions.z+QualityOptions.w>0) color=composeAtmosphere(color,p,uv);
     [branch] if (PipelineStyle.z > .5)
         color = celContact(color,s.Position.xy,texel,p,maskSample.ba);
     float range = length(p-CameraTime.xyz);
-    [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
     float reflection = maskSample.g * Grade.w;
     float lum = dot(color, float3(.2126,.7152,.0722));
     float aoRange = lerp(20,84,saturate(SunColor.w));
@@ -1280,11 +1737,9 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     [branch] if (useAO || reflection > .08)
     {
         float3 normal = surfaceNormal(s.Position.xy,texel,p);
-        [branch] if (reflection > .08)
-            color = traceReflection(color,p,normal,EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p),texel,reflection);
         [branch] if (useAO)
         {
-            float ao = occlusion(s.Position.xy,texel,p,range,normal);
+            float ao = filterOcclusion(s.Position.xy,texel,p,normal,range);
 #ifdef CG_STUDIO
             ao *= 1-.72*smoothstep(5,11,range);
 #endif
@@ -1293,9 +1748,14 @@ float4 PSPost(SkyVertex s) : SV_TARGET
             // Use a continuous radius for macro photography, with less dither on petals.
             ao *= lerp(.13,1,smoothstep(1.7,5,range));
 #endif
-            color *= 1 - min(.62,ao*1.27*Effects.z) * float3(1,.936,.853);
+            // Limit obscurance to a diffuse ambient estimate and composite
+            // reflections afterwards so glass and bright speculars stay clean.
+            color -= min(color,.48*Sky.w) * min(.62,ao*1.27*Effects.z);
         }
+        [branch] if (reflection > .08)
+            color = traceReflection(color,p,normal,EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p),texel,reflection);
     }
+    [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
     [branch] if (Effects.y > 0)
     {
         // Project the emissive centers into the camera's viewing ray. Attenuate
@@ -1328,20 +1788,7 @@ float4 PSPost(SkyVertex s) : SV_TARGET
             if (radius > 0) scatter += hue * falloff * clear;
         }
         color += scatter * Effects.y;
-        // Linear HDR highlight bloom (threshold evaluated in exposed linear space).
-        float2 dir = float2(1,0);
-        float3 glow = 0;
-        [unroll] for (int j=0;j<15;j++)
-        {
-            float2 offset = dir*(.0034+.00114*j) * float2(1/Flags.w,1);
-            float3 source = max(PostColor.SampleLevel(PostSampler,uv+offset,0).rgb, 0);
-            float3 exposed = source * Effects.x;
-            float peak = max(exposed.r, max(exposed.g, exposed.b));
-            float mask = smoothstep(.75, 1.45, peak) * min(peak, 8.0) / max(peak, 1e-4);
-            glow += source * mask;
-            dir = float2(-.73737*dir.x-.67549*dir.y,.67549*dir.x-.73737*dir.y);
-        }
-        color += (glow / 15.0) * float3(.36,.24,.14) * Effects.y;
+        color += PostBloom.SampleLevel(PostSampler,uv,0).rgb * PostGlow.rgb * (.24*Effects.y);
     }
 #ifdef CG_STILL
     color = stillHaze(color, normalize(s.Ray), range, s.Position.xy);
@@ -1353,13 +1800,13 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     {
         float2 offset = float2(cos(k*2.39996),sin(k*2.39996))*(1.2+k*1.05);
         float3 g = max(PostColor.SampleLevel(PostSampler,uv+offset*texel,0).rgb, 0);
-        float peak = max(g.r, max(g.g, g.b)) * Effects.x;
+        float peak = max(g.r, max(g.g, g.b)) * exposure;
         glint += g * smoothstep(.85, 1.6, peak) * min(peak, 8.0) / max(peak, 1e-4);
     }
     color += glint * float3(.22,.08,.024) * Effects.y;
 #endif
     // Apply exposure, lens vignette and white balance in linear HDR, then tone map and sRGB-encode.
-    color *= Effects.x;
+    color *= exposure * PostFilter.rgb;
     float2 center = uv*2-1;
     float vignette = smoothstep(.28,1.93,dot(center,center));
     color *= 1 - vignette * float3(.24,.19,.15)*Effects.w;
@@ -1368,6 +1815,11 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     color = lerp(color, smoothstep(0,1,color),.173);
     color = lerp(dot(color,float3(.2126,.7152,.0722)),color,Grade.x);
     color = (color-.5)*Grade.y+.5;
+    float3 beforeLut = color;
+    [branch] if (PostFilter.w > 0)
+        color += (applyColorLut(ColorLut,beforeLut)-beforeLut)*PostFilter.w;
+    [branch] if (PostPreviousLook.x > 0)
+        color += (applyColorLut(PreviousColorLut,beforeLut)-beforeLut)*PostPreviousLook.x;
     [branch] if (PipelineStyle.z > .5)
         color = lerp(color,color*float3(.21,.14,.25)+float3(.022,.014,.04),
                      celOutline(int2(s.Position.xy),int2(width,height),coverage));

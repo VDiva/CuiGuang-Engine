@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -46,8 +45,8 @@ internal static class PortableGameBuilder
         foreach (var file in Directory.EnumerateFiles(origin,"*",options))
         {
             string relative=Path.GetRelativePath(origin,file);
-            // The HTML is customized below. Do not serve the template's precompressed title or icon.
-            if (relative is "index.html.br" or "index.html.gz") continue;
+            // Never copy an old game package or precompressed HTML from a reused template.
+            if (relative is "index.html.br" or "index.html.gz" or "game.zip" or "game.cgdata") continue;
             if (relative.Split(Path.DirectorySeparatorChar).Any(x=>x is "build" or "DerivedData" or ".gradle" or "xcuserdata" or "local.properties" or "__pycache__")) continue;
             string output=Path.Combine(destination,relative);
             Directory.CreateDirectory(Path.GetDirectoryName(output)!);
@@ -146,12 +145,12 @@ internal static class PortableGameBuilder
             if (platform!="Web") CopyTree(Path.Combine(hosts,platform),output);
             string web=platform=="Web"? output : Path.Combine(output,"wwwroot");
             CopyTree(template,web);
-            foreach (string file in new[]{"index.html","player.js","_framework/dotnet.js"})
+            foreach (string file in new[]{"index.html","player.js","game-data.js","_framework/dotnet.js"})
                 if (!File.Exists(Path.Combine(web,file))) throw new FileNotFoundException("Web 播放器缺少 "+file);
             if (!Directory.EnumerateFiles(Path.Combine(web,"_framework"),"dotnet.native*.wasm").Any())
                 throw new FileNotFoundException("Web 播放器缺少 .NET WebAssembly 运行时。");
             ConfigureHost(platform,output,web,root,ProjectSettings.Load(data),scene.Name);
-            ZipFile.CreateFromDirectory(data,Path.Combine(web,"game.zip"),CompressionLevel.Fastest,false);
+            PortablePackage.Write(data,Path.Combine(web,"game.cgdata"));
             foreach (var notice in new[]{"LICENSE","THIRD-PARTY-NOTICES.md","DOTNET-LICENSE.txt","DOTNET-THIRD-PARTY-NOTICES.txt"})
             {
                 string origin=Path.Combine(GameBuilder.Distribution,notice);

@@ -3,9 +3,11 @@ using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using CuiGuang.Editor;
+using CuiGuang.Modeling;
 using Microsoft.Win32;
 using static CuiGuang.Editor.Kit;
 using Vector = System.Windows.Vector;
@@ -14,12 +16,14 @@ namespace CuiGuang.StudioBridge.Modeling;
 
 internal sealed partial class ModelStudio : Window
 {
-    enum Stage { Mesh, Shape, Sculpt, Material, Rig, Weight, Pose }
+    enum Stage { Mesh, Shape, Sculpt, Material, Rig, Weight, Pose, Wardrobe, Physics }
     readonly ModelView view = new();
     ModelDocument model = new();
     Stage stage;
-    int frame, endFrame=48, activeSlot;
-    bool SelectsFaces => stage is Stage.Mesh or Stage.Material or Stage.Shape;
+    int frame, activeSlot;
+    ModelAction CurrentAction => model.Clips[model.ActiveClip];
+    int endFrame { get => CurrentAction.EndFrame; set => CurrentAction.EndFrame=value; }
+    bool SelectsFaces => stage is Stage.Mesh or Stage.Material or Stage.Shape or Stage.Wardrobe;
     string? path;
     string? originalFile;
     readonly string? projectRoot;
@@ -32,13 +36,16 @@ internal sealed partial class ModelStudio : Window
     double radius=.55, power=.38, extrusion=.35;
     int axis;
     long version, savedVersion, serial;
-    record Snapshot(ModelDocument Model, long Version, int Face, int Vertex, int Bone, int Frame, int EndFrame, bool PartMode, bool PointMode, int Slot);
+    record Snapshot(ModelDocument Model, long Version, int Face, int Vertex, int Bone, int Frame, bool PartMode,
+        bool PointMode, int Slot, bool EdgeMode,int[] Points,(int,int)[] Edges,int[] Faces,int[] Hidden,ModelMeshExchange.Step[] Stack,ModelExpressions.Draft? Shapes,bool Draft);
     readonly List<Snapshot> undo=[], redo=[];
     readonly DispatcherTimer timer=new() {Interval=TimeSpan.FromMilliseconds(16)};
     readonly Stopwatch playTime=new();
     int firstFrame;
-    Quaternion[]? clipboard;
+    ModelPose? clipboard;
     bool busy,checking,remoteOpening;
+    bool reusable,closed,projectShadows;
+    McpSession? endpoint;
     bool Playing => timer.IsEnabled;
     bool Modified => version != savedVersion;
 
@@ -67,7 +74,6 @@ internal sealed partial class ModelStudio : Window
                     Console.Out.Flush();
                 }
                 var window = new ModelStudio(root) {remoteOpening=remote};
-                using var endpoint=new McpSession(window.EnqueueMcp,model:true);
                 window.Loaded += async (_,_) =>
                 {
                     try
@@ -77,11 +83,11 @@ internal sealed partial class ModelStudio : Window
                         if(remote && args[3]=="arm") window.Replace(Demo(),"机械臂");
                         if(!string.IsNullOrEmpty(file)) await window.OpenPath(file,remote && args[3]=="static");
                         if(!window.IsLoaded) return;
-                        endpoint.Refresh();
                         window.remoteOpening=false;
+                        window.RefreshSession();
                         if(remote)
                         {
-                            if(!endpoint.Active) throw new IOException("模型工作台未能启动 MCP，请检查首选项。");
+                            if(window.endpoint?.Active!=true) throw new IOException("模型工作台未能启动 MCP，请检查首选项。");
                             ModelReady(window.McpModelStatus());
                         }
                     }
@@ -93,7 +99,6 @@ internal sealed partial class ModelStudio : Window
                         window.Close();
                     }
                 };
-                window.Activated+=(_,_)=> { if(window.IsLoaded && !window.remoteOpening) endpoint.Refresh(); };
                 window.ShowDialog();
             }
             catch(Exception e)
@@ -115,7 +120,7 @@ internal sealed partial class ModelStudio : Window
         if(root.Length>0 && Directory.Exists(Path.Combine(root,"Assets"))) projectRoot=Path.GetFullPath(root);
         var settings=ProjectRendering.LoadSettings(projectRoot);
         view.Configure(settings?.RenderPipeline);
-        view.Shadows=settings?.Shadows??true;
+        view.Shadows=projectShadows=settings?.Shadows??true;
         view.RenderFailed+=error=>
         {
             RefreshPanel();
@@ -136,16 +141,112 @@ internal sealed partial class ModelStudio : Window
             { Source=new Uri($"/CuiGuang.StudioBridge;component/{resource}",UriKind.Relative) });
         Build();
         HookInput();
+        recoveryTimer.Tick+=async (_,_)=>await RecoverPoint();
+        Loaded+=(_,_)=>{if(!checking)recoveryTimer.Start();};
         timer.Tick+=(_,_) =>
         {
+            if(stage==Stage.Physics && AdvancePhysics()) return;
             int n=(firstFrame+(int)(playTime.Elapsed.TotalSeconds*model.Fps))%(endFrame+1);
             if(n!=frame) Seek(n);
         };
-        Closing+=(_,e)=> { Stop(); e.Cancel=busy || !MayDiscard(); };
+        Activated+=(_,_)=> { if(IsLoaded) RefreshSession(); };
+        Closing+=(_,e)=>
+        {
+            Stop();
+            if(busy || !MayDiscard()) { e.Cancel=true; return; }
+            if(!reusable) return;
+            e.Cancel=true;
+            Hide();
+            EndSession();
+            // Only an explicit discard should clear the model and undo history.
+            if(Modified || expressionDraft) ResetDocument();
+        };
+        Closed+=(_,_)=>
+        {
+            recoveryTimer.Stop();
+            closed=true;
+            EndSession();
+            actionPreview?.Dispose();
+            foreach(var v in secondary)v.ReleaseRenderer();
+            view.ReleaseRenderer();
+        };
+        ResetDocument();
+        Loaded+=(_,_)=> { RestoreLayout();view.Fit(); view.Focus(); };
+    }
+
+    void ResetDocument()
+    {
         var box=new ModelDocument();
         box.AddPrimitive("cube",default);
         Replace(box,"新模型");
-        Loaded+=(_,_)=> { view.Fit(); view.Focus(); };
+    }
+
+    void RefreshSession()
+    {
+        if(!checking && !remoteOpening && IsVisible)
+            (endpoint??=new McpSession(EnqueueMcp,model:true)).Refresh();
+    }
+
+    void EndSession()
+    {
+        ReleaseEventPreview();
+        endpoint?.Dispose();
+        endpoint=null;
+    }
+
+    internal static ModelStudio Prewarm(string root)
+    {
+        var window=new ModelStudio(root);
+        window.PrepareForReuse();
+        return window;
+    }
+
+    // Create the HWND and resolve templates without showing a window, taking
+    // focus, starting MCP or allocating full-size render targets.
+    void PrepareForReuse()
+    {
+        new WindowInteropHelper(this).EnsureHandle();
+        var size=new Size(Width,Height);
+        var content=(UIElement)Content;
+        content.Measure(size);
+        content.Arrange(new Rect(size));
+        view.PrewarmRenderer();
+        reusable=true;
+    }
+
+    internal async Task OpenOrActivate(string? file)
+    {
+        if(!reusable || closed || ComponentDispatcher.IsThreadModal) return;
+        if(WindowState==WindowState.Minimized) WindowState=WindowState.Normal;
+        if(!IsVisible)
+        {
+            // Settings may have changed since startup. Keep local preview
+            // choices when the corresponding project default is unchanged.
+            if(ProjectRendering.LoadSettings(projectRoot) is {} settings &&
+               (view.Pipeline!=settings.RenderPipeline || projectShadows!=settings.Shadows))
+            {
+                view.Configure(settings.RenderPipeline);
+                if(projectShadows!=settings.Shadows) view.Shadows=projectShadows=settings.Shadows;
+                if(actionPreview==null) RefreshPanel();
+            }
+            Show();
+            if(endpoint==null) RefreshSession();
+        }
+        if(ShowActivated) Activate();
+        if(string.IsNullOrEmpty(file) || busy || adjustingMaterial || drag!=Gesture.None || timeline.IsMouseCaptured) return;
+        file=Path.GetFullPath(file);
+        if(string.Equals(path??originalFile,file,StringComparison.OrdinalIgnoreCase)
+            && (Modified || File.GetLastWriteTimeUtc(file)==savedTime)) return;
+        await OpenPath(file);
+    }
+
+    // Once the project exits a busy window, or one with unsaved work the
+    // user chose to keep, becomes standalone until its next genuine close.
+    internal bool Shutdown()
+    {
+        reusable=false;
+        if(!closed && !busy && !(IsVisible && ComponentDispatcher.IsThreadModal)) Close();
+        return closed;
     }
 
     void Tell(string text, bool failed=false)
@@ -160,12 +261,36 @@ internal sealed partial class ModelStudio : Window
         try { action(); }
         catch(Exception e) { Tell(e.GetBaseException().Message,true); }
     }
-    bool MayDiscard()=>!Modified || MessageBox.Show(this,"放弃当前模型尚未保存的修改？","模型工作台",
-        MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
-    Snapshot Capture()=>new(model.Clone(),version,view.Face,view.Vertex,view.Bone,frame,endFrame,view.PartMode,pointMode,activeSlot);
+    bool MayDiscard()
+    {
+        if(expressionDraft && !DiscardExpressions())return false;
+        if(!Modified) return true;
+        if(checking || busy) return false;
+        // The confirmation pumps dispatcher work, including other open requests.
+        busy=true;
+        try
+        {
+            return MessageBox.Show(this,"放弃当前模型尚未保存的修改？","模型工作台",
+                MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes;
+        }
+        finally { busy=false; }
+    }
+    Snapshot Capture()=>new(model.Clone(),version,view.Face,view.Vertex,view.Bone,frame,view.PartMode,pointMode,activeSlot,
+        edgeMode,[..view.Points],[..view.Edges],[..view.Faces],[..view.Hidden],[..stackSteps],expressions?.Capture(),expressionDraft);
     void Restore(Snapshot saved)
     {
         model=saved.Model;
+        stackSteps.Clear();stackSteps.AddRange(saved.Stack);
+        expressions=saved.Shapes==null?null:ModelExpressions.From(saved.Shapes);expressionDraft=saved.Draft;
+        view.ClearTools();
+        diagnostic=null;operandFace=bodyFace=-1;
+        edgeMode=stage==Stage.Mesh && saved.EdgeMode;
+        if(stage==Stage.Mesh)
+        {
+            view.Points.UnionWith(saved.Points);view.Edges.UnionWith(saved.Edges);
+            view.Faces.UnionWith(saved.Faces);view.Hidden.UnionWith(saved.Hidden);
+        }
+        lockedBones.RemoveWhere(i=>i>=model.Bones.Count);
         version=saved.Version;
         view.PartMode=stage==Stage.Shape || saved.PartMode;
         pointMode=stage==Stage.Mesh && saved.PointMode;
@@ -173,7 +298,6 @@ internal sealed partial class ModelStudio : Window
         view.Vertex=stage==Stage.Mesh?saved.Vertex:-1;
         view.Bone=saved.Bone;
         frame=saved.Frame;
-        endFrame=Math.Max(saved.EndFrame,Math.Max(frame,model.Keys.Keys.LastOrDefault()));
         view.SelectFace(-1);
         Render();
         if(SelectsFaces) view.SelectFace(saved.Face);
@@ -182,26 +306,36 @@ internal sealed partial class ModelStudio : Window
     void Commit(Snapshot previous)
     {
         model.Validate();
+        diagnostic=null;uvConflicts.Clear();
+        if(model.FaceCount!=previous.Model.FaceCount || model.Vertices.Count!=previous.Model.Vertices.Count)
+        {
+            operandFace=bodyFace=-1;
+            if(model.Objects.Count!=0)model.ObjectParts();
+            view.Points.Clear();view.Edges.Clear();view.Faces.Clear();view.Hidden.Clear();
+            if(view.Face>=model.FaceCount)view.SelectFace(-1);
+            if(view.Vertex>=model.Vertices.Count)view.Vertex=-1;
+        }
         undo.Add(previous);
         long budget=0;
         var maps=new HashSet<ModelTexture>();
         for (int i=undo.Count-1;i>=0;i--)
         {
             var m=undo[i].Model;
-            budget+=m.Vertices.Count*40L+m.FaceCount*16L+m.Bones.Count*m.Keys.Count*16L;
+            budget+=(undo[i].Points.Length+undo[i].Edges.Length*2L+undo[i].Faces.Length+undo[i].Hidden.Length)*4;
+            budget+=m.Vertices.Count*68L+m.FaceCount*16L+m.Clips.Sum(c=>c.Keys.Count*(m.Bones.Count*40L+192));
             foreach (var map in m.Materials.SelectMany(material=>material.Textures()))
                 if(maps.Add(map)) budget+=map.Data.LongLength;
             if(i<undo.Count-1 && (budget>96*1024*1024 || undo.Count-i>48))
             { undo.RemoveRange(0,i+1); break; }
         }
         redo.Clear();
-        version=++serial;
+        version=++serial;historyNames[version]="编辑网格或姿势";
     }
     void Edit(Action change,string label,bool materialOnly=false)
     {
         Stop();
         var saved=Capture();
-        try { change(); Commit(saved); }
+        try { change(); Commit(saved);historyNames[version]=label; }
         catch { Restore(saved); throw; }
         Tell(label);
         if(materialOnly) { view.RefreshMaterials(); RefreshPanel(); }
@@ -221,14 +355,22 @@ internal sealed partial class ModelStudio : Window
     void Replace(ModelDocument doc,string name)
     {
         Stop();
-        model=doc;
+        ExitActionPreview();
+        ClearSurfaceTools();view.ResetBrush();paintStamp=null;paintTiles=false;paintResolution=512;
+        model=doc;recoveryId=Guid.NewGuid().ToString("N");
+        // Make the initial range shown to the artist the exported playback range too.
+        if(CurrentAction.TimelineEnd==null) endFrame=model.Keys.Count==0?48:Math.Max(1,model.Keys.Keys.Last());
         activeSlot=0;
         inputs.Clear();
-        undo.Clear(); redo.Clear();
+        ResetMeshTools();
+        view.Reference.Restore(null);uvConflicts.Clear();axis=0;uvHeat=false;dynamicBrush=false;
+        undo.Clear(); redo.Clear();historyNames.Clear();
         version=savedVersion=++serial;
         path=originalFile=null;stem=name;
-        frame=0;endFrame=Math.Max(48,model.Keys.Keys.LastOrDefault());
-        clipboard=null;
+        frame=0;
+        clipboard=null;painting=false;paintLayer=0;
+        ResetTimeline();
+        ResetWardrobe();
         drawingBone=pointMode=view.PartMode=false;
         view.SelectFace(-1);view.Vertex=-1;view.Bone=doc.Bones.Count>0?0:-1;
         stage=doc.Keys.Count>0?Stage.Pose:Stage.Mesh;
@@ -243,10 +385,26 @@ internal sealed partial class ModelStudio : Window
     void Render()
     {
         view.ShowGround=stage!=Stage.Material;
-        view.ShowRig=stage is Stage.Rig or Stage.Weight or Stage.Pose;
-        view.Radius=stage is Stage.Sculpt or Stage.Weight ? radius : 0;
-        view.UpdateMesh(model,stage==Stage.Pose && model.Bones.Count>0 ? model.Sample(frame) : null,
+        view.ShowRig=stage is Stage.Rig or Stage.Weight or Stage.Pose or Stage.Physics;
+        view.Radius=stage is Stage.Sculpt or Stage.Weight ? radius : stage==Stage.Material && painting ? paintSize/view.Zoom : 0;
+        PreparePosePreview();
+        var pose=PreviewMotion();
+        var displayed=stage==Stage.Wardrobe || (stage is Stage.Pose or Stage.Physics && model.Wardrobe!=null)
+            ? WardrobePreview() : model;
+        if(stage==Stage.Wardrobe && wardrobePose && model.Bones.Count>0)
+        {
+            pose=model.SamplePose(frame);
+            view.ExpressionVertices=null;
+        }
+        view.UpdateMesh(displayed,pose,
             smooth || stage==Stage.Sculpt, stage==Stage.Weight);
+        foreach(var mini in secondary)
+        {
+            mini.Hidden.Clear();mini.Hidden.UnionWith(view.Hidden);
+            mini.ExpressionVertices=view.ExpressionVertices;
+            mini.DropTransform=view.DropTransform;
+            mini.UpdateMesh(displayed,pose,smooth,false);
+        }
         if(view.Wire && model.FaceCount>ModelView.MaxWireFaces)
             Tell($"超过 {ModelView.MaxWireFaces:N0} 面，已暂停线框叠加。",true);
         UpdateTimeline();
@@ -322,13 +480,19 @@ internal sealed partial class ModelStudio : Window
         finally { busy=false; ((UIElement)Content).IsEnabled=true; Cursor=null; }
     }
 
-    async Task OpenPath(string file,bool staticOnly=false)
+    async Task OpenPath(string file,bool staticOnly=false,bool recover=false)
     {
         if(busy || !MayDiscard()) return;
         await BlockUi("正在读取模型…",async () =>
         {
             file=Path.GetFullPath(file);
             var previous=File.GetLastWriteTimeUtc(file);
+            if(Path.GetExtension(file).Equals(".cgmodel",StringComparison.OrdinalIgnoreCase))
+            {
+                var project=await Task.Run(()=>ModelProject.Read(file));
+                if(previous!=File.GetLastWriteTimeUtc(file))throw new IOException("读取时工程已改变，请重新打开。");
+                LoadProject(project,file,previous,recover);return;
+            }
             bool fbx=Path.GetExtension(file).Equals(".fbx",StringComparison.OrdinalIgnoreCase);
             var cache=fbx?ProjectFbx.CachePath(projectRoot,file):null;
             var incoming=fbx && !staticOnly?await Task.Run(()=>ProjectFbx.Original(file,cache)):null;
@@ -337,9 +501,26 @@ internal sealed partial class ModelStudio : Window
             {
                 using var source = new ModelSource(file);
                 try { incoming=await Task.Run(()=>source.Load(staticOnly)); }
-                catch(ModelFeaturesException e) when (!checking && !remoteOpening)
+                catch(ModelFeaturesException e) when (!staticOnly && !remoteOpening)
                 {
-                    if(MessageBox.Show(this,e.Message+"\n\n仅打开静态网格副本？骨骼、动作和形态键将不导入，原文件不变。",
+                    // The runtime also handles node animation and more complex rigs.
+                    // Keep their original tracks available instead of flattening on open.
+                    ModelActionPreview.Source? preview=null;
+                    string reason=e.Message;
+                    try { preview=await Task.Run(()=>source.ReadPreview()); }
+                    catch(InvalidDataException unavailable) when(!checking)
+                    { reason+="\n无法预览动画。"+unavailable.Message; }
+                    if(preview!=null)
+                    {
+                        if(File.GetLastWriteTimeUtc(file)!=previous) throw new IOException("模型已被其他程序修改，请重新打开。");
+                        EnterActionPreview(file,preview,e.Message);
+                        path=null;
+                        originalFile=file;
+                        savedTime=previous;
+                        return;
+                    }
+                    if(checking) throw;
+                    if(MessageBox.Show(this,reason+"\n\n仅打开静态网格副本？骨骼、动作和形态键将不导入，原文件不变。",
                         "模型工作台",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)
                     { Tell("已取消打开模型。");return; }
                     staticOnly=true;
@@ -353,33 +534,36 @@ internal sealed partial class ModelStudio : Window
             if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon)
                 smooth = incoming.Bones.Count > 0;
             Replace(incoming,Path.GetFileNameWithoutExtension(file)+(direct?"":"-编辑"));
+            savedTime=previous;
             if(direct)
             {
                 path=file;
-                savedTime=previous;
                 RefreshPanel();
-                Tell("正在编辑项目 FBX。Ctrl+S 保存到原文件，另存 GLB 后可拖入场景。");
+                Tell("正在编辑项目 FBX。Ctrl+S 保存到原文件，回到项目即可拖入场景。");
             }
             else
             {
                 originalFile=file;
+                if(!staticOnly && model.Bones.Count>0) RefreshPanel();
                 Tell(staticOnly?"已打开静态网格副本。未导入骨骼、动作和形态键。":
-                    $"已打开副本 · {model.Materials.Count} 个材质槽。另存 GLB 保留材质、贴图和骨骼动作。");
+                    $"已打开副本 · {model.Materials.Count} 个材质槽 · {model.Clips.Count(c=>c.Keys.Count>0)} 段动作。保存 GLB 可保留全部有关键帧的动作。");
             }
         });
     }
-    // Keep the conversion alive if a complex rig requires a second, mesh-only read.
+
+    // Reuse the converted FBX for the preview or a mesh-only read.
     sealed class ModelSource(string file) : IDisposable
     {
         DirectoryInfo? temp;
         string source=file;
+        public ModelActionPreview.Source? ReadPreview()=>ModelActionPreview.Read(source);
         public ModelDocument Load(bool staticOnly=false)
         {
             if(Path.GetExtension(source).Equals(".fbx",StringComparison.OrdinalIgnoreCase))
             {
                 temp=Directory.CreateTempSubdirectory("CuiGuang-Import-");
                 var converted=Path.Combine(temp.FullName,"converted.glb");
-                BlenderExchange.Convert(source,converted);
+                File.WriteAllBytes(converted,FbxReader.Read(source));
                 source=converted;
             }
             return staticOnly?ModelFiles.LoadStatic(source):ModelFiles.Load(source);
@@ -389,15 +573,17 @@ internal sealed partial class ModelStudio : Window
 
     void Open()
     {
-        var dialog=new OpenFileDialog {InitialDirectory=assets,Filter="三维模型|*.glb;*.gltf;*.obj;*.fbx"};
+        var dialog=new OpenFileDialog {InitialDirectory=assets,Filter="模型与工程|*.cgmodel;*.glb;*.gltf;*.obj;*.fbx"};
         if(dialog.ShowDialog(this)==true) _=OpenPath(dialog.FileName);
     }
-    async Task Save(string? extension=null,bool choose=false,bool continueInBlender=false)
+    async Task Save(string? extension=null,bool choose=false)
     {
         if(busy) return;
         Stop();
+        bool layered=HasProjectLayers;
+        if(extension==null && (NativeProject || (model.Wardrobe!=null && !choose) || (path==null && layered && !choose)))
+        {await SaveProject(choose);return;}
         bool saveDocument=extension==null;
-        if(EditingFbx && continueInBlender) choose=true;
         extension??=EditingFbx && !choose?"fbx":"glb";
         if(model.Vertices.Count==0 || model.Indices.Count==0) {Tell("请先创建网格。",true);return;}
         if(extension=="obj" && MessageBox.Show(this,
@@ -419,7 +605,7 @@ internal sealed partial class ModelStudio : Window
         bool sameFile=string.Equals(target,path,StringComparison.OrdinalIgnoreCase);
         if(sameFile && previous!=savedTime)
         { Tell("文件已被外部修改，请另存为新的 GLB。",true); return; }
-        await BlockUi(extension=="fbx"?"正在通过 Blender 写入 FBX…":"正在写入并校验模型…",async () =>
+        await BlockUi("正在写入并校验模型…",async () =>
         {
             var cache=extension=="fbx" && sameFile?ProjectFbx.CachePath(projectRoot,target):null;
             var warning=await Task.Run(()=>WriteChecked(model,target,previous,cache));
@@ -427,17 +613,18 @@ internal sealed partial class ModelStudio : Window
             {
                 path=target;stem=Path.GetFileNameWithoutExtension(target);
                 savedTime=File.GetLastWriteTimeUtc(target);
-                savedVersion=version;
+                if(!layered)savedVersion=version;
+                else warning="已导出当前模型。未应用修改器、层级和草稿需要另点「存工程」保留。";
             }
             RefreshPanel();
             try { Console.WriteLine("saved"); Console.Out.Flush(); } catch(IOException) { }
             Tell(warning??("已写入 "+target+(extension=="fbx"?"  ·  另存 GLB 后可拖入场景。":"")),warning!=null);
-            if(continueInBlender) BlenderExchange.Open(target);
         });
     }
 
     static string? WriteChecked(ModelDocument model,string target,DateTime previous,string? cache=null,bool createOnly=false)
     {
+        model=model.ComposeWardrobe(export:true);
         var ext=Path.GetExtension(target).ToLowerInvariant();
         var directory=Path.GetDirectoryName(target)!;
         var name=".model-"+Guid.NewGuid().ToString("N");
@@ -450,8 +637,17 @@ internal sealed partial class ModelStudio : Window
             if(ext!=".obj")
             {
                 var result=Core.ModelLoader.Load(glb,out var report);
-                if(model.Keys.Count>0 && report.Animations==0) throw new InvalidDataException("模型回读时未找到动画。");
-                if(ext==".fbx") BlenderExchange.Convert(glb,temp);
+                if(report.Animations!=model.Clips.Count(c=>c.Keys.Count>0))
+                    throw new InvalidDataException("模型回读时动作数量不匹配，已取消保存。");
+                if(ext==".fbx")
+                {
+                    FbxWriter.Write(glb,temp);
+                    var check=SharpGLTF.Schema2.ModelRoot.ParseGLB(FbxReader.Read(temp));
+                    if(check.LogicalAnimations.Count!=report.Animations ||
+                       check.LogicalMeshes.SelectMany(m=>m.Primitives).Sum(p=>p.IndexAccessor.Count/3)!=model.FaceCount ||
+                       check.LogicalSkins.Sum(s=>s.JointsCount)!=model.Bones.Count)
+                        throw new InvalidDataException("FBX 回读时网格、骨骼或动作数量不匹配，已取消保存。");
+                }
             }
             else _=Core.ModelLoader.Load(temp);
             string? hash=cache==null?null:ProjectFbx.Digest(temp);

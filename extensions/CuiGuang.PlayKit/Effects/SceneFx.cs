@@ -99,6 +99,6 @@ internal sealed class SceneFx : FrameworkElement
         // The length of the second clip-space column gives the vertical projection scale for either camera mode.
         focal=new Vector3(matrix.M12,matrix.M22,matrix.M32).Length()*ActualHeight*.5;
         if(!double.IsFinite(focal))return;
-        painter.Render(dc,particles,phase,Birth,p=>Project(matrix,p,ActualWidth,ActualHeight),Unit);
+        painter.Render(dc,particles,phase,Birth,p=>Project(matrix,p,ActualWidth,ActualHeight),Unit,RenderSize);
     }
 }

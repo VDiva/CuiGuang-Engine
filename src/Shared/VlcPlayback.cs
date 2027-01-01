@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
+using CuiGuang.Runtime;
 using LibVLCSharp.Shared;
 using VlcPlayer = LibVLCSharp.Shared.MediaPlayer;
 
@@ -94,7 +95,11 @@ internal sealed class VlcPlayback : IDisposable
         }
     }
 
-    public void Open(string file) => Open(new Media(engine.Value,file,FromType.FromPath));
+    public void Open(string file)
+    {
+        if (GameFiles.IsPacked(file)) Open(GameFiles.OpenRead(file));
+        else Open(new Media(engine.Value,file,FromType.FromPath));
+    }
     public void Open(VideoPlayerComponent.VideoPlayback request,string? root)
     {
         if (request.HasStream) Open(request.BindStream(this));

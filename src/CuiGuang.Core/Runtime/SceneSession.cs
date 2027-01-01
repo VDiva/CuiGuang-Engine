@@ -71,8 +71,9 @@ internal sealed class SceneSession
             else if (relative.Equals("Game.cgs",StringComparison.OrdinalIgnoreCase))
             {
                 string metadata = Path.Combine(root,"Game.scene");
-                if (new FileInfo(metadata) is { Exists:true, Length:<4096 } info && !info.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    path = File.ReadAllText(metadata);
+                if (GameFiles.Exists(metadata) && GameFiles.Length(metadata) < 4096 &&
+                    (GameFiles.IsPacked(metadata) || !File.GetAttributes(metadata).HasFlag(FileAttributes.ReparsePoint)))
+                    path = GameFiles.ReadAllText(metadata);
             }
         }
         string name = path.Length > 0 ? Path.GetFileNameWithoutExtension(path) : data.Name;
@@ -141,7 +142,7 @@ internal sealed class SceneSession
         var operation = new SceneLoadOperation();
         Scene Read()
         {
-            using var stream = File.OpenRead(path);
+            using var stream = GameFiles.OpenRead(path);
             var data = SceneFile.Read(stream, operation.ReadProgress, root);
             data.SourcePath = path;
             return data;

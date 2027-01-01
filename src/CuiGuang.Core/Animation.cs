@@ -115,6 +115,9 @@ public sealed partial class AnimatorComponent : GameComponent
         get => data;
         set
         {
+            if (directSource != null) MotionLibrary = null;
+            directSource = null;
+            sourceBytes = null;
             data = value ?? [];
             clips = null;
             root = null;
@@ -197,6 +200,9 @@ public sealed partial class AnimatorComponent : GameComponent
 
     sealed record Binding(int Node, Mesh Original, SkinAttributes Attributes, Palette? Skin)
     {
+        public ShapeSet? Shapes;
+        public float[]? LastWeights;
+        public SkinAttributes? Morphed;
         public Matrix4x4 Transform;
         public Mesh? Rendered;
         // Double-buffered deformed vertex pools prevent background render reads from seeing half-written poses.
@@ -224,7 +230,9 @@ public sealed partial class AnimatorComponent : GameComponent
     {
         var copy = new AnimatorComponent
         {
-            Enabled = Enabled, Data = Data, Clip = Clip, MovingClip = MovingClip,
+            Enabled = Enabled, Data = Data, MotionLibrary = MotionLibrary, directSource = directSource, sourceBytes = sourceBytes,
+            Clip = Clip, MovingClip = MovingClip,
+            FullRatePose = FullRatePose,
             JumpClip = JumpClip, Loop = Loop, Speed = Speed, FadeSeconds = FadeSeconds,
             ExtractRootMotion = ExtractRootMotion, ApplyRootMotionToOwner = ApplyRootMotionToOwner,
             RootMotionBone = RootMotionBone, clips = clips?.ToArray(), BlendTree = BlendTree?.Clone(),
@@ -316,6 +324,8 @@ public sealed partial class AnimatorComponent : GameComponent
     public override void Start(GameObject owner)
     {
         ClearActions();
+        shapeOverrides=null;
+        poseElapsed=0;
         animationOwner = owner;
         ResetController();
         bindings.Clear(); palettes.Clear(); primaryPalette = null;
@@ -337,6 +347,9 @@ public sealed partial class AnimatorComponent : GameComponent
         if (Data.Length == 0) return;
         try
         {
+            if (directSource == null && MotionLibrary is { } library)
+                UseMotionLibrary(library,CuiGuang.Runtime.Resources.Load<byte[]>(library.Asset) ??
+                    throw new InvalidDataException("找不到引用的动作资源。"));
             var source = Source;
             clips = source.Labels.ToArray();
             if (clips.Length == 0) return;
@@ -357,7 +370,7 @@ public sealed partial class AnimatorComponent : GameComponent
                     palettes.Add(skin, palette = new Palette(skin));
                     primaryPalette ??= palette;
                 }
-                bindings.Add(new(prim.Node, mesh, prim.Attributes, palette));
+                bindings.Add(new(prim.Node, mesh, prim.Attributes, palette){Shapes=prim.Shapes});
             }
             string? motionName=Tracks?.Dynamics?.MotionBone is {Length:>0} configured ? configured : RootMotionBone;
             if (!string.IsNullOrEmpty(motionName) && rig.NodesByName.TryGetValue(motionName, out var rm))
@@ -393,7 +406,7 @@ public sealed partial class AnimatorComponent : GameComponent
         bool hasActiveLayers = PlayingMontage;
         for (int i = 0; i < Layers.Count; i++)
             if (Layers[i] is { Enabled: true, Weight: > 1e-4f }) { hasActiveLayers = true; break; }
-        bool hasActiveIk = Tracks?.Pins.Count > 0 || Tracks?.Dynamics!=null || borrowed!=null;
+        bool hasActiveIk = Tracks?.Pins.Count > 0 || Tracks?.Dynamics!=null || borrowed!=null || MotionLibrary?.Feet!=null;
         for (int i = 0; i < IkTargets.Count; i++)
             if (IkTargets[i] is { Enabled: true, Weight: > 1e-4f }) { hasActiveIk = true; break; }
 
@@ -428,6 +441,7 @@ public sealed partial class AnimatorComponent : GameComponent
 
         float clampedSpeed = Math.Clamp(PlaybackSpeed, -100f, 100f);
         bool loop = PlaybackLoop;
+        bool seeking=seek.HasValue;
         if (seek is { } normalized)
         {
             time = normalized * duration;
@@ -444,7 +458,9 @@ public sealed partial class AnimatorComponent : GameComponent
         time += advance;
         // Track travel across loop boundaries so an exit at 100% cannot be skipped.
         StateProgress = Math.Min(1, StateProgress + Math.Abs(advance) / duration);
+        bool enteringClip = markerState != State;
         QueueMarkers(owner, previous, time);
+        EmitClipEvents(root.Clips[State].Events, previous, time, loop, enteringClip);
         StateWindows(previous, time, loop);
         int rootCycles = loop ? (int)MathF.Floor(time / duration) : 0;
         float rootStartPhase = previous / duration;
@@ -461,6 +477,7 @@ public sealed partial class AnimatorComponent : GameComponent
                 : Math.Clamp(previousTime, 0f, priorDuration);
         }
 
+        if (HoldDistantPose(dt,seeking || fading || useBlendTree || hasActiveLayers || hasActiveIk || ExtractRootMotion || !loop && (time<=0 || time>=duration)))return;
         if (!fading && !useBlendTree && !hasActiveLayers && !hasActiveIk && !ExtractRootMotion &&
             cachedState == State && cachedTime == time)
         {
@@ -520,6 +537,8 @@ public sealed partial class AnimatorComponent : GameComponent
         // Apply 2-bone analytic IK targets in model space and propagate to child bones.
         if (hasActiveIk) ApplyTwoBoneIk(owner);
         if (Tracks?.Dynamics is {} dynamics) ApplyDynamics(owner,dynamics,dt);
+        if (MotionLibrary?.Feet != null) ApplyLibraryFeet(owner);
+        DriveAttachments(owner);
 
         // Resolve each glTF skin palette once per frame and share one frozen snapshot across all its primitives.
         foreach (var palette in palettes.Values)
@@ -541,10 +560,12 @@ public sealed partial class AnimatorComponent : GameComponent
         {
             var b = bindings[k];
             var transform = frameNodeWorld[b.Node];
-            if (b.Rendered == owner.Meshes[k] && transform == b.Transform && b.Skin?.Changed != true) continue;
+            bool shapeChanged=false;
+            var attributes=b.Shapes?.Sample(this,b,fading,out shapeChanged)??b.Attributes;
+            if (!shapeChanged && b.Rendered == owner.Meshes[k] && transform == b.Transform && b.Skin?.Changed != true) continue;
             b.Transform = transform;
-            var pose = new SkinPose(b.Original, b.Attributes, b.Skin?.FrozenSnapshot ?? [], transform);
-            b.Rendered = owner.Meshes[k] = b.Attributes.Normals != null ? new Mesh(pose) : DeformCpuMesh(b, pose);
+            var pose = new SkinPose(b.Original, attributes, b.Skin?.FrozenSnapshot ?? [], transform);
+            b.Rendered = owner.Meshes[k] = attributes.GpuReady && b.Morphed==null ? new Mesh(pose) : DeformCpuMesh(b, pose);
         }
 
         if (!fading && !useBlendTree && !hasActiveLayers && !hasActiveIk && !ExtractRootMotion)
@@ -603,7 +624,7 @@ public sealed partial class AnimatorComponent : GameComponent
         // Keep the base parent transform at a mask boundary. A world-space
         // replacement here would detach an aimed arm from a moving torso.
         Array.Copy(frameNodeWorld, scratch, scratch.Length);
-        var tracks = root.Clips[layer.Clip].Tracks;
+        var tracks = root.Clips[layer.Clip].Sample(layer.Time);
         for (int i = 0; i < frameNodeWorld.Length; i++)
         {
             int parent = root.Parents[i];
@@ -615,7 +636,7 @@ public sealed partial class AnimatorComponent : GameComponent
                 if (!Matrix4x4.Invert(scratch[parent], out var inverse)) continue;
                 local *= inverse;
             }
-            if (selected) local = BlendMatrix(local, tracks[i].Sample(layer.Time), w);
+            if (selected) local = BlendMatrix(local, tracks[i], w);
             frameNodeWorld[i] = parent < 0 ? local : local * frameNodeWorld[parent];
         }
     }
@@ -793,7 +814,7 @@ public sealed partial class AnimatorComponent : GameComponent
     {
         var (source, b, bones, transform) = pose;
         vertices ??= GC.AllocateUninitializedArray<Vertex>(source.VertexCount);
-        if (!NativeSimulation.TrySkin(source.Vertices, b.Positions, b.Normals, b.Joints, b.Weights,
+        if (b.ExtraWeights != null || !NativeSimulation.TrySkin(source.Vertices, b.Positions, b.Normals, b.Joints, b.Weights,
             transform, bones, vertices))
             SkinManaged(source, b, transform, bones, vertices);
         if (b.Normals == null) ModelLoader.MakeNormals(vertices, source.Indices);
@@ -847,7 +868,7 @@ public sealed partial class AnimatorComponent : GameComponent
             if (bones.Length > 0)
             {
                 var w = b.Weights![i];
-                if (w.Y <= 0f && w.Z <= 0f && w.W <= 0f && w.X > 0f)
+                if (b.ExtraWeights == null && w.Y <= 0f && w.Z <= 0f && w.W <= 0f && w.X > 0f)
                 {
                     int id0 = b.Joints![4 * i];
                     if ((uint)id0 < (uint)bones.Length) { m = bones[id0]; singleBone = id0; }
@@ -857,10 +878,10 @@ public sealed partial class AnimatorComponent : GameComponent
                     Matrix4x4 combined = default;
                     float sum = 0f;
                     int active = 0, lastId = -1;
-                    for (int j = 0; j < 4; j++)
+                    for (int j = 0; j < (b.ExtraWeights == null ? 4 : 8); j++)
                     {
-                        int id = b.Joints![4 * i + j];
-                        float weight = w[j];
+                        int id = (j < 4 ? b.Joints : b.ExtraJoints)![4 * i + (j & 3)];
+                        float weight = j < 4 ? w[j] : b.ExtraWeights![i][j - 4];
                         if ((uint)id >= (uint)bones.Length || weight <= 0f) continue;
                         sum += weight;
                         active++;

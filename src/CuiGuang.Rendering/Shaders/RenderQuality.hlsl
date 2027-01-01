@@ -1,0 +1,194 @@
+// Additional material and atmosphere controls. Shared by forward and deferred.
+struct MistBox
+{
+    row_major float4x4 inverse;
+    float4 tintDensity;
+    float4 settings;
+};
+struct CameraFlare { float4 position; float4 color; };
+cbuffer QualitySettings : register(b9)
+{
+    float4 QualityOptions; // coverage, contact shadows, local volumes, flares
+    float4 AirProfile;
+    float4 CloudProfile; // coverage, density, speed, RenderPerformance
+    MistBox MistVolumes[8];
+    CameraFlare CameraFlares[8];
+};
+SamplerState MaterialSampler : register(s3);
+Texture2D<float4> CaptureImage : register(t70);
+Texture2D<float4> HeightTexture : register(t72);
+Texture2D<float4> DetailTexture : register(t73);
+
+float3 qualitySky(float3 sky,float3 ray)
+{
+    float elevation=max(.025,ray.y);
+    float trans=exp(-AirProfile.x*.105/elevation);
+    float mu=saturate(dot(ray,SunIntensity.xyz));
+    float3 haze=lerp(float3(.45,.67,.93),float3(1,.66,.32),pow(mu,8));
+    float day=saturate(SunIntensity.w*max(.1,SunIntensity.y*3+.2));
+    sky=lerp(haze*day,sky,trans);
+    sky+=SunColor.rgb*SunIntensity.w*AirProfile.y*(exp2(-44000*(1-mu))+.07*exp2(-280*(1-mu)));
+    if (ray.y<=.012 || CloudProfile.x<=0 || CloudProfile.y<=0) return sky;
+    float thickness=AirProfile.z*.16;
+    float nearHeight=max(0,AirProfile.z-CameraTime.y);
+    float through=1;
+    float3 sum=0;
+    [loop] for (int i=0;i<8;++i)
+    {
+        float h=(i+.5)/8;
+        float3 p=CameraTime.xyz + ray*((nearHeight+h*thickness)/elevation);
+        float2 uv=(p.xz+CameraTime.w*CloudProfile.z*float2(1,.31))/AirProfile.z;
+        // Reduce high frequencies near the horizon where one pixel spans
+        // many metres of cloud. Gradually converge to a smooth distant haze.
+        float2 coord=uv*2.8 + float2(h*.1,h*.08);
+        float density=lerp(.5,fbm(coord),smoothstep(.045,.23,elevation));
+        float d=saturate(4*(density + CloudProfile.x - 1) - 3*(h-.5)*(h-.5));
+        float a=1-exp(-d*CloudProfile.y*.48/max(.35,elevation));
+        float light=.45+.63*h+.27*pow(mu,6);
+        sum+=through*a*light*lerp(float3(.53,.69,.89),float3(1,.965,.9),h)*day;
+        through*=1-a;
+    }
+    return lerp(sky,sky*through+sum,smoothstep(.035,.18,ray.y));
+}
+
+float3 composeAtmosphere(float3 color, float3 p, float2 uv)
+{
+    float3 start=CameraTime.xyz;
+    float range=distance(start,p);
+    float3 ray=(p-start)/max(.0001,range);
+    if (EyeAxis.w > .5)
+    {
+        ray=-EyeAxis.xyz;
+        range=max(0,dot(p-start,ray));
+        start=p-ray*range;
+    }
+    [loop] for (int i=0;i<(int)QualityOptions.z;i++)
+    {
+        MistBox fog=MistVolumes[i];
+        float3 org=mul(float4(start,1),fog.inverse).xyz;
+        float3 dir=mul(float4(ray,0),fog.inverse).xyz;
+        float3 invDir=1/(lerp(-1,1,step(0,dir))*max(abs(dir),1e-7));
+        float3 a=(-.5-org)*invDir, b=(.5-org)*invDir;
+        float3 mn=min(a,b),mx=max(a,b);
+        float entry=max(0,max(mn.x,max(mn.y,mn.z)));
+        float exitDepth=min(range,min(mx.x,min(mx.y,mx.z)));
+        if (exitDepth<=entry) continue;
+        float stepLen=(exitDepth-entry)/8;
+        float3 scatter=0;
+        float trans=1;
+        [loop] for (int j=0;j<8;++j)
+        {
+            float t=entry+(j+.5)*stepLen;
+            float3 local=abs(org+dir*t);
+            float fade=saturate((.5-max(local.x,max(local.y,local.z)))/fog.settings.x);
+            float3 q=start+ray*t;
+            float variation=noise(q.xz*.7+q.y*.29+CameraTime.w*fog.settings.z);
+            float density=fog.tintDensity.w*fade*lerp(1,variation*2,fog.settings.y);
+            float lit=1;
+            if (Flags.y>.5 && fog.settings.w>0)
+            {
+                float3 clipPos=mul(float4(q,1),LightViewProjection).xyz;
+                lit=ShadowMap.SampleCmpLevelZero(ShadowSampler,clipPos.xy*float2(.5,-.5)+.5,clipPos.z-.00015);
+            }
+            float aFog=1-exp(-stepLen*density);
+            float phase=.16+.32*pow(saturate(dot(ray,SunIntensity.xyz)),8);
+            scatter+=trans*aFog*fog.tintDensity.rgb*(.52+fog.settings.w*phase*lit*SunIntensity.w*SunColor.rgb);
+            trans*=1-aFog;
+        }
+        color=color*trans+scatter;
+    }
+    [loop] for(int k=0;k<(int)QualityOptions.w;k++)
+    {
+        CameraFlare f=CameraFlares[k];
+        float z=PostDepth.SampleLevel(PostSampler,f.position.xy,0);
+        if (z+1e-5<f.position.z) continue;
+        float2 aspect=float2(Flags.w,1);
+        float dist=length((uv-f.position.xy)*aspect)/f.position.w;
+        float d=length((uv-(.5+(.5-f.position.xy)*.58))*aspect)/f.position.w;
+        float edgeFade=saturate(min(.5-abs(f.position.x-.5),.5-abs(f.position.y-.5))*12);
+        color+=edgeFade*f.color.rgb*(exp2(-dist*3.5)+f.color.w*.18*exp2(-18*abs(d-.63)));
+    }
+    return color;
+}
+
+bool useCoverage()
+{
+    return QualityOptions.x>0 && RenderFlags.x<.5 && RenderFlags.y>0 &&
+        RenderFlags.z<.5 && WaterMirror.y>=0 && ObjectFlags.y>.5;
+}
+
+uint coverageMask(float alpha)
+{
+    if (!useCoverage()) return 0xffffffff;
+    float amount=saturate((alpha-RenderFlags.y)/max(.18,fwidth(alpha))+.5);
+    return amount<.125 ? 0 : amount<.375 ? 1 : amount<.625 ? 9 : amount<.875 ? 13 : 15;
+}
+
+bool layered()
+{
+    return CoatParams.y>0 || RimParams.w>0 || DisplayParams.x>0 || DisplayParams.w>0;
+}
+
+float2 reliefUV(Surface s,float3 view)
+{
+    float2 uv=s.UV;
+    float3 n=normalize(s.Normal);
+    float3 dpdx=ddx(s.WorldPos),dpdy=ddy(s.WorldPos);
+    float2 dx=ddx(uv),dy=ddy(uv);
+    float3 t=dpdx*dy.y-dpdy*dx.y;
+    if(dot(t,t)<1e-16) return uv;
+    t=normalize(t)*sign(dx.x*dy.y-dx.y*dy.x);
+    float3 b=cross(n,t);
+    float2 ray=float2(dot(view,t),dot(view,b))*DisplayParams.z/max(.24,abs(dot(n,view)));
+    // Linear height with white at the surface. ORM red is an optional fallback.
+    float delta=0;
+    [loop] for (int i=0;i<=12;i++)
+    {
+        float h=1-(LayerMaps.x>0 ? HeightTexture.SampleGrad(MaterialSampler,uv,dx,dy).r
+                                 : PackedORM.SampleGrad(MaterialSampler,uv,dx,dy).r);
+        float d=h-i/12.0;
+        if (d<=0) return uv+(i>0 ? ray/12*saturate(-d/max(delta-d,1e-6)) : 0);
+        delta=d;
+        uv-=ray/12;
+    }
+    return uv;
+}
+
+float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis)
+{
+    if(DisplayParams.x>0) return CaptureImage.Sample(PostSampler,uv).rgb*DisplayParams.y;
+    float nv=saturate(dot(n,v));
+    float3 l=SunIntensity.xyz;
+    float3 h=normalize(l+v);
+    float nl=saturate(dot(n,l));
+    float3 sunlight=SunColor.rgb*SunIntensity.w*vis;
+    if(CoatParams.y>0)
+    {
+        float f=.04+.96*pow(1-nv,5);
+        float3 t=normalize(cross(abs(n.y)<.96 ? float3(0,1,0) : float3(0,0,1),n));
+        float r=max(.025,CoatParams.y*CoatParams.y);
+        float2 axes=r*float2(1+CoatParams.w,1-CoatParams.w);
+        float2 ht=float2(dot(h,t),dot(h,cross(n,t)))/axes;
+        float a=dot(ht,ht)+dot(n,h)*dot(n,h);
+        float distribution=1/max(.0002,3.14159*axes.x*axes.y*a*a);
+        float3 refl=reflect(-v,n);
+        float3 coat=SceneFlags.x>0 ? environment(refl,CoatParams.y)*Sky.z : lerp(.04,.68,saturate(refl.y));
+        color=lerp(color,coat+sunlight*nl*distribution*.25,f*CoatParams.x);
+        color+=CoatParams.z*sqrt(max(base,0))*pow(1-saturate(dot(h,v)),4)*sunlight*nl;
+        float back=saturate((dot(-n,l)+.35)/1.35);
+        color+=ScatterParams.rgb*ScatterParams.a*base*back*SunColor.rgb*SunIntensity.w*(.08+.17*vis);
+        if(GlassParams.w>0 && Lens.z<.5 && CameraTime.w>=-5)
+        {
+            float eta=1/max(1,DisplayParams.y);
+            float3 behind=p+refract(-v,n,eta)*GlassParams.w;
+            float4 projected=mul(float4(behind,1),ViewProjection);
+            float2 tap=projected.xy/max(.001,projected.w)*float2(.5,-.5)+.5;
+            if (projected.w<=0 || any(tap<0) || any(tap>1)) tap=screen;
+            if (PostDepth.SampleLevel(PostSampler,tap,0)<PostDepth.SampleLevel(PostSampler,screen,0)-.002) tap=screen;
+            float3 bed=PostColor.SampleLevel(PostSampler,tap,0).rgb;
+            color=lerp(bed*exp(-GlassParams.rgb*GlassParams.w/max(.18,nv)),color,f);
+        }
+    }
+    if (RimParams.w>0) color+=RimParams.rgb*pow(1-nv,RimParams.w);
+    return color;
+}

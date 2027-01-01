@@ -162,6 +162,9 @@ internal sealed partial class ModelDocument
 
     public int[] FaceGroup(int face)
     {
+        if(Polygons.FirstOrDefault(p=>p.Contains(face)) is {} polygon)return Enumerable.Range(polygon.First,polygon.Loop.Length-2).ToArray();
+        var quad=Quads.FirstOrDefault(q=>q.F==face||q.G==face);
+        if(quad!=null && quad.Valid(this))return [quad.F,quad.G];
         // Only join triangles sharing a full edge, not coincident shells or
         // disconnected polygons on the same plane. Compare to the seed normal.
         var normal = FaceNormal(face);
@@ -270,7 +273,7 @@ internal sealed partial class ModelDocument
         DeleteFaces(faces);
     }
 
-    void DeleteFaces(int[] faces)
+    internal void DeleteFaces(int[] faces)
     {
         var removed = faces.ToHashSet();
         var remaining = new List<int>(Indices.Count - removed.Count * 3);

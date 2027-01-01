@@ -154,6 +154,11 @@ static partial class Program
             "Rope", "ThirdPersonCamera", "BoxCollider", "SphereCollider", "Rigidbody", "Rotate", "Bob",
             "WaterFlow", "Climate", "MeshRenderer", "Camera", "DirectionalLight", "Light", "SpotLight",
             "AudioSource", "CharacterController", "FollowCamera", "Particles", "Pickup", "HUD", "LODGroup",
+            "RectLight", "ReflectionProbe", "LightProbeVolume", "PostProcessVolume", "DecalProjector",
+            "LayeredMaterial", "LocalFogVolume", "SkyAtmosphere", "LensFlare", "WindZone",
+            "FoliagePatch", "SceneCapture", "CaptureDisplay", "Highlight", "LineRenderer",
+            "TrailRenderer", "Billboard", "Light2D", "ShadowCaster2D", "SpriteMask",
+            "PixelPerfectCamera", "SortingGroup2D", "TerrainRenderer",
             "Environment", "VideoPlayer", "RectTransform", "VisualLogic", "Timeline", "MaterialGraph",
             "Animator", "NavMeshAgent", "NetworkRoom", "NetworkTransform", "NetworkAnimator", "Text", "Canvas",
             .. Enum.GetNames<UiKind>(), .. Enum.GetNames<UiControllerKind>()
@@ -330,7 +335,7 @@ static partial class Program
                     {
                         ".prefab" => "instantiate", ".obj" or ".glb" or ".gltf" => "import",
                         ".cgmat" or ".cgmi" => "material", ".cgfx" => "effect", ".cg2d" => "stage2d", ".cs" => "attachScript",
-                        ".cgworld" or ".cgtimeline" or ".cgui" or ".cganim" or ".cgbp" or ".cgclip" or ".cgstate" or
+                        ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".cganim" or ".cgbp" or ".cgclip" or ".cgstate" or
                         ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgquest" or ".cgskill" or ".cgtable" => "applyAsset",
                         _ => throw new InvalidDataException("此资源不能直接应用到场景。")
                     };

@@ -8,6 +8,12 @@ pub enum Mode {
     Wire,
     Unlit,
     WorldNormal,
+    Roughness,
+    Metallic,
+    MaterialOcclusion,
+    Emissive,
+    ShadowCascades,
+    ProbeInfluence,
 }
 
 impl Mode {
@@ -17,6 +23,12 @@ impl Mode {
             Self::Wire => "线框",
             Self::Unlit => "无光照",
             Self::WorldNormal => "世界法线",
+            Self::Roughness => "粗糙度",
+            Self::Metallic => "金属度",
+            Self::MaterialOcclusion => "材质环境遮蔽",
+            Self::Emissive => "自发光",
+            Self::ShadowCascades => "阴影级联",
+            Self::ProbeInfluence => "局部探针光照",
         }
     }
 }
@@ -39,6 +51,7 @@ pub enum Command {
     Fov(u16),
     Back,
     Shading(Mode),
+    Performance(u8),
     Toggle(Flag),
     Grid(u8),
     Aspect(f32),
@@ -54,6 +67,7 @@ pub struct Display {
     hide_orientation: bool,
     hide_handles: bool,
     hide_shadows: bool,
+    performance: u8,
     hide_ui: bool,
     safe: bool,
     guide: u8,
@@ -174,6 +188,12 @@ impl Studio {
             (Wire, "线框\tAlt+2"),
             (Unlit, "无光照\tAlt+3"),
             (WorldNormal, "世界法线"),
+            (Roughness, "粗糙度"),
+            (Metallic, "金属度"),
+            (MaterialOcclusion, "材质环境遮蔽"),
+            (Emissive, "自发光"),
+            (ShadowCascades, "阴影级联"),
+            (ProbeInfluence, "局部探针光照"),
         ]
         .into_iter()
         .map(|(mode, label)| item(label, Command::Shading(mode), self.display.mode == mode))
@@ -197,6 +217,14 @@ impl Studio {
             item("变换手柄", Toggle(Handles), !d.hide_handles),
             Item::Separator,
             item("场景阴影", Toggle(Shadows), !d.hide_shadows),
+            Item::Group(
+                "场景帧率与画质",
+                ["跟随项目", "画质优先", "均衡", "性能优先", "性能优先 · 75% 渲染比例"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| item(label, Command::Performance(i as u8), d.performance == i as u8))
+                    .collect(),
+            ),
             item("场景 UI", Toggle(Ui), !d.hide_ui),
             Item::Separator,
             item("恢复默认显示", Command::ResetDisplay, false),
@@ -265,6 +293,7 @@ impl Display {
     fn update(&mut self, command: Command) {
         match command {
             Command::Shading(mode) => self.mode = mode,
+            Command::Performance(level) => self.performance = level,
             Command::Grid(i) => self.guide = i,
             Command::Aspect(a) => self.aspect = a,
             Command::Toggle(flag) => {

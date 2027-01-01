@@ -76,7 +76,7 @@ args = ["--mcp"]
 | 改形 | `model_extrude` 沿法线挤出选中面。传 `inset:0.2` 会让新面向中心收缩 20%，用负的 `distance` 做凹槽。`model_delete` 删除面或部件。`model_sculpt` 支持 `draw`、`inflate`、`smooth` 和 `mirrorX` 对称绘制。 |
 | 细分 | `model_subdivide` 默认将整模每个三角形平分为四个。传 `smooth:true` 做一次 Loop 平滑细分，同时指定 `face` 则只细分该面所属部件。 |
 | 骨骼与权重 | `model_bone_add` 用 `parent`、`head`、`tail` 建骨，根骨的 `parent` 为 -1。`model_bone_edit` 调整名称和端点。`model_bind` 支持快速双骨 `quick`、自动权重 `auto`、整模刚性绑定 `rigid` 和部件绑定 `part`。后两者需传 `bone`，部件还需传 `face`。`model_weight` 为指定骨骼绘制权重。 |
-| 动画 | `model_keyframe` 用 `set` 记录姿态或 `delete` 删除整帧。传 `bone` 和 `rotation` 可指定该骨骼的绝对局部 XYZ 角度。`model_animation` 支持 `seek`、`play`、`pause`，以及用 `settings` 设置 `fps` 和预览结束帧 `endFrame`。 |
+| 动画 | `model_get` 返回当前动作索引 `clip` 和动作列表 `clips`。`model_animation` 用 `select` 加从 0 开始的 `clip` 切换动作，支持 `seek`、`play`、`pause`，以及用 `settings` 设置当前动作的 `fps` 和结束帧 `endFrame`。`model_keyframe` 用 `set` 记录姿态或 `delete` 删除整帧。传 `bone` 和 `rotation` 可指定该骨骼的绝对局部 XYZ 角度。 |
 | 查看与撤销 | `model_view` 用 `mode: "shape"` 或 `mode: "material"` 切到曲面或材质面板，用布尔值 `sky`、`smooth`、`wire` 控制天空球、平滑着色和线框。预览设置不会改动模型。`model_capture` 返回当前模型视口 PNG。`model_undo`、`model_redo` 与工作台手工编辑共用历史。 |
 | 引擎预览 | `model_view.shading` 可选 `lit`（默认，项目渲染管线）、`unlit`（基础色）、`normal`（世界法线）、`simple`（简易显示）。`exposure` 是 –3 到 3 的曝光补偿，`shadows` 和 `highQuality` 为布尔值。`model_get.camera` 返回 `pipeline`、`renderPath` 和实际显示模式，权重绘制期间为 `weights`。 |
 
@@ -85,7 +85,7 @@ args = ["--mcp"]
 **保存与导出。** 模型工具的文件参数只接受当前项目内的 `Assets/...` 相对路径。目标目录须已存在，新文件名及对应的 `.meta` 不能被占用。未关联项目的工作台可编辑和截图，无法通过 MCP 写入文件。
 
 - `model_save` 传新路径会另存为 GLB 或 FBX，后续保存将写回该文件。仅在 `canSave:true` 时可省略路径。导入副本不能覆盖原件。
-- `model_export` 需指定新路径，可写 GLB、FBX 或静态 OBJ，保留原来的保存位置。读外部 FBX 和写出 FBX 需要本机 Blender。
+- `model_export` 需指定新路径，可写 GLB、FBX 或静态 OBJ，保留原来的保存位置。FBX 读写使用引擎内置的转换器。
 - 保存模型不会自动在场景中创建对象。用同一项目的 `sessionId` 和 GLB 路径调用 `asset_apply` 即可放入场景。参见[完整调用示例](modeling-plan.md#通过-mcp-制作动作)。
 
 ### 让 AI 编辑现成的机器人
@@ -146,4 +146,4 @@ args = ["--mcp"]
 在 Windows 上构建后，执行 `src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.exe --check-mcp-tools` 检查编辑命令。以下集成检查使用临时项目。
 
 - `pwsh -File tests/ProjectTemplateChecks/CheckMcp.ps1` 验证 stdio 握手、工具发现、窗口隔离、场景编辑、撤销、截图、保存和运行控制。
-- `pwsh -File tests/ProjectTemplateChecks/CheckModelMcp.ps1` 验证多工作台、版本冲突、建模、绑骨、动画、文件保护和场景放置。加 `-Blender` 可附加 FBX 写入检查。
+- `pwsh -File tests/ProjectTemplateChecks/CheckModelMcp.ps1` 验证多工作台、版本冲突、建模、绑骨、动画、文件保护和场景放置。默认检查 FBX 保存和导出。

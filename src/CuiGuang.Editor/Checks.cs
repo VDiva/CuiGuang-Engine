@@ -15,6 +15,12 @@ partial class Studio
     {
         try
         {
+            if (args is ["--check", "--asset-host"])
+            {
+                await CheckAssetHost();
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args is ["--check", "--material-startup"])
             {
                 await CheckMaterialStartup();
@@ -59,6 +65,47 @@ partial class Studio
                 return;
             }
             var dir = Path.GetFullPath("work/check"); Directory.CreateDirectory(dir);
+            if (args.Contains("--still"))
+            {
+                var dialog = CreateStillDialog();
+                var form = (FrameworkElement)dialog.Content;
+                form.Measure(new Size(dialog.Width, double.PositiveInfinity));
+                form.Arrange(new Rect(0,0,dialog.Width,form.DesiredSize.Height));
+                form.UpdateLayout();
+                var bitmap = new RenderTargetBitmap((int)dialog.Width,(int)Math.Ceiling(form.ActualHeight),
+                    96,96,PixelFormats.Pbgra32);
+                bitmap.Render(form);
+                WritePng(bitmap,Path.Combine(dir,"still-dialog.png"));
+                dialog.Close();
+                var snapshot = new RenderSnapshot();
+                snapshot.Capture(scene);
+                var lens = new FlyCamera();
+                lens.Match(MainCamera,640,360);
+                var frame = new RenderFrame(640,360,lens.View,lens.Projection(16f/9),lens.Position,
+                    World.Sun(Light),scene.SunIntensity,0,scene.Shadows,false,false,null)
+                    { Pipeline=renderPipeline, AssetRoot=ProjectRoot };
+                string output = Path.Combine(dir,"still.png");
+                await SaveStillAsync(snapshot,frame,4,args.Contains("--warp"),output,null,default);
+                using var stream = File.OpenRead(output);
+                var png = new PngBitmapDecoder(stream,BitmapCreateOptions.None,BitmapCacheOption.OnLoad);
+                if (png.Frames[0] is not { PixelWidth:640, PixelHeight:360 })
+                    throw new InvalidDataException("渲染图尺寸错误。");
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--art-sync"))
+            {
+                CheckArtSync(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
+            if (args.Contains("--art"))
+            {
+                CheckArt(dir);
+                await CheckArtPanels(dir);
+                Application.Current.Shutdown(0);
+                return;
+            }
             if (args.Contains("--colors"))
             {
                 CheckColors(dir);

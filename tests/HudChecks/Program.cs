@@ -401,6 +401,18 @@ try
     Check(!GreenAt(256,128) && GreenAt(336,128) && output.PickUi(planes,256,128) == null &&
         output.PickUi(planes,336,128) == tint, "opaque geometry occludes world canvas pixels and pointer hits");
     Check(RedPixels() == 0,"world text obeys the foreground depth buffer");
+    foreach (var level in new[] { RenderPerformance.Quality, RenderPerformance.Performance })
+    {
+        var scaled = new RenderPipelineAsset(RenderPipelinePreset.HDRP) { RenderScale=.75f, PerformanceMode=level };
+        output.Present(planes,shot with { Pipeline=scaled },previewUi:true);
+        Check(!GreenAt(256,128) && GreenAt(336,128) && RedPixels()==0 &&
+            output.PickUi(planes,256,128)==null && output.PickUi(planes,336,128)==tint,
+            $"75% {level} depth clips native-resolution UI and text at the correct output pixels");
+        blocker.Enabled=false;
+        output.Present(planes,shot with { Pipeline=scaled },previewUi:true);
+        Check(RedPixels()>20 && GreenAt(336,128), $"75% {level} world text reappears without occluder");
+        blocker.Enabled=true;
+    }
     planes.Objects.Remove(projected);
     mode.RenderMode = CuiGuang.Core.RenderMode.ScreenSpaceCamera;
     mode.CameraId = ScriptLibrary.Reference(eye)[3..];
@@ -665,8 +677,9 @@ try
 
     if (args is ["--orbit", var game])
     {
+        using var mount = CuiGuang.Runtime.GameFiles.Mount(game);
         var exported = SceneFile.Load(Path.Combine(game, "Game.cgs"));
-        using var library = new ScriptLibrary(File.ReadAllBytes(Path.Combine(game, "Scripts.dll")));
+        using var library = new ScriptLibrary(CuiGuang.Runtime.GameFiles.ReadAllBytes(Path.Combine(game, "Scripts.dll")));
         using var play = new PlaySession(exported);
         play.Start(library, game);
         play.Step(1f/60);

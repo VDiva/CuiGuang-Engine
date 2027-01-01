@@ -22,6 +22,7 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
     (".cgui", "UI 界面", "界面与特效"),
     (".cg2d", "2D 工程", "界面与特效"),
     (".cgfx", "粒子特效", "界面与特效"),
+    (".cgvolume", "后处理配置", "界面与特效"),
     (".cgworld", "地形与植被", "世界与关卡"),
     (".cgphys", "物理场景", "世界与关卡"),
     (".cgnav", "导航网格", "世界与关卡"),
@@ -64,7 +65,7 @@ fn resource_icon(extension: &str) -> &'static str {
         ".cgtimeline" => "history",
         ".cginput" | ".cgskill" | ".cganim" => "game",
         ".cgui" | ".cg2d" => "focus",
-        ".cgfx" => "light",
+        ".cgfx" | ".cgvolume" => "light",
         ".cgtable" | ".csv" | ".xlsx" | ".cgnav" => "grid",
         ".cgquest" => "check",
         ".cgaudio" => "audio",
@@ -387,7 +388,7 @@ impl Browser {
                 } else {
                     match extension.as_str() {
                         "cgproject" => ("layers", true),
-                        "obj" | "glb" | "gltf" | "fbx" => ("cube", true),
+                        "obj" | "glb" | "gltf" | "fbx" | "cgmodel" => ("cube", true),
                         "png" | "jpg" | "jpeg" | "bmp" | "webp" => ("image", false),
                         "cs" => ("script", true),
                         "asset" => ("props", false),
@@ -448,7 +449,10 @@ impl Studio {
             browser.go(browser.root.clone());
         }
         browser.embedded = false;
-        browser.filter.clear();
+        if !browser.filter.is_empty() {
+            browser.filter.clear();
+            browser.tree.expanded_models.clear();
+        }
         self.session.selected_asset = None;
         browser.begin_form(kind);
         let Some(suggested) = browser.suggested_name(kind, &object.name) else {
@@ -490,6 +494,9 @@ impl Studio {
             }
             NewAsset::Resource(".cgmat") => {
                 "创建材质。双击可编辑，右键可应用到选中对象或创建材质实例。".into()
+            }
+            NewAsset::Resource(".cgvolume") => {
+                "创建 JSON 后处理配置。在后处理体积中填入 Assets/ 下的配置路径即可复用。".into()
             }
             NewAsset::Resource(".cgstate") => {
                 "输入名称，按 Enter 创建并打开动画控制器。保存后拖到对象上应用。".into()
@@ -563,7 +570,7 @@ impl Studio {
             return;
         }
         if kind == Some(NewAsset::Resource(".cgstate")) {
-            self.edit_resource(path);
+            self.edit_resource(path, cx);
             return;
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -738,7 +745,7 @@ mod tests {
     fn classic_resources_have_distinct_extensions_and_native_templates() {
         let mut suffixes = std::collections::HashSet::new();
         let browser = Browser::default();
-        assert_eq!(RESOURCES.len(), 27);
+        assert_eq!(RESOURCES.len(), 28);
         for &(ext, label, group) in RESOURCES {
             assert!(suffixes.insert(ext));
             assert!(ext.starts_with('.') && !label.is_empty() && !group.is_empty());

@@ -48,7 +48,8 @@ public sealed partial class Renderer
         waves = null;
         foreach (var draw in _transparent)
         {
-            if (draw.Data.Material.W != (int)Core.SurfaceModel.Water || draw.Data.Grain.W == 0) continue;
+            if (draw.Graph?.Hlsl.Contains("CgDepthFade(",StringComparison.Ordinal) != true &&
+                draw.Data.Layer.Glass.W <= 0 && (draw.Data.Material.W != (int)Core.SurfaceModel.Water || draw.Data.Grain.W == 0)) continue;
             _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
             if (_resolved != null)
             {

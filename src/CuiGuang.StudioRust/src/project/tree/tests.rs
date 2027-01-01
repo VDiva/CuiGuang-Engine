@@ -35,6 +35,27 @@ impl Drop for Assets {
 }
 
 #[test]
+fn native_models_are_expandable_and_project_switch_clears_old_branches() {
+    let old = Assets::new(&["Assets/角色.CgModel", "Assets/桌子.glb"]);
+    let new = Assets::new(&["Assets/角色.CgModel"]);
+    let mut doc = Document::default();
+    let mut browser = Browser::default();
+    doc.project_root = old.0.clone();
+    browser.load(&doc);
+    browser.tree.one_column = false;
+    let index = browser.files.iter().position(|f| f.title == "角色.CgModel").unwrap();
+    let file = browser.files[index].path.clone();
+    assert_eq!(browser.files[index].icon, "cube");
+    assert!(browser.files[index].openable);
+    browser.toggle_model(index);
+    assert!(browser.tree.expanded_models.contains_key(&file));
+    doc.project_root = new.0.clone();
+    browser.load(&doc);
+    assert!(browser.tree.expanded_models.is_empty());
+    assert_eq!(browser.files[0].path, new.0.join("Assets/角色.CgModel"));
+}
+
+#[test]
 fn asset_query_reuses_hits_until_scope_or_directory_changes() {
     let assets = Assets::new(&["Art/Top.cgmat", "Materials/Top.cgmat"]);
     let mut browser = assets.browse();
@@ -221,6 +242,36 @@ fn one_column_tracks_file_indices_when_folders_are_folded() {
     browser.refresh();
     assert!(browser.tree.rows.iter().all(|row| row.file.is_none()));
     assert_eq!(browser.entries().len(), 2);
+}
+
+#[test]
+fn expanded_models_follow_file_positions_and_disappear_with_their_folder() {
+    let assets = Assets::new(&["Art/Hero.gLb", "Art/Prop.fbx", "Scene.cgs"]);
+    let mut browser = assets.browse();
+    let art = assets.0.join("Art");
+    let hero = art.join("Hero.gLb");
+    let prop = art.join("Prop.fbx");
+    browser.go(art.clone());
+    browser.toggle_model(0);
+    browser.toggle_model(1);
+    assert_eq!(browser.tree.expanded_models[&hero], 0);
+    assert_eq!(browser.tree.expanded_models[&prop], 1);
+    fs::write(art.join("A.cs"), []).unwrap();
+    browser.refresh();
+    assert_eq!(browser.tree.expanded_models[&hero], 1);
+    assert_eq!(browser.tree.expanded_models[&prop], 2);
+    browser.toggle_model(2);
+    browser.toggle_model(0);
+    assert_eq!(browser.tree.expanded_models.len(), 1);
+
+    browser.tree.one_column = true;
+    browser.refresh();
+    let row = browser.tree.expanded_models[&hero];
+    assert_eq!(browser.tree.rows[row].path, hero);
+    assert_eq!(browser.tree.rows[row].file, Some(1));
+    browser.tree.toggle(&art);
+    browser.refresh();
+    assert!(browser.tree.expanded_models.is_empty());
 }
 
 #[test]

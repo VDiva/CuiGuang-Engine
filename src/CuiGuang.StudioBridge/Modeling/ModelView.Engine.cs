@@ -51,6 +51,11 @@ internal sealed partial class ModelView
         poll.Tick += (_,_) => DrawFrame(false);
         Sky.PanoramaChanged += RequestFrame;
         Loaded += (_,_) => RequestFrame();
+        IsVisibleChanged += (_,_) =>
+        {
+            if (IsVisible) RequestFrame();
+            else poll.Stop();
+        };
         Unloaded += (_,_) => ReleaseRenderer();
     }
 
@@ -74,7 +79,7 @@ internal sealed partial class ModelView
 
     public void RequestFrame()
     {
-        if (!EngineActive || !IsLoaded) return;
+        if (!EngineActive || !IsLoaded || !IsVisible) return;
         redraw = true;
         if (queued || poll.IsEnabled) return;
         queued = true;
@@ -85,7 +90,15 @@ internal sealed partial class ModelView
         }));
     }
 
-    void ReleaseRenderer()
+    Renderer Device => renderer ??= new Renderer(Environment.GetCommandLineArgs().Contains("--warp")) { StreamedModel = engineMesh.Actor };
+
+    internal void PrewarmRenderer()
+    {
+        try { _ = Device; }
+        catch (Exception e) { FailRenderer(e); }
+    }
+
+    internal void ReleaseRenderer()
     {
         poll.Stop();
         renderer?.Dispose();
@@ -95,11 +108,20 @@ internal sealed partial class ModelView
         scratch = [];
     }
 
+    void FailRenderer(Exception error)
+    {
+        ReleaseRenderer();
+        EngineEnabled = false;
+        RenderError = error.GetBaseException().Message;
+        UpdateSimpleMesh();
+        RenderFailed?.Invoke(RenderError);
+    }
+
     // One in-flight GPU readback. Edits between two presents collapse into a
     // single most-recent submission. No rendering or polling while idle.
     void DrawFrame(bool capture)
     {
-        if (!EngineActive || !IsLoaded || doc == null || ActualWidth < 2 || ActualHeight < 2)
+        if (!EngineActive || !IsLoaded || !IsVisible || doc == null || ActualWidth < 2 || ActualHeight < 2)
         {
             poll.Stop();
             return;
@@ -119,7 +141,7 @@ internal sealed partial class ModelView
             }
             if (!redraw && !capture) return;
             redraw = false;
-            renderer ??= new Renderer(Environment.GetCommandLineArgs().Contains("--warp")) { StreamedModel = engineMesh.Actor };
+            var device = Device;
             if (meshDirty)
             {
                 engineMesh.Update(doc, vertices, smoothMesh);
@@ -133,25 +155,18 @@ internal sealed partial class ModelView
             {
                 poll.Stop();
                 pending = null;
-                Present(frame, renderer.Render(scene, frame));
+                Present(frame, device.Render(scene, frame));
             }
             else
             {
-                if (!renderer.TrySubmit(scene, frame)) throw new InvalidOperationException("渲染队列未释放。");
+                if (!device.TrySubmit(scene, frame)) throw new InvalidOperationException("渲染队列未释放。");
                 int bytes = frame.Width * frame.Height * 4;
                 if (scratch.Length < bytes) scratch = new byte[bytes];
                 pending = frame;
                 poll.Start();
             }
         }
-        catch (Exception e)
-        {
-            ReleaseRenderer();
-            EngineEnabled = false;
-            RenderError = e.GetBaseException().Message;
-            UpdateSimpleMesh();
-            RenderFailed?.Invoke(RenderError);
-        }
+        catch (Exception e) { FailRenderer(e); }
     }
 
     // MCP and PNG exports require this exact camera and pose, even immediately
@@ -199,7 +214,8 @@ internal sealed partial class ModelView
         float span = Span*scale;
         var delta = (Center-pivot)*scale;
         var target = delta - eye*Vector3.Dot(delta,eye);
-        var camera = target + eye*7;
+        if(Perspective)target=delta;
+        var camera = target + eye*(Perspective?PerspectiveDistance*scale:7);
         // A lower key leaves the eyes and the lower fringe visible under hats.
         bool toon = Pipeline.Preset == RenderPipelinePreset.Toon;
         var sun = Vector3.Normalize(toon ? -.76f*right + .44f*up + .80f*eye :
@@ -212,6 +228,7 @@ internal sealed partial class ModelView
         lighting.SkyBrightness = Sky.BuiltIn ? 4.5f : 1;
         lighting.Temperature = Sky.BuiltIn ? (toon ? .04f : .55f) : 0;
         return new RenderFrame(width,height,Matrix4x4.CreateLookAt(camera,target,up),
+            Perspective?Matrix4x4.CreatePerspective(span*.001f,span*.001f*(float)(ActualHeight/ActualWidth),PerspectiveDistance*scale*.001f,Math.Max(24,span*10)):
             Matrix4x4.CreateOrthographic(span,span*(float)(ActualHeight/ActualWidth),.01f,24),
             camera,sun,1,0,Shadows,false,false,null)
             { Pipeline=Pipeline, TransparentBackground=true, ViewMode=Shading,
@@ -224,6 +241,12 @@ internal sealed partial class ModelView
     {
         if (doc == null) return null;
         var origin = Unproject(point);
+        var direction=eye;
+        if(Perspective)
+        {
+            var lens=Center+eye*PerspectiveDistance;
+            direction=Vector3.Normalize(lens-origin);origin=lens;
+        }
         float nearest = float.NegativeInfinity;
         int face = -1;
         for (int i=0; i<doc.Indices.Count; i+=3)
@@ -231,17 +254,17 @@ internal sealed partial class ModelView
             var a = vertices[doc.Indices[i]];
             var ab = vertices[doc.Indices[i+1]] - a;
             var ac = vertices[doc.Indices[i+2]] - a;
-            var h = Vector3.Cross(-eye,ac);
+            var h = Vector3.Cross(-direction,ac);
             float det = Vector3.Dot(ab,h);
             if (det == 0) continue;
             var offset = origin-a;
             float u = Vector3.Dot(offset,h)/det;
             if (u < 0 || u > 1) continue;
             var q = Vector3.Cross(offset,ab);
-            float v = Vector3.Dot(-eye,q)/det;
+            float v = Vector3.Dot(-direction,q)/det;
             if (v < 0 || u+v > 1) continue;
             float depth = -Vector3.Dot(ac,q)/det;
-            if (depth <= nearest) continue;
+            if (depth <= nearest || Perspective && -depth<PerspectiveDistance*.001f) continue;
             var material = doc.Materials[doc.FaceMaterials[i/3]];
             if (det < 0 && !material.DoubleSided) continue;
             if (material.Alpha != SharpGLTF.Schema2.AlphaMode.OPAQUE)
@@ -254,6 +277,6 @@ internal sealed partial class ModelView
         }
         if (face < 0) return null;
         int vertex = Enumerable.Range(3*face,3).Select(i=>doc.Indices[i]).MinBy(i=>(Project(vertices[i])-point).LengthSquared);
-        return (face,vertex,origin+eye*nearest);
+        return (face,vertex,origin+direction*nearest);
     }
 }

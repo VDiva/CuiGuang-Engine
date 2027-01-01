@@ -1,8 +1,10 @@
 using System.Numerics;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 using CuiGuang.PlayKit.Effects;
@@ -94,11 +96,37 @@ static partial class Program
         {
             try
             {
-                var window = new ReferenceExplorer(snapshot, child);
+                SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+                var window = new ReferenceExplorer
+                {
+                    ShowActivated = false, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual,
+                    Left = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth + 50, Top = 0
+                };
+                var handle = new WindowInteropHelper(window);
+                var id = handle.EnsureHandle();
+                ReferenceMap WaitForMap()
+                {
+                    var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                    var frame = new DispatcherFrame();
+                    var poll = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+                    poll.Tick += (_, _) =>
+                    {
+                        if (window.CurrentMap != null || elapsed.Elapsed.TotalSeconds > 8) frame.Continue = false;
+                    };
+                    poll.Start();
+                    Dispatcher.PushFrame(frame);
+                    poll.Stop();
+                    return window.CurrentMap ?? throw new InvalidDataException("Reference scan did not complete");
+                }
+                if (window.IsVisible || window.CurrentMap != null) throw new InvalidDataException("Unexpected reference prewarm");
+                window.OpenOrActivate(snapshot, child);
+                var firstMap = WaitForMap();
+                window.OpenOrActivate(snapshot, child);
+                if (!window.IsVisible || window.CurrentMap != firstMap || handle.Handle != id)
+                    throw new InvalidDataException("Duplicate open replaced the reference graph");
                 var body = (FrameworkElement)window.Content;
                 body.Measure(new Size(1040, 600));
                 body.Arrange(new Rect(0, 0, 1040, 600));
-                window.RenderMap(map);
                 body.UpdateLayout();
                 var pixels = new RenderTargetBitmap(1040, 600, 96, 96, PixelFormats.Pbgra32);
                 pixels.Render(body);
@@ -107,6 +135,16 @@ static partial class Program
                 using var stream = File.Create(Path.Combine(output, "references.png"));
                 encoder.Save(stream);
                 window.Close();
+                if (window.IsVisible || window.CurrentMap != null || handle.Handle != id)
+                    throw new InvalidDataException("Reference close did not retain an empty window");
+                window.OpenOrActivate(snapshot, child);
+                window.Reset();
+                var fresh = snapshot with { File = null };
+                window.OpenOrActivate(fresh, parent);
+                if (WaitForMap().Active != fresh.ActiveKey || handle.Handle != id || !window.Title.Contains(Path.GetFileName(parent)))
+                    throw new InvalidDataException("A previous scan replaced the new reference snapshot");
+                window.Shutdown();
+                if (handle.Handle != IntPtr.Zero) throw new InvalidDataException("Reference window not released on shutdown");
             }
             catch (Exception e) { failure = e; }
             finally { System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown(); }
@@ -115,6 +153,7 @@ static partial class Program
         worker.Start();
         worker.Join();
         if (failure != null) throw new InvalidOperationException("Reference UI", failure);
+        Console.WriteLine("PASS prewarmed reference window, duplicate activation, hide, reset, reopen and shutdown");
         Console.WriteLine("PASS reference graph, live scene, prefab, parent, owner filter and read-only project index");
         // Repeated events from an atomic editor save must not duplicate a large scene or its undo entry.
         new StateMachineAsset { Clip = 0, Speed = .65f }.Save(state);

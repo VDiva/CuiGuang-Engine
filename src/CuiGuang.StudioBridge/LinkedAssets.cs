@@ -1,7 +1,5 @@
 using System.Text.Json;
 using System.Security.Cryptography;
-using System.Windows.Interop;
-using System.Windows.Threading;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 
@@ -31,6 +29,8 @@ internal sealed partial class StudioDocument
             }
             if (obj.ImportedModel is { } source && obj.Meshes.SequenceEqual(source.Meshes) &&
                 db.Find(obj.AssetId) is { IsModel: true }) Add(obj.AssetId);
+            if (obj.GetComponent<AnimatorComponent>()?.MotionLibrary is { } library && library.Asset != obj.AssetId)
+                Add(library.Asset);
             if (db.Find(obj.MaterialId) is {Extension: ".cgmi" or ".cgmat"} material)
             {
                 Add(material.Id);
@@ -50,6 +50,12 @@ internal sealed partial class StudioDocument
         var incoming = paths.Where(LinkedAssetWatcher.Supports).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (incoming.Count == 0) return [];
         var db = ResourceDatabase();
+        // A Rig link can be created before Studio's first directory notification
+        // for its model and controller. Include their GUIDs on first edit.
+        foreach (var path in incoming)
+            if (Path.GetExtension(path).ToLowerInvariant() is ".cgstate" or ".glb" or ".cganim" or ".gltf" or ".fbx" or ".cgmodel" && db.At(path) == null &&
+                File.Exists(path) && ResourceFiles.ReadId(ProjectDatabase.Inside(db.AssetRoot, path)) != null &&
+                db.RefreshFile(path) != null) indexedScene = null;
         IndexOwners(db);
         // glTF buffers and textures can be saved without touching the parent file.
         // Parse the dependency list lazily and invalidate it on the next glTF save.
@@ -64,12 +70,35 @@ internal sealed partial class StudioDocument
         {
             foreach (var id in linkedOwners.Keys)
             {
+                // Auto/ModelImports/<authoring GUID>.glb embeds all textures.
+                // Consult the import receipt for dependencies of its source.
+                if (db.Find(id) is { Extension: ".glb" } generated &&
+                    Guid.TryParseExact(Path.GetFileNameWithoutExtension(generated.Path), "N", out var guid) &&
+                    db.Find(guid.ToString("N")) is { } authoring && !incoming.Contains(authoring.Path))
+                {
+                    try
+                    {
+                        if (Modeling.ModelImports.Published(db, authoring)?.Id == id &&
+                            Modeling.ModelImports.InputsOf(db, authoring).Any(incoming.Contains)) incoming.Add(authoring.Path);
+                    }
+                    catch (Exception e) when (e is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
+                    { /* An unrelated model must not block this refresh. */ }
+                }
                 if (db.Find(id) is not { Extension: ".gltf" } model || incoming.Contains(model.Path)) continue;
                 try { if (Dependencies(model).Any(incoming.Contains)) incoming.Add(model.Path); }
                 catch (Exception e) when (e is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
                 { /* An unrelated malformed model must not prevent refreshing other assets. */ }
             }
             incoming.RemoveWhere(LinkedAssetWatcher.IsModelDependency);
+        }
+        var checkedModels = new Dictionary<string,GameObject>();
+        foreach (var source in incoming.Select(db.At).OfType<ProjectAsset>()
+            .Where(a => a.Extension is ".fbx" or ".gltf" or ".glb" or ".cgmodel").ToArray())
+        {
+            if (Modeling.ModelImports.Published(db, source) is not { } runtime || !linkedOwners.ContainsKey(runtime.Id))
+                continue;
+            Verify(source);
+            incoming.Add(PublishModel(db, source, checkedModels).Path);
         }
         var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var stamps = new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
@@ -136,7 +165,16 @@ internal sealed partial class StudioDocument
         {
             Verify(asset);
             MaterialAsset? material = null;
-            var model = asset.IsModel ? ModelLoader.Load(asset.Path) : null;
+            // Applying geometry settings for the first time also moves
+            // existing linked instances to the cooked model. Their per-object
+            // transforms, colliders and material overrides remain untouched.
+            var runtime = asset.Extension is ".glb" or ".gltf" && Modeling.ModelImports.Read(ProjectRoot, asset.Path).Geometry
+                ? PublishModel(db,asset,checkedModels) : asset;
+            var model = runtime.IsModel && ids.Any(i => next.Objects[i].AssetId == asset.Id)
+                ? checkedModels.GetValueOrDefault(runtime.Id) ?? ModelLoader.Load(runtime.Path) : null;
+            var joints = new Lazy<string?[]>(() => JointTable(ProjectRoot,runtime.Path));
+            var linked = model == null ? null : Modeling.MotionLink.ForModel(ProjectRoot,asset.Path);
+            var shared = linked != null;
             if (asset.Extension == ".cgmat") material = MaterialAsset.Load(asset.Path);
             if (asset.Extension == ".cgmi")
             {
@@ -147,10 +185,36 @@ internal sealed partial class StudioDocument
             foreach (int i in ids)
             {
                 var target = next.Objects[i];
-                if (model != null) ReimportModel(target, model);
+                var animator = target.GetComponent<AnimatorComponent>();
+                if (animator?.MotionLibrary is { } direct && direct.Asset == asset.Id)
+                {
+                    // Motion-only FBX/GLB assets need no meshes. Only replace
+                    // the borrowed curves, retaining the target and its state.
+                    animator.UseMotionLibrary(direct,MotionLibrary.Read(asset.Path));
+                    continue;
+                }
+                if (model != null)
+                {
+                    var reference = animator?.MotionLibrary;
+                    GuardSlots(target,model,joints);
+                    ReimportModel(target, model, shared);
+                    target.AssetId = runtime.Id;
+                    if (reference != null)
+                    {
+                        animator!.Data = model.GetComponent<AnimatorComponent>()?.Data ?? MotionLibrary.Read(runtime.Path);
+                        if (db.Find(reference.Asset) is not { } origin) throw new InvalidDataException("找不到引用的动作文件。");
+                        animator.UseMotionLibrary(reference, MotionLibrary.Read(origin.Path));
+                    }
+                    else if (linked?.Direct != null) Modeling.MotionLink.ApplyController(ProjectRoot,asset.Path,target);
+                    if (shared && target.AssetLinks.TryGetValue(".cgstate", out var controller) &&
+                        db.Find(controller) is { } state)
+                        Modeling.MotionLink.ApplyController(ProjectRoot, asset.Path, target, state);
+                }
                 else if (material != null) material.Apply(target, asset.Id);
                 else if (asset.Extension == ".cgfx") ParticleAsset.Apply(asset.Path, target);
-                else SceneAssetApplication.Apply(next, asset, target);
+                else if (asset.Extension != ".cgstate" ||
+                    !Modeling.MotionLink.ApplyController(ProjectRoot, db.Find(target.AssetId)?.Path, target, asset))
+                    SceneAssetApplication.Apply(next, asset, target);
             }
         }
         Commit(Capture(false));
@@ -162,14 +226,19 @@ internal sealed partial class StudioDocument
 
     // Preserve the object, script references and any per-instance material edits.
     // Motion/controller clip indices must still address the same clips.
-    static void ReimportModel(GameObject target, GameObject source)
+    static void ReimportModel(GameObject target, GameObject source, bool shared)
     {
         var previous = target.ImportedModel!;
         var motion = target.GetComponent<AnimatorComponent>();
         var updated = source.GetComponent<AnimatorComponent>();
-        if (motion != null && previous.Motion != null && ReferenceEquals(motion.Data,previous.Motion))
+        if (motion is { MotionLibrary: null } && previous.Motion != null && ReferenceEquals(motion.Data,previous.Motion))
         {
-            if (updated == null || !updated.Clips.Take(motion.Clips.Length).SequenceEqual(motion.Clips))
+            // Display labels include duration. A refreshed shared take can change
+            // length while still referring to the same controller state.
+            static IEnumerable<string?> Names(AnimatorComponent a) =>
+                SharpGLTF.Schema2.ModelRoot.ParseGLB(a.Data).LogicalAnimations.Select(c => c.Name);
+            if (updated == null || !updated.Clips.Take(motion.Clips.Length).SequenceEqual(motion.Clips)
+                && !(shared && Names(updated).Take(motion.Clips.Length).SequenceEqual(Names(motion))))
                 throw new InvalidDataException($"动画片段已删除或调序，请检查控制器后手动导入 · {target.Name}");
             motion.Data = updated.Data;
         }
@@ -231,6 +300,8 @@ static partial class Program
                         Reply(new { kind = "syncWarning", message = "UI 绑定未更新 · " + ex.GetBaseException().Message });
                     }
                 });
+                if (syncUi) linkedFiles.WatchMotionLinks((message, warning) =>
+                    Reply(new { kind = warning ? "syncWarning" : "log", message }));
             }
             catch (Exception e)
             {
@@ -268,20 +339,8 @@ static partial class Program
         {
             if (doc.ProjectRoot.Length == 0) throw new InvalidOperationException("请先打开项目。");
             var snapshot = new ReferenceSnapshot(doc.ProjectRoot, doc.FilePath, doc.Scene.Clone());
-            var owner = SettingsHost.OwnerOf(hwnd);
-            var thread = new Thread(() =>
-            {
-                try
-                {
-                    var window = new ReferenceExplorer(snapshot, path);
-                    if (owner != 0) new WindowInteropHelper(window).Owner = owner;
-                    window.ShowDialog();
-                }
-                catch (Exception ex) { Reply(new { kind = "log", message = "无法打开引用关系图 · " + ex.GetBaseException().Message }); }
-                finally { Dispatcher.CurrentDispatcher.InvokeShutdown(); }
-            }) { IsBackground = true, Name = "Asset reference viewer" };
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
+            tools.ShowReferences(snapshot,path,
+                reason => Reply(new { kind = "log", message = "无法打开引用关系图 · " + reason }));
         }
     }
 }

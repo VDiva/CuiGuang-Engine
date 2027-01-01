@@ -5,18 +5,21 @@ namespace CuiGuang.Art;
 
 internal static class Blender
 {
-    public static string? Find()
+    static string? Find()
     {
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Blender Foundation");
         if (!Directory.Exists(dir)) return null;
         return Directory.GetDirectories(dir, "Blender *").OrderDescending().Select(d => Path.Combine(d, "blender.exe")).FirstOrDefault(File.Exists);
     }
 
-    public static void Convert(Scratch job, string? executable, string source, string target, bool unwrap)
+    public static void Convert(Scratch job, string? executable, string source, string target)
     {
+        if ((Path.GetExtension(source).ToLowerInvariant(), Path.GetExtension(target).ToLowerInvariant()) is
+            not ((".blend", ".glb") or (".glb", ".blend")))
+            throw new ArgumentException("该适配器仅用于 .blend 工程交换。");
         string? blender = string.IsNullOrWhiteSpace(executable) ? Find() : executable;
         if (blender == null || !File.Exists(blender) || !Path.IsPathRooted(blender) || !Path.GetFileName(blender).Equals("blender.exe", StringComparison.OrdinalIgnoreCase))
-            throw new FileNotFoundException("请在下方选择本机 Blender 的 blender.exe。");
+            throw new FileNotFoundException("读写 .blend 工程需要选择本机 blender.exe。也可直接使用 GLB 或 FBX。");
         var script = job.File("bridge.py");
         if (!File.Exists(script))
         {
@@ -30,7 +33,7 @@ internal static class Blender
             RedirectStandardError = true, RedirectStandardOutput = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
             ArgumentList = { "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "5",
-                "--python", script, "--", source, target, unwrap ? "uv" : "static" }
+                "--python", script, "--", source, target }
         };
         using var process = Process.Start(start) ?? throw new IOException("无法启动 Blender。");
         var stdout = process.StandardOutput.ReadToEndAsync();

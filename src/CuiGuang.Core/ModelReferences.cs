@@ -55,6 +55,14 @@ public static partial class SceneFile
                 if (obj.Components[i] is AnimatorComponent animator && animator.Data.AsSpan().SequenceEqual(original.Data))
                     view.Components[i] = animator.ForModelReference();
         }
+        else
+        {
+            // A static target gets its animation from another asset. The
+            // original target still owns the bind skeleton, even with no clips.
+            for (int i = 0; i < obj.Components.Count; i++)
+                if (obj.Components[i] is AnimatorComponent { MotionLibrary: not null } animator)
+                    view.Components[i] = animator.ForModelReference();
+        }
 
         var maps = new Dictionary<int,int>();
         bool same = string.IsNullOrEmpty(obj.MaterialId) && view.MaterialSlots.Count > 0 &&

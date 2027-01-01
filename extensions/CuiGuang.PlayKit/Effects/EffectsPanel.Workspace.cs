@@ -40,21 +40,29 @@ public sealed partial class EffectsPanel
 
         var preview=new DockPanel();
         var previewBar=Caption("预览","M1,2 H15 V12 H1 Z M5,15 H11 M8,12 V15");
+        var enlarge=Act("放大");
+        enlarge.ToolTip="最大化预览，按 Esc 返回编辑";
+        var options=Act("视图 ▾");
+        options.Click+=(_,_)=>{previewOptions.PlacementTarget=options;previewOptions.IsOpen=true;};
         var grid=Act("网格");
         grid.Click+=(_,_)=>{
-            view.GridVisible=!view.GridVisible; view.InvalidateVisual();
+            view.GridVisible=!view.GridVisible; view.InvalidateVisual(); UpdateEnginePreview();
             UpdateGridButton();
         };
         void UpdateGridButton()=>grid.Foreground=view.GridVisible?Mint:Dim;
         UpdateGridButton();
         grid.ToolTip="显示或隐藏地面网格";
         showStack.Visibility=Visibility.Collapsed;
+        foreach(var button in new[]{grid,enlarge,options,showStack})button.Padding=new Thickness(4,3,4,3);
+        DockItem(previewBar,enlarge,Dock.Right);
+        DockItem(previewBar,options,Dock.Right);
         DockItem(previewBar,showStack,Dock.Right);
         DockItem(previewBar,grid,Dock.Right);
         previewBar.LastChildFill=true;
         DockItem(previewBar,counter);
         DockItem(preview,previewBar,Dock.Top);
-        DockItem(preview,view);
+        Put(previewHost,view);
+        DockItem(preview,previewHost);
 
         var overviewBar=Caption("系统概览","M1,1 H7 V6 H1 Z M9,1 H15 V6 H9 Z M1,9 H7 V15 H1 Z M9,9 H15 V15 H9 Z");
         add.ToolTip="向当前系统添加发射器";
@@ -110,19 +118,32 @@ public sealed partial class EffectsPanel
         Put(upper,preview); Put(upper,Split(GridResizeDirection.Columns),1); Put(upper,overviewPane,2);
         Put(editing,upper); Put(editing,Split(GridResizeDirection.Rows),0,1);
         Put(editing,BuildTimeline(),0,2);
+        void ToggleMaximized()
+        {
+            bool maximize=preview.Parent==upper;
+            (maximize?upper:work).Children.Remove(preview);
+            Grid.SetColumnSpan(preview,maximize?3:1);
+            Put(maximize?work:upper,preview);
+            enlarge.Content=maximize?"还原":"放大";
+            Panel.SetZIndex(preview,maximize?10:0);
+            if(maximize)enlarge.Focus();
+        }
+        enlarge.Click+=(_,_)=>ToggleMaximized();
+        PreviewKeyDown+=(_,e)=>{
+            if(e.Key==System.Windows.Input.Key.Escape && preview.Parent==work){ToggleMaximized();e.Handled=true;}
+        };
 
         // Compact mode shares the right dock, keeping the preview and transport visible.
+        SetupWorkspacePreferences(work,upper,editing);
         var overviewColumn=upper.ColumnDefinitions[2];
-        var savedWidth=overviewColumn.Width;
         work.SizeChanged+=(_,e)=>{
             bool narrow=e.NewSize.Width<830;
             if(narrow==compact)return;
             compact=narrow;
-            if(narrow)savedWidth=overviewColumn.Width;
             work.ColumnDefinitions[0].MinWidth=narrow?230:542;
             upper.ColumnDefinitions[0].MinWidth=narrow?230:300;
             overviewColumn.MinWidth=narrow?0:237;
-            overviewColumn.Width=narrow?new GridLength(0):savedWidth;
+            overviewColumn.Width=narrow?new GridLength(0):new GridLength(upper.ColumnDefinitions[0].Width.Value*prefs.Stack,GridUnitType.Star);
             upper.ColumnDefinitions[1].Width=new GridLength(narrow?0:5);
             (narrow?upper:work).Children.Remove(overviewPane);
             Put(narrow?work:upper,overviewPane,2);
@@ -151,7 +172,7 @@ public sealed partial class EffectsPanel
         }
         Put(toolbar,tabs);
         var transport=new DockPanel{Background=Pane,MinHeight=34};
-        DockItem(transport,Act("重播",()=>{Seek(0);playing=true;State();}));
+        DockItem(transport,Act("重播",()=>{Seek(LoopingRange?loopFrom:0);playing=true;State();}));
         DockItem(transport,Act("上一帧",()=>Step(-1)));
         DockItem(transport,play);
         DockItem(transport,Act("下一帧",()=>Step(1)));
@@ -160,12 +181,12 @@ public sealed partial class EffectsPanel
         timeline.Margin=new Thickness(8,0,8,0);
         timeline.VerticalAlignment=VerticalAlignment.Center;
         timeline.IsMoveToPointEnabled=true;
-        timeline.ValueChanged+=(_,_)=>{if(!updating){playing=false;State();Seek((float)timeline.Value);}};
+        timeline.ValueChanged+=(_,_)=>{if(!updating)PauseAt((float)timeline.Value);};
         DockItem(transport,timeline);
         Put(toolbar,transport,1);
         var options=new StackPanel{Orientation=Orientation.Horizontal};
         Put(options,Choices(["¼ 倍","½ 倍","1 倍","2 倍"],2,i=>speed=(float)Math.Pow(2,i-2)));
-        Put(options,Choices(["循环","单次"],0,i=>repeat=i==0));
+        Put(options,loopMode=Choices(["循环","单次"],0,i=>{repeat=i==0;DrawTracks();}));
         Put(toolbar,options,3);
         toolbar.SizeChanged+=(_,e)=>{
             bool narrow=e.NewSize.Width<660;
@@ -181,6 +202,8 @@ public sealed partial class EffectsPanel
         status.Margin=new Thickness(8,4,8,4);
         SetupNodeView();
         var footer=new DockPanel();
+        BuildTrackTools();
+        DockItem(footer,trackTools,Dock.Right);
         DockItem(footer,graphTools,Dock.Right);
         DockItem(footer,status);
         DockItem(lower,footer,Dock.Bottom);
@@ -293,14 +316,14 @@ public sealed partial class EffectsPanel
             };
             if(stage==2)
             {
-                gradient.Background=new LinearGradientBrush((Color)ColorConverter.ConvertFromString(item.Life.Start),
-                    (Color)ColorConverter.ConvertFromString(item.Life.End),0);
+                gradient.Background=Gradient(item.Life);
                 gradient.ToolTip=$"{item.Life.Start} → {item.Life.End}";
                 return;
             }
             summary.Text=stage switch
             {
-                0=>item.Emit.Rate>0?$"{Shapes[(int)item.Emit.Shape]}   {item.Emit.Rate:0.##} / s":$"爆发   {item.Emit.Burst}",
+                0 when item.Emit.ParentOutput>=0=>$"{EventName(item.Emit.Trigger)} × {item.Emit.Children}",
+                0=>item.Emit.Rate>0?$"{Shapes[(int)item.Emit.Shape]}   {item.Emit.Rate:0.##} / s":$"爆发   {item.Emit.Burst+item.Emit.Bursts.Sum(b=>b.Count)}",
                 1=>$"重力   {item.Move.Gravity:0.##}",
                 _=>item.Draw.Enabled?Styles[(int)item.Draw.Style]:"已关闭"
             };

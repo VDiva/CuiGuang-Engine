@@ -6,26 +6,32 @@ static partial class Program
 {
     sealed partial class Viewport
     {
-        readonly record struct PlacementSample(string Path, float X, float Y, float Step, string? Shape);
+        readonly record struct PlacementSample(string Path, float X, float Y, float Step, string? Shape,
+            Modeling.ModelPart? Part = null);
         PlacementSample? placementPointer;
         AssetPlacement? placement;
         string? invalidPreview;
 
         void CancelPlacement()
         {
+            CancelRead();
             if (placementPointer != null || placement != null) handlesDirty = dirty = true;
             placementPointer = null;
             placement = null;
             invalidPreview = null;
         }
 
+        bool Matches(PlacementSample sample) => placement != null && placement.Shape == sample.Shape &&
+            placement.Part == sample.Part && (sample.Shape != null ||
+            string.Equals(placement.Asset?.Path,sample.Path,StringComparison.OrdinalIgnoreCase));
+
         AssetPlacement ResolvePlacement(PlacementSample sample)
         {
-            if (placement == null || placement.Shape != sample.Shape ||
+            if (placement == null || placement.Shape != sample.Shape || placement.Part != sample.Part ||
                 sample.Shape == null && !string.Equals(placement.Asset?.Path, sample.Path, StringComparison.OrdinalIgnoreCase))
                 placement = sample.Shape != null
                     ? new AssetPlacement(doc.Scene, null, VisibleScene, sample.Shape)
-                    : doc.PreviewPlacement(sample.Path, VisibleScene);
+                    : doc.PreviewPlacement(sample.Path, VisibleScene, sample.Part);
             placement.Move(camera, sample.X, sample.Y, (float)width / height, sample.Step, before2D != null);
             return placement;
         }
@@ -36,7 +42,15 @@ static partial class Program
             // only on entry and run one pick for the latest pointer position.
             if (placementPointer is not { } pointer || invalidPreview == pointer.Path) return;
             if (!dirty && !flight.Moving) return;
-            try { ResolvePlacement(pointer); }
+            try
+            {
+                if (!Matches(pointer) && pointer.Shape == null && QueueRead(pointer.Path,pointer.Part))
+                {
+                    placement = null;
+                    return;
+                }
+                ResolvePlacement(pointer);
+            }
             catch (Exception e)
             {
                 placement = null;

@@ -233,6 +233,7 @@ internal sealed partial class ModelStudio
 
     void MaterialPanel()
     {
+        actions.Children.Add(Wrap(painting?"退出绘制":"在表面绘制",()=>{painting=!painting;Refresh();},painting));
         Section(actions,"分配范围");
         Duo(actions, Wrap("面", () => ChooseSelection(), !view.PartMode),
             Wrap("部件", () => ChooseSelection(parts:true), view.PartMode));
@@ -249,7 +250,15 @@ internal sealed partial class ModelStudio
         {
             var button = Wrap("", () => ChangeMaterial(preset with { Name = m.Name, Toon = m.Toon }));
             button.Content = Row(Chip(preset.BaseColor,12),Text(preset.Name,Fg,12).Margin(4,0,0,0));
-            button.ToolTip = "替换当前槽的参数与贴图";
+            button.ToolTip = "点击替换当前材质，或拖至模型表面应用";
+            Point? pressed=null;
+            button.PreviewMouseLeftButtonDown+=(_,e)=>pressed=e.GetPosition(button);
+            button.PreviewMouseMove+=(_,e)=>
+            {
+                if(e.LeftButton!=MouseButtonState.Pressed || pressed is not {} p || (p-e.GetPosition(button)).Length<6)return;
+                pressed=null;button.ReleaseMouseCapture();
+                DragDrop.DoDragDrop(button,new DataObject("CuiGuang.SurfacePreset",preset.Name),DragDropEffects.Copy);
+            };
             presets.Children.Add(button);
         }
         actions.Children.Add(presets);
@@ -280,6 +289,7 @@ internal sealed partial class ModelStudio
             RefreshPanel();
         };
         inspector.Children.Add(slots);
+        if(painting){PaintPanel();return;}
         var create = Command(view.Face >= 0 ? "新建并分配" : "新建材质", "plus",
             () => NewSlot(m with { Name = $"材质 {model.Materials.Count+1}" }), true, "复制当前材质，有选区时会自动分配");
         var remove = Command("移除", "trash", () => Edit(() =>

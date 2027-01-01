@@ -29,6 +29,13 @@ public sealed class ProjectDatabase
     public string AssetRoot { get; }
     public string Library { get; }
     Dictionary<string, ProjectAsset> byPath = new(Names), byId = new(Names);
+    readonly record struct MetaStamp(long Created, long Modified, long Length)
+    {
+        public static MetaStamp From(FileInfo file) =>
+            new(file.CreationTimeUtc.Ticks, file.LastWriteTimeUtc.Ticks, file.Length);
+    }
+    Dictionary<string, MetaStamp> metadata = new(Names);
+    readonly List<(string From, string To)> pendingRenames = [];
     public IEnumerable<ProjectAsset> Items => byPath.Values;
     public ProjectAsset? Find(string? id) => string.IsNullOrEmpty(id) ? null : byId.GetValueOrDefault(id);
     public ProjectAsset? At(string? path) => string.IsNullOrEmpty(path) ? null : byPath.GetValueOrDefault(Path.GetFullPath(path));
@@ -116,8 +123,8 @@ public sealed class ProjectDatabase
 
     internal static T Read<T>(string path) where T : class
     {
-        if (new FileInfo(path).Length > 1024 * 1024) throw new InvalidDataException("资源描述文件过大。");
-        return JsonSerializer.Deserialize<T>(File.ReadAllText(path), Json) ?? throw new InvalidDataException("资源描述文件无效。");
+        if (Runtime.GameFiles.Length(path) > 1024 * 1024) throw new InvalidDataException("资源描述文件过大。");
+        return JsonSerializer.Deserialize<T>(Runtime.GameFiles.ReadAllText(path), Json) ?? throw new InvalidDataException("资源描述文件无效。");
     }
 
     internal static void Write<T>(string path, T value, bool replace = true)
@@ -135,12 +142,22 @@ public sealed class ProjectDatabase
         || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.StartsWith('.')
         || (name.StartsWith("~$", StringComparison.Ordinal) && name.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase));
 
-    static IEnumerable<FileSystemInfo> AssetFiles(string root, string assetRoot)
+    static IEnumerable<FileSystemInfo> AssetFiles(string root, string assetRoot, Dictionary<string, FileInfo>? sidecars = null)
     {
         Inside(root, assetRoot);
         var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System, IgnoreInaccessible = true };
-        return new DirectoryInfo(assetRoot).EnumerateFileSystemInfos("*", options)
-            .Where(f => !Ignore(f.Name) && !Path.GetRelativePath(assetRoot, f.FullName).Split(Path.DirectorySeparatorChar).Any(s => s.StartsWith('.')));
+        string dotFolder = Path.DirectorySeparatorChar + ".";
+        foreach (var file in new DirectoryInfo(assetRoot).EnumerateFileSystemInfos("*", options))
+        {
+            if (file is FileInfo meta && file.Name.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
+            {
+                // Windows returns the timestamps and length with the directory entry.
+                if (sidecars != null) sidecars[meta.FullName[..^5]] = meta;
+                continue;
+            }
+            if (!Ignore(file.Name) && !file.FullName.AsSpan(assetRoot.Length).Contains(dotFolder, StringComparison.Ordinal))
+                yield return file;
+        }
     }
 
     // Reference browsing must not create Library, repair duplicate identifiers
@@ -171,42 +188,108 @@ public sealed class ProjectDatabase
         return files.Select(x => ambiguous.Contains(x.Id) ? x with { Id = "path:" + x.Path } : x).ToArray();
     }
 
-    // Reuse parsed sidecars when unchanged. Keep the original owner of a GUID if
-    // somebody duplicated a file and its .meta together in the file manager.
-    public bool Refresh()
+    // Missing metadata may be created. Never replace invalid metadata or follow a link.
+    static bool ReadSidecar(FileInfo meta, out string? id)
     {
-        var paths = new Dictionary<string, ProjectAsset>(Names);
-        var ids = new Dictionary<string, ProjectAsset>(Names);
-        var files = AssetFiles(Root, AssetRoot)
+        id = null;
+        if (!meta.Exists) return true;
+        if ((meta.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+        try
+        {
+            if (!Guid.TryParse(Read<Sidecar>(meta.FullName).Guid, out var parsed) || parsed == Guid.Empty) return false;
+            id = parsed.ToString("N");
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+    }
+
+    static void WriteSidecar(FileInfo meta, string id)
+    {
+        Write(meta.FullName, new Sidecar(id), replace: meta.Exists);
+        meta.Refresh();
+    }
+
+    // The WPF watcher posts to the UI thread. A save or import can refresh the index
+    // before its debounce timer fires, so handle pending moves before any scan.
+    internal void QueueExternalRename(string from, string to) => pendingRenames.Add((from, to));
+    internal void InvalidateSidecar(string path) => metadata.Remove(path);
+    public bool Refresh() => RefreshIndex(reuseMetadata: true);
+
+    // Visit existing paths first so a copy with a duplicate GUID cannot steal the original's identity.
+    bool RefreshIndex(bool reuseMetadata)
+    {
+        if (pendingRenames.Count != 0)
+        {
+            try { TrackExternalRenames(pendingRenames); }
+            finally { pendingRenames.Clear(); }
+        }
+        var paths = new Dictionary<string, ProjectAsset>(byPath.Count, Names);
+        var ids = new Dictionary<string, ProjectAsset>(byPath.Count, Names);
+        var stamps = new Dictionary<string, MetaStamp>(byPath.Count, Names);
+        var sidecars = new Dictionary<string, FileInfo>(byPath.Count, Names);
+        var files = AssetFiles(Root, AssetRoot, sidecars)
             .OrderBy(f => byPath.ContainsKey(f.FullName) ? 0 : 1).ThenBy(f => f.FullName, Names);
+        bool changed = false;
         foreach (var file in files)
         {
-            string path = file.FullName, meta = path + ".meta";
+            string path = file.FullName;
+            var prior = byPath.GetValueOrDefault(path);
+            var meta = sidecars.GetValueOrDefault(path) ?? new FileInfo(path + ".meta");
             bool folder = file is DirectoryInfo;
-            string? id = null;
-            if (File.Exists(meta))
-            {
-                if ((File.GetAttributes(meta) & FileAttributes.ReparsePoint) != 0) continue;
-                try
-                {
-                    string guid = Read<Sidecar>(meta).Guid;
-                    if (!Guid.TryParse(guid, out var parsed) || parsed == Guid.Empty) continue;
-                    id = parsed.ToString("N");
-                }
-                catch (Exception ex) when (ex is JsonException or InvalidDataException) { continue; }
-            }
+            string? id;
+            if (reuseMetadata && prior != null && meta.Exists && (meta.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                metadata.TryGetValue(path, out var stamp) && stamp == MetaStamp.From(meta)) id = prior.Id;
+            else if (!ReadSidecar(meta, out id)) continue;
             if (id == null || ids.ContainsKey(id))
             {
-                string? prior = At(path)?.Id;
-                id = prior != null && !ids.ContainsKey(prior) ? prior : Guid.NewGuid().ToString("N");
-                Write(meta, new Sidecar(id));
+                id = prior != null && !ids.ContainsKey(prior.Id) ? prior.Id : Guid.NewGuid().ToString("N");
+                WriteSidecar(meta, id);
             }
-            var entry = new ProjectAsset(id, path, folder, folder ? 0 : file.LastWriteTimeUtc.Ticks, file is FileInfo info ? info.Length : 0);
+            long modified = folder ? 0 : file.LastWriteTimeUtc.Ticks;
+            long size = file is FileInfo info ? info.Length : 0;
+            var entry = prior;
+            if (entry == null || entry.Id != id || entry.Path != path || entry.IsFolder != folder ||
+                entry.Modified != modified || entry.Size != size)
+            {
+                entry = new ProjectAsset(id, path, folder, modified, size);
+                changed = true;
+            }
+            stamps.Add(path, MetaStamp.From(meta));
             ids.Add(id, entry); paths.Add(path, entry);
         }
-        bool changed = paths.Count != byPath.Count || paths.Values.Any(asset => At(asset.Path) != asset);
-        byPath = paths; byId = ids;
+        changed |= paths.Count != byPath.Count;
+        byPath = paths; byId = ids; metadata = stamps;
         return changed;
+    }
+
+    // Single-file imports and inspector edits know exactly which path needs indexing.
+    // Re-read its actual sidecar even if the writer preserved the timestamp.
+    internal ProjectAsset? RefreshFile(string path)
+    {
+        Inside(Root, AssetRoot);
+        path = Inside(AssetRoot, path);
+        var file = new FileInfo(path);
+        var parent = file.DirectoryName!;
+        var old = byPath.GetValueOrDefault(path);
+        var meta = new FileInfo(path + ".meta");
+        if (pendingRenames.Count != 0 || !file.Exists || old is { IsFolder: true } || Ignore(file.Name) ||
+            (file.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0 ||
+            (!Names.Equals(parent, AssetRoot) && At(parent) is not { IsFolder: true }) ||
+            !ReadSidecar(meta, out var id) || id != null && Find(id) is {} owner && owner != old)
+        {
+            RefreshIndex(reuseMetadata: false);
+            return At(path);
+        }
+        if (id == null)
+        {
+            id = old?.Id ?? Guid.NewGuid().ToString("N");
+            WriteSidecar(meta, id);
+        }
+        var entry = new ProjectAsset(id, path, false, file.LastWriteTimeUtc.Ticks, file.Length);
+        metadata[path] = MetaStamp.From(meta);
+        if (old != null && old.Id != id) byId.Remove(old.Id);
+        byId[id] = byPath[path] = entry;
+        return entry;
     }
 
     public void TrackExternalRename(string oldPath, string newPath)
@@ -215,6 +298,42 @@ public sealed class ProjectDatabase
         var from = Inside(AssetRoot, oldPath + ".meta");
         var to = Inside(AssetRoot, newPath + ".meta");
         if (File.Exists(from) && !Path.Exists(to)) File.Move(from, to);
+    }
+
+    // A watcher batch can contain A -> B -> C when B no longer exists. Only follow
+    // unambiguous chains from an indexed source. Never guess across swaps or reused names.
+    internal void TrackExternalRenames(IEnumerable<(string From, string To)> renames)
+    {
+        var next = new Dictionary<string, string>(Names);
+        var destinations = new HashSet<string>(Names);
+        var conflicted = new HashSet<string>(Names);
+        foreach (var pair in renames)
+        {
+            if (Ignore(Path.GetFileName(pair.From)) || Ignore(Path.GetFileName(pair.To))) continue;
+            string from = Inside(AssetRoot, pair.From), to = Inside(AssetRoot, pair.To);
+            if (Names.Equals(from, to)) continue;
+            if (!next.TryAdd(from, to))
+            {
+                if (Names.Equals(next[from], to)) continue;
+                conflicted.Add(from);
+            }
+            if (!destinations.Add(to)) conflicted.Add(to);
+        }
+        foreach (var (from, first) in next)
+        {
+            if (destinations.Contains(from) || conflicted.Contains(from) || At(from) == null) continue;
+            string target = first;
+            while (!conflicted.Contains(target) && At(target) == null)
+            {
+                if (!next.TryGetValue(target, out var following))
+                {
+                    TrackExternalRename(from, target);
+                    break;
+                }
+                if (Path.Exists(target) || Path.Exists(target + ".meta")) break;
+                target = following;
+            }
+        }
     }
 
     public string Destination(string folder, string name, bool unique = false)
@@ -273,8 +392,7 @@ public sealed class ProjectDatabase
             Write(path, doc, false);
         }
         else File.Copy(source, path);
-        Refresh();
-        return At(path) ?? throw new IOException("资源无法添加到索引。");
+        return RefreshFile(path) ?? throw new IOException("资源无法添加到索引。");
     }
 
     static void Relocate(string from, string to)

@@ -408,7 +408,8 @@ partial class Studio
             if ((showGame && (!editing || now - previousGame >= .030)) || (previewCamera != null && miniView.ActualWidth > 1 && now - previousGame >= .07))
             {
                 previousGame = now;
-                gameCamera.Match(previewCamera ?? MainCamera);
+                gameCamera.Match(previewCamera ?? MainCamera,(int)gameScreen.ActualWidth,(int)gameScreen.ActualHeight);
+                if (showGame && playing) gameSurface.Draw(gameCamera, paused || BlueprintWatch.Local.Paused ? 0 : Math.Clamp(sceneTime - lastSurfaceTime, 0, .1f));
                 if (showGame && directView != null)
                 {
                     try
@@ -417,10 +418,12 @@ partial class Studio
                             Math.Min(1920/gameScreen.ActualWidth,1080/gameScreen.ActualHeight));
                         int w = Math.Max(2,(int)Math.Round(gameScreen.ActualWidth*factor));
                         int h = Math.Max(2,(int)Math.Round(gameScreen.ActualHeight*factor));
+                        gameCamera.Match(MainCamera,w,h);
                         var sun = Light;
                         directView.Draw(gameImage,scene,new(w,h,gameCamera.View,gameCamera.Projection((float)w/h),
                             gameCamera.Position,World.Sun(sun),sun.ActiveInHierarchy ? scene.SunIntensity : 0,
-                            sceneTime,scene.Shadows,false,false,null) { AssetRoot = ProjectRoot, Pipeline = renderPipeline });
+                            sceneTime,scene.Shadows,false,false,null) { AssetRoot = ProjectRoot, Pipeline = renderPipeline },
+                            playing ? gameSurface.SceneEffects : null);
                     }
                     catch (Exception ex) { ToggleDirect(); Log("直显已停用  ·  " + ex.GetBaseException().Message); }
                 }
@@ -432,7 +435,6 @@ partial class Studio
                     else
                         RenderView(secondRenderer, gameScreen, gameImage, ref gameBitmap, ref nextSecondaryBitmap, true, now);
                 }
-                if (showGame && playing) gameSurface.Draw(gameCamera, paused || BlueprintWatch.Local.Paused ? 0 : Math.Clamp(sceneTime - lastSurfaceTime, 0, .1f));
                 lastSurfaceTime = sceneTime;
             }
         }
@@ -464,6 +466,7 @@ partial class Studio
         }
 
         var cam = game ? gameCamera : camera;
+        if (game) cam.Match(surface == miniView ? selected : MainCamera,w,h);
         var light = Light;
         var viewScene = game ? scene : PreviewScene();
         var data = new RenderFrame(w, h, cam.View, cam.Projection((float)w / h), cam.Position, World.Sun(light),
@@ -471,7 +474,8 @@ partial class Studio
             !game && wireframe, !game && showGrid, game ? null : preview?.Model ?? selected)
             { AssetRoot = ProjectRoot, Pipeline = renderPipeline, CameraOverride = surface == miniView ? selected : null };
         if (!game && preview == null) data = data with { Selection = SelectedObjects };
-        if (!device.TrySubmit(viewScene, data) && counters != null) counters.QueueFull++;
+        var particles = game && playing && surface == gameScreen ? gameSurface.SceneEffects : null;
+        if (!device.TrySubmit(viewScene, data, particles) && counters != null) counters.QueueFull++;
         if (!presented || game) return;
         var shown = ready.Frame;
         UpdateHandles(shown.View * shown.Projection, shown.Selected == selected ? ready.Pivot : null);

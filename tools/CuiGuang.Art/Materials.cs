@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using CuiGuang.Core;
 
 namespace CuiGuang.Art;
 

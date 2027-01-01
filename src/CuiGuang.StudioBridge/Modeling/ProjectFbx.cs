@@ -6,7 +6,7 @@ using CuiGuang.Core;
 namespace CuiGuang.StudioBridge.Modeling;
 
 // A real binary FBX of AddPrimitive("cube"), converted once from our own GLB.
-// Creating an asset must not block the scene thread on a Blender process.
+// The scene thread can copy the template without encoding a mesh.
 internal static class ProjectFbx
 {
     static readonly byte[] Starter = ReadStarter();
@@ -34,8 +34,7 @@ internal static class ProjectFbx
             File.Move(temp, file, false);
         }
         finally { File.Delete(temp); }
-        project.Refresh();
-        return project.At(file)?.Path ?? throw new IOException("FBX 已写入，但未建立资源索引。");
+        return project.RefreshFile(file)?.Path ?? throw new IOException("FBX 已写入，但未建立资源索引。");
     }
 
     // Use the asset GUID so renames don't break the editing cache. Only trust

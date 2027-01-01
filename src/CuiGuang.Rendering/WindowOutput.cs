@@ -109,7 +109,10 @@ public sealed partial class Renderer
             bool showUi = previewUi || hud != null;
             if (videoFrames.Count != 0 || hud != null) PrepareVideos(scene,hud);
             displayedView = showUi ? uiView ?? new UiView(scene,w,h,data.View,data.Projection,false) : default;
-            var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true);
+            bool hdr = !owner.ParticleOverdraw && particles is { Items.Count: > 0 } && (data.Pipeline ?? owner.Pipeline.Asset).HdrParticles &&
+                data.ViewMode == SceneViewMode.Lit;
+            var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true,
+                particles:particles);
             // D3D11 flip-model swap chains retain buffer 0 across presents until ResizeBuffers.
             var target = backBuffer ??= chain.GetBuffer<ID3D11Texture2D>(0);
             owner._cachedTargetRtv = backView ??= owner._device.CreateRenderTargetView(target);
@@ -117,7 +120,17 @@ public sealed partial class Renderer
             try
             {
                 owner._context.CopyResource(target,image);
-                if (particles is { Items.Count: > 0 }) DrawParticles(target,data,particles);
+                if (particles is { Items.Count: > 0 })
+                {
+                    if (!hdr && !owner.IsScaled) DrawParticles(target,data,particles);
+                }
+                else
+                {
+                    owner.LastParticleBatches = owner.LastSubmittedParticles = owner.LastGpuSimulatedParticles = 0;
+                    owner.LastLodCulled=particles?.LodCulled??0;owner.LastParticleDispatches=0;
+                    owner.ClearParticleCounts();
+                    if(owner.ParticleOverdraw)owner.ClearParticleOverdraw(target);
+                }
                 if (previewUi && hud == null)
                 {
                     DrawUi(target, scene, null);
@@ -165,9 +178,6 @@ public sealed partial class Renderer
             ReleaseScreen();
             ReleaseVideos();
             ReleaseLabels();
-            particleVertices?.Dispose();
-            particlePixels?.Dispose();
-            particleBuffer?.Dispose();
             hudBuffer?.Dispose();
             scrollBuffer?.Dispose();
             ReleaseText();

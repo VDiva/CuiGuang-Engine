@@ -137,6 +137,11 @@ internal sealed partial class StudioSettingsWindow
                 "项目脚本以 Scripts.dll 加载。当前不支持 Unity IL2CPP 和 Native AOT。","Scripting Backend");
             var development = Field("开发构建",Toggle(settings.DevelopmentBuild,"关闭脚本优化并内嵌调试符号"),
                 "同时定义 DEBUG 和 DEVELOPMENT_BUILD。正式发布时建议关闭，调试信息可能包含本机路径。");
+            var obfuscate = Field("代码混淆",Toggle(settings.ObfuscateScripts,"混淆正式构建和热更新中的 C# 脚本"),
+                "重命名脚本内部成员，保留 JSON 字段名和场景脚本绑定。编辑器预览和开发构建会跳过混淆。","脚本混淆 Obfuscate Scripts");
+            obfuscate.IsEnabled = !settings.DevelopmentBuild;
+            development.Checked += (_,_) => obfuscate.IsEnabled = false;
+            development.Unchecked += (_,_) => obfuscate.IsEnabled = true;
             var defines = Field("脚本宏定义",Input(settings.ScriptingDefineSymbols),
                 "用英文分号分隔，例如 DEMO;LOCAL_SAVE。预览与导出共用这些 #if 条件。","Scripting Define Symbols 条件编译");
             var allowUnsafe = Field("不安全代码",Toggle(settings.AllowUnsafeCode,"允许在项目脚本中使用 unsafe"),
@@ -163,10 +168,31 @@ internal sealed partial class StudioSettingsWindow
                 ItemsSource = new[] { "前向渲染（Forward）", "延迟渲染（Deferred）" },
                 SelectedIndex = (int)pipeline.Path
             },"前向渲染占用显存较少。延迟渲染可减少重复的光照计算。");
+            var performance = Field("帧率与画质", new ComboBox
+            {
+                ItemsSource = new[] { "画质优先", "均衡", "性能优先" },
+                SelectedIndex = (int)pipeline.PerformanceMode
+            }, "均衡和性能档使用单采样，后处理可用时配合 FXAA 或 TAA。性能档简化阴影并以环境反射代替水面场景倒影。高清导出使用画质优先。");
+            float[] scales = new[] { 1f,.85f,.75f,2f/3f,.5f,pipeline.RenderScale }.Distinct().OrderDescending().ToArray();
+            var scale = Field("渲染比例", new ComboBox
+            {
+                ItemsSource = scales.Select(f => $"{f*100:0.#}%").ToArray(),
+                SelectedIndex = Array.IndexOf(scales,pipeline.RenderScale)
+            }, "降低场景内部渲染分辨率，再放大到窗口尺寸。界面、像素精确相机与高清导出保持原分辨率。");
             var reflections = Field("水面反射",Toggle(pipeline.WaterReflections,"绘制水面上的场景倒影"));
             var weather = Field("天气效果",Toggle(pipeline.Weather,"启用场景中的雨雪等效果"));
             var post = Field("后处理",Toggle(pipeline.PostProcessing,"启用环境光遮蔽、泛光和景深等效果"));
             var tiles = Field("分块光照",Toggle(pipeline.LightTiles,"按屏幕分块筛选局部光源"));
+            var filtering = Field("材质过滤", new ComboBox
+            {
+                ItemsSource = new[] { "三线性", "4× 各向异性", "8× 各向异性", "16× 各向异性" },
+                SelectedIndex = (int)pipeline.Filtering
+            }, "倾斜视角下保留更多纹理细节。不影响精灵和界面。");
+            var cutouts = Field("平滑裁剪",Toggle(pipeline.SmoothCutouts,"在 4× MSAA 下平滑树叶、围栏等裁剪边缘"));
+            var hdrFx = Field("HDR 粒子",Toggle(pipeline.HdrParticles,"世界粒子参与曝光、泛光和调色"));
+            var contact = Field("接触阴影",Toggle(pipeline.ContactShadows,"对近处表面沿主光方向检查遮挡"));
+            var adaptive = Field("自适应光照",Toggle(pipeline.AdaptiveShading,"延迟渲染 4× MSAA 时，同一表面共享光照，边缘保留逐采样光照"));
+            var specular = Field("高光抗锯齿",Toggle(pipeline.SpecularAA,"减轻曲面、法线贴图和细小金属高光随镜头移动时的闪烁"));
             preset.SelectionChanged += (_,_) =>
             {
                 if (preset.SelectedIndex < 0) return;
@@ -176,6 +202,12 @@ internal sealed partial class StudioSettingsWindow
                 weather.IsChecked = pipeline.Weather;
                 post.IsChecked = pipeline.PostProcessing;
                 tiles.IsChecked = pipeline.LightTiles;
+                filtering.SelectedIndex = (int)pipeline.Filtering;
+                cutouts.IsChecked = pipeline.SmoothCutouts;
+                hdrFx.IsChecked = pipeline.HdrParticles;
+                contact.IsChecked = pipeline.ContactShadows;
+                adaptive.IsChecked = pipeline.AdaptiveShading;
+                specular.IsChecked = pipeline.SpecularAA;
             };
             void ToolSection(string title,string glyph,string help,string keywords,FrameworkElement view)
             {
@@ -230,6 +262,7 @@ internal sealed partial class StudioSettingsWindow
                     DefaultIcon = icon.Value, ForceSingleInstance = single.IsChecked == true, UsePlayerLog = log.IsChecked == true,
                     RunInBackground = background.IsChecked == true, AllowFullscreenSwitch = switchMode.IsChecked == true,
                     DevelopmentBuild = development.IsChecked == true, AllowUnsafeCode = allowUnsafe.IsChecked == true,
+                    ObfuscateScripts = obfuscate.IsChecked == true,
                     ScriptingDefineSymbols = defines.Text.Trim(),
                     StartScene = index == 0 ? "" : scenes[index-1],
                     Width = Integer(width,"窗口宽度"), Height = Integer(height,"窗口高度"),
@@ -239,8 +272,13 @@ internal sealed partial class StudioSettingsWindow
                     RenderPipeline = pipeline with
                     {
                         Path = (RenderPath)path.SelectedIndex, WaterReflections = reflections.IsChecked == true,
+                        PerformanceMode = (RenderPerformance)performance.SelectedIndex,
+                        RenderScale = scales[scale.SelectedIndex],
                         Weather = weather.IsChecked == true, PostProcessing = post.IsChecked == true,
-                        LightTiles = tiles.IsChecked == true
+                        LightTiles = tiles.IsChecked == true,
+                        Filtering = (MaterialFiltering)filtering.SelectedIndex, SmoothCutouts = cutouts.IsChecked == true,
+                        HdrParticles = hdrFx.IsChecked == true, ContactShadows = contact.IsChecked == true,
+                        AdaptiveShading = adaptive.IsChecked == true, SpecularAA = specular.IsChecked == true
                     },
                     UseBepu3D = bepu.IsChecked == true, PhysicsLayers = layers.Read()
                 };
@@ -357,7 +395,8 @@ internal sealed partial class StudioSettingsWindow
         nav.PreviewMouseDown += (_,_) => search.Clear();
         search.TextChanged += (_,_) => Filter();
         Populate(false);
-        if (page == SettingsPage.Layers) ContentRendered += (_,_) => layerEditor?.FocusEmpty();
+        if (page == SettingsPage.Layers && layerEditor != null)
+            layerEditor.Names.Loaded += (_,_) => layerEditor.FocusEmpty();
         actions.Children.Add(Command("恢复默认值",() =>
         {
             try { Populate(true); }

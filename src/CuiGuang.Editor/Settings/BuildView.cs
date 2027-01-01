@@ -71,7 +71,7 @@ internal sealed partial class StudioSettingsWindow
         var formatHint = Note("",Soft);
         panel.Children.Add(formatHint);
         if (root != null)
-            panel.Children.Add(Note("构建会包含 Assets 下所有支持的运行时资源，包括未引用的文本和配置。请将私密文件移出 Assets。",Soft));
+            panel.Children.Add(Note("场景、脚本和资源会自动加密打包。未引用的文本和配置也会随包发布，请将密钥等私密文件移出 Assets。",Soft));
         var autoOpen = Toggle(page == SettingsPage.Build,canExportDelta ? "完成后打开输出文件夹" : "构建后打开输出文件夹");
         AutomationProperties.SetName(autoOpen,"构建后打开输出文件夹");
         panel.Children.Add(autoOpen.Margin(0,7,0,0));
@@ -135,12 +135,12 @@ internal sealed partial class StudioSettingsWindow
             buildAndRun.Content = windows ? "构建并运行" : "构建并打开目录";
             formatHint.Text = platform switch
             {
-                "Web" => "生成 WebAssembly 网页，请通过 HTTP 服务预览或部署到网站。",
+                "Web" => "生成 WebAssembly 网页和 game.cgdata。请在 localhost 预览或通过 HTTPS 部署。",
                 "Linux" => "生成包含本地 WebAssembly 播放器的 Linux 桌面启动包。",
                 "Android" => "生成内置 WebAssembly 播放器的 Gradle 工程。请在 Android Studio 中构建、签名和安装。",
                 "iOS" => "生成内置 WebAssembly 播放器的 Xcode 工程。请在 macOS 上使用 Xcode 设置签名并构建。",
-                _ => canExportDelta ? "构建会新建游戏文件夹。单独导出增量包只生成发布目录，保留之前的版本。" :
-                    "每次构建都会新建游戏文件夹，保留之前的版本。"
+                _ => "每次构建都会新建游戏目录。请将 Game.exe 和 Game_Data 等文件一起分发。" +
+                    (canExportDelta ? "单独导出增量包只生成发布目录。" : "")
             };
             if (!windows) formatHint.Text += " 此目标不发布 Windows 热更新包。";
             result.Visibility = Visibility.Collapsed;
@@ -170,7 +170,11 @@ internal sealed partial class StudioSettingsWindow
             summary.Children.Add(Docked(badge,null,identity).Margin(0,8,0,4));
             development = settings.DevelopmentBuild;
             ShowBackend();
-            if (includeScripts) summary.Children.Add(backend);
+            if (includeScripts)
+            {
+                summary.Children.Add(backend);
+                summary.Children.Add(Note("代码混淆  " + (development ? "开发构建已跳过" : settings.ObfuscateScripts ? "开启" : "关闭")));
+            }
             summary.Children.Add(Note(settings.Fullscreen ? "全屏启动" : $"窗口  {settings.Width} × {settings.Height}").Margin(0,1,0,8));
             if (root != null)
             {

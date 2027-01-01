@@ -18,6 +18,7 @@ public sealed partial class Renderer
         }
         public volatile bool EnableGpuProfiling;
         readonly RenderSnapshot snapshot = new();
+        readonly SceneParticles particleSnapshot = new();
         readonly AutoResetEvent ready = new(false);
         readonly Thread thread;
         RenderFrame frame = null!;
@@ -32,10 +33,13 @@ public sealed partial class Renderer
             thread.Start();
         }
         public void Submit(Scene scene, RenderFrame input)
+            => Submit(scene, input, null);
+        public void Submit(Scene scene, RenderFrame input, SceneParticles? particles)
         {
             ObjectDisposedException.ThrowIf(stopping,this);
             if (state != 0) throw new InvalidOperationException("尚有未呈现的帧");
             snapshot.Capture(scene);
+            particleSnapshot.CaptureFrame(particles);
             frame = input with { Selected=null, Selection=null };
             state = 1;
             ready.Set();
@@ -71,7 +75,7 @@ public sealed partial class Renderer
                     if (stopping) break;
                     var input = frame;
                     renderer.EnableGpuProfiling = EnableGpuProfiling;
-                    var color = renderer.DrawScene(snapshot.Scene,input);
+                    var color = renderer.DrawWithParticles(snapshot.Scene,input,particleSnapshot);
                     uint w = (uint)input.Width, h = (uint)input.Height;
                     var tex = slots[next];
                     if (tex == null || tex.Description.Width != w || tex.Description.Height != h)

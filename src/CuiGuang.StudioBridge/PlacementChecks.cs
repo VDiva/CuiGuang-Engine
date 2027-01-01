@@ -23,6 +23,7 @@ static partial class Program
         tree.Objects.AddRange([group, child]);
         tree.Reparent(child, group, false);
         PrefabAsset.Save(tree, group, prefab);
+        db.Refresh(); // The two fixture files were written outside the asset database.
         var material = ResourceFiles.Create(db, db.AssetRoot, "陶瓷", ".cgmat", null);
         var instance = ResourceFiles.Create(db, db.AssetRoot, "陶瓷实例", ".cgmi", material);
         var doc = new StudioDocument();

@@ -11,12 +11,8 @@ internal sealed partial class StudioDocument
         if (ProjectRoot.Length == 0 || data.GetProperty("root").GetString() != ProjectRoot) return;
         var db = projectDb ?? directAssets;
         if (db == null) return;
-        foreach (var pair in data.GetProperty("renames").EnumerateArray())
-        {
-            string from = ProjectDatabase.Inside(db.AssetRoot, pair[0].GetString()!);
-            string to = ProjectDatabase.Inside(db.AssetRoot, pair[1].GetString()!);
-            db.TrackExternalRename(from, to);
-        }
+        db.TrackExternalRenames(data.GetProperty("renames").EnumerateArray()
+            .Select(pair => (pair[0].GetString()!, pair[1].GetString()!)));
         db.Refresh();
     }
 
@@ -33,7 +29,7 @@ internal sealed partial class StudioDocument
         var result = AssetOrganizer.Apply(db, Scene, FilePath, action, Get("path"), Get("folder"), Get("name"), Get("guid"),
             hwnd==0 ? null : text=>SettingsHost.ConfirmChange(hwnd,"移动资源并修复引用",text),
             ()=> {if (File.Exists(FilePath)) diskVersion=Stamp(FilePath);},
-            undo.Concat(redo).Select(s=>s.Scene).Concat(collaborationBase==null ? [] : new[]{collaborationBase}));
+            undo.Concat(redo).OfType<State>().Select(s=>s.Scene).Concat(collaborationBase==null ? [] : new[]{collaborationBase}));
         return new { kind = "assetOrganized", action, path = result, source = Get("path") };
     }
 }
@@ -132,6 +128,13 @@ internal static partial class AssetOrganizer
             }
         }
         db.Refresh();
+        // Editable models carry their own mesh, animation and textures. Copy
+        // only the import preferences, never a link to another runtime GLB.
+        foreach (var model in db.Items.Where(a => a.Extension == ".cgmodel" && Within(a.Path,source)))
+        {
+            var copy = item.IsFolder ? Path.Combine(destination,Path.GetRelativePath(source,model.Path)) : destination;
+            if (db.At(copy) is { Extension: ".cgmodel" }) Modeling.ModelImports.CopySettings(db,model.Path,copy);
+        }
         return db.At(destination)?.Path ?? throw new IOException("无法索引复制后的资源。");
     }
 }

@@ -8,6 +8,60 @@ internal static class ProjectTests
         if (!ok) throw new InvalidOperationException(message);
     }
 
+    static void CheckAssetIndex(string scratch)
+    {
+        var db = ProjectDatabase.Create(Path.Combine(scratch, "Index"));
+        string PathOf(string file) => Path.Combine(db.AssetRoot, file);
+        string a = PathOf("a.obj"), b = PathOf("b.obj"), c = PathOf("c.obj"), d = PathOf("d.obj");
+        File.WriteAllText(a, "a");
+        File.WriteAllText(d, "d");
+        var id = db.RefreshFile(a)!.Id;
+        Check(db.At(d) == null && !File.Exists(d + ".meta"), "Single-file indexing touched another asset");
+        Check(db.Refresh() && !db.Refresh() && db.Find(id)?.Path == a, "Index should stabilize after a scan");
+        File.AppendAllText(a, "2");
+        Check(db.RefreshFile(a)?.Size == 2 && db.Find(id) == db.At(a) && !db.Refresh(), "File update");
+        File.Delete(a + ".meta");
+        Check(db.RefreshFile(a)?.Id == id && File.Exists(a + ".meta"), "Restore missing sidecar");
+
+        File.Move(a, b);
+        File.Move(b, c);
+        db.TrackExternalRenames([(a,b), (b,c)]);
+        Check(db.Refresh() && db.Find(id)?.Path == c && !File.Exists(a + ".meta"), "Chained external rename");
+        File.Move(c, b);
+        File.Move(b, c);
+        db.TrackExternalRenames([(c,b), (b,c)]);
+        Check(!db.Refresh() && db.Find(id)?.Path == c, "Round trip rename");
+        File.Move(c, b);
+        File.Move(b, a);
+        db.QueueExternalRename(c, b);
+        db.QueueExternalRename(b, a);
+        Check(db.RefreshFile(d) != null && db.Find(id)?.Path == a, "Save before watcher debounce lost GUID");
+        File.Move(a, c);
+        db.TrackExternalRenames([(a,c)]);
+        db.Refresh();
+        File.Move(c, b);
+        File.Move(b, a);
+        var other = Guid.NewGuid().ToString("N");
+        File.WriteAllText(a + ".meta", "{\"Guid\":\"" + other + "\"}");
+        db.TrackExternalRenames([(c,b), (b,a)]);
+        Check(File.Exists(c + ".meta") && db.Refresh() && db.At(a)?.Id == other && db.Find(id) == null,
+            "Preserve conflicting target metadata");
+
+        File.Copy(a, b);
+        File.Copy(a + ".meta", b + ".meta");
+        Check(db.RefreshFile(b)!.Id != other && db.Find(other)?.Path == a, "Duplicate GUID lost its original owner");
+        var stamp = File.GetLastWriteTimeUtc(a + ".meta");
+        File.WriteAllText(a + ".meta", "{\"Guid\":\"" + id + "\"}");
+        File.SetLastWriteTimeUtc(a + ".meta", stamp);
+        Check(db.RefreshFile(a)?.Id == id && db.Find(other) == null && db.Find(id)?.Path == a,
+            "An explicit file refresh must read the GUID even for a matching stamp");
+        File.WriteAllText(a + ".meta", "invalid");
+        Check(db.Refresh() && db.At(a) == null && db.Find(id) == null && File.ReadAllText(a + ".meta") == "invalid",
+            "Invalid sidecar must not be replaced");
+        File.Delete(d);
+        Check(db.RefreshFile(d) == null && db.At(d) == null, "Deleted asset stayed indexed");
+    }
+
     public static void Run()
     {
         string work = Path.GetFullPath("work");
@@ -15,6 +69,7 @@ internal static class ProjectTests
         Directory.CreateDirectory(scratch);
         try
         {
+            CheckAssetIndex(scratch);
             var project = ProjectDatabase.Create(Path.Combine(scratch, "星港"));
             var models = project.Folder("Models");
             string src = Path.Combine(scratch, "test.obj");

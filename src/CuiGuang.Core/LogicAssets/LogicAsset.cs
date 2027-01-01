@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
 
@@ -37,7 +38,7 @@ public abstract class LogicAsset
 
     public static LogicAsset Load(string path)
     {
-        using var stream = File.OpenRead(path);
+        using var stream = GameFiles.OpenRead(path);
         try
         {
             var asset = JsonSerializer.Deserialize<LogicAsset>(stream) ?? throw new InvalidDataException("逻辑资源为空。");

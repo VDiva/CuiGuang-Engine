@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text.Json;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
 
@@ -11,7 +12,7 @@ static class CreativeFile
 
     public static T Load<T>(string path, string kind) where T : class
     {
-        using var stream = File.OpenRead(path);
+        using var stream = GameFiles.OpenRead(path);
         var file = JsonSerializer.Deserialize<FileData<T>>(stream, Json);
         return file is { Version: 1, Data: not null } && file.Kind == kind ? file.Data
             : throw new InvalidDataException($"无效或版本不兼容的 {kind} 文件。");
@@ -126,6 +127,31 @@ public sealed record HudAsset(List<HudComponent> Elements)
     }
 }
 
+/// <summary>Per-slot values override global settings. Named parameters target exposed graph inputs.</summary>
+public sealed record MaterialSlotOverride
+{
+    public Vector4? Tint { get; init; }
+    public float? Metallic { get; init; }
+    public float? Roughness { get; init; }
+    public float? Emission { get; init; }
+    public Dictionary<string, float> Scalars { get; init; } = [];
+    public Dictionary<string, uint> Colors { get; init; } = [];
+
+    public bool IsEmpty() => Tint == null && Metallic == null && Roughness == null && Emission == null
+        && Scalars.Count == 0 && Colors.Count == 0;
+
+    internal void Validate()
+    {
+        static bool Valid(float? n, float max) => n == null || n >= 0 && n <= max;
+        if (!Valid(Metallic, 1) || !Valid(Roughness, 1) || !Valid(Emission, 16)
+            || Tint is { } color && !float.IsFinite(color.LengthSquared())
+            || Scalars == null || Colors == null
+            || Scalars.Any(p => !Valid(p.Value, 16)) || Colors.Values.Any(c => c > 0xFFFFFF)
+            || Scalars.Keys.Concat(Colors.Keys).Any(name => string.IsNullOrWhiteSpace(name) || name.Length > 64))
+            throw new InvalidDataException("材质实例参数无效。");
+    }
+}
+
 /// <summary>Parent materials are resolved by project GUID. Null parameters inherit across parent edits.</summary>
 public sealed record MaterialInstanceAsset
 {
@@ -134,13 +160,25 @@ public sealed record MaterialInstanceAsset
     public float? Metallic { get; init; }
     public float? Roughness { get; init; }
     public float? Emission { get; init; }
+    public Dictionary<int, MaterialSlotOverride> SlotOverrides { get; init; } = [];
+    public MaterialSlotOverride Global() => new() { Tint = Tint, Metallic = Metallic, Roughness = Roughness, Emission = Emission };
+
+    public MaterialInstanceAsset WithSlot(int index, MaterialSlotOverride value)
+    {
+        var slots = new Dictionary<int, MaterialSlotOverride>(SlotOverrides);
+        if (value.IsEmpty()) slots.Remove(index);
+        else slots[index] = value;
+        return this with { SlotOverrides = slots };
+    }
     public static MaterialInstanceAsset Load(string path) => CreativeFile.Load<MaterialInstanceAsset>(path, "cgmi").Validate();
     public void Save(string path) => CreativeFile.Save(path, "cgmi", Validate());
 
     MaterialInstanceAsset Validate()
     {
-        if (ParentId == null || Metallic is < 0 or > 1 || Roughness is < 0 or > 1 || Emission is < 0 or > 16)
+        if (ParentId == null || SlotOverrides == null || SlotOverrides.Any(p => p.Key < 0 || p.Value == null))
             throw new InvalidDataException("材质实例参数无效。");
+        Global().Validate();
+        foreach (var slot in SlotOverrides.Values) slot.Validate();
         return this;
     }
 
@@ -153,26 +191,60 @@ public sealed record MaterialInstanceAsset
         return ResolveFrom(source);
     }
 
-    /// <summary>Apply overrides to a freshly loaded parent without creating a writable project index.
-    /// The caller transfers ownership of the parent's slots and graphs to this instance.</summary>
-    public MaterialAsset ResolveFrom(MaterialAsset source)
+    /// <summary>Resolve against a cached parent without modifying its slots, graphs or imported maps.</summary>
+    public MaterialAsset ResolveFrom(MaterialAsset source) => ResolveFrom(source, null);
+
+    public MaterialAsset ResolveFrom(MaterialAsset source, int? previewSize)
     {
         Validate();
-        if (Emission.HasValue) source.Slots.TryAdd(0, new());
-        foreach (var slot in source.Slots.Values)
+        var slots = source.Slots.ToDictionary(p => p.Key, p => p.Value.Clone());
+        var graphs = source.Graphs.ToDictionary(p => p.Key, p => p.Value.Copy());
+        if (Emission.HasValue || SlotOverrides.ContainsKey(0)) slots.TryAdd(0, new());
+        foreach (int index in slots.Keys.Union(graphs.Keys).ToArray())
         {
-            slot.Tint = Tint ?? slot.Tint;
-            slot.Metallic = Metallic ?? slot.Metallic;
-            slot.Roughness = Roughness ?? slot.Roughness;
-            slot.Emission = Emission ?? slot.Emission;
-        }
-        foreach (var (index, graph) in source.Graphs)
-        {
+            var local = SlotOverrides.GetValueOrDefault(index);
+            var metallic = local?.Metallic ?? Metallic;
+            var roughness = local?.Roughness ?? Roughness;
+            var emission = local?.Emission ?? Emission;
+            var graph = graphs.GetValueOrDefault(index);
+            var slot = slots.GetValueOrDefault(index);
+            if (graph != null && local != null)
+            {
+                bool changed = false;
+                foreach (var node in graph.Nodes)
+                {
+                    if (node.Parameter is not { } name) continue;
+                    if (node.Kind == SurfaceNodeKind.Color && local.Colors.TryGetValue(name, out var color))
+                    {
+                        node.Rgb = color;
+                        changed = true;
+                    }
+                    if (node.Kind == SurfaceNodeKind.Scalar && local.Scalars.TryGetValue(name, out var value))
+                    {
+                        node.Value = node.Control?.Snap(value) ?? value;
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    slot ??= new MaterialSlot { Tint = source.Tint };
+                    if (source.OriginalAlbedo.TryGetValue(index, out var original)) slot.Albedo = original;
+                    slots[index] = slot = graph.BuildSlot(slot, Math.Min(graph.BakeSize, previewSize ?? graph.BakeSize));
+                }
+            }
+            if (slot != null)
+            {
+                slot.Tint = local?.Tint ?? Tint ?? slot.Tint;
+                slot.Metallic = metallic ?? slot.Metallic;
+                slot.Roughness = roughness ?? slot.Roughness;
+                slot.Emission = emission ?? slot.Emission;
+            }
+            if (graph == null) continue;
             // Instance values replace graph outputs. Neutralize just those baked
             // masks, including the source used by subsequent graph edits.
-            bool metal = Metallic.HasValue && graph.MetallicInput != 0;
-            bool rough = Roughness.HasValue && graph.RoughnessInput != 0;
-            if ((metal || rough) && source.Slots.TryGetValue(index, out var slot))
+            bool metal = metallic.HasValue && graph.MetallicInput != 0;
+            bool rough = roughness.HasValue && graph.RoughnessInput != 0;
+            if ((metal || rough) && slot != null)
             {
                 var prior = slot.GraphOrmSource;
                 slot.Orm = SurfaceGraph.ReplaceOrmChannels(slot.Orm, metal, rough);
@@ -181,12 +253,13 @@ public sealed record MaterialInstanceAsset
             }
             if (metal) graph.MetallicInput = 0;
             if (rough) graph.RoughnessInput = 0;
-            if (Emission.HasValue) graph.EmissionInput = 0;
-            graph.Metallic = Metallic ?? graph.Metallic;
-            graph.Roughness = Roughness ?? graph.Roughness;
-            graph.Emission = Emission ?? graph.Emission;
+            if (emission.HasValue) graph.EmissionInput = 0;
+            graph.Metallic = metallic ?? graph.Metallic;
+            graph.Roughness = roughness ?? graph.Roughness;
+            graph.Emission = emission ?? graph.Emission;
+            if (slot != null) slot.Shader = graph.UsesShader ? graph.CompileShader() : null;
         }
-        return source with { Tint = Tint ?? source.Tint, Metallic = Metallic ?? source.Metallic,
+        return source with { Slots = slots, Graphs = graphs, Tint = Tint ?? source.Tint, Metallic = Metallic ?? source.Metallic,
             Roughness = Roughness ?? source.Roughness };
     }
 }

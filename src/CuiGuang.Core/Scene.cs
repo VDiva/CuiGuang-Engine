@@ -16,7 +16,7 @@ public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
     volatile bool borrowed;
     internal SkinPose? Pose { get; }
     // Missing normals require deformed topology, so only expose GPU-ready poses to the renderer.
-    internal SkinPose? Skin => Pose?.Attributes.Normals == null ? null : Pose;
+    internal SkinPose? Skin => Pose?.Attributes.GpuReady == true ? Pose : null;
     internal Mesh(SkinPose pose, Vertex[]? stream = null)
         : this(pose.Source.Vertices, pose.Source.Indices, pose.Source.Material)
     {
@@ -633,11 +633,13 @@ public partial class Scene
     }
 
     internal bool MeasureAnimation;
+    Vector3? animationEye;
     internal long AnimationTicks;
     /// <summary>Advance all active behaviours by dt seconds.</summary>
     public void Update(float dt)
     {
         if (!float.IsFinite(dt) || dt < 0) throw new ArgumentOutOfRangeException(nameof(dt));
+        animationEye=null;
         int startVersion = StructureVersion;
         int startCount = Objects.Count;
         int offset = 0;
@@ -692,6 +694,17 @@ public partial class Scene
             component.Start(owner);
             if (!component.Enabled || !owner.ActiveInHierarchy || !owner.Components.Contains(component)) return;
         }
+        if(component is AnimatorComponent visual)
+        {
+            visual.PoseInterval=0;
+            if(!visual.FullRatePose && owner.Get<LodGroupComponent>() is {Enabled:true} lod &&
+                (animationEye??=World.FindMainCamera(this)?.WorldPosition) is {} eye)
+            {
+                float distance=Vector3.DistanceSquared(eye,owner.WorldPosition);
+                if(lod.FarDistance>0 && distance>=lod.FarDistance*lod.FarDistance)visual.PoseInterval=1f/12;
+                else if(lod.MediumDistance>0 && distance>=lod.MediumDistance*lod.MediumDistance)visual.PoseInterval=1f/24;
+            }
+        }
         if (MeasureAnimation && component is AnimatorComponent)
         {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -709,13 +722,14 @@ public partial class Scene
     }
 }
 
-public enum SceneViewMode { Lit, Unlit, WorldNormal }
+public enum SceneViewMode { Lit, Unlit, WorldNormal, Roughness, Metallic, MaterialOcclusion, Emissive, ShadowCascades, ProbeInfluence }
 
 public sealed record RenderFrame(int Width, int Height, Matrix4x4 View, Matrix4x4 Projection,
     Vector3 CameraPosition, Vector3 SunDirection, float SunIntensity, float Time, bool Shadows,
     bool Wireframe, bool Grid, GameObject? Selected)
 {
     public SceneViewMode ViewMode { get; init; }
+    public int CullingMask { get; init; } = -1;
     /// <summary>Return straight-alpha BGRA for compositing over an editor background.
     /// The environment still contributes light and reflections.</summary>
     public bool TransparentBackground { get; init; }

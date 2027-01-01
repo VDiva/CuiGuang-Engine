@@ -58,58 +58,92 @@ partial class Studio
         name = ProjectDatabase.ValidName(name);
         string path = db.Destination(folder, name + ".fbx");
         if (Path.Exists(path) || Path.Exists(path + ".meta")) throw new IOException("已有同名资源，请换一个名称。");
-        _ = LaunchModelStudio(db, null, path);
+        LaunchModelStudio(db, null, path);
     }
 
-    async Task LaunchModelStudio(ProjectDatabase db, ProjectAsset? item, string? createPath = null)
+    ProjectDatabase? workbenchProject;
+    System.Threading.Channels.Channel<string>? modelJobs;
+
+    void PrepareModelHost()
+    {
+        if (workbenchProject == project && modelJobs != null) return;
+        modelJobs?.Writer.TryComplete();
+        modelJobs = null;
+        workbenchProject = null;
+        if (project == null || AssetHostConnected || !ModelStudioAvailable || args.Contains("--check")) return;
+        workbenchProject = project;
+        modelJobs = System.Threading.Channels.Channel.CreateBounded<string>(32);
+        _ = RunModelHost(project, modelJobs);
+    }
+
+    void LaunchModelStudio(ProjectDatabase db, ProjectAsset? item, string? createPath = null)
+    {
+        var path = ProjectDatabase.Inside(db.AssetRoot, createPath ?? item!.Path);
+        if (AssetHostConnected)
+        {
+            // The parent Studio already owns a warm workbench for this project.
+            SendAssetHost((createPath == null ? "openModel:" : "createFbx:") + path);
+            return;
+        }
+        PrepareModelHost();
+        var job = System.Text.Json.JsonSerializer.Serialize(new { op = createPath == null ? "model" : "create", path });
+        if (workbenchProject != db || modelJobs?.Writer.TryWrite(job) != true)
+            throw new IOException("模型工作台忙碌或未就绪，请稍后重试。");
+    }
+
+    async Task RunModelHost(ProjectDatabase db, System.Threading.Channels.Channel<string> jobs)
     {
         try
         {
-            string bridge = modelBridge ?? throw new FileNotFoundException("当前安装未包含模型工作台。");
+            string bridge = modelBridge!;
             bool dll = bridge.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
             var start = new ProcessStartInfo(dll ? GameBuilder.DotnetHost() : bridge)
             {
                 WorkingDirectory = Path.GetDirectoryName(bridge)!, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, StandardOutputEncoding = Encoding.UTF8,
-                RedirectStandardError = true, StandardErrorEncoding = Encoding.UTF8
+                RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false)
             };
             if (dll) start.ArgumentList.Add(bridge);
-            start.ArgumentList.Add(createPath == null ? "--model-studio" : "--create-fbx");
+            start.ArgumentList.Add("--model-host");
             start.ArgumentList.Add(db.Root);
-            if (createPath == null) start.ArgumentList.Add(ProjectDatabase.Inside(db.AssetRoot, item!.Path));
-            else
+            using var process = await Task.Run(() => Process.Start(start)) ?? throw new IOException("模型工作台启动失败。");
+            var pump = Task.Run(async () =>
             {
-                start.ArgumentList.Add(Path.GetDirectoryName(createPath)!);
-                start.ArgumentList.Add(Path.GetFileNameWithoutExtension(createPath));
-            }
-            using var process = Process.Start(start) ?? throw new IOException("模型工作台启动失败。");
-            var error = process.StandardError.ReadToEndAsync();
+                using var input = process.StandardInput;
+                await foreach (var job in jobs.Reader.ReadAllAsync())
+                {
+                    AllowSetForegroundWindow((uint)process.Id);
+                    await input.WriteLineAsync(job);
+                }
+            });
             while (await process.StandardOutput.ReadLineAsync() is { } line)
             {
-                // A model window may outlive this project. Drain its output but
-                // only update the browser for the original project instance.
-                if (closingWorkspace || project != db) continue;
-                if (line == "saved") ProjectAction(() => SyncProject(false));
-                else if (createPath != null && line.Equals("created:" + createPath, StringComparison.OrdinalIgnoreCase))
+                if (closingWorkspace || project != db || modelJobs != jobs) continue;
+                if (line.StartsWith("error:")) Log("模型工作台  ·  " + line[6..]);
+                else if (line is "saved" or "rigSettings" || line.StartsWith("rigResult:"))
+                    ProjectAction(() => SyncProject(false));
+                else if (line.StartsWith("created:"))
                     ProjectAction(() =>
                     {
                         SyncProject(false);
-                        var created = db.At(createPath) ?? throw new IOException("项目未能识别新建的 FBX 模型。");
+                        var created = db.At(line[8..]) ?? throw new IOException("项目未能识别新建的 FBX 模型。");
                         RevealCreatedAsset(created);
                         Log("已创建模型  ·  " + created.Name);
                     });
             }
+            jobs.Writer.TryComplete();
+            await pump;
             await process.WaitForExitAsync();
-            string detail = (await error).Trim();
-            if (process.ExitCode != 0)
-                throw new IOException(detail.Length > 0 ? detail : "模型工作台未能正常运行，请检查 Studio 安装。");
+            if (process.ExitCode != 0) throw new IOException("模型工作台异常退出，请重新打开。");
         }
         catch (Exception ex)
         {
-            if (closingWorkspace || project != db) return;
-            if (item != null && db.Find(item.Id) is { } current)
-                ProjectAction(() => OpenResourcePage(current));
-            Report(ex);
+            if (!closingWorkspace && project == db) Log("模型工作台  ·  " + ex.GetBaseException().Message);
+        }
+        finally
+        {
+            jobs.Writer.TryComplete();
+            if (modelJobs == jobs) modelJobs = null;
         }
     }
 }

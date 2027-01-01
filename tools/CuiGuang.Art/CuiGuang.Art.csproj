@@ -9,4 +9,5 @@
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <EmbeddedResource Include="blender_bridge.py" />
   </ItemGroup>
+  <Import Project="../../src/Shared/ModelExchange.props" />
 </Project>

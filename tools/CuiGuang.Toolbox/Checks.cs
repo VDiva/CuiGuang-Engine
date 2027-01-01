@@ -80,6 +80,14 @@ static class Checks
         File.WriteAllText(Path.Combine(next,"Game.cgs"),"bad");
         Reject(()=>Packages.Activate(lib,"1.1"));
         Require(Packages.Active(lib)=="1.0","坏包改变了当前版本");
+        File.Delete(Path.Combine(root,"Game.cgs"));
+        Directory.CreateDirectory(Path.Combine(root,"Game_Data"));
+        Write("Game_Data/resources.cgdata","ciphertext");
+        string packed=Path.Combine(dir,"protected.cgpack");
+        Packages.Pack(root,packed,"1.2");
+        Packages.Install(packed,lib);
+        Require(File.ReadAllText(Path.Combine(Packages.GameFolder(lib,"1.2"),"Game_Data","resources.cgdata"))=="ciphertext",
+            "加密资源包未随游戏安装");
         var invalid=Path.Combine(dir,"bad.zip");
         using(var z=ZipFile.Open(invalid,ZipArchiveMode.Create))
         using(var s=z.CreateEntry("manifest.json").Open())

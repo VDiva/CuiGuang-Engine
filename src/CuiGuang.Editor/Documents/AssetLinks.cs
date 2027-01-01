@@ -97,7 +97,7 @@ partial class Studio
         return obj;
     }
 
-    void RefreshInstances(ProjectAsset file, bool explicitUpdate = false)
+    void RefreshInstances(ProjectAsset file, bool explicitUpdate = false, IReadOnlySet<string>? excludedInstances = null)
     {
         if (playing || !SupportsPlacement(file) || file.IsModel || file.Extension is ".cs" or ".prefab") return;
         // World generation can remove descendants. Require explicit application to rebuild it.
@@ -106,10 +106,15 @@ partial class Studio
         foreach (var obj in scene.Objects)
         {
             if (ReferencesAsset(obj, file)) updates.Add((file, obj));
-            else if (file.Extension == ".cgmat" && project?.Find(obj.MaterialId) is { Extension: ".cgmi" } instance &&
+            else if (file.Extension == ".cgmat" && excludedInstances?.Contains(obj.MaterialId)!=true &&
+                project?.Find(obj.MaterialId) is { Extension: ".cgmi" } instance &&
                 MaterialInstanceAsset.Load(instance.Path).ParentId == file.Id) updates.Add((instance, obj));
         }
         if (updates.Count == 0) return;
+        // Preflight the whole external update before creating an undo entry or touching a scene object.
+        if (excludedInstances != null)
+            foreach (var item in updates.Select(u => u.file).Distinct())
+                ValidateArtUpdate(item);
         Remember();
         foreach (var (item, obj) in updates)
         {

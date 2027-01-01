@@ -58,26 +58,55 @@ public sealed partial class EffectsPanel
     {
         var buttons=new UniformGrid{Columns=2};
         bool available=graph.Layers[layer].Move.Updates.Count<FxMotion.MaxUpdates;
-        foreach(var kind in Enum.GetValues<FxUpdateKind>())
+        foreach(var kind in Enum.GetValues<FxUpdateKind>().OrderByDescending(k=>prefs.Favorites.Contains(k)))
         {
             var info=Describe(kind);
             var button=Act("＋ "+info.Name,()=>{close?.Invoke();AddUpdate(layer,kind);},true);
-            button.ToolTip=info.Tip;
+            button.Tag=kind;
+            button.ToolTip=info.Tip+"\nCtrl+K 搜索，右键收藏或取消收藏";
+            void StyleFavorite()=>button.Foreground=prefs.Favorites.Contains(kind)?Selected:White;
+            StyleFavorite();
+            button.PreviewMouseRightButtonUp+=(_,e)=>{
+                if(!prefs.Favorites.Add(kind))prefs.Favorites.Remove(kind);
+                StyleFavorite();StorePreferences();e.Handled=true;
+            };
             button.IsEnabled=available;
             Put(buttons,button);
         }
         return buttons;
     }
 
-    void OpenUpdatePicker(int layer,Button anchor)
+    void OpenUpdatePicker(int layer,FrameworkElement anchor)
     {
-        var popup=new Popup{PlacementTarget=anchor,Placement=PlacementMode.Bottom,StaysOpen=false};
+        var popup=new Popup{PlacementTarget=anchor,Placement=anchor==previewHost?PlacementMode.Center:PlacementMode.Bottom,StaysOpen=false};
         var body=new StackPanel{Width=240,Background=Pane};
         Put(body,Label($"   {graph.Layers[layer].Name}   /   添加更新节点",Mint));
-        Put(body,UpdateButtons(layer,()=>popup.IsOpen=false));
-        body.PreviewKeyDown+=(_,e)=>{if(e.Key==Key.Escape){popup.IsOpen=false;e.Handled=true;}};
+        var search=new TextBox{Margin=new Thickness(5),ToolTip="输入名称或说明，按回车添加第一项"};
+        Put(body,search);
+        var choices=UpdateButtons(layer,()=>popup.IsOpen=false);
+        Put(body,choices);
+        Put(body,Label("   右键收藏，金色为已收藏模块",Dim,11));
+        search.TextChanged+=(_,_)=>{
+            string text=search.Text.Trim();
+            foreach(var button in choices.Children.OfType<Button>())
+            {
+                var kind=(FxUpdateKind)button.Tag;
+                var info=Describe(kind);
+                button.Visibility=(info.Name+info.Tip+kind).Contains(text,StringComparison.OrdinalIgnoreCase)?
+                    Visibility.Visible:Visibility.Collapsed;
+            }
+        };
+        body.PreviewKeyDown+=(_,e)=>{
+            if(e.Key==Key.Escape){popup.IsOpen=false;e.Handled=true;}
+            else if(e.Key==Key.Enter && search.IsKeyboardFocused)
+            {
+                choices.Children.OfType<Button>().FirstOrDefault(b=>b.IsEnabled && b.Visibility==Visibility.Visible)?
+                    .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                e.Handled=true;
+            }
+        };
         popup.Child=new Border{Child=body,BorderBrush=Edge,BorderThickness=new Thickness(1)};
-        popup.Opened+=(_,_)=>body.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
+        popup.Opened+=(_,_)=>search.Focus();
         popup.IsOpen=true;
     }
 

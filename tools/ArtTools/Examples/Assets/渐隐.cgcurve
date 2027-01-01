@@ -1,0 +1,12 @@
+{
+  "Version": 1, "Channel": "Opacity",
+  "Curve": {
+    "Custom": true, "Random": false,
+    "Keys": [
+      {"Time":0,"Value":0,"In":0,"Out":0.55,"Low":0,"Left":0.33,"Right":0.2},
+      {"Time":0.16,"Value":1,"In":1,"Out":1,"Low":1,"Left":0.25,"Right":0.32},
+      {"Time":0.62,"Value":0.72,"In":0.92,"Out":0.5,"Low":0.72,"Left":0.4,"Right":0.6},
+      {"Time":1,"Value":0,"In":0,"Out":0,"Low":0,"Left":0.23,"Right":0.33}
+    ]
+  }
+}

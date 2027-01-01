@@ -443,8 +443,93 @@ static void Assets()
         Console.WriteLine("PASS  Timeline, HUD, material source and material instance resources");
         MaterialChannels(project);
         MaterialOperations(project);
+        AdvancedSurfaces(project);
     }
     finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
 }
 
-Curves(); Timeline(); Cameras(); MaterialGraphs(); RoundTrip(); Assets();
+static void AdvancedSurfaces(ProjectDatabase project)
+{
+    var input = new TextureMap("采样", 2, 1, [10, 20, 30, 0, 100, 110, 120, 192]);
+    var priorMap = new TextureMap("原图", 1, 1, [41, 52, 63, 74]);
+    var graph = new SurfaceGraph
+    {
+        BakeSize = 64, Output = 1, AlphaInput = 2, OcclusionInput = 2, NormalInput = 3,
+        EmissionMapInput = 1, EmissionInput = 4, AlphaMode = MaterialAlphaMode.Blend,
+        Animation = new(new(.3f, -.7f), .15f, 1, 3, true, 2, .05f),
+        Comments = [new("来源", [1, 2])],
+        Nodes =
+        [
+            new() { Id = 1, Kind = SurfaceNodeKind.Texture, Texture = input },
+            new() { Id = 2, Kind = SurfaceNodeKind.Texture, Texture = input, SampleAlpha = true },
+            new() { Id = 3, Kind = SurfaceNodeKind.Color, Rgb = 0x8080FF, Parameter = "法线颜色" },
+            new() { Id = 4, Kind = SurfaceNodeKind.Scalar, Value = 2, Parameter = "强度" }
+        ]
+    };
+    var tiny = graph.Bake(2);
+    Check(tiny.Bgra.AsSpan(0, 8).SequenceEqual(input.Bgra), "texture sampling preserves RGB and explicit alpha");
+    graph.Nodes[0].UVOffset = new(-.5f, 0);
+    Check(graph.Bake(2).Bgra[0] == 100, "wrapped negative UV offset");
+    graph.Nodes[0].UVOffset = default;
+    var prior = new MaterialSlot { Albedo = priorMap, Orm = priorMap, Normal = priorMap, EmissionMap = priorMap };
+    var baked = graph.BuildSlot(prior);
+    Check(baked.Albedo is { Width: 64 } && baked.AlphaMode == MaterialAlphaMode.Blend && baked.Animation == graph.Animation,
+        "configurable bake size and dynamic settings");
+    Check(baked.Normal!.Bgra.AsSpan(0, 4).SequenceEqual(new byte[] { 255, 128, 128, 255 })
+        && baked.Emission == 2 && baked.EmissionMap!.Bgra[0] == baked.Albedo!.Bgra[0], "normal and independent emissive RGB");
+    Check(baked.Orm!.Bgra[0] == 41 && baked.Orm.Bgra[1] == 52 && baked.Orm.Bgra[2] == baked.Albedo!.Bgra[3]
+        && baked.Orm.Bgra[3] == 74, "AO mask leaves other packed channels untouched");
+    var copy = graph.Copy();
+    copy.BakeSize = 2048;
+    copy.Validate();
+    copy.BakeSize = 2049;
+    Reject<InvalidDataException>(copy.Validate, "unsupported bake size");
+    copy = graph.Copy();
+    copy.Comments[0].Members[0] = 2;
+    Check(graph.Comments[0].Members[0] == 1, "comment membership is independent in clones");
+    Reject<InvalidDataException>(copy.Validate, "duplicate comment membership");
+    copy = graph.Copy();
+    copy.Nodes[2].Parameter = "强度";
+    Reject<InvalidDataException>(copy.Validate, "duplicate parameter names");
+    copy = graph.Copy();
+    copy.Nodes[0].UVScale = new(float.PositiveInfinity, 1);
+    Reject<InvalidDataException>(copy.Validate, "invalid texture transform");
+    copy = graph.Copy();
+    copy.RestoreAlbedo(0xFFFFFF, new(23, 40));
+    var restored = copy.BuildSlot(prior);
+    Check(copy.Nodes.Count == 5 && copy.Output == 5 && copy.NormalInput == 3 && copy.AlphaInput == 2
+        && copy.EmissionMapInput == 1 && restored.Albedo!.Bgra[0] == 41 && graph.Output == 1, "restore only base color");
+    var material = new MaterialAsset(Vector4.One, 0, 1, new() { [0] = baked, [1] = baked.Clone() })
+    {
+        Graphs = new() { [0] = graph, [1] = graph.Copy() }, OriginalAlbedo = new() { [0] = priorMap, [1] = priorMap }
+    };
+    string path = Path.Combine(project.AssetRoot, "贴图多槽.cgmat");
+    material.Save(path);
+    project.Refresh();
+    var parent = MaterialAsset.Load(path);
+    var variant = new MaterialInstanceAsset { ParentId = project.At(path)!.Id, Metallic = .15f }
+        .WithSlot(1, new() { Metallic = .9f, Scalars = new() { ["强度"] = 3.5f }, Colors = new() { ["法线颜色"] = 0xFF8000 } });
+    string instancePath = Path.ChangeExtension(path, ".cgmi");
+    variant.Save(instancePath);
+    var resolved = MaterialInstanceAsset.Load(instancePath).ResolveFrom(parent);
+    Check(resolved.Slots[0].Metallic == .15f && resolved.Slots[1].Metallic == .9f && resolved.Slots[1].Emission == 3.5f
+        && resolved.Slots[0].Emission == 2 && resolved.Slots[1].Normal!.Bgra[0] == 0
+        && parent.Slots[1].Normal!.Bgra[0] == 255 && parent.Graphs[1].Nodes[3].Value == 2, "slot and named overrides isolate cached parent");
+    var inherited = variant.WithSlot(1, new()).Resolve(project);
+    Check(inherited.Slots[1].Metallic == .15f && inherited.Slots[1].Emission == 2, "reset overrides inherits global then parent");
+    Reject<InvalidDataException>(() => variant.WithSlot(0, new() { Roughness = float.NaN }).ResolveFrom(parent),
+        "non-finite instance data");
+    var saved = parent.Graphs[0];
+    Check(saved.Comments.Single().Members.SequenceEqual(new[] { 1, 2 }), "comment group round trip");
+    Check(saved.BakeSize == 64 && saved.Animation == graph.Animation && saved.Nodes[0].Texture!.Bgra.SequenceEqual(input.Bgra),
+        "sampled images and animation round trip");
+    saved.Remove(1); saved.Remove(2); saved.Remove(3);
+    Check(saved.Comments.Count == 0, "last member removes comment");
+    saved.Output = 4;
+    restored = saved.BuildSlot(parent.Slots[0]);
+    Check(restored.Normal!.Bgra.SequenceEqual(priorMap.Bgra) && restored.EmissionMap!.Bgra.SequenceEqual(priorMap.Bgra)
+        && restored.Orm!.Bgra.SequenceEqual(priorMap.Bgra) && saved.AlphaInput == 0, "disconnect restores all original channels");
+    Console.WriteLine("PASS  Texture sampling, AO, normals, alpha, emission, dynamic controls and per-slot graph parameters");
+}
+
+Curves(); Timeline(); Cameras(); MaterialGraphs(); RoundTrip(); Assets(); ShaderChecks.Run(); SurfaceAuthoringChecks.Run();

@@ -11,11 +11,14 @@ internal sealed class AssetPlacement
     public Scene View { get; }
     public ProjectAsset? Asset { get; }
     public string? Shape { get; }
+    public Modeling.ModelPart? Part { get; }
+    internal PreparedModel? Prepared { get; }
     readonly Scene pickScene;
     public GameObject? Root { get; }
     public PrefabAsset? Prefab { get; }
     public ModelImportReport Report { get; }
     public GameObject? MaterialTarget { get; private set; }
+    public int MaterialMesh { get; private set; } = -1;
     public GameObject[] Highlight { get; private set; } = [];
 
     readonly GameObject? marker;
@@ -24,13 +27,16 @@ internal sealed class AssetPlacement
     Vector3 supportNormal;
     float support;
 
-    public AssetPlacement(Scene scene, ProjectAsset? asset, Scene? visible = null, string? shape = null)
+    public AssetPlacement(Scene scene, ProjectAsset? asset, Scene? visible = null, string? shape = null,
+        string? projectRoot = null, Modeling.ModelPart? part = null, PreparedModel? prepared = null)
     {
         Original = scene;
         pickScene = visible ?? scene;
         Asset = asset;
         Shape = shape;
-        if (asset?.Extension is ".cgmat" or ".cgmi")
+        Part = part;
+        Prepared = prepared;
+        if (asset?.Extension is ".cgmat" or ".cgmi" || part?.kind is "material" or "bone")
         {
             View = pickScene;
             return;
@@ -41,9 +47,11 @@ internal sealed class AssetPlacement
             Root = SceneObjectFactory.Create(new Scene(), shape);
             Highlight = [Root];
         }
-        else if (asset is { IsModel:true })
+        else if (asset is { IsModel:true } or { Extension: ".fbx" or ".cgmodel" })
         {
-            Root = ModelLoader.Load(asset.Path, out var report);
+            var report = prepared?.Report ?? default;
+            Root = prepared?.Item ?? Modeling.ModelImports.Load(projectRoot, asset.Path, out report);
+            if (prepared == null) part?.Prepare(projectRoot, asset.Path, Root);
             Report = report;
             Highlight = [Root];
         }
@@ -81,9 +89,17 @@ internal sealed class AssetPlacement
         float depth = Vector3.Dot(camera.Forward, ray);
         bool found = World.TryPick(pickScene, origin, ray, out var hit,
             camera.NearPlane / depth, camera.FarPlane / depth);
+        if (Part?.kind == "clip" && Root != null)
+        {
+            MaterialTarget = found && hit.Object.Meshes.Count > 0 ? hit.Object : null;
+            Root.Enabled = MaterialTarget == null;
+            Highlight = MaterialTarget == null ? [Root] : [MaterialTarget];
+            if (MaterialTarget != null) return;
+        }
         if (Root == null)
         {
             var target = found && hit.Object.Meshes.Count != 0 ? hit.Object : null;
+            MaterialMesh = target == null ? -1 : hit.MeshIndex;
             if (MaterialTarget != target)
             {
                 MaterialTarget = target;

@@ -1,4 +1,6 @@
 using CuiGuang.Core;
+using CuiGuang.Core.Audio;
+using CuiGuang.Runtime;
 using CuiGuang.StudioBridge;
 using NAudio.Wave;
 
@@ -144,6 +146,7 @@ static class AudioChecks
                 spatial.Read(data, 0, data.Length);
                 Assert(data.All(x => x == 0), "detached looping emitter stops");
             }
+            CheckPackedWave(project, wave, session);
             File.Delete(wave);
             using (var writer = new WaveFileWriter(wave, new WaveFormat(22050, 16, 1)))
                 writer.WriteSamples(Enumerable.Repeat((short)8192, 400).ToArray(), 0, 400);
@@ -154,5 +157,29 @@ static class AudioChecks
             Assert(output.Count(i => i > .1f) > 8000 && logs.Count == 0, "sample-rate conversion across loop boundaries");
         }
         finally { CuiGuang.Debug.Sink = null; project.Delete(true); }
+    }
+
+    static void CheckPackedWave(DirectoryInfo project, string wave, PlaySession session)
+    {
+        var output = project.CreateSubdirectory("Game").FullName;
+        GameFiles.Build(World.Create(false), project.FullName, output, null);
+        using var locked = File.Open(wave, FileMode.Open, FileAccess.Read, FileShare.None);
+        using var mount = GameFiles.Mount(output);
+        string path = RuntimeAssets.AudioPath(output, "测试.wav") ?? throw new Exception("Missing packed WAV");
+        Assert(!File.Exists(path) && GameFiles.IsPacked(path), "packed WAV resolves without a loose file");
+        var samples = new float[8];
+        using (var audio = new GameAudio(session, output, () => new TestSink()))
+        {
+            session.PlayAudio!(new AudioSourceComponent { File = "Assets/测试.wav", Volume = 1 });
+            audio.Read(samples, 0, samples.Length);
+            Assert(samples[0] == .5f && samples[2] == -.5f && samples[4] == 0, "packed WAV in host cache");
+        }
+        using var mixer = new AudioEngine(headless: true);
+        Assert(mixer.Preload(path), "packed WAV preloads into PCM cache");
+        var handle = mixer.Play(path, new AudioPlayOptions { Stream = true, Loop = true });
+        mixer.Read(samples, 0, samples.Length);
+        Assert(handle.IsValid && samples[0] == .5f && samples[2] == -.5f && samples[4] == .5f &&
+            samples[6] == -.5f, "packed WAV streaming seeks while looping");
+        mixer.Stop(handle);
     }
 }

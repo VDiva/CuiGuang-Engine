@@ -86,7 +86,7 @@ public sealed partial class Renderer
                 }
                 if (geometry.Count == 0)
                 {
-                    geometry = item.Mesh.Geometry(_device, item.Owner.Meshes[item.Index], _masks[i] >> 3);
+                    geometry = item.Mesh.Geometry(_masks[i] >> 3);
                     mask = CasterMask(item.Owner, item.Index, item.Mesh);
                 }
                 _localFaces[j].Add(item.Mesh, geometry, b.World, (int)item.Model, mask);

@@ -1,11 +1,8 @@
-using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Threading;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 using static CuiGuang.Editor.Kit;
@@ -51,78 +48,98 @@ internal sealed partial class StudioDocument
     }
 }
 
-internal static partial class SettingsHost
+internal sealed partial class SettingsHost
 {
-    internal static bool OpenWorkspace(nint viewport, JsonElement data, StudioDocument doc, FlyCamera camera, bool software)
+    internal bool OpenWorkspace(JsonElement data, StudioDocument doc, FlyCamera camera, bool software)
     {
-        var owner = GetParent(viewport);
-        if (owner == 0 || owner != (nint)data.GetProperty("owner").GetInt64()) throw new InvalidOperationException("编辑器窗口已关闭。");
         var mode = data.GetProperty("mode").GetString()!;
         var ids = data.GetProperty("ids").Deserialize<int[]>() ?? [];
-        bool applied = false;
-        ExceptionDispatchInfo? error = null;
-        var thread = new Thread(() =>
+        return Modal(data, () =>
         {
+            using var page = doc.Workspace(mode, ids, camera, software);
+            return (workspace ??= Prepare(new WorkspaceWindow())).Edit(mode, page);
+        });
+    }
+
+    // Share a single shell and toolbar. Each draft references a specific scene
+    // and selection and must be detached before rendering resumes.
+    internal sealed class WorkspaceWindow : Window
+    {
+        readonly TextBlock info = Text("");
+        readonly ContentControl content = new();
+        EditorPage? page;
+        bool applied;
+
+        internal WorkspaceWindow()
+        {
+            FontFamily = new FontFamily("Microsoft YaHei UI");
+            Background = B(Dark);
+            Foreground = B(Fg);
+            Width = Math.Min(1360, SystemParameters.WorkArea.Width * .95);
+            Height = Math.Min(890, SystemParameters.WorkArea.Height * .94);
+            MinWidth = 820;
+            MinHeight = 480;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Resources.MergedDictionaries.Add(new ResourceDictionary {
+                Source = new Uri("/CuiGuang.StudioBridge;component/Styles.xaml", UriKind.Relative)
+            });
+            var accept = Btn("应用到场景","Ctrl+S",Apply);
+            accept.Background = B(FocusBlue);
+            var bar = Box(Docked(Row(Tool("undo","撤销",()=>page?.Undo?.Invoke()),Tool("redo","重做",()=>page?.Redo?.Invoke())),
+                Row(Btn("取消","关闭草稿",Close), accept), info.Margin(14)).Margin(10),Bg,42);
+            Content = Below(bar, content);
+            PreviewKeyDown += (_,e) =>
+            {
+                if (Keyboard.Modifiers != ModifierKeys.Control) return;
+                if (e.Key == Key.S) Apply();
+                else if (e.OriginalSource is TextBox) return;
+                else if (e.Key == Key.Z) page?.Undo?.Invoke();
+                else if (e.Key == Key.Y) page?.Redo?.Invoke();
+                else return;
+                e.Handled = true;
+            };
+            Closing += (_,e) =>
+            {
+                if (page == null) return;
+                e.Cancel = true;
+                if (!applied && page.Dirty() && MessageBox.Show(this,"放弃未应用的修改？","淬光引擎",
+                    MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                Hide();
+            };
+        }
+
+        void Apply()
+        {
+            if (page == null || applied) return;
             try
             {
-                using var page = doc.Workspace(mode, ids, camera, software);
-                var window = new Window
-                {
-                    Title = "淬光引擎   /   " + (mode switch { "prefab" => "预制体同步与覆写", "regions"=>"分区地图与图层","changes"=>"场景差异与合并","matrix" => "属性矩阵", "sequence" => "多轨时间轴与运镜", _ => "世界搭建" }),
-                    FontFamily = new FontFamily("Microsoft YaHei UI"), Background = B(Dark), Foreground = B(Fg),
-                    Width = Math.Min(1360, SystemParameters.WorkArea.Width * .95), Height = Math.Min(890, SystemParameters.WorkArea.Height * .94),
-                    MinWidth = 820, MinHeight = 480, WindowStartupLocation = WindowStartupLocation.CenterOwner
-                };
-                window.Resources.MergedDictionaries.Add(new ResourceDictionary {
-                    Source = new Uri("/CuiGuang.StudioBridge;component/Styles.xaml", UriKind.Relative)
-                });
-                var info = Text("应用后可在主编辑器撤销整次修改", Muted);
-                void Apply()
-                {
-                    try
-                    {
-                        Keyboard.ClearFocus();
-                        page.Save("");
-                        applied = true;
-                        window.DialogResult = true;
-                    }
-                    catch (Exception e) { info.Text = e.GetBaseException().Message; info.Foreground = B("#FFA584"); info.ToolTip = info.Text; }
-                }
-                var accept = Btn("应用到场景","Ctrl+S",Apply);
-                accept.Background = B(FocusBlue);
-                var bar = Box(Docked(Row(Tool("undo","撤销",()=>page.Undo?.Invoke()),Tool("redo","重做",()=>page.Redo?.Invoke())),
-                    Row(Btn("取消","关闭草稿",window.Close), accept), info.Margin(14)).Margin(10),Bg,42);
-                window.Content = Below(bar, page.Content);
-                window.PreviewKeyDown += (_,e) =>
-                {
-                    if (Keyboard.Modifiers != ModifierKeys.Control) return;
-                    if (e.Key == Key.S) Apply();
-                    else if (e.OriginalSource is TextBox) return;
-                    else if (e.Key == Key.Z) page.Undo?.Invoke();
-                    else if (e.Key == Key.Y) page.Redo?.Invoke();
-                    else return;
-                    e.Handled = true;
-                };
-                window.Closing += (_,e) =>
-                {
-                    if (!applied && page.Dirty()) e.Cancel = MessageBox.Show(window,"放弃未应用的修改？","淬光引擎",
-                        MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No) != MessageBoxResult.Yes;
-                };
-                new WindowInteropHelper(window).Owner = owner;
-                EnableWindow(owner,false);
-                window.ShowDialog();
+                Keyboard.ClearFocus();
+                page.Save("");
+                applied = true;
+                Hide();
             }
-            catch (Exception e) { error = ExceptionDispatchInfo.Capture(e); }
+            catch (Exception e) { info.Text = e.GetBaseException().Message; info.Foreground = B("#FFA584"); info.ToolTip = info.Text; }
+        }
+
+        internal bool Edit(string mode, EditorPage draft)
+        {
+            Title = "淬光引擎   /   " + (mode switch { "prefab" => "预制体同步与覆写", "regions"=>"分区地图与图层","changes"=>"场景差异与合并","matrix" => "属性矩阵", "sequence" => "多轨时间轴与运镜", _ => "世界搭建" });
+            info.Text = "应用后可在主编辑器撤销整次修改";
+            info.Foreground = B(Muted);
+            info.ToolTip = null;
+            applied = false;
+            page = draft;
+            try
+            {
+                content.Content = draft.Content;
+                ShowDialog();
+                return applied;
+            }
             finally
             {
-                if (GetParent(viewport) == owner) { EnableWindow(owner,true); SetForegroundWindow(owner); }
-                Dispatcher.CurrentDispatcher.InvokeShutdown();
+                content.Content = null;
+                page = null;
             }
-        }) { IsBackground = true, Name = "Scene workspace" };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        thread.Join();
-        error?.Throw();
-        return applied;
+        }
     }
 }

@@ -5,9 +5,7 @@ use gpui::{Entity, RetainAllImageCache};
 use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
-    io::{self, BufRead, BufReader, Write},
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Stdio},
     sync::{Arc, Weak, mpsc},
     time::Instant,
 };
@@ -43,7 +41,7 @@ fn ext(path: &Path) -> String {
 }
 
 #[derive(Default)]
-struct Changes {
+pub(crate) struct Changes {
     paths: HashSet<PathBuf>,
     material: bool,
     prefab_input: bool,
@@ -51,7 +49,7 @@ struct Changes {
 }
 
 impl Changes {
-    fn new(paths: &[PathBuf]) -> Self {
+    pub fn new(paths: &[PathBuf]) -> Self {
         let mut batch = Self::default();
         for path in paths {
             let mut asset = PathBuf::from(path.as_os_str().to_ascii_lowercase());
@@ -61,7 +59,7 @@ impl Changes {
             match asset.extension().and_then(|s| s.to_str()) {
                 Some("cgmat") => batch.material = true,
                 Some("obj" | "glb" | "gltf" | "cgmi") => batch.prefab_input = true,
-                Some("bin" | "png" | "jpg" | "jpeg" | "bmp" | "webp") => batch.gltf_input = true,
+                Some("bin" | "png" | "jpg" | "jpeg" | "bmp" | "webp" | "ktx2") => batch.gltf_input = true,
                 _ => {}
             }
             batch.paths.insert(asset);
@@ -69,15 +67,19 @@ impl Changes {
         batch
     }
 
-    fn affected(&self, file: &Path) -> bool {
+    pub fn touches(&self, file: &Path) -> bool {
         let file = PathBuf::from(file.as_os_str().to_ascii_lowercase());
-        if self.paths.is_empty() || file.ancestors().any(|p| self.paths.contains(p)) {
+        self.paths.is_empty() || file.ancestors().any(|p| self.paths.contains(p))
+    }
+
+    pub fn affected(&self, file: &Path) -> bool {
+        if self.touches(file) {
             return true;
         }
-        match file.extension().and_then(|s| s.to_str()) {
-            Some("cgmi") => self.material,
-            Some("gltf") => self.gltf_input,
-            Some("prefab") => self.gltf_input || self.material || self.prefab_input,
+        match file.extension() {
+            Some(s) if s.eq_ignore_ascii_case("cgmi") => self.material,
+            Some(s) if s.eq_ignore_ascii_case("gltf") || s.eq_ignore_ascii_case("fbx") => self.gltf_input,
+            Some(s) if s.eq_ignore_ascii_case("prefab") => self.gltf_input || self.material || self.prefab_input,
             _ => false,
         }
     }
@@ -112,6 +114,8 @@ impl Cache {
                 ext(source).as_str(),
                 "obj"
                     | "glb"
+                    | "fbx"
+                    | "cgmodel"
                     | "gltf"
                     | "prefab"
                     | "cgmat"
@@ -183,16 +187,28 @@ fn start(cx: &mut Context<Studio>) -> mpsc::Sender<Request> {
                 if request.token.strong_count() == 0 {
                     continue;
                 }
-                if worker.is_none() {
-                    worker = Worker::open().ok();
+                // A large model can fill the worker's GPU memory while the
+                // user is only scrolling past it. Leave it as a file icon;
+                // the inspector has an explicit full-preview command.
+                if model_studio::renderable(&request.source)
+                    && request.source.metadata().is_ok_and(|f| f.len() >= 16 * 1024 * 1024)
+                {
+                    if send.send_blocking((request, None)).is_err() {
+                        break;
+                    }
+                    continue;
                 }
-                let result = worker
-                    .as_mut()
-                    .and_then(|child| child.render(&request).ok());
+                if worker.is_none() {
+                    worker = viewport::Worker::open("--thumbnail-worker").ok();
+                }
+                let result = worker.as_mut().and_then(|child| {
+                    child.request(&json!({"root":request.root,"source":request.source})).ok()
+                });
                 if result.is_none() {
                     worker = None; // Broken pipe or an old bridge: try again on the next request.
                 }
-                if send.send_blocking((request, result.flatten())).is_err() {
+                let path = result.and_then(|data| data["path"].as_str().map(PathBuf::from));
+                if send.send_blocking((request, path)).is_err() {
                     break;
                 }
             }
@@ -226,48 +242,6 @@ fn start(cx: &mut Context<Studio>) -> mpsc::Sender<Request> {
     queue
 }
 
-struct Worker {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl Worker {
-    fn open() -> io::Result<Self> {
-        let mut child = viewport::bridge()?
-            .arg("--thumbnail-worker")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(Self {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            child,
-        })
-    }
-
-    fn render(&mut self, job: &Request) -> io::Result<Option<PathBuf>> {
-        writeln!(
-            self.input,
-            "{}",
-            json!({"root":job.root,"source":job.source})
-        )?;
-        self.input.flush()?;
-        let mut line = String::new();
-        self.output.read_line(&mut line)?;
-        let result: Value = serde_json::from_str(&line)?;
-        Ok(result["path"].as_str().map(PathBuf::from))
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[test]
 fn invalidation_covers_material_parents_and_external_mesh_inputs() {
     let affected =
@@ -278,6 +252,7 @@ fn invalidation_covers_material_parents_and_external_mesh_inputs() {
     assert!(affected(file, "Materials"));
     assert!(!affected(file, "Code.cs"));
     assert!(affected("Robot.gltf", "Robot.bin"));
+    assert!(affected("Robot.FBX", "Body.PNG"));
     assert!(affected("Robot.gltf", "Body.BIN.meta"));
     assert!(affected("Robot.prefab", "Robot.glb"));
 }

@@ -1,4 +1,5 @@
 using System.Numerics;
+using CuiGuang.Runtime;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -33,7 +34,7 @@ public sealed class AudioPlayOptions
     public float MinDistance { get; set; } = 1.5f;
     public float MaxDistance { get; set; } = 45f;
     public float Rolloff { get; set; } = 1f;
-    /// <summary>Force streaming from disk instead of preloading into PCM cache.</summary>
+    /// <summary>Force streaming from the audio source instead of preloading into PCM cache.</summary>
     public bool Stream { get; set; }
 }
 
@@ -53,7 +54,7 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
         public int Id;
         public AudioBus Bus;
         public float[]? CachedPcm;
-        public WaveStream? StreamReader;
+        public AudioInput? StreamReader;
         public ISampleProvider? StreamProvider;
         public bool StreamStereo;
         public double Cursor;
@@ -178,7 +179,7 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
 
     public bool Preload(string filePath)
     {
-        if (disposed || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return false;
+        if (disposed || string.IsNullOrWhiteSpace(filePath) || !GameFiles.Exists(filePath)) return false;
         lock (sync)
             if (pcmCache.ContainsKey(filePath)) return true;
 
@@ -219,7 +220,7 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
 
     public AudioVoiceHandle Play(string filePath, AudioPlayOptions? options = null)
     {
-        if (disposed || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        if (disposed || string.IsNullOrWhiteSpace(filePath) || !GameFiles.Exists(filePath))
             return AudioVoiceHandle.Invalid;
 
         options ??= new AudioPlayOptions();
@@ -228,7 +229,7 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
         {
             try
             {
-                if (new FileInfo(filePath).Length > PreloadByteLimit) shouldStream = true;
+                if (GameFiles.Length(filePath) > PreloadByteLimit) shouldStream = true;
             }
             catch { return AudioVoiceHandle.Invalid; }
         }
@@ -239,6 +240,11 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
                 return AudioVoiceHandle.Invalid;
             lock (sync)
             {
+                if (disposed)
+                {
+                    reader?.Dispose();
+                    return AudioVoiceHandle.Invalid;
+                }
                 var voice = RentVoice(options);
                 voice.StreamReader = reader;
                 voice.StreamProvider = provider;
@@ -453,49 +459,57 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
         v.FadeTotal = frames;
     }
 
-    static bool TryOpenWaveStream(string filePath, out WaveStream? reader)
+    // NAudio leaves caller-provided streams open. Keep the source alive until the
+    // decoder has stopped, including during loop seeks and voice reuse.
+    sealed class AudioInput(WaveStream decoder, Stream? source) : IDisposable
     {
-        reader = null;
-        try
+        public WaveStream Decoder { get; } = decoder;
+        public void Dispose()
         {
-            string ext = Path.GetExtension(filePath);
-            if (ext.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!OperatingSystem.IsWindows()) return false;
-                reader = new Mp3FileReaderBase(filePath, wf => new AcmMp3FrameDecompressor(wf));
-            }
-            else if (ext.Equals(".m4a", StringComparison.OrdinalIgnoreCase) || ext.Equals(".wma", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!OperatingSystem.IsWindows()) return false;
-                reader = new MediaFoundationReader(filePath);
-            }
-            else
-            {
-                reader = new WaveFileReader(filePath);
-            }
-            if (reader.WaveFormat.Channels is >= 1 and <= 2 && reader.WaveFormat.SampleRate is >= 8000 and <= 192000)
-                return true;
-            reader.Dispose();
-            reader = null;
-            return false;
-        }
-        catch
-        {
-            try { reader?.Dispose(); } catch { }
-            reader = null;
-            return false;
+            try { Decoder.Dispose(); }
+            finally { source?.Dispose(); }
         }
     }
 
-    static bool TryOpenStream(string filePath, bool preserveStereo, out WaveStream? reader,
+    static AudioInput? OpenWaveStream(string filePath)
+    {
+        Stream? source = null;
+        WaveStream? reader = null;
+        try
+        {
+            string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            if (ext is ".mp3" or ".m4a" or ".wma" && !OperatingSystem.IsWindows()) return null;
+            if (ext is ".m4a" or ".wma" && !GameFiles.IsPacked(filePath))
+                reader = new MediaFoundationReader(filePath);
+            else
+            {
+                source = GameFiles.OpenRead(filePath);
+                reader = ext switch
+                {
+                    ".mp3" => new Mp3FileReaderBase(source, wf => new AcmMp3FrameDecompressor(wf)),
+                    ".m4a" or ".wma" => new StreamMediaFoundationReader(source),
+                    _ => new WaveFileReader(source)
+                };
+            }
+            if (reader.WaveFormat.Channels is >= 1 and <= 2 && reader.WaveFormat.SampleRate is >= 8000 and <= 192000)
+                return new AudioInput(reader, source);
+        }
+        catch { }
+        try { reader?.Dispose(); } catch { }
+        source?.Dispose();
+        return null;
+    }
+
+    static bool TryOpenStream(string filePath, bool preserveStereo, out AudioInput? reader,
         out ISampleProvider? provider, out bool isStereo)
     {
         provider = null;
         isStereo = false;
-        if (!TryOpenWaveStream(filePath, out reader) || reader == null) return false;
+        reader = OpenWaveStream(filePath);
+        if (reader == null) return false;
         try
         {
-            ISampleProvider src = reader.ToSampleProvider();
+            ISampleProvider src = reader.Decoder.ToSampleProvider();
             if (!preserveStereo && src.WaveFormat.Channels == 2)
                 src = new StereoToMonoSampleProvider(src);
             if (src.WaveFormat.SampleRate != SampleRate)
@@ -515,12 +529,13 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
 
     static float[]? TryDecodeMonoPcm(string filePath)
     {
-        if (!TryOpenWaveStream(filePath, out var reader) || reader == null) return null;
+        var reader = OpenWaveStream(filePath);
+        if (reader == null) return null;
         using (reader)
         {
             try
             {
-                ISampleProvider src = reader.ToSampleProvider();
+                ISampleProvider src = reader.Decoder.ToSampleProvider();
                 if (src.WaveFormat.Channels == 2) src = new StereoToMonoSampleProvider(src);
                 if (src.WaveFormat.SampleRate != SampleRate)
                     src = new WdlResamplingSampleProvider(src, SampleRate);
@@ -680,7 +695,7 @@ public sealed class AudioEngine : ISampleProvider, IDisposable
             }
             if (v.Loop && v.StreamReader != null)
             {
-                v.StreamReader.Position = 0;
+                v.StreamReader.Decoder.Position = 0;
                 int retry = v.StreamProvider.Read(streamScratch, readTotal, needed - readTotal);
                 if (retry <= 0) { v.Finished = true; break; }
                 readTotal += retry;

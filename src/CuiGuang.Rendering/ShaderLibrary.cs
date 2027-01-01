@@ -24,7 +24,9 @@ namespace CuiGuang.Rendering
             if (asset == "ClusterDepth") return "#define SAMPLES " + samples + "\n" + source;
             if (asset != "Scene") return source;
             source = "#define SAMPLES " + samples + "\n" +
-                source.Replace("// CG_WEATHER_FUNCTIONS", read("Weather"))
+                source.Replace("// CG_VISUAL_COMPONENTS", read("VisualComponents"))
+                      .Replace("// CG_RENDER_QUALITY", read("RenderQuality"))
+                      .Replace("// CG_WEATHER_FUNCTIONS", read("Weather"))
                       .Replace("// CG_SURFACE_FUNCTIONS", read("Surface"))
                       .Replace("// CG_DEFERRED_FUNCTIONS", read("Deferred"));
             if (mode == "Standard") return source;
@@ -33,8 +35,12 @@ namespace CuiGuang.Rendering
                 source.Replace("// CG_STILL_FUNCTIONS", read("Photo"));
         }
 
+        // The material passes emit a runtime coverage mask. Only passes reading
+        // multisampled textures need distinct Scene bytecode for each sample count.
+        internal static uint SampleVariant(string asset,uint samples,string entry) =>
+            asset=="Scene" && entry!="PSDeferred" && entry!="PSInterior" && entry!="PSPost" && entry!="PSDepth" ? 1u : samples;
         internal static string Key(string asset, string mode, uint samples, string entry) =>
-            asset + "." + mode + "." + samples + "." + entry;
+            asset + "." + mode + "." + SampleVariant(asset,samples,entry) + "." + entry;
         internal static string Target(string entry) => entry.StartsWith("VS",StringComparison.Ordinal) ? "vs_5_0" :
             entry.StartsWith("CS",StringComparison.Ordinal) ? "cs_5_0" : "ps_5_0";
         internal static string Resource(string asset) => "CuiGuang.Rendering.Shaders." + asset + ".hlsl";
@@ -60,7 +66,7 @@ namespace CuiGuang.Rendering
             return result;
         }
 
-        static string Read(string asset)
+        internal static string Read(string asset)
         {
             using var reader = new StreamReader(typeof(Renderer).Assembly.GetManifestResourceStream(Resource(asset))
                 ?? throw new InvalidDataException($"Missing shader {asset}.hlsl"));
@@ -73,7 +79,7 @@ namespace CuiGuang.Rendering
             string key=Key(asset,mode,samples,entry);
             if (Built.TryGetValue(key,out var code)) return code;
             return Dynamic.GetOrAdd(key,_=>new Lazy<ReadOnlyMemory<byte>>(() =>
-                Compiler.Compile(Source(asset,mode,samples,Read),entry,Resource(asset),Target(entry),
+                Compiler.Compile(Source(asset,mode,SampleVariant(asset,samples,entry),Read),entry,Resource(asset),Target(entry),
                     ShaderFlags.OptimizationLevel3))).Value;
         }
 #endif
@@ -125,22 +131,30 @@ namespace CuiGuang.Rendering
 
         public override bool Execute()
         {
+            // The large scene permutations can take longer than another edit.
+            // Never give older bytecode a timestamp newer than its inputs.
+            var started = DateTime.UtcNow;
             var jobs = new SortedDictionary<string,Func<byte[]>>(StringComparer.Ordinal);
             Func<string,string> read = name => File.ReadAllText(Path.Combine(DirectoryPath,name+".hlsl"));
             Action<string,string,uint,string> add = (asset,mode,samples,entries) =>
             {
                 byte[] source = Encoding.UTF8.GetBytes(ShaderLibrary.Source(asset,mode,samples,read));
                 foreach (string entry in entries.Split(' '))
-                    jobs.Add(ShaderLibrary.Key(asset,mode,samples,entry),()=>Compile(asset,entry,source));
+                    if (ShaderLibrary.SampleVariant(asset,samples,entry)==samples)
+                        jobs.Add(ShaderLibrary.Key(asset,mode,samples,entry),()=>Compile(asset,entry,source));
             };
             foreach (string mode in new[]{"Standard","GoldenHour","Moonlight","Studio"})
             foreach (uint samples in new[]{1u,4u})
                 add("Scene",mode,samples,
                     "VSMain VSBatch PSMain VSShadow VSFarShadow VSShadowBatch VSFarShadowBatch PSShadowMask PSReflector VSSkin VSSkinShadow VSSkinFarShadow VSSky PSSky PSPost VSWeather PSWeather" +
-                    " VSSpray PSSpray VSImpact PSImpact PSGBuffer PSDeferred" + (samples>1 ? " PSDepth" : ""));
+                    " VSSpray PSSpray VSImpact PSImpact PSGBuffer PSMaterial PSDeferred" + (samples>1 ? " PSDepth PSInterior" : ""));
             add("Hud","Standard",1,"VSHud PSHud VSText PSText");
             add("ViewHandles","Standard",1,"VS PS");
-            add("Particles","Standard",1,"VS PS");
+            add("Particles","Standard",1,"VS PS CSAdvance");
+            add("ObjectMotion","Standard",1,"VSMotion PSMotion");
+            add("Spatial","Standard",1,"PSScale");
+            add("PostEffects","Standard",1,"PSMeter PSBloom PSReduce PSUpsample PSFinish PSTemporal");
+            add("Scene","Standard",1,"PSAmbientOcclusion");
             add("ClusterDepth","Standard",1,"CSDepthTiles CSDepthReduce");
             add("ClusterDepth","Standard",4,"CSDepthTiles");
             add("ClusterCull","Standard",1,"CSCompact");
@@ -172,6 +186,7 @@ namespace CuiGuang.Rendering
                 output.Write(bytes.Length);
                 output.Write(bytes);
             }
+            File.SetLastWriteTimeUtc(Destination,started);
             return true;
         }
     }

@@ -1,5 +1,7 @@
 use gpui::{Bounds, Pixels, Window};
 mod companions;
+mod worker;
+pub(crate) use worker::Worker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use std::{

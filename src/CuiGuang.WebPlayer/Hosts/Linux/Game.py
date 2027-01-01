@@ -22,7 +22,7 @@ RUNTIME = next((path.relative_to(ROOT).as_posix() for path in
 MIME = {
     ".wasm": "application/wasm", ".js": "text/javascript", ".mjs": "text/javascript",
     ".json": "application/json", ".html": "text/html; charset=utf-8",
-    ".zip": "application/zip", ".dat": "application/octet-stream",
+    ".cgdata": "application/octet-stream", ".dat": "application/octet-stream",
 }
 
 
@@ -117,7 +117,8 @@ def check(server):
         request("/", 200, "text/html")
         request("/_framework/dotnet.js?test=1", 200, "text/javascript")
         request("/" + RUNTIME, 200, "application/wasm")
-        request("/game.zip", 200, "application/zip")
+        request("/game-data.js", 200, "text/javascript")
+        request("/game.cgdata", 200, "application/octet-stream")
         if (ROOT / "icon.png").exists():
             request("/icon.png", 200, "image/png")
         request("/_framework/", 404)
@@ -160,7 +161,7 @@ def main():
     mode.add_argument("--install-shortcut", action="store_true", help="install a per-user desktop entry")
     parser.add_argument("--port", type=int, help="persistent browser origin port, 1024 to 65535")
     args = parser.parse_args()
-    for path in ("index.html", "game.zip", "_framework/dotnet.js", RUNTIME):
+    for path in ("index.html", "game-data.js", "game.cgdata", "_framework/dotnet.js", RUNTIME):
         if not (ROOT / path).is_file():
             raise FileNotFoundError(f"Missing wwwroot/{path}. Export the whole game folder.")
     if args.install_shortcut:

@@ -1,5 +1,9 @@
 use super::*;
 mod color;
+mod model_panel;
+mod model_import;
+mod model_source;
+mod model_performance;
 pub mod picker;
 mod rect_transform;
 mod sky;
@@ -441,11 +445,12 @@ fn tab(
 struct Hint(&'static str);
 
 #[derive(Clone)]
-struct AssetDrag(PathBuf);
+struct AssetDrag(PathBuf, Option<model_inspector::Part>);
 
 impl Render for AssetDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let name = self.0.file_name().unwrap_or_default().to_string_lossy();
+        let name = self.1.as_ref().map(|p| p.name.clone())
+            .unwrap_or_else(|| self.0.file_name().unwrap_or_default().to_string_lossy().into_owned());
         label(name, TEXT)
             .font_family("Microsoft YaHei UI")
             .text_size(px(12.))
@@ -466,12 +471,16 @@ impl Studio {
             || self.session.busy
             || self.session.playing
             || target >= self.doc.nodes.len()
-            || asset_menu::apply_label(&drag.0).is_none()
+            || (drag.1.is_none() && asset_menu::apply_label(&drag.0).is_none())
         {
             return;
         }
         self.select(target);
-        self.apply_asset(&drag.0);
+        if let Some(part) = &drag.1 {
+            self.request(json!({"op":"modelPart","path":drag.0,"part":part,"id":target}));
+        } else {
+            self.apply_asset(&drag.0);
+        }
         cx.notify();
     }
 }
@@ -1614,6 +1623,9 @@ impl Studio {
     }
 
     fn file_inspector(&self, file: &project::Entry, cx: &mut Context<Self>) -> Div {
+        if model_studio::renderable(&file.path) {
+            return self.model_panel(file, cx);
+        }
         let ext = project::resource_extension(&file.path);
         let kind = ext
             .and_then(project::resource_label)
@@ -1621,6 +1633,7 @@ impl Studio {
                 "image" => "纹理",
                 "script" => "脚本",
                 "cube" => "模型",
+                "wire" => "模型工作台工程",
                 "props" => "脚本配置",
                 _ => "资源",
             });
@@ -1651,6 +1664,7 @@ impl Studio {
             Some(".prefab") => "实例化",
             Some(".cgstate") => "编辑控制器",
             _ if file.icon == "cube" => "编辑模型",
+            _ if file.icon == "wire" => "打开工程",
             _ => "打开",
         };
         let mut body = column()
@@ -1969,6 +1983,9 @@ impl Studio {
                     )
                 },
             )
+            .when_some(node.model_source.as_deref().filter(|_| self.doc.group.is_empty() && !self.session.playing && !self.session.game), |b,path| {
+                b.child(self.scene_model_link(path,cx))
+            })
             .when_some(tiles::limits(node).filter(|_| self.doc.group.is_empty() && !self.session.playing && !self.session.game), |b,(columns,rows,layers,solid)| {
                 use tiles::Tool as T;
                 let s = &self.session.tiles;
@@ -2134,6 +2151,29 @@ impl Studio {
                 "LayoutElementComponent" => "布局元素  Layout Element",
                 "MeshRendererComponent" => "网格渲染器  Mesh Renderer",
                 "LodGroupComponent" => "多级细节与虚拟几何  LOD",
+                "RectLightComponent" => "矩形面光源",
+                "ReflectionProbeComponent" => "反射探针",
+                "LightProbeVolumeComponent" => "光照探针体积",
+                "PostProcessVolumeComponent" => "后处理体积",
+                "DecalProjectorComponent" => "贴花投影器",
+                "LayeredMaterialComponent" => "分层材质",
+                "LocalFogVolumeComponent" => "局部体积雾",
+                "SkyAtmosphereComponent" => "天空大气与云",
+                "LensFlareComponent" => "镜头光晕",
+                "WindZoneComponent" => "风场",
+                "FoliagePatchComponent" => "草地植被",
+                "TerrainRendererComponent" => "地形渲染器",
+                "SceneCaptureComponent" => "场景捕获",
+                "CaptureDisplayComponent" => "渲染纹理显示",
+                "HighlightComponent" => "物体高亮",
+                "LineRendererComponent" => "线条渲染器",
+                "TrailRendererComponent" => "拖尾渲染器",
+                "BillboardComponent" => "公告板",
+                "Light2DComponent" => "灯光 2D",
+                "ShadowCaster2DComponent" => "投影遮挡体 2D",
+                "SpriteMaskComponent" => "精灵遮罩",
+                "PixelPerfectCameraComponent" => "像素完美相机",
+                "SortingGroup2DComponent" => "排序组",
                 "AnimatorComponent" => "动画控制器  Animator",
                 "AudioSourceComponent" => "音频源  Audio Source",
                 "VideoPlayerComponent" => "视频播放器  Video Player",

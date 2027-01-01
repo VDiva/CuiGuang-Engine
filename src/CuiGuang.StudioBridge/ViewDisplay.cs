@@ -8,6 +8,22 @@ static partial class Program
     sealed partial class Viewport
     {
         SceneViewMode sceneViewMode;
+        RenderPerformance? previewPerformance;
+        float previewScale = 1;
+        RenderPipelineAsset? previewBase, previewPipeline;
+
+        RenderPipelineAsset? ViewPipeline()
+        {
+            var project = session?.Settings.RenderPipeline ?? doc.Settings?.RenderPipeline;
+            if (game || session!=null || previewPerformance is not { } level) return project;
+            var settings = project ?? renderer.Pipeline.Asset;
+            if (previewBase != settings || previewPipeline?.PerformanceMode != level || previewPipeline.RenderScale != previewScale)
+            {
+                previewBase = settings;
+                previewPipeline = settings with { PerformanceMode=level, RenderScale=previewScale };
+            }
+            return previewPipeline;
+        }
         bool cleanView, hideIcons, hideOrientation, hideHandles, hideShadows, hideUi;
         int guideGrid;
         bool guideSafe;
@@ -24,6 +40,12 @@ static partial class Program
             {
                 "Unlit" => SceneViewMode.Unlit,
                 "WorldNormal" => SceneViewMode.WorldNormal,
+                "Roughness" => SceneViewMode.Roughness,
+                "Metallic" => SceneViewMode.Metallic,
+                "MaterialOcclusion" => SceneViewMode.MaterialOcclusion,
+                "Emissive" => SceneViewMode.Emissive,
+                "ShadowCascades" => SceneViewMode.ShadowCascades,
+                "ProbeInfluence" => SceneViewMode.ProbeInfluence,
                 _ => SceneViewMode.Lit
             };
             wire = mode == "Wire";
@@ -33,6 +55,15 @@ static partial class Program
             hideOrientation = Flag("hide_orientation");
             hideHandles = Flag("hide_handles");
             hideShadows = Flag("hide_shadows");
+            int choice = options.TryGetProperty("performance",out var setting) && setting.TryGetInt32(out int level) ? level : 0;
+            previewPerformance = choice switch
+            {
+                1 => RenderPerformance.Quality,
+                2 => RenderPerformance.Balanced,
+                3 or 4 => RenderPerformance.Performance,
+                _ => null
+            };
+            previewScale = choice==4 ? .75f : 1f;
             hideUi = Flag("hide_ui");
             guideGrid = options.GetProperty("guide").GetInt32();
             guideSafe = Flag("safe");

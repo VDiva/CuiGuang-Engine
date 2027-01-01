@@ -102,7 +102,7 @@ final class GameViewController: UIViewController, WKNavigationDelegate {
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("wwwroot"),
               let modules = try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("_framework").path),
               modules.contains(where: { $0.hasPrefix("dotnet.native") && $0.hasSuffix(".wasm") }),
-              ["index.html", "game.zip", "_framework/dotnet.js"]
+              ["index.html", "game-data.js", "game.cgdata", "_framework/dotnet.js"]
                 .allSatisfy({ FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }) else {
             status.text = "缺少网页或游戏文件。请检查导出的 wwwroot 目录。"
             return

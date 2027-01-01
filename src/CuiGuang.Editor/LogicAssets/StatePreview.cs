@@ -294,6 +294,7 @@ sealed partial class LogicForm
 
         public static void Check()
         {
+            CheckClipTray();
             var state = new StateMachineAsset { Nodes = [new(1, 510, 40)], Markers = [new(1, .15f, "Hit")] };
             var form = new LogicForm(state, null);
             var graph = form.controller!;
@@ -391,6 +392,9 @@ sealed partial class LogicForm
             page.Content.Measure(new Size(1350, 680));
             page.Content.Arrange(new Rect(0, 0, 1350, 680));
             var actor = graph.model ?? throw new InvalidOperationException("预览模型加载失败。");
+            if (!graph.viewport.AllowDrop || graph.clipRows.Children.Count != original.Clips.Length ||
+                !ReferenceEquals(graph.listedClips, form.clips))
+                throw new InvalidOperationException("预览模型片段与状态图拖放列表不匹配。");
             var initial = actor.Actor.Meshes.Select(m => m.Vertices[0].Position).ToArray();
             graph.SeekTo(.35f);
             if (Math.Abs(actor.Animator.NormalizedTime - .35f) > .0001f ||

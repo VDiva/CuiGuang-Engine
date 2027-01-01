@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
 using CuiGuang.Core;
 using CuiGuang.Updates;
 
@@ -40,6 +42,25 @@ internal static class GameExport
             throw new InvalidDataException("脚本编译失败，请检查控制台。\n" + result.Issues.FirstOrDefault()?.Message);
         using var compiled = result.Assembly == null ? null : new ScriptLibrary(result.Assembly);
         Runtime.RuntimeAssets.ValidateScripts(snapshot,root,compiled);
+        if (!string.IsNullOrWhiteSpace(root) && result.Assembly is { } image && result.SymbolMap is { Count: > 0 } map)
+        {
+            // Keep the original names outside the asset tree, game and update feed.
+            try
+            {
+                var hash = Convert.ToHexStringLower(SHA256.HashData(image));
+                var path = ProjectDatabase.Inside(root,Path.Combine(root,"Library","BuildReports","ScriptSymbols",hash+".json"));
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var temp = path+"."+Guid.NewGuid().ToString("N")+".tmp";
+                try
+                {
+                    File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(map,new JsonSerializerOptions { WriteIndented=true }));
+                    File.Move(temp,path,true);
+                }
+                finally { File.Delete(temp); }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { CuiGuang.Debug.Log("混淆符号表未保存 · "+e.Message); }
+        }
         return result.Assembly;
     }
 }

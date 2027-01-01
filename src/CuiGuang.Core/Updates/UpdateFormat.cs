@@ -281,7 +281,7 @@ internal static class UpdateFormat
 
     static void Validate(Release release)
     {
-        if (release.Format != 1 || release.Revision <= 0 || release.Files is not { Length: > 0 and <= 100000 })
+        if (release.Format is not (1 or 2) || release.Revision <= 0 || release.Files is not { Length: > 0 and <= 100000 })
             throw new InvalidDataException("更新格式或版本序号无效。");
         CheckVersion(release.Version);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -290,52 +290,66 @@ internal static class UpdateFormat
         {
             if (row == null || string.IsNullOrEmpty(row.Path) || row.Path.Length > 512 || !paths.Add(row.Path) ||
                 row.Hash is not { Length: 64 } || !row.Hash.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') ||
-                row.Length is < 0 or > 512L * 1024 * 1024 || (total += row.Length) > 8L * 1024 * 1024 * 1024 ||
+                row.Length < 0 || row.Length > (release.Format == 2 ? 513L : 512L) * 1024 * 1024 ||
+                (total += row.Length) > 8L * 1024 * 1024 * 1024 ||
                 row.Path == "Scripts.dll" && row.Length > 128L * 1024 * 1024)
                 throw new InvalidDataException("更新清单含重复路径、无效文件或超出容量限制。");
+            if (release.Format == 2)
+            {
+                if (row.Guid != "" || row.Path.Length != 64 || !row.Path.All(char.IsAsciiHexDigitLower) || row.Length <= 36)
+                    throw new InvalidDataException("无效的加密资源记录。");
+                continue;
+            }
             if (FixedFiles.Contains(row.Path) && row.Guid == "") continue;
             if (!RuntimeAssets.IsRuntimePath(row.Path) || AssetIndex.KindOf(Path.GetExtension(row.Path)) == null ||
                 row.Guid != "" && (!Guid.TryParseExact(row.Guid, "N", out var id) || id == Guid.Empty || id.ToString("N") != row.Guid))
                 throw new InvalidDataException("更新清单含非运行时资源。");
         }
-        if (!paths.Contains("Game.cgs")) throw new InvalidDataException("更新缺少启动场景。");
+        if (release.Format == 1 && !paths.Contains("Game.cgs")) throw new InvalidDataException("更新缺少启动场景。");
     }
 
-    // The GUID is signed with the file and regenerated on install. No arbitrary metadata is distributed.
-    internal readonly record struct Source(string Root, string AssetsRoot)
+    static IEnumerable<(string Path,string Guid)> LooseFiles(string root)
     {
-        public string Resolve(string name) => Local(name.StartsWith(AssetIndex.Prefix, StringComparison.Ordinal) ? AssetsRoot : Root, name);
-
-        public IEnumerable<(string Path, string Guid)> Files(IEnumerable<AssetIndex.Entry>? assets = null)
-        {
-            foreach (var name in FixedFiles)
-                if (File.Exists(Local(Root, name))) yield return (name, "");
-            foreach (var file in assets ?? RuntimeAssets.Enumerate(AssetsRoot)) yield return (file.Relative, file.Id);
-        }
-
-        public Release Capture(long revision, string version, IEnumerable<AssetIndex.Entry>? assets)
-        {
-            var files = new List<UpdateFile>();
-            foreach (var (name, id) in Files(assets).OrderBy(x => x.Path, StringComparer.Ordinal))
-            {
-                string path = Resolve(name);
-                files.Add(new(name, Hash(path), new FileInfo(path).Length, id));
-            }
-            return new(1, revision, version, files.ToArray());
-        }
+        foreach (var name in FixedFiles)
+            if (File.Exists(Local(root, name))) yield return (name, "");
+        foreach (var file in RuntimeAssets.Enumerate(root)) yield return (file.Relative, file.Id);
     }
 
-    internal static void VerifyTree(string root, Release release, Action<long>? progress = null) =>
-        VerifyTree(new Source(root, root), release, progress);
-
-    internal static void VerifyTree(Source source, Release release, Action<long>? progress = null)
+    internal static string RecordHash(Stream input,long size)
     {
-        var actual = source.Files().ToDictionary(x => x.Path, x => x.Guid, StringComparer.Ordinal);
-        if (actual.Count != release.Files.Length) throw new InvalidDataException("本地版本的资源数量不符。");
+        using var hash = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null,hash,CryptoStreamMode.Write);
+        GameArchive.CopyExactly(input,sink,size);
+        sink.FlushFinalBlock();
+        return Hex(hash.Hash!);
+    }
+
+    internal static void VerifyTree(string root, Release release, Action<long>? progress = null)
+    {
         long done = 0;
+        if (release.Format == 2)
+        {
+            var archive = new GameArchive(root);
+            using var input = File.OpenRead(archive.PathOnDisk);
+            int index = 0;
+            foreach (var record in archive.Records)
+            {
+                input.Position = record.Start;
+                if (index >= release.Files.Length || release.Files[index++] is not { } row ||
+                    record.End - record.Start != row.Length || RecordHash(input,row.Length) != row.Hash ||
+                    record.File.Length > 512L*1024*1024 || record.File.Path == "Scripts.dll" && record.File.Length > 128L*1024*1024)
+                    throw new InvalidDataException("本地资源包与签名清单不符。");
+                progress?.Invoke(done += row.Length);
+            }
+            if (index != release.Files.Length) throw new InvalidDataException("加密资源数量不符。");
+            return;
+        }
+        if (File.Exists(GameArchive.Location(root))) throw new InvalidDataException("旧版更新不能加载加密资源包。");
+        var actual = LooseFiles(root).ToDictionary(x => x.Path, x => x.Guid, StringComparer.Ordinal);
+        if (actual.Count != release.Files.Length) throw new InvalidDataException("本地版本的资源数量不符。");
         foreach (var row in release.Files)
         {
-            var path = source.Resolve(row.Path);
+            var path = Local(root,row.Path);
             if (!actual.TryGetValue(row.Path, out var id) || row.Guid != id ||
                 new FileInfo(path).Length != row.Length || Hash(path) != row.Hash)
                 throw new InvalidDataException("本地文件与更新清单不符 · " + row.Path);

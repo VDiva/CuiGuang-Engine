@@ -18,7 +18,7 @@ internal static class ResourceFiles
     internal static string Create(ProjectDatabase project,string directory,string name,string ext,string? material,
         LogicAsset? template = null)
     {
-        if (ext is not (".cgs" or ".cgmat" or ".cgmi" or ".cgworld" or ".cgtimeline" or ".cgui" or ".prefab" or ".csv")
+        if (ext is not (".cgs" or ".cgmat" or ".cgmi" or ".cgvolume" or ".cgworld" or ".cgtimeline" or ".cgui" or ".prefab" or ".csv")
             && !Logic(ext) && !Classic(ext)) throw new InvalidDataException("不支持此资源类型。");
         if (name.EndsWith(ext,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("请输入不带文件扩展名的资源名。");
         if (!string.IsNullOrEmpty(material) && ext!=".cgmi") throw new InvalidDataException("只有材质实例可指定父材质。");
@@ -57,8 +57,9 @@ internal static class ResourceFiles
         {
             try { ProjectTables.Sync(project.Root); }
             catch (Exception ex) { CuiGuang.Debug.Log("工作簿已保存  ·  " + ex.GetBaseException().Message); }
+            project.Refresh(); // Also index generated scripts and tables.
         }
-        project.Refresh();
+        else project.RefreshFile(path);
         return project.At(path)?.Path ?? throw new IOException("资源已写入，但未建立索引。请检查资源目录。");
     }
 
@@ -90,8 +91,7 @@ internal static class ResourceFiles
             throw new InvalidDataException($"资源标识重复，已保留原文件 · {Path.GetFileName(path)}.meta");
         if (id==null || known?.Id!=id)
         {
-            project.Refresh();
-            known=project.At(path);
+            known=project.RefreshFile(path);
         }
         if (known==null || known.IsFolder || (id!=null && known.Id!=id) || project.Find(known.Id)!=known)
             throw new InvalidDataException($"无法索引此资源，请检查项目元数据 · {Path.GetFileName(path)}");
@@ -150,6 +150,7 @@ internal static class ResourceFiles
                 PrefabAsset.Save(tree,root,temp);
                 break;
             case ".cgmat": MaterialAsset.Create().Save(temp); break;
+            case ".cgvolume": new PostProcessProfile().Save(temp); break;
             case ".cgmi": new MaterialInstanceAsset { ParentId=parent }.Save(temp); break;
             case ".cgworld": new WorldAsset(WorldPlan.Generate(73)).Save(temp); break;
             case ".cgtimeline": new TimelineAsset(new TimelineComponent()).Save(temp); break;

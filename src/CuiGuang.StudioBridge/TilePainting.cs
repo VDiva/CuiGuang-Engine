@@ -128,7 +128,6 @@ static partial class Program
         {
             tileOwner = data.GetProperty("id").GetInt32();
             tileCursor = tileStart = null;
-            framePending = handlesDirty = true;
             if (width<=0 || height<=0 || tileOwner < 0 || game || session!=null || doc.Selected != tileOwner ||
                 doc.Object.GetComponent<TilemapComponent>() is not {} map) return;
             (int X,int Y)? Pick(string name) =>

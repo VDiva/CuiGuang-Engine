@@ -1,4 +1,5 @@
 using System.Numerics;
+using CuiGuang.Core;
 
 namespace CuiGuang.Art;
 

@@ -8,6 +8,8 @@ using CuiGuang.Core;
 
 namespace CuiGuang.Editor;
 
+enum SurfaceChannel { Albedo, RGB, Alpha, Normal, AO, Roughness, Metallic, ORM, Emission }
+
 /// <summary>Shared, scene-independent sphere and UV preview for material graphs and parameter instances.</summary>
 sealed class MaterialPreview : Image
 {
@@ -46,10 +48,34 @@ sealed class MaterialPreview : Image
     }
 
     public bool IsFlat => flat;
+    public int Repeat { get; private set; } = 1;
+    public void InspectTiling(int count)
+    {
+        Repeat = count;
+        Inspect(Channel);
+    }
+    public SurfaceChannel Channel { get; private set; }
+    public void Inspect(SurfaceChannel channel)
+    {
+        Channel = channel;
+        flat = true;
+        Cursor = Cursors.Arrow;
+        ResumeRender();
+        SurfaceChanged?.Invoke();
+    }
+    public bool DeferRender { get; set; }
+    public void ResumeRender()
+    {
+        DeferRender = false;
+        Render();
+        Source = bitmap;
+    }
+    public event Action<MaterialAsset, MaterialSlot?>? SurfaceShown;
     public event Action? SurfaceChanged;
     public void ToggleSurface()
     {
         flat = !flat;
+        Channel = SurfaceChannel.Albedo;
         Cursor = flat ? Cursors.Arrow : Cursors.SizeWE;
         Render();
         SurfaceChanged?.Invoke();
@@ -79,18 +105,26 @@ sealed class MaterialPreview : Image
     {
         material = source;
         surface = slot;
-        Render();
-        Source = bitmap;
+        SurfaceShown?.Invoke(source, slot);
+        if (!DeferRender) ResumeRender();
     }
 
-    static Vector3 Sample(TextureMap map, Vector2 uv, bool flat = false)
+    public void Animate(SurfaceAnimation? animation)
+    {
+        if (material == null) return;
+        var updated = surface?.Clone() ?? new MaterialSlot();
+        updated.Animation = animation;
+        Show(material, updated);
+    }
+
+    static Vector4 Sample(TextureMap map, Vector2 uv, bool flat = false)
     {
         int w = map.Width, h = map.Height;
         var data = map.Bgra;
-        Vector3 Texel(int x, int y)
+        Vector4 Texel(int x, int y)
         {
             int p = (y * w + x) * 4;
-            return new(data[p + 2], data[p + 1], data[p]);
+            return new(data[p + 2], data[p + 1], data[p], data[p + 3]);
         }
         static float Wrap(float t) => float.IsFinite(t) ? t - MathF.Floor(t) : 0;
         float u = Wrap(uv.X) * w, v = Wrap(uv.Y) * h;
@@ -102,8 +136,22 @@ sealed class MaterialPreview : Image
         if (x0 < 0) x0 += w;
         if (y0 < 0) y0 += h;
         int x1 = x0 + 1 == w ? 0 : x0 + 1, y1 = y0 + 1 == h ? 0 : y0 + 1;
-        return Vector3.Lerp(Vector3.Lerp(Texel(x0, y0), Texel(x1, y0), u),
-            Vector3.Lerp(Texel(x0, y1), Texel(x1, y1), u), v) / 255;
+        return Vector4.Lerp(Vector4.Lerp(Texel(x0, y0), Texel(x1, y0), u),
+            Vector4.Lerp(Texel(x0, y1), Texel(x1, y1), u), v) / 255;
+    }
+
+    static Vector3 RGB(Vector4 color) => new(color.X, color.Y, color.Z);
+    internal static float PixelOpacity(MaterialSlot? slot, float tint, float sample)
+    {
+        float alpha = Math.Clamp(tint, 0, 1) * sample;
+        return slot?.AlphaMode switch
+        {
+            MaterialAlphaMode.Opaque => 1,
+            MaterialAlphaMode.Mask => alpha < slot.AlphaCutoff ? 0 : 1,
+            MaterialAlphaMode.Auto when tint >= .999f && slot.Surface?.Model != SurfaceModel.Water
+                => alpha < slot.AlphaCutoff ? 0 : 1,
+            _ => alpha
+        };
     }
 
     void Render()
@@ -111,12 +159,6 @@ sealed class MaterialPreview : Image
         if (material == null) return;
         var slot = surface;
         var tint = slot?.Tint ?? material.Tint;
-        var opacity = slot?.AlphaMode switch
-        {
-            MaterialAlphaMode.Opaque => 1,
-            MaterialAlphaMode.Mask => tint.W < slot.AlphaCutoff ? 0 : 1,
-            _ => Math.Clamp(tint.W, 0, 1)
-        };
         Vector3 baseColor = new(tint.X, tint.Y, tint.Z);
         float metallic = Math.Clamp(slot is { Metallic: >= 0 } ? slot.Metallic : material.Metallic, 0, 1);
         float roughness = slot is { Roughness: >= 0 } ? slot.Roughness : material.Roughness >= 0 ? material.Roughness : .65f;
@@ -141,18 +183,40 @@ sealed class MaterialPreview : Image
                 Vector2 uv = flat ? new((x + .5f) / size, (y + .5f) / size)
                     : new(.5f + (MathF.Atan2(u, normal.Z * up.Y - v * up.Z) + yaw) / MathF.Tau,
                         MathF.Acos(Math.Clamp(Vector3.Dot(normal, up), -1, 1)) / MathF.PI);
+                if (flat) uv *= Repeat;
                 if (slot != null) uv = uv * slot.Tiling + slot.Offset;
-                var color = slot?.Albedo == null ? baseColor : baseColor * Sample(slot.Albedo, uv, flat);
-                if (flat) { pixels[index] = Rgb(color, opacity); continue; }
+                var albedo = slot?.Albedo == null ? Vector4.One : Sample(slot.Albedo, uv, flat);
+                var color = baseColor * RGB(albedo);
+                var opacity = PixelOpacity(slot, tint.W, albedo.W);
+                if (flat)
+                {
+                    var checker = new Vector3(((x / 16 + y / 16) & 1) == 1 ? .40f : .27f);
+                    var channels = slot?.Orm == null || Channel is not (SurfaceChannel.AO or SurfaceChannel.Roughness
+                        or SurfaceChannel.Metallic or SurfaceChannel.ORM) ? Vector3.One : RGB(Sample(slot.Orm, uv, true));
+                    var resultChannel = Channel switch
+                    {
+                        SurfaceChannel.RGB => color,
+                        SurfaceChannel.Alpha => new Vector3(tint.W * albedo.W),
+                        SurfaceChannel.Normal => slot?.Normal == null ? new Vector3(.5f,.5f,1) : RGB(Sample(slot.Normal, uv, true)),
+                        SurfaceChannel.AO => new Vector3(channels.X),
+                        SurfaceChannel.Roughness => new Vector3(channels.Y * roughness),
+                        SurfaceChannel.Metallic => new Vector3(channels.Z * metallic),
+                        SurfaceChannel.ORM => channels,
+                        SurfaceChannel.Emission => (slot?.EmissionMap == null ? color * color : RGB(Sample(slot.EmissionMap, uv, true))) * emission,
+                        _ => Vector3.Lerp(checker, color, opacity)
+                    };
+                    pixels[index] = Rgb(resultChannel);
+                    continue;
+                }
                 if (slot?.Normal != null)
                 {
-                    var local = Sample(slot.Normal, uv) * 2 - Vector3.One;
+                    var local = RGB(Sample(slot.Normal, uv)) * 2 - Vector3.One;
                     var tangent = Vector3.Normalize(Vector3.Cross(up, normal));
                     var mapped = normal * local.Z + slot.NormalStrength *
                         (local.X * tangent + local.Y * Vector3.Cross(normal, tangent));
                     if (mapped.LengthSquared() > 1e-8f) normal = Vector3.Normalize(mapped);
                 }
-                var orm = slot?.Orm == null ? Vector3.One : Sample(slot.Orm, uv);
+                var orm = slot?.Orm == null ? Vector3.One : RGB(Sample(slot.Orm, uv));
                 float metal = metallic * orm.Z, rough = Math.Clamp(roughness * orm.Y, .04f, 1);
                 // GGX key light, a soft overhead panel and a cool rim opposite the key.
                 float nl = Math.Clamp(Vector3.Dot(normal, light), 0, 1);
@@ -174,7 +238,8 @@ sealed class MaterialPreview : Image
                 var f0 = Vector3.Lerp(new Vector3(.04f), color, metal);
                 var fresnel = Vector3.Lerp(f0, Vector3.One, MathF.Pow(1 - nv, 5));
                 float ambient = (.21f + .12f * normal.Y + .32f * edge) * orm.X;
-                var result = color * ((1 - metal) * (ambient + nl * 1.1f) + emission)
+                var glow = slot?.EmissionMap == null ? color : RGB(Sample(slot.EmissionMap, uv));
+                var result = color * ((1 - metal) * (ambient + nl * 1.1f)) + glow * emission
                     + f0 * (nl * specular * 2.1f) + fresnel * (studio * orm.X);
                 float coverage = MathF.Min(1, depth * size * Radius * .5f);
                 pixels[index] = Rgb(new(Tone(result.X), Tone(result.Y), Tone(result.Z)), coverage * opacity);

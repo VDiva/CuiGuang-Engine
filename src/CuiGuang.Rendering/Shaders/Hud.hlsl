@@ -8,6 +8,7 @@ cbuffer Hud : register(b3)
     float4 Region;
     float4 Params;
     float4 Corners[4]; // TL, TR, BL, BR
+    float4 DepthScale; // xy: output pixel to internal scene pixel
 };
 Texture2D Glyph : register(t2);
 Texture2D<float> SceneDepth : register(t3);
@@ -42,7 +43,7 @@ HudVertex VSHud(uint id : SV_VertexID)
 float4 PSHud(HudVertex v) : SV_Target
 {
     ClipScrollViews(v.position.xy);
-    if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy,0)) + 1e-7) discard;
+    if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy * DepthScale.xy,0)) + 1e-7) discard;
     float2 size = Rect.xy;
     float2 p = v.uv * size;
     if (Style.x >= 2)
@@ -125,7 +126,7 @@ float4 PSText(TextVertex v) : SV_Target
     float footprint = max(length(ddx(v.texel)),length(ddy(v.texel)));
     if (any(v.uv < 0) || any(v.uv >= 1)) discard;
     ClipScrollViews(v.position.xy);
-    if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy,0)) + 1e-7) discard;
+    if (Rect.z > 0 && v.position.z > SceneDepth.Load(int3(v.position.xy * DepthScale.xy,0)) + 1e-7) discard;
     float coverage = 1;
     if (v.effect.x > 0)
     {

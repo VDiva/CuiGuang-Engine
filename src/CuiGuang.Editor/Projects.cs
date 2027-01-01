@@ -54,7 +54,8 @@ partial class Studio
     {
         if (args.Contains("--check"))
         {
-            if (requested != null) OpenStartupProject(requested);
+            if (assetHostProject != null) OpenAssetProject(assetHostProject);
+            else if (requested != null) OpenStartupProject(requested);
             return;
         }
         try
@@ -67,6 +68,7 @@ partial class Studio
         projectUpdates.Tick += (_, _) =>
         {
             projectUpdates.Stop();
+            if (AssetHostConnected && !IsVisible) { assetHostNeedsRefresh = true; return; }
             try { SyncProject(false); }
             catch (Exception ex) { Log("资源扫描失败，可手动刷新  ·  " + ex.Message); }
         };
@@ -76,7 +78,8 @@ partial class Studio
                 !past.TryPeek(out var last) || last.scene != lastBackupEdit)) BackupScene();
         };
         ApplyPreferences(EditorPreferences.Load(), startup: true);
-        if (requested != null) OpenStartupProject(requested);
+        if (assetHostProject != null) OpenAssetProject(assetHostProject);
+        else if (requested != null) OpenStartupProject(requested);
         else if (args.FirstOrDefault(a => a.EndsWith(".cgproject", StringComparison.OrdinalIgnoreCase)) is { } projectPath)
             ProjectAction(() => SwitchProject(projectPath));
     }
@@ -102,6 +105,8 @@ partial class Studio
 
     void ProjectShutdown()
     {
+        artRetry.Stop();
+        referenceGraph?.Shutdown();
         projectUpdates.Stop();
         projectBackups.Stop();
         projectWatcher?.Dispose(); projectWatcher = null;
@@ -129,6 +134,7 @@ partial class Studio
     void WatchProject()
     {
         projectUpdates.Stop();
+        ResetArtTracking();
         projectWatcher?.Dispose(); projectWatcher = null;
         if (project == null || args.Contains("--check")) return;
         var db = project;
@@ -146,9 +152,10 @@ partial class Studio
                 if (ProjectTables.InFolder(db.Root, e.FullPath) ||
                     e is RenamedEventArgs moved && ProjectTables.InFolder(db.Root, moved.OldFullPath))
                     tablesChanged = true;
-                if (e is RenamedEventArgs rename)
-                    try { db.TrackExternalRename(rename.OldFullPath, rename.FullPath); }
-                    catch (Exception ex) { Log("未能同步资源标识  ·  " + ex.Message); }
+                if (e.FullPath.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
+                    db.InvalidateSidecar(e.FullPath[..^5]);
+                else if (e is RenamedEventArgs rename)
+                    db.QueueExternalRename(rename.OldFullPath, rename.FullPath);
                 projectUpdates.Stop();
                 projectUpdates.Start();
             });
@@ -170,8 +177,8 @@ partial class Studio
         if (project == null || filePath == null) return;
         try
         {
-            project.Refresh();
-            if (project.At(filePath) is not { Extension: ".cgs" } entry) return;
+            if (!Path.GetFullPath(filePath).StartsWith(project.AssetRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || project.RefreshFile(filePath) is not { Extension: ".cgs" } entry) return;
             activeSceneId = entry.Id;
             project.RememberScene(filePath);
             RebuildAssets();
@@ -236,7 +243,7 @@ partial class Studio
             scriptIndex = scripts;
             ScriptsChanged();
         }
-        if (!changed && !force) return;
+        if (!changed && !force) { SyncExternalArt(); return; }
         if (activeSceneId != null && filePath != null)
         {
             filePath = project.Find(activeSceneId)?.Path;
@@ -266,6 +273,7 @@ partial class Studio
             thumbnails.Remove(key);
         }
         RebuildAssets();
+        if (!force) SyncExternalArt();
     }
 
     void ChooseProject()
@@ -304,9 +312,15 @@ partial class Studio
     void OpenStartupProject(StartupAsset request)
     {
         if (!request.IsMaterial) { LoadProject(request.Project); return; }
-        // RequestedAsset has already indexed the project. No scene, table import,
-        // viewport or content tiles are needed to edit a material or its instance.
-        project = request.Project;
+        OpenAssetProject(request.Project);
+        Log("已打开材质  ·  " + request.Item.Name);
+    }
+
+    // The database is already indexed. Leave the scene, viewport, table import
+    // and content tiles deferred until an editor or the scene tab needs them.
+    void OpenAssetProject(ProjectDatabase db)
+    {
+        project = db;
         var initial = InitialScene(project);
         filePath = initial?.Path;
         activeSceneId = initial?.Id;
@@ -316,7 +330,6 @@ partial class Studio
         assetPage = project.Name == "AssetStudio" ? 0 : FolderPage;
         AttachProject();
         sceneTitle.Text = SceneLabel + "     ·     " + project.Name;
-        Log("已打开材质  ·  " + request.Item.Name);
     }
 
     Scene LoadDeferredScene()
@@ -342,6 +355,11 @@ partial class Studio
         scriptIndex = ProjectScripts();
         try { WatchProject(); }
         catch (Exception ex) { Log("请使用手动刷新  ·  " + ex.Message); }
+        if (!AssetHostConnected || IsVisible) RememberProject();
+    }
+
+    void RememberProject()
+    {
         if (project == null) return;
         recentProjects.RemoveAll(p => string.Equals(p, project.ProjectFile, StringComparison.OrdinalIgnoreCase));
         recentProjects.Insert(0, project.ProjectFile);
@@ -368,11 +386,14 @@ partial class Studio
         }
         deferredDesktop = false;
         ClosePages(documents, false);
+        referenceGraph?.Reset();
         StopMaterialSession();
         project = next; activeFolder = activeSceneId = null; lastBackupEdit = null;
+        UpdateAssetHostProject(next);
         if (next != null) { ImportTables(next); ImportUiPrefabs(next); next.Refresh(); }
         resourceCache.Clear();
         AttachProject();
+        PrepareModelHost();
         ReplaceScene(initial, startPath);
         ProjectChanged();
         ShowPane(Pane.Project);

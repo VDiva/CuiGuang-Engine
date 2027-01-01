@@ -30,6 +30,16 @@ static class Program
                 TestVideo.Write(file);
                 await Run(surface,temp.FullName);
                 await StudioGameVideoChecks.Run(temp.FullName);
+                var output = temp.CreateSubdirectory("Game").FullName;
+                GameFiles.Build(World.Create(false),temp.FullName,output,null);
+                using (var locked = File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None))
+                using (GameFiles.Mount(output))
+                {
+                    await StudioGameVideoChecks.Run(output);
+                    if (File.Exists(Path.Combine(output,"Assets","Video","test.avi")))
+                        throw new Exception("Packed video extracted to disk");
+                    Console.WriteLine("PASS  encrypted game video / locked source / seek / loop / release");
+                }
                 await MediaPreviewChecks.Run(window,file);
                 result = 0;
             }

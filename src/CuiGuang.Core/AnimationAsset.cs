@@ -11,7 +11,7 @@ public sealed partial class AnimatorComponent
     // the asset's lifetime. Lazy prevents parallel starts from decoding it twice.
     static readonly ConditionalWeakTable<byte[], Lazy<AnimationSource>> sources = new();
 
-    AnimationSource Source => SourceFor(Data);
+    AnimationSource Source => directSource ?? SourceFor(Data);
     static AnimationSource SourceFor(byte[] data) => sources.GetValue(data, static bytes =>
         new(() => new AnimationSource(ModelRoot.ParseGLB(new ArraySegment<byte>(bytes))))).Value;
 
@@ -23,11 +23,23 @@ public sealed partial class AnimatorComponent
 
     // Keep the inspector cheap. Once the rig is built, Lazy releases its factory
     // and the original SharpGLTF graph (including embedded images) can be collected.
-    sealed class AnimationSource(ModelRoot model)
+    sealed class AnimationSource
     {
-        public readonly string[] Labels = ClipLabels(model);
-        public readonly float[] Durations = model.LogicalAnimations.Select(clip => clip.Duration).ToArray();
-        public readonly Lazy<AnimationRig> Rig = new(() => new AnimationRig(model));
+        public readonly string[] Labels;
+        public readonly float[] Durations;
+        public readonly Lazy<AnimationRig> Rig;
+        public AnimationSource(ModelRoot model)
+        {
+            Labels = ClipLabels(model);
+            Durations = model.LogicalAnimations.Select(clip => clip.Duration).ToArray();
+            Rig = new(() => new AnimationRig(model));
+        }
+        public AnimationSource(AnimationRig rig)
+        {
+            Labels = rig.Clips.Select((c,i) => $"{i}  {c.Name}  {c.Duration:0.##}s").ToArray();
+            Durations = rig.Clips.Select(c => c.Duration).ToArray();
+            Rig = new(() => rig);
+        }
     }
 
     static string[] ClipLabels(ModelRoot model) => model.LogicalAnimations
@@ -70,11 +82,34 @@ public sealed partial class AnimatorComponent
         }
     }
 
-    sealed class AnimationClip(Node[] nodes, SharpGLTF.Schema2.Animation animation)
+    readonly struct LocalTransforms(NodeTrack[] tracks, float time, Matrix4x4[]? locals)
     {
-        public readonly string Name = animation.Name ?? "Clip";
-        public readonly float Duration = Math.Max(.001f, animation.Duration);
-        public readonly NodeTrack[] Tracks = nodes.Select(n => new NodeTrack(n, animation)).ToArray();
+        public Matrix4x4 this[int i] => locals == null ? tracks[i].Sample(time) : locals[i];
+    }
+
+    sealed class AnimationClip
+    {
+        public readonly string Name;
+        public readonly float Duration;
+        public readonly (float Time, string Name, string? Asset)[] Events;
+        public readonly NodeTrack[] Tracks;
+        readonly MotionSampler? sampler;
+        public AnimationClip(Node[] nodes, SharpGLTF.Schema2.Animation animation)
+        {
+            Name = animation.Name ?? "Clip";
+            Duration = Math.Max(.001f, animation.Duration);
+            Events = ReadClipEvents(animation);
+            Tracks = nodes.Select(n => new NodeTrack(n, animation)).ToArray();
+        }
+        public AnimationClip(string label, AnimationClip source, MotionSampler sampler)
+        {
+            Name = label;
+            Duration = source.Duration;
+            Events = source.Events;
+            Tracks = source.Tracks;
+            this.sampler = sampler;
+        }
+        public LocalTransforms Sample(float t) => new(Tracks,t,sampler?.Sample(Tracks,t));
     }
 
     sealed class SkinBinding(Skin skin, Dictionary<Node, int> indices)
@@ -87,23 +122,29 @@ public sealed partial class AnimatorComponent
             }).ToArray();
     }
 
-    sealed record Primitive(int Node, SkinAttributes Attributes, SkinBinding? Skin);
+    sealed record Primitive(int Node, SkinAttributes Attributes, SkinBinding? Skin, ShapeSet? Shapes);
 
     sealed class AnimationRig
     {
         public readonly Dictionary<string, int> NodesByName = new(StringComparer.OrdinalIgnoreCase);
+        public readonly string[] NodeNames;
         public readonly int[] Parents;
         public readonly Matrix4x4[] BindWorld;
         public readonly Matrix4x4[] BindLocal;
         public readonly AnimationClip[] Clips;
+        public readonly string[] NodeIds;
         public readonly List<Primitive> Primitives = [];
 
-        public AnimationRig(ModelRoot model)
+        public AnimationRig(ModelRoot model,bool curvesOnly=false)
         {
             // Keep the same primitive order as ModelLoader, even for unsorted
             // logical node indices. Flatten visits parents before children.
-            var nodes = Node.Flatten(model.DefaultScene ?? model.LogicalScenes[0]).ToArray();
+            var nodes = (model.DefaultScene ?? model.LogicalScenes.FirstOrDefault()) is { } scene
+                ? Node.Flatten(scene).ToArray()
+                : model.LogicalNodes.Where(n => n.VisualParent == null).SelectMany(n => Node.Flatten(n)).ToArray();
+            NodeIds = MotionLibrary.NodeIds(nodes);
             var indices = new Dictionary<Node, int>(nodes.Length);
+            NodeNames = new string[nodes.Length];
             Parents = new int[nodes.Length];
             BindWorld = new Matrix4x4[nodes.Length];
             BindLocal = new Matrix4x4[nodes.Length];
@@ -114,9 +155,11 @@ public sealed partial class AnimatorComponent
                 BindLocal[i] = node.LocalMatrix;
                 BindWorld[i] = parent < 0 ? BindLocal[i] : BindLocal[i] * BindWorld[parent];
                 indices.Add(node, i);
+                NodeNames[i] = node.Name ?? "";
                 if (!string.IsNullOrEmpty(node.Name)) NodesByName.TryAdd(node.Name, i);
             }
             Clips = model.LogicalAnimations.Select(a => new AnimationClip(nodes, a)).ToArray();
+            if (curvesOnly) return;
             Dictionary<Skin, SkinBinding> skins = [];
             for (int i = 0; i < nodes.Length; i++)
             {
@@ -131,20 +174,37 @@ public sealed partial class AnimatorComponent
                     if (node.Skin is { } skin && joints != null && weights != null &&
                         !skins.TryGetValue(skin, out binding))
                         skins.Add(skin, binding = new SkinBinding(skin, indices));
+                    var extraWeights = binding == null ? null : prim.GetVertexAccessor("WEIGHTS_1")?.AsVector4Array();
+                    var extraJoints = extraWeights?.Any(w => w != Vector4.Zero) == true
+                        ? ReadJoints(prim.GetVertexAccessor("JOINTS_1")) : null;
                     var attributes = new SkinAttributes(accessor.AsVector3Array().ToArray(),
                         prim.GetVertexAccessor("NORMAL")?.AsVector3Array().ToArray(), joints, weights,
-                        binding?.Joints.Length ?? 0);
-                    Primitives.Add(new(i, attributes, binding));
+                        binding?.Joints.Length ?? 0, extraJoints, extraJoints == null ? null : extraWeights!.ToArray());
+                    Primitives.Add(new(i, attributes, binding, prim.MorphTargetsCount>0?new ShapeSet(node,prim,model):null));
                 }
             }
         }
 
+        public AnimationRig(AnimationRig target, AnimationRig source, MotionLibrary library)
+        {
+            NodesByName = target.NodesByName;
+            NodeNames = target.NodeNames;
+            Primitives = target.Primitives;
+            Parents = target.Parents;
+            BindWorld = target.BindWorld;
+            BindLocal = target.BindLocal;
+            NodeIds = target.NodeIds;
+            var sampler = new MotionSampler(target,source,library);
+            Clips = library.Select(source.Clips.Select(c=>c.Name)).Select((index,i) =>
+                new AnimationClip(library.Clips[i].Label,source.Clips[index],sampler)).ToArray();
+        }
+
         public void Sample(int clip, float t, Matrix4x4[] world)
         {
-            var tracks = Clips[clip].Tracks;
-            for (int i = 0; i < tracks.Length; i++)
+            var tracks = Clips[clip].Sample(t);
+            for (int i = 0; i < Parents.Length; i++)
             {
-                var local = tracks[i].Sample(t);
+                var local = tracks[i];
                 int parent = Parents[i];
                 world[i] = parent < 0 ? local : local * world[parent];
             }

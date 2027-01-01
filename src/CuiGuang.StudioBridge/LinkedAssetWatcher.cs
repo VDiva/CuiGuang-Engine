@@ -10,14 +10,15 @@ internal sealed class LinkedAssetWatcher : IDisposable
     readonly HashSet<string> pending = new(StringComparer.OrdinalIgnoreCase);
     readonly Action<string[], bool, string[][]> report;
     readonly List<string[]> renames = [];
+    Modeling.MotionLinkWatcher? motions;
     bool structural;
     bool disposed;
 
     internal static bool IsModelDependency(string path) => Path.GetExtension(path).ToLowerInvariant() is
         ".bin" or ".png" or ".jpg" or ".jpeg" or ".bmp" or ".webp" or ".ktx2";
     internal static bool Supports(string path) => IsModelDependency(path) || Path.GetExtension(path).ToLowerInvariant() is
-        ".obj" or ".glb" or ".gltf" or ".cgmat" or ".cgmi" or ".cgfx" or ".cgstate" or ".cgclip" or ".cganim" or ".cgbp"
-        or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgskill" or ".cgquest" or ".cgtable";
+        ".obj" or ".glb" or ".gltf" or ".fbx" or ".cgmodel" or ".cgmat" or ".cgmi" or ".cgfx" or ".cgstate" or ".cgclip" or ".cganim" or ".cgbp"
+        or ".cgbt" or ".cgbb" or ".cgdialogue" or ".cgskill" or ".cgquest" or ".cgtable" or ".cgvolume";
 
     // FileSystemWatcher may only report a parent directory when a whole folder moves.
     internal static int SyncUiChanges(string root, string[] paths, bool structural) =>
@@ -25,6 +26,12 @@ internal sealed class LinkedAssetWatcher : IDisposable
             (structural && Directory.Exists(path))) ? Editor.UiPrefabScripts.Sync(root) : 0;
 
     public LinkedAssetWatcher(string root, Action<string[]> report) : this(root, (paths, _, _) => report(paths)) { }
+
+    internal void WatchMotionLinks(Action<string, bool> report)
+    {
+        motions = new Modeling.MotionLinkWatcher(Path.GetDirectoryName(files.Path)!, report);
+        motions.Queue(null);
+    }
 
     public LinkedAssetWatcher(string root, Action<string[], bool, string[][]> report)
     {
@@ -86,13 +93,18 @@ internal sealed class LinkedAssetWatcher : IDisposable
             refresh = structural;
             structural = false;
         }
-        try { report(changed, refresh, moved); }
+        try
+        {
+            report(changed, refresh, moved);
+            motions?.Queue(changed);
+        }
         catch (IOException) { } // The parent closed the pipe during shutdown.
     }
 
     public void Dispose()
     {
         lock (gate) disposed = true;
+        motions?.Dispose();
         files.Dispose();
         timer.Dispose();
     }

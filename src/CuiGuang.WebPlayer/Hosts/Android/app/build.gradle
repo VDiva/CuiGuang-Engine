@@ -22,7 +22,7 @@ android {
         // AAPT normally ignores directories beginning with an underscore.
         // The .NET bootstrapper requires the entire _framework directory.
         ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:<dir>.*:!CVS:!thumbs.db:!picasa.ini:!*~'
-        noCompress += ['wasm', 'zip', 'dat']
+        noCompress += ['wasm', 'cgdata', 'dat']
     }
 }
 
@@ -35,7 +35,7 @@ tasks.register('verifyPlayer') {
         if (rootProject.fileTree('wwwroot/_framework').matching { include 'dotnet.native*.wasm' }.isEmpty()) {
             throw new GradleException("Missing WebAssembly runtime.")
         }
-        ['index.html', 'game.zip', '_framework/dotnet.js'].each { path ->
+        ['index.html', 'game-data.js', 'game.cgdata', '_framework/dotnet.js'].each { path ->
             if (!rootProject.file("wwwroot/$path").isFile()) {
                 throw new GradleException("Missing wwwroot/$path. Export the whole game folder.")
             }

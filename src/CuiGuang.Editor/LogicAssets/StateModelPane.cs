@@ -138,7 +138,7 @@ sealed partial class LogicForm
             loop.ToolTip = "仅切换预览循环，控制器的播放设置保持不变";
             loop.Click += (_, _) => { repeat = !repeat; Highlight(loop, repeat); };
             var controls = Docked(Row(Tool("undo", "回到片段开头", () => SeekTo(0)), play, loop), clock.Margin(6), new Grid());
-            transport = Below(clips.Margin(8, 7), Below(ruler, controls.Margin(3, 4)));
+            transport = Below(clips.Margin(8, 7), Below(ruler, Below(controls.Margin(3, 4), BuildClipTray())));
             var pane = new DockPanel();
             DockPanel.SetDock(header, Dock.Top);
             DockPanel.SetDock(transport, Dock.Bottom);
@@ -181,6 +181,7 @@ sealed partial class LogicForm
         void SyncModel()
         {
             if (transport == null) return;
+            RefreshClipTray();
             ApplyPreviewBlends();
             empty.Visibility = model == null ? Visibility.Visible : Visibility.Collapsed;
             transport.Visibility = model == null ? Visibility.Collapsed : Visibility.Visible;

@@ -150,10 +150,10 @@ public sealed partial class AnimatorComponent
             {
                 // Blend local joints before rebuilding the hierarchy. Blending
                 // world positions shortens a limb as its parent turns.
-                var tracks = root.Clips[clip].Tracks;
+                var tracks = root.Clips[clip].Sample(t);
                 for (int j = 0; j < result.Length; j++)
                 {
-                    var pose = tracks[j].Sample(t);
+                    var pose = tracks[j];
                     result[j] = total == 0 ? pose : BlendMatrix(result[j], pose, fraction);
                 }
             }

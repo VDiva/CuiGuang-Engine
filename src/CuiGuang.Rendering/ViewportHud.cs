@@ -28,7 +28,7 @@ public sealed partial class Renderer
         struct HudData
         {
             public Vector4 Rect, Ink, Style, UV, Params;
-            public Vector4 TopLeft, TopRight, BottomLeft, BottomRight;
+            public Vector4 TopLeft, TopRight, BottomLeft, BottomRight, DepthScale;
         }
 
         static bool IsVisible(PlaySession? game, GameObject obj, HudComponent spec) =>
@@ -181,6 +181,8 @@ public sealed partial class Renderer
                 context.PSSetShader(hudShader);
                 context.PSSetConstantBuffer(3,hudBuffer);
                 context.PSSetShaderResource(3,owner._postDepthView);
+                // World-space canvases read the scene depth directly, with no full-size depth copy.
+                var depthScale = new Vector4((float)owner._width/w,(float)owner._height/h,0,0);
                 if (visibleVideos.Count != 0) DrawVideos();
                 GameObject? boundViewport = null;
                 int boundCount = 0;
@@ -208,6 +210,7 @@ public sealed partial class Renderer
                     var data = new HudData
                     {
                         Rect = new(width,height,label.Overlay ? 0 : 1,maskCount),
+                        DepthScale = depthScale,
                         Ink = UiRichText.SceneColor(spec.Color),
                         UV = spec.Widget?.UV ?? default,
                         Params = new(UiLayout.Opacity(label.Owner),spec.Widget?.Fill??1,spec.Widget?.PreserveAspect==true?1:0,spec.Widget?.Direction??0),

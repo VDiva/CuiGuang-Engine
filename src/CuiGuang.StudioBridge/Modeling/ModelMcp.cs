@@ -45,6 +45,7 @@ internal sealed partial class ModelStudio
             materials=model.Materials.Count, activeSlot,
             bounds=points.Count==0?null:new {min=V(points.Aggregate(Vector3.Min)),max=V(points.Aggregate(Vector3.Max))},
             mode=stage.ToString().ToLowerInvariant(),frame,endFrame,fps=model.Fps,playing=Playing,
+            clip=model.ActiveClip, clips=model.Clips.Select(c=>new {name=c.Name,fps=c.Fps,endFrame=c.EndFrame,keys=c.Keys.Count}),
             selection=new {mode=view.Vertex>=0?"vertex":view.Face<0?"all":view.PartMode?"part":"face",
                 vertex=view.Vertex,face=view.Face,bone=view.Bone},
             camera=new {yaw=view.Yaw/Rad,pitch=view.Pitch/Rad,span=view.Span,center=V(view.Center),wire=view.Wire,
@@ -57,7 +58,8 @@ internal sealed partial class ModelStudio
     object ExecuteModelMcp(string tool,JsonElement args,double _)
     {
         Dispatcher.VerifyAccess();
-        if(!IsLoaded || remoteOpening || busy || adjustingMaterial || drag!=Gesture.None || timeline.IsMouseCaptured)
+        if(actionPreview!=null) throw new InvalidOperationException("正在只读预览源模型，请先打开可编辑的模型。");
+        if(!IsLoaded || !IsVisible || remoteOpening || busy || adjustingMaterial || drag!=Gesture.None || timeline.IsMouseCaptured)
             throw new InvalidOperationException("工作台正在处理另一个操作，请稍后重试。");
         if(args.ValueKind!=JsonValueKind.Object) throw new InvalidDataException("arguments 必须为对象。");
         if(args.TryGetProperty("ifVersion",out var expected))
@@ -71,6 +73,11 @@ internal sealed partial class ModelStudio
         switch(tool)
         {
             case "model_get": a.Only(); return McpModelStatus();
+            case "model_recipe":
+                a.Only("command","apply");
+                var draft=CreativeTools.Recipe(model,a.Text("command",1024));
+                if(!a.Flag("apply",false))return new {version,vertices=draft.Vertices.Count,faces=draft.FaceCount,bones=draft.Bones.Count,diagnostics=draft.Diagnostics()};
+                CommitRecipe(draft);break;
             case "model_geometry": return McpGeometry(a);
             case "model_capture": a.Only(); return CaptureModel();
             case "model_view": McpView(a); break;
@@ -117,8 +124,8 @@ internal sealed partial class ModelStudio
                     var w=model.Weights[i];
                     var uv=model.UV[i];
                     return new {index=i,position=V(model.Vertices[i]),uv=new[]{uv.X,uv.Y},
-                        joints=model.Bones.Count==0?null:new[]{w.Joint0,w.Joint1},
-                        weights=model.Bones.Count==0?null:new[]{w.Weight0,w.Weight1}};
+                        joints=model.Bones.Count==0?null:Enumerable.Range(0,w.Count).Select(w.Joint).ToArray(),
+                        weights=model.Bones.Count==0?null:Enumerable.Range(0,w.Count).Select(w.Weight).ToArray()};
                 });
             case "faces": return Page(model.FaceCount,i=>new {index=i,vertices=model.Indices.GetRange(3*i,3),
                 normal=V(model.FaceNormal(i)),slot=model.FaceMaterials[i]});
@@ -151,18 +158,24 @@ internal sealed partial class ModelStudio
                         occlusion=m.Occlusion?.Name};
                 });
             case "bones":
-                var pose=model.Sample(frame);
+                var pose=model.SamplePose(frame);
                 return Page(model.Bones.Count,i=>
                 {
                     var b=model.Bones[i];
-                    return new {index=i,name=b.Name,parent=b.Parent,head=V(b.Head),tail=V(b.Tail),rotationXYZW=Q(pose[i])};
+                    return new {index=i,name=b.Name,parent=b.Parent,head=V(b.Head),tail=V(b.Tail),
+                        rotationXYZW=Q(pose.Rotations[i]),translation=V(pose.Translations[i]),scale=V(pose.Scales[i])};
                 });
             case "keys":
                 int bone=a.Has("bone")?a.Number("bone"):0;
                 if((a.Has("bone") || model.Keys.Count!=0) && (uint)bone>=model.Bones.Count)
                     throw new InvalidDataException("骨骼编号超出范围。");
                 var keys=model.Keys.ToArray();
-                return Page(keys.Length,i=>new {frame=keys[i].Key,bone,rotationXYZW=Q(keys[i].Value[bone])});
+                return Page(keys.Length,i=>
+                {
+                    var keyPose=model.SamplePose(keys[i].Key);
+                    return new {frame=keys[i].Key,bone,rotationXYZW=Q(keyPose.Rotations[bone]),
+                        translation=V(keyPose.Translations[bone]),scale=V(keyPose.Scales[bone])};
+                });
             default: throw new InvalidDataException("kind 须为 vertices、faces、parts、materials、bones 或 keys。");
         }
     }
@@ -178,7 +191,7 @@ internal sealed partial class ModelStudio
         Stage next=a.Has("mode")?a.Text("mode") switch
         {
             "mesh"=>Stage.Mesh,"material"=>Stage.Material,"shape"=>Stage.Shape,
-            "sculpt"=>Stage.Sculpt,"rig"=>Stage.Rig,"weight"=>Stage.Weight,"pose"=>Stage.Pose,
+            "sculpt"=>Stage.Sculpt,"rig"=>Stage.Rig,"weight"=>Stage.Weight,"pose"=>Stage.Pose,"wardrobe"=>Stage.Wardrobe,"physics"=>Stage.Physics,
             _=>throw new InvalidDataException("未知工作台模式。")
         }:stage;
         int bone=a.Has("bone")?a.Number("bone"):view.Bone;
@@ -231,8 +244,8 @@ internal sealed partial class ModelStudio
         string relative=create?a.Text("path",1024):ProjectPath(path)!;
         string target=Program.ModelAssetPath(projectRoot,relative,!create);
         string ext=Path.GetExtension(target).ToLowerInvariant();
-        if(ext is not (".glb" or ".fbx") && !(export && ext==".obj"))
-            throw new InvalidDataException("保存支持 .glb 和 .fbx，导出还支持静态 .obj。");
+        if(ext is not (".glb" or ".fbx") && !(export && ext==".obj") && !(!export && ext==".cgmodel"))
+            throw new InvalidDataException("保存支持 .cgmodel、.glb 和 .fbx，导出还支持静态 .obj。");
         var previous=File.GetLastWriteTimeUtc(target);
         if(!create && previous!=savedTime)
             throw new IOException("模型已被其他程序修改，请另存为新文件。");
@@ -244,12 +257,15 @@ internal sealed partial class ModelStudio
         {
             ((System.Windows.UIElement)Content).IsEnabled=false;
             Tell("MCP 正在写入模型…");
+            var native=ext==".cgmodel"?ProjectSnapshot():null;
             var warning=await Task.Run(()=>
             {
                 if(!Editor.EditorPreferences.McpAllowed) throw new InvalidOperationException("MCP 已关闭。");
                 Program.ModelAssetPath(projectRoot,relative,!create);
                 var cache=!create && ext==".fbx"?ProjectFbx.CachePath(projectRoot,target):null;
-                var message=WriteChecked(model,target,previous,cache,createOnly:create);
+                string? message=null;
+                if(native!=null)native.Write(target,previous,HistoryFolder,createOnly:create);
+                else message=WriteChecked(model,target,previous,cache,createOnly:create);
                 if(create)
                 {
                     try
@@ -268,7 +284,9 @@ internal sealed partial class ModelStudio
                 path=target;
                 stem=Path.GetFileNameWithoutExtension(target);
                 savedTime=File.GetLastWriteTimeUtc(target);
-                savedVersion=version;
+                if(native!=null)expressionDraft=false;
+                if(native!=null || !HasProjectLayers)savedVersion=version;
+                else warning="请另存 .cgmodel 以保留未导出的编辑数据。";
             }
             RefreshPanel();
             try {Console.WriteLine("saved");Console.Out.Flush();} catch(IOException) {}

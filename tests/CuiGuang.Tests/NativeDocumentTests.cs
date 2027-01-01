@@ -17,6 +17,37 @@ internal static class NativeDocumentTests
         throw new InvalidOperationException(message);
     }
 
+    static void CheckPackedLinks(string temp, ProjectDatabase db, Scene scene, GameObject fish)
+    {
+        PrefabAsset.Save(scene, fish, Path.Combine(db.Folder("Prefabs"), "游鱼.prefab"));
+        new MaterialInstanceAsset { ParentId = fish.MaterialId }.Save(Path.Combine(db.Folder("Materials"), "实例.cgmi"));
+        new TableAsset().Save(Path.Combine(db.AssetRoot, "数值.cgtable"));
+        float[] positions = [0,0,0, 1,0,0, 0,1,0];
+        File.WriteAllBytes(Path.Combine(db.AssetRoot, "one buffer.bin"),
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(positions.AsSpan()));
+        File.WriteAllText(Path.Combine(db.Folder("Models"), "triangle.gltf"), """
+            {"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+             "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+             "buffers":[{"uri":"../one%20buffer.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],
+             "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}]}
+            """);
+        db.Refresh();
+        string output = Directory.CreateDirectory(Path.Combine(temp, "加密导出")).FullName;
+        GameFiles.Build(scene, db.Root, output, null);
+        using var mount = GameFiles.Mount(output);
+        using var game = new PlaySession(SceneFile.Load(Path.Combine(output, "Game.cgs")));
+        game.Start(projectRoot:output);
+        var linked = Resources.Load<Scene>("Scenes/港口")!.Objects.Single(o => o.AssetId == fish.AssetId);
+        Require(linked.Meshes.Single().Indices.Length == 3 && linked.MaterialSlots[0].Albedo!.Bgra[2] == 5 &&
+            Resources.Load<PrefabAsset>("Prefabs/游鱼")!.Root.Meshes.Single().Indices.Length == 3 &&
+            Resources.Load<MaterialInstanceAsset>("Materials/实例")!.ParentId == fish.MaterialId &&
+            Resources.Load<TableAsset>("数值") != null, "Packed GUID links, material, prefab and table");
+        var triangle = ModelLoader.Load(Path.Combine(output,"Assets","Models","triangle.gltf"));
+        Require(triangle.Meshes.Single().Vertices[1].Position == Vector3.UnitX &&
+            !Directory.Exists(Path.Combine(output, "Assets")), "Packed glTF must read sibling buffer without extraction");
+        Console.WriteLine("PASS  Packed scene / GUID links / prefab / material / table / glTF external buffer");
+    }
+
     public static void Run(string temp)
     {
         var db = ProjectDatabase.Create(Path.Combine(temp,"资源测试"));
@@ -49,6 +80,7 @@ internal static class NativeDocumentTests
         var item = after.Objects.Single(o=>o.AssetId==moved.Id);
         Require(item.Meshes.Single().Indices.Length == 3 && item.Tint == fish.Tint &&
             item.MaterialSlots[0].Albedo!.Bgra[2] == 5,"GUID must win over reused path");
+        CheckPackedLinks(temp, db, after, item);
         var standalone = Directory.CreateDirectory(Path.Combine(temp,"导出")).FullName;
         RuntimeAssets.ExportGameData(after, db.Root, standalone, null);
         File.Move(moved.Path, moved.Path + ".missing");

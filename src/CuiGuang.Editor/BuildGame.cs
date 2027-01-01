@@ -33,6 +33,8 @@ partial class Studio
 
     void ExportGame() => OpenSettings(SettingsPage.Build);
 
+    StudioSettingsWindow? settingsWindow;
+
     void OpenSettings(SettingsPage page)
     {
         if (playing) { Log("停止运行后可打开设置和导出游戏。"); return; }
@@ -57,10 +59,10 @@ partial class Studio
                 return ExportSceneAsync(choice,(snapshot,sources) => GameExport.ExportDeltaAsync(folder,snapshot,
                     source.Root,sources,ReportBuildIssues,baseline));
             }
-            var dialog = new StudioSettingsWindow(ProjectRoot, scene.Name, filePath, page, Build, exportDelta: Delta,
-                usedLayers: scene.Objects.Select(o => o.Layer).Distinct().ToArray(),currentScene:current) { Owner = this };
-            bool savedSettings=dialog.ShowDialog()==true;
-            if (savedSettings && dialog.PendingLighting is {} baked)
+            settingsWindow ??= new StudioSettingsWindow { Owner = this };
+            var result = settingsWindow.Edit(ProjectRoot, scene.Name, filePath, page, Build, true, Delta,
+                scene.Objects.Select(o => o.Layer).Distinct().ToArray(),current);
+            if (result.Lighting is {} baked)
             {
                 CheckProject();
                 Remember();
@@ -70,8 +72,8 @@ partial class Studio
             ApplyProjectSettings(ProjectRendering.LoadSettings(ProjectRoot));
             SyncNumbers();
             if (page == SettingsPage.Preferences) ApplyPreferences(EditorPreferences.Load());
-            if (page is SettingsPage.Project or SettingsPage.Layers or SettingsPage.Preferences && dialog.ResultMessage.Length != 0)
-                Log(dialog.ResultMessage);
+            if (page is SettingsPage.Project or SettingsPage.Layers or SettingsPage.Preferences && result.Message.Length != 0)
+                Log(result.Message);
         });
     }
 

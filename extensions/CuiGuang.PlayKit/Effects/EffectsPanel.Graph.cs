@@ -118,6 +118,12 @@ public sealed partial class EffectsPanel
     void ConnectInput(int layer, int stage, int source)
     {
         if (graph.Layers[layer].Source(stage) == source) { Choose(layer, stage); return; }
+        if(!graph.CanConnect(layer,stage,source))
+        {
+            Refresh(false);
+            status.Text="不能连接，子发射器不支持循环或嵌套。";
+            return;
+        }
         BeforeEdit();
         graph.Connect(layer, stage, source);
         row = layer;

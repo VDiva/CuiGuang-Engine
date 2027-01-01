@@ -98,21 +98,23 @@ internal static partial class McpCatalog
         yield return new("model_list","List open model workbenches for this Windows user, including manually opened models. IDs are separate from scenes.",new {},[],ReadOnly:true);
         yield return new("model_create","Open a workbench. Default is an unsaved cube. Use empty=true for a blank mesh, path for a new Assets/...fbx cube, or template for an unsaved editable repair robot or animated arm. Choose at most one.",
             new {path,empty=flag,template=new {type="string",@enum=new[]{"robot","arm"}}},[]);
-        yield return new("model_open","Open an existing project FBX, OBJ, GLB or glTF in a new workbench. Use staticOnly for unsupported rigs. Imported originals are protected.",
+        yield return new("model_open","Open an existing project .cgmodel, FBX, OBJ, GLB or glTF in a new workbench. Use staticOnly for unsupported rigs. Imported originals are protected.",
             new {path,staticOnly=flag},["path"]);
         yield return new("model_get","Inspect the live document, selection, counts, bounds, frame, paths and undo status.",new {},[],ReadOnly:true);
+        yield return new("model_recipe","Preview a local batch in Chinese. Examples: 生成道路 长16 宽4 弯3 or 修复，四边面，展开 or 人形绑定. Generation replaces the static mesh. Pass apply=true and ifVersion to commit as one undo step.",
+            new {command=new {type="string",maxLength=1024},apply=flag},["command"],true);
         yield return new("model_geometry","Read vertices, faces with slot indices, connected parts with bounds (use face for selection), materials with texture names, bones or rotation keys. Indices are zero based. For keys specify bone (defaults to 0).",
             new {kind=new {type="string",@enum=new[]{"vertices","faces","parts","materials","bones","keys"}},offset,limit,bone=offset},["kind"],ReadOnly:true);
         yield return new("model_view","Set workbench mode, camera angles in degrees, sky, wireframe and shading. Lit uses the project engine pipeline, simple uses WPF. Exposure is compensation in stops. Weight painting temporarily shows weight colors. Capture with model_capture.",
-            new {mode=new {type="string",@enum=new[]{"mesh","shape","material","sculpt","rig","weight","pose"}},fit=flag,wire=flag,sky=flag,smooth=flag,
+            new {mode=new {type="string",@enum=new[]{"mesh","shape","material","sculpt","rig","weight","pose","wardrobe","physics"}},fit=flag,wire=flag,sky=flag,smooth=flag,
                 shading=new {type="string",@enum=new[]{"lit","unlit","normal","simple"}},shadows=flag,highQuality=flag,exposure=new {type="number",minimum=-3,maximum=3},
                 yaw=new {type="number",minimum=-360,maximum=360},pitch=new {type="number",minimum=-90,maximum=90},bone=offset},[]);
         yield return new("model_capture","Capture the model viewport with selection and rig overlays as PNG. Does not capture desktop windows.",new {},[],ReadOnly:true);
         yield return new("model_undo","Undo one edit in the workbench, including manual edits.",new {},[],true);
         yield return new("model_redo","Redo one undone workbench edit.",new {},[],true);
-        yield return new("model_save","Save the active project model. Supply a new Assets/...glb or .fbx path to save as, required for imported copies. Omitting path writes back the attached file.",
+        yield return new("model_save","Save the active project model. Supply a new Assets/...cgmodel, .glb or .fbx path to save as, required for imported copies. Omitting path writes back the attached file.",
             new {path},[],true);
-        yield return new("model_export","Export a new Assets/...glb, .obj (static) or .fbx (local Blender) without changing the current document or replacing files.",
+        yield return new("model_export","Export a new Assets/...glb, .obj (static) or .fbx without changing the current document or replacing files.",
             new {path},["path"]);
         foreach(var tool in MeshTools()) yield return tool;
         foreach(var tool in RigTools()) yield return tool;

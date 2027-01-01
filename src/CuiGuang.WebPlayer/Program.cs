@@ -7,6 +7,7 @@ using System.Text;
 using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Core.Audio;
+using CuiGuang.PlayKit.Effects;
 using CuiGuang.Runtime;
 
 [System.Runtime.Versioning.SupportedOSPlatform("browser")]
@@ -34,13 +35,27 @@ public static partial class WebPlayer
     internal static partial string? ReadSave(string path);
     [JSImport("write","saves")]
     internal static partial void WriteSave(string path,string json,bool rotate);
+    [JSImport("importKey","gameData")]
+    internal static partial Task<JSObject> ImportKey(byte[] key);
+    [JSImport("decrypt","gameData")]
+    internal static partial Task<JSObject> Decrypt(JSObject key,byte[] nonce,byte[] block);
 
     // Open the backing store between Prepare and Start, before running any Awake or Start.
     [JSExport]
-    public static string Prepare(byte[] package)
+    public static async Task<string> Prepare(byte[] package)
     {
+        // Keep one package-sized buffer. No ZIP content reaches the game before every tag verifies.
+        using var key=await ImportKey(PortablePackage.DeriveKey(package));
+        int position=0;
+        foreach (var (range,nonce) in PortablePackage.Chunks(package.Length))
+        {
+            using var result=await Decrypt(key,nonce,package[range]);
+            var plain=result.GetPropertyAsByteArray("plain")!;
+            plain.CopyTo(package,position);
+            position+=plain.Length;
+        }
         CuiGuang.Gameplay.AdventureDemo.Register();
-        using var archive=new ZipArchive(new MemoryStream(package,false),ZipArchiveMode.Read);
+        using var archive=new ZipArchive(new MemoryStream(package,0,position,false),ZipArchiveMode.Read);
         archive.ExtractToDirectory(Root);
         var settings=ProjectSettings.Load(Root);
         return System.Text.Json.JsonSerializer.Serialize(new
@@ -90,10 +105,67 @@ public static partial class WebPlayer
         return true;
     }
 
+    // The WebGL pass consumes the same four vectors per instance as D3D11.
+    // Preserve output order and transfer image data only when a texture changes.
+    static void ParticleDraw(float projectionY)
+    {
+        var items=particles.Items;
+        for(int first=0; first<items.Count;)
+        {
+            var head=items[first];
+            var material=head.Output;
+            int end=first+1;
+            while(end<items.Count && items[end].Output==material && items[end].PlaneX==head.PlaneX &&
+                items[end].PlaneZ==head.PlaneZ) end++;
+            output.Write(11);
+            output.Write(end-first);
+            output.Write(material==null ? -1 : (int)material.Style);
+            output.Write(material==null ? 0 : (int)material.Blend);
+            Put(new Vector4(material?.Columns??1,material?.Rows??1,Math.Abs(projectionY),0));
+            Put(head.PlaneX);
+            Put(head.PlaneZ);
+            Put(new Vector4(material?.TailWidth??1,material?.Tiling??1,material?.Flow??0,material?.Density??1));
+            Put(new Vector2((material?.Spin??0)*MathF.Tau,Time.time));
+            if(material is {Style:FxStyle.Mesh,MeshFaces:{} faces})
+            {
+                if(First(faces))
+                {
+                    output.Write(faces.Length);
+                    output.Write(MemoryMarshal.AsBytes(faces.AsSpan()));
+                }
+            }
+            else output.Write(0);
+            if(material?.Texture is {} image)
+            {
+                if(First(image))
+                {
+                    output.Write(image.Width);
+                    output.Write(image.Height);
+                    Blob(image.Bgra);
+                }
+            }
+            else output.Write(0);
+            for(int i=first;i<end;i++)
+            {
+                var particle=items[i];
+                var tint=UiRichText.SceneColor(particle.Color);
+                tint*=new Vector4(particle.EmissionGain,particle.EmissionGain,particle.EmissionGain,particle.Opacity);
+                Put(new Vector4(particle.Position,material==null ? particle.DisplaySize : particle.Size*.1f));
+                Put(tint);
+                Put(new Vector4(particle.Tail??particle.Position,particle.Tail.HasValue?1:0));
+                Put(new Vector4(particle.Age,particle.Age/particle.Life,particle.FrameIndex,particle.Seed));
+            }
+            first=end;
+        }
+    }
+
     static void MeshDraw(Mesh mesh,Matrix4x4 world,Vector4 tint,MaterialSlot? slot,Graphic2DComponent? sprite=null)
     {
         if(mesh.VertexCount==0 || mesh.Indices.Length==0) return;
-        output.Write(1);
+        var animation = sprite == null ? slot?.Animation : null;
+        var glow = sprite == null ? slot?.EmissionMap : null;
+        bool extended = animation != null || glow != null || slot?.AlphaMode is MaterialAlphaMode.Mask or MaterialAlphaMode.Opaque;
+        output.Write(extended ? 10 : 1);
         if(First(mesh))
         {
             output.Write(mesh.VertexCount);
@@ -128,8 +200,27 @@ public static partial class WebPlayer
         if (slot != null && slot.Tint.HasValue) tint=slot.Tint.Value;
         output.Write(tint.X); output.Write(tint.Y); output.Write(tint.Z); output.Write(tint.W);
         Put(slot?.Tiling??Vector2.One);
-        Put(slot?.Offset??Vector2.Zero);
+        var scroll = (animation?.Scroll ?? Vector2.Zero) * Time.time;
+        Put((slot?.Offset??Vector2.Zero) + new Vector2(scroll.X % 1, scroll.Y % 1));
         output.Write(sprite==null?Math.Max(0,slot is {Emission:>=0}?slot.Emission:mesh.Material.Emission):-1f);
+        if (!extended) return;
+        var (sin, cos) = MathF.SinCos(MathF.Tau * (((animation?.Rotation ?? 0) * Time.time) % 1));
+        Put(new Vector4(sin, cos - 1, animation is { WorldXZ:true } ? 1 : 0, animation?.Dissolve ?? 0));
+        float pulse = animation is { PulseHz: > 0 } ? .5f + .5f * MathF.Cos(MathF.Tau * Time.time * animation.PulseHz) : 1;
+        Put(new Vector4(animation?.Fresnel ?? 0, animation?.FresnelPower ?? 4, pulse, glow != null ? 1 : 0));
+        Put(new Vector4(camera.Position, slot?.AlphaMode switch
+        {
+            // Zero selects blending in the WebGL packet. A zero-cutoff mask accepts
+            // every texel and writes full alpha, just like the opaque branch.
+            MaterialAlphaMode.Opaque => -1, MaterialAlphaMode.Mask => slot.AlphaCutoff > 0 ? slot.AlphaCutoff : -1, _ => 0
+        }));
+        if (glow == null) output.Write(0);
+        else if (First(glow))
+        {
+            output.Write(glow.Width);
+            output.Write(glow.Height);
+            Blob(glow.Bgra);
+        }
     }
 
     // The browser HUD draws axis-aligned canvas rectangles. Keep its input mask and
@@ -226,8 +317,9 @@ public static partial class WebPlayer
         buttons.Clear();
         used.Clear();
         var main=World.FindMainCamera(game.Scene);
-        if(main!=null) camera.Match(main);
-        var vp=new UiView(game.Scene,width,height,camera.View,camera.Projection((float)width/height),false).ViewProjection;
+        if(main!=null) camera.Match(main,width,height);
+        var projection=camera.Projection((float)width/height);
+        var vp=new UiView(game.Scene,width,height,camera.View,projection,false).ViewProjection;
         Put(vp);
         Put(main?.Get<CameraComponent>() is {SolidBackground:true} cam?cam.ClearColor:new Vector4(.14f,.21f,.30f,1));
         output.Write(Input.CursorLocked?1:0);
@@ -243,13 +335,16 @@ public static partial class WebPlayer
             sprite.ApplyUV(slot);
             MeshDraw(mesh,owner.World,sprite.Tint*owner.Tint,slot,sprite);
         }
+        bool rasterStage=false;
         foreach(var stage in visible.Select(o=>o.Get<Stage2DComponent>()).OfType<Stage2DComponent>())
         {
             if(stage.Pixels.Length==0) continue;
+            rasterStage=true;
             output.Write(2); output.Write(stage.FrameWidth); output.Write(stage.FrameHeight);
             output.Write(MemoryMarshal.AsBytes(stage.Pixels));
         }
-        foreach(var p in particles.Items)
+        if(!rasterStage) ParticleDraw(projection.M22);
+        else foreach(var p in particles.Items)
         {
             var pos=Vector4.Transform(new Vector4(p.Position,1),vp);
             if(pos.W<=0 || pos.Z<0 || pos.Z>pos.W) continue;

@@ -29,6 +29,29 @@ partial class Studio
         ("渲染/灯光", "点光源", typeof(PointLightComponent)), ("渲染/灯光", "聚光灯", typeof(SpotLightComponent)),
         ("渲染", "跟随摄像机", typeof(CameraFollowComponent)), ("渲染", "环境与后期", typeof(EnvironmentComponent)),
         ("渲染", "多级细节与虚拟几何", typeof(LodGroupComponent)), ("渲染", "材质节点图", typeof(MaterialGraphComponent)),
+        ("渲染/灯光", "矩形面光源", typeof(RectLightComponent)),
+        ("渲染/灯光", "反射探针", typeof(ReflectionProbeComponent)),
+        ("渲染/灯光", "光照探针体积", typeof(LightProbeVolumeComponent)),
+        ("渲染", "后处理体积", typeof(PostProcessVolumeComponent)),
+        ("渲染", "贴花投影器", typeof(DecalProjectorComponent)),
+        ("渲染", "分层材质", typeof(LayeredMaterialComponent)),
+        ("渲染/大气", "局部体积雾", typeof(LocalFogVolumeComponent)),
+        ("渲染/大气", "天空大气与云", typeof(SkyAtmosphereComponent)),
+        ("渲染/灯光", "镜头光晕", typeof(LensFlareComponent)),
+        ("渲染/自然", "风场", typeof(WindZoneComponent)),
+        ("渲染/自然", "草地植被", typeof(FoliagePatchComponent)),
+        ("渲染/自然", "地形渲染器", typeof(TerrainRendererComponent)),
+        ("渲染", "场景捕获", typeof(SceneCaptureComponent)),
+        ("渲染", "渲染纹理显示", typeof(CaptureDisplayComponent)),
+        ("渲染", "物体高亮", typeof(HighlightComponent)),
+        ("特效", "线条渲染器", typeof(LineRendererComponent)),
+        ("特效", "拖尾渲染器", typeof(TrailRendererComponent)),
+        ("特效", "公告板", typeof(BillboardComponent)),
+        ("2D", "灯光 2D", typeof(Light2DComponent)),
+        ("2D", "投影遮挡体 2D", typeof(ShadowCaster2DComponent)),
+        ("2D", "精灵遮罩", typeof(SpriteMaskComponent)),
+        ("2D", "像素完美相机", typeof(PixelPerfectCameraComponent)),
+        ("2D", "排序组", typeof(SortingGroup2DComponent)),
         ("动画", "动画控制器", typeof(AnimatorComponent)), ("动画", "时间轴与运镜", typeof(TimelineComponent)),
         ("动画", "自动旋转", typeof(RotateComponent)), ("动画", "上下浮动", typeof(BobComponent)),
         ("特效", "粒子系统", typeof(ParticlesComponent)),
@@ -550,6 +573,7 @@ partial class Studio
                 fresh.Enabled = climate.Enabled;
             }
             owner.Components[owner.Components.IndexOf(component)] = fresh;
+            if (component is PostProcessVolumeComponent) owner.AssetLinks.Remove(".cgvolume");
             RebuildInspector();
         });
         var actions = Row(Btn("复制", "复制组件", () => { copiedComponent = component.Clone(); Log("已复制  ·  " + name); }),
@@ -571,6 +595,7 @@ partial class Studio
                         VisualLogicComponent => key == ".cgbp",
                         TimelineComponent => key == ".cgtimeline",
                         Stage2DComponent => key == ".cg2d",
+                        PostProcessVolumeComponent => key == ".cgvolume",
                         HudComponent => key == ".cgui",
                         WorldKitComponent => key == ".cgworld",
                         ParticlesComponent => key == ".cgfx",
@@ -699,10 +724,35 @@ partial class Studio
                 }
                 if (SceneComponentField.Describe(component, prop.Name) is { } field)
                 {
-                    if (field.Range is { } limits && value is float x)
-                        Range(settings,field.Caption,x,limits.Min,limits.Max,v=>prop.SetValue(component,v));
-                    else Field(settings,field.Caption,value,v=>prop.SetValue(component,v),
-                        prepare:v=>SceneComponentField.Validate(component,prop,v));
+                    void SaveField(object next)
+                    {
+                        var previous = (component as PostProcessVolumeComponent)?.Profile;
+                        prop.SetValue(component,next);
+                        if (component is PostProcessVolumeComponent volume && !ReferenceEquals(previous,volume.Profile))
+                            owner.AssetLinks.Remove(".cgvolume");
+                    }
+                    if (component is PostProcessVolumeComponent look && prop.Name is "ProfilePath" or "LutPath")
+                    {
+                        // Field validates before Remember(). Invalid paths must preserve
+                        // the old look, asset link and undo history.
+                        Field(settings,field.Caption,value,next =>
+                        {
+                            look.CopyLook((PostProcessVolumeComponent)next);
+                            owner.AssetLinks.Remove(".cgvolume");
+                        },prepare:next =>
+                        {
+                            var candidate = (PostProcessVolumeComponent)look.Clone();
+                            prop.SetValue(candidate,next);
+                            try { candidate.RefreshProfile(ProjectRoot); }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                            { throw new InvalidDataException("无法读取后处理配置或调色表。" + ex.Message,ex); }
+                            return candidate;
+                        });
+                    }
+                    else if (field.Range is { } limits && value is float x)
+                        Range(settings,field.Caption,x,limits.Min,limits.Max,v=>SaveField(v));
+                    else Field(settings,field.Caption,value,SaveField,
+                            prepare:v=>SceneComponentField.Validate(component,prop,v));
                     if (field.Hint != null) ((FrameworkElement)settings.Children[^1]).ToolTip = field.Hint;
                     continue;
                 }

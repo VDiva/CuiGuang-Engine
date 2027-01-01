@@ -24,7 +24,7 @@ partial class Studio
     bool CanDropProjectAsset(DragEventArgs e) =>
         projectDrag != null && e.Data.GetDataPresent(DragFormat);
 
-    void MakeDraggable(Button tile, object resource)
+    void MakeDraggable(Button tile, object? resource)
     {
         Point origin = default;
         tile.PreviewMouseLeftButtonDown += (_, e) => origin = e.GetPosition(tile);
@@ -39,10 +39,11 @@ partial class Studio
             try
             {
                 projectDrag = resource is ProjectAsset entry ? Resource(entry) : resource;
+                CuiGuang.PlayKit.ArtAssetDrag.Path = (tile.Tag as ProjectAsset)?.Path;
                 DragDrop.DoDragDrop(tile, new DataObject(DragFormat, "asset"), DragDropEffects.Copy);
             }
             catch (Exception ex) { Report(ex); }
-            finally { EndAssetPreview(); projectDrag = null; }
+            finally { CuiGuang.PlayKit.ArtAssetDrag.Path = null; EndAssetPreview(); projectDrag = null; }
         };
     }
 

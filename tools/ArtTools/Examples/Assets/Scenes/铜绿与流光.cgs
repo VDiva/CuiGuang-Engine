@@ -1,0 +1,639 @@
+{
+  "format": "CGS2",
+  "version": 2,
+  "name": "铜绿与流光",
+  "sunIntensity": 1,
+  "shadows": true,
+  "objects": [
+    {
+      "MaterialSlots": {},
+      "Name": "主摄像机",
+      "Position": {
+        "X": 0,
+        "Y": 1.65,
+        "Z": 4.9
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "camera",
+          "FieldOfView": 52,
+          "NearPlane": 0.045,
+          "FarPlane": 350,
+          "Orthographic": false,
+          "OrthographicSize": 5,
+          "Depth": 0,
+          "ClearColor": {
+            "X": 0.11,
+            "Y": 0.13,
+            "Z": 0.17,
+            "W": 1
+          },
+          "IsMain": true,
+          "Enabled": true,
+          "SolidBackground": false
+        }
+      ],
+      "Source": "camera",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "平行光",
+      "Position": {
+        "X": 0,
+        "Y": 4,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 4.67,
+        "Y": -4.57,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "light",
+          "Kind": 0,
+          "Color": {
+            "X": 1,
+            "Y": 1,
+            "Z": 1
+          },
+          "Intensity": 1,
+          "Range": 10,
+          "InnerAngle": 24,
+          "OuterAngle": 50,
+          "CastShadows": true,
+          "Enabled": true
+        }
+      ],
+      "Source": "light",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": ""
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "玄青底座",
+      "Position": {
+        "X": 0,
+        "Y": -0.19,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.68,
+        "Y": 0.24,
+        "Z": 4.68
+      },
+      "Tint": {
+        "X": 0.05,
+        "Y": 0.1,
+        "Z": 0.135,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.38,
+      "Metallic": 0.35,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 0,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "黄铜压边",
+      "Position": {
+        "X": 0,
+        "Y": 0.075,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.68,
+        "Y": 0.025,
+        "Z": 4.68
+      },
+      "Tint": {
+        "X": 0.88,
+        "Y": 0.48,
+        "Z": 0.18,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.38,
+      "Metallic": 0.76,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 1,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "台面",
+      "Position": {
+        "X": 0,
+        "Y": 0.17,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 4.56,
+        "Y": 0.07,
+        "Z": 4.56
+      },
+      "Tint": {
+        "X": 0.05,
+        "Y": 0.1,
+        "Z": 0.135,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.38,
+      "Metallic": 0.4,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 2,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "内圈",
+      "Position": {
+        "X": 0,
+        "Y": 0.28,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2.24,
+        "Y": 0.04,
+        "Z": 2.24
+      },
+      "Tint": {
+        "X": 0.85,
+        "Y": 0.55,
+        "Z": 0.25,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.38,
+      "Metallic": 0.84,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 3,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "中心台",
+      "Position": {
+        "X": 0,
+        "Y": 0.4,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 2.12,
+        "Y": 0.08,
+        "Z": 2.12
+      },
+      "Tint": {
+        "X": 0.05,
+        "Y": 0.1,
+        "Z": 0.135,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.38,
+      "Metallic": 0.45,
+      "Components": [],
+      "Source": "圆柱体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "PrimitiveId": 4,
+      "PrimitiveShape": "圆柱体"
+    },
+    {
+      "Name": "铜绿斑驳",
+      "Position": {
+        "X": 0,
+        "Y": 1.5,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 12,
+        "Y": 124,
+        "Z": 9
+      },
+      "Scale": {
+        "X": 1.6,
+        "Y": 1.6,
+        "Z": 1.6
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": 0.48,
+      "Metallic": 0.18,
+      "Components": [
+        {
+          "$component": "materialGraph",
+          "Graphs": {
+            "0": {
+              "Nodes": [
+                {
+                  "Id": 1,
+                  "Kind": 0,
+                  "Position": {
+                    "X": 24,
+                    "Y": 35
+                  },
+                  "Rgb": 542533,
+                  "Value": 0.5,
+                  "Frequency": 6,
+                  "Weight": 0.5,
+                  "A": 0,
+                  "B": 0
+                },
+                {
+                  "Id": 2,
+                  "Kind": 0,
+                  "Position": {
+                    "X": 24,
+                    "Y": 210
+                  },
+                  "Rgb": 16761729,
+                  "Value": 0.5,
+                  "Frequency": 6,
+                  "Weight": 0.5,
+                  "A": 0,
+                  "B": 0
+                },
+                {
+                  "Id": 3,
+                  "Kind": 4,
+                  "Position": {
+                    "X": 322,
+                    "Y": 25
+                  },
+                  "Rgb": 16038261,
+                  "Value": 0.5,
+                  "Frequency": 14,
+                  "Weight": 0.5,
+                  "A": 1,
+                  "B": 2
+                },
+                {
+                  "Id": 4,
+                  "Kind": 8,
+                  "Position": {
+                    "X": 322,
+                    "Y": 182
+                  },
+                  "Rgb": 16038261,
+                  "Value": 0.29,
+                  "Frequency": 6,
+                  "Weight": 0.5,
+                  "A": 0,
+                  "B": 0
+                },
+                {
+                  "Id": 5,
+                  "Kind": 8,
+                  "Position": {
+                    "X": 322,
+                    "Y": 339
+                  },
+                  "Rgb": 16038261,
+                  "Value": 0.06,
+                  "Frequency": 6,
+                  "Weight": 0.5,
+                  "A": 0,
+                  "B": 0
+                }
+              ],
+              "Output": 3,
+              "MetallicInput": 3,
+              "RoughnessInput": 4,
+              "EmissionInput": 5,
+              "Metallic": 0.18,
+              "Roughness": 0.48,
+              "Emission": 0,
+              "Tiling": null,
+              "Offset": null,
+              "NormalStrength": null,
+              "TintOutput": false
+            }
+          },
+          "OriginalAlbedo": {},
+          "Enabled": true
+        }
+      ],
+      "Source": "球体",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "927637bc10f74eea9320a3a07c555d63",
+      "MaterialPath": "Assets/铜绿斑驳.cgmat",
+      "ExternalSlots": true,
+      "PrimitiveId": 5,
+      "PrimitiveShape": "球体"
+    },
+    {
+      "MaterialSlots": {},
+      "Name": "螺旋汇聚",
+      "Position": {
+        "X": 0,
+        "Y": 0.36,
+        "Z": 0
+      },
+      "Rotation": {
+        "X": 0,
+        "Y": 0,
+        "Z": 0
+      },
+      "Scale": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1
+      },
+      "Tint": {
+        "X": 1,
+        "Y": 1,
+        "Z": 1,
+        "W": 1
+      },
+      "Enabled": true,
+      "Roughness": -1,
+      "Metallic": -1,
+      "Components": [
+        {
+          "$component": "particles",
+          "Graph": {
+            "Version": 1,
+            "Seed": 337,
+            "Duration": 4,
+            "Layers": [
+              {
+                "Name": "金尘",
+                "Emit": {
+                  "Shape": 2,
+                  "Path": 0,
+                  "X": -1.65,
+                  "Y": 0,
+                  "Z": 0,
+                  "Radius": 0.18,
+                  "Spread": 9,
+                  "Speed": 1.5,
+                  "Rate": 92,
+                  "Burst": 0,
+                  "Delay": 0,
+                  "Duration": 4,
+                  "Lifetime": 2.4,
+                  "Triangles": null
+                },
+                "Move": {
+                  "From": 0,
+                  "Gravity": 0,
+                  "Drag": 0,
+                  "Wind": 0,
+                  "Curl": 0,
+                  "Updates": [
+                    {
+                      "Kind": 0,
+                      "Enabled": true,
+                      "Strength": 0.81,
+                      "X": 0,
+                      "Y": 0,
+                      "Z": 0
+                    },
+                    {
+                      "Kind": 1,
+                      "Enabled": true,
+                      "Strength": 0.85,
+                      "X": 0,
+                      "Y": 2.7,
+                      "Z": 0
+                    }
+                  ]
+                },
+                "Life": {
+                  "From": 0,
+                  "Size": [
+                    0.4,
+                    1,
+                    0.7,
+                    0.4,
+                    0.1
+                  ],
+                  "Opacity": [
+                    0.2,
+                    1,
+                    0.8,
+                    0.4,
+                    0
+                  ],
+                  "Speed": [
+                    1,
+                    1,
+                    1,
+                    1,
+                    1
+                  ],
+                  "ColorMix": [
+                    0,
+                    0.25,
+                    0.5,
+                    0.75,
+                    1
+                  ],
+                  "Start": "#FFBC50",
+                  "End": "#FF5644"
+                },
+                "Draw": {
+                  "From": 0,
+                  "Enabled": true,
+                  "Style": 2,
+                  "Scale": 0.24,
+                  "Tail": 0.2
+                }
+              },
+              {
+                "Name": "蓝焰",
+                "Emit": {
+                  "Shape": 2,
+                  "Path": 0,
+                  "X": 1.65,
+                  "Y": 0,
+                  "Z": 0,
+                  "Radius": 0.18,
+                  "Spread": 9,
+                  "Speed": 1.5,
+                  "Rate": 92,
+                  "Burst": 0,
+                  "Delay": 0,
+                  "Duration": 4,
+                  "Lifetime": 2.4,
+                  "Triangles": null
+                },
+                "Move": {
+                  "From": 1,
+                  "Gravity": 0,
+                  "Drag": 0,
+                  "Wind": 0,
+                  "Curl": 0,
+                  "Updates": [
+                    {
+                      "Kind": 0,
+                      "Enabled": true,
+                      "Strength": 0.81,
+                      "X": 0,
+                      "Y": 0,
+                      "Z": 0
+                    },
+                    {
+                      "Kind": 1,
+                      "Enabled": true,
+                      "Strength": 0.85,
+                      "X": 0,
+                      "Y": 2.7,
+                      "Z": 0
+                    }
+                  ]
+                },
+                "Life": {
+                  "From": 1,
+                  "Size": [
+                    0.4,
+                    1,
+                    0.7,
+                    0.4,
+                    0.1
+                  ],
+                  "Opacity": [
+                    0.2,
+                    1,
+                    0.8,
+                    0.4,
+                    0
+                  ],
+                  "Speed": [
+                    1,
+                    1,
+                    1,
+                    1,
+                    1
+                  ],
+                  "ColorMix": [
+                    0,
+                    0.25,
+                    0.5,
+                    0.75,
+                    1
+                  ],
+                  "Start": "#74EFFF",
+                  "End": "#8375FF"
+                },
+                "Draw": {
+                  "From": 1,
+                  "Enabled": true,
+                  "Style": 2,
+                  "Scale": 0.24,
+                  "Tail": 0.2
+                }
+              }
+            ]
+          },
+          "Loop": true,
+          "Rate": 92,
+          "Lifetime": 2.4,
+          "Speed": 1.5,
+          "Size": 2.3999999,
+          "Color": "#FFBC50",
+          "Enabled": true
+        }
+      ],
+      "Source": "",
+      "AssetId": "",
+      "PrefabId": "",
+      "MaterialId": "",
+      "AssetLinks": {
+        ".cgfx": "c97d04486d7148b881d299a3000c99fd"
+      },
+      "AssetLinkPaths": {
+        ".cgfx": "Assets/螺旋汇聚.cgfx"
+      }
+    }
+  ]
+}

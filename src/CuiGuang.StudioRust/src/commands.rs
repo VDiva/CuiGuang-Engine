@@ -652,37 +652,28 @@ impl Studio {
         }
     }
 
-    fn animation_controller(&mut self) {
+    fn animation_controller(&mut self, cx: &mut Context<Self>) {
         let file = self.selected_file()
             .filter(|item| project::resource_extension(&item.path) == Some(".cgstate"))
             .map(|item| item.path.clone())
             .or_else(|| self.doc.nodes.get(self.doc.id)?.controller.clone());
         if let Some(path) = file {
-            self.edit_resource(&path);
+            self.edit_resource(&path, cx);
         } else {
             self.begin_asset(NewAsset::Resource(".cgstate"));
         }
     }
 
-    pub fn edit_resource(&mut self, path: &Path) {
-        let Some(editor) = &self.classic else {
-            self.error("未找到资源编辑器，请检查安装目录中的 classic 文件夹。");
+    pub fn edit_resource(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !path.is_file() {
+            self.error("资源已移走。");
             return;
-        };
-        let project = if self.doc.project_file.is_file() {
-            self.doc.project_file.clone()
-        } else if !self.doc.project_root.as_os_str().is_empty()
-            && let Ok(manifest) = hub::project_file(&self.doc.project_root)
-        {
-            manifest
-        } else {
-            self.error("请先打开该资源所属的项目。");
-            return;
-        };
+        }
         let controller = project::resource_extension(path) == Some(".cgstate");
         let model = self.doc.nodes.get(self.doc.id).filter(|_| controller)
             .and_then(|node| node.animation_source.as_deref());
-        match editor.edit_asset(&project, path, model) {
+        let job = json!({"path":path,"animationSource":model});
+        match self.send_to_assets(job, cx) {
             Ok(()) if links::supported(path) => {
                 let how = if self.session.links.paused {
                     "自动同步已暂停，可右键资源更新关联对象。"
@@ -691,7 +682,7 @@ impl Studio {
                 };
                 self.log(format!("已打开 {}   ·   {how}", path.file_name().unwrap_or_default().to_string_lossy()));
             }
-            Ok(()) => self.log(format!("已启动资源编辑器，正在打开 {}", path.display())),
+            Ok(()) => self.log(format!("正在资源编辑器中打开 {}", path.display())),
             Err(err) => self.error(format!("无法打开资源，{err}")),
         }
     }
@@ -717,8 +708,13 @@ impl Studio {
                 self.status = "正在加载…".into();
                 self.load_request(json!({"op":"load","path":path}));
             }
+        } else if ext == "cgvolume" {
+            match std::process::Command::new("notepad.exe").arg(path).spawn() {
+                Ok(_) => self.log("已打开后处理配置。保存后会同步到已关联的对象。"),
+                Err(error) => self.error(format!("无法打开后处理配置，{error}")),
+            }
         } else if project::resource_extension(path).is_some() {
-            self.edit_resource(path);
+            self.edit_resource(path, cx);
         } else if model_studio::supported(path) {
             self.open_model_studio(Some(path), cx);
         } else {
@@ -750,7 +746,7 @@ impl Studio {
                     let file = if folder {
                         super::hub::project_file(path)
                     } else if import && !model_studio::supported(path) {
-                        Err("请选择 FBX、OBJ、GLB 或 glTF 模型文件。".into())
+                        Err("请选择 CGMODEL 工程或 FBX、OBJ、GLB、glTF 模型文件。".into())
                     } else {
                         Ok(path.clone())
                     };
@@ -1276,7 +1272,7 @@ impl Studio {
                 self.session.drawer_closed = close;
                 self.session.assets.tree.focus = false;
             }
-            AnimationController => self.animation_controller(),
+            AnimationController => self.animation_controller(cx),
             SkySettings => self.request(json!({"op":"skySettings"})),
             Diagnose=>{
                 self.wide=false;
@@ -1305,6 +1301,7 @@ impl Studio {
             }
             Refresh => {
                 self.session.thumbnails.changed(&[]);
+                self.session.models.changed(&[]);
                 self.refresh_assets();
                 if self.doc.project_explicit {
                     self.viewport.post(json!({"op":"refreshTables"}));
@@ -1358,6 +1355,13 @@ impl Studio {
         }
         if self.session.text.is_some() {
             self.text_key(stroke, window, cx);
+            return;
+        }
+        if self.selected_model_part().is_some()
+            && matches!((stroke.modifiers.control, k), (false, "delete" | "f2") | (true, "x" | "d"))
+        {
+            self.status = "这是模型子资源，请先选中模型本身。".into();
+            cx.notify();
             return;
         }
         if k == "escape" && !self.session.playing && self.selected_file().is_some() && !self.wide {
@@ -1695,6 +1699,7 @@ impl Studio {
             self.session.orbit = false;
         }
         if e.button == MouseButton::Left {
+            self.session.models.move_pointer(e.position, false);
             if let Some(mut drag) = self.session.docking.take() {
                 drag.update(e.position, w.viewport_size());
                 if let Some(target) = drag.target {
@@ -1743,6 +1748,10 @@ impl Studio {
                     json!({"op":"pointer","x":p.x/bounds.size.width,"y":p.y/bounds.size.height}),
                 );
             }
+        }
+        if self.session.models.move_pointer(event.position, event.pressed_button == Some(MouseButton::Left)) {
+            cx.notify();
+            return;
         }
         if let Some(slider) = self.session.slider.as_mut() {
             if event.pressed_button == Some(MouseButton::Left) {

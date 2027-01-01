@@ -59,7 +59,7 @@ public final class MainActivity extends Activity {
                 if (path.endsWith(".wasm")) response.setMimeType("application/wasm");
                 else if (path.endsWith(".js") || path.endsWith(".mjs")) response.setMimeType("text/javascript");
                 else if (path.endsWith(".json")) response.setMimeType("application/json");
-                else if (path.endsWith(".zip")) response.setMimeType("application/zip");
+                else if (path.endsWith(".cgdata")) response.setMimeType("application/octet-stream");
                 else if (path.endsWith(".html")) response.setMimeType("text/html");
                 response.setResponseHeaders(Collections.singletonMap("Cache-Control", "no-store"));
                 return response;

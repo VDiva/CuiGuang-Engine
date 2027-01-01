@@ -36,12 +36,15 @@ sealed partial class GraphPanel
             anchor != null ? PlacementMode.Bottom : location == null ? PlacementMode.Center : PlacementMode.MousePoint);
     }
 
+    internal Func<GraphLayout>? SnapshotWorkspace {get;private set;}
+    internal Action<GraphLayout>? LoadWorkspace {get;private set;}
     void BuildWorkspace()
     {
-        var left = new ColumnDefinition { Width = new(314) };
-        var right = new ColumnDefinition { Width = new(214) };
+        var prefs = GraphLayout.Read();
+        var left = new ColumnDefinition { Width = new(prefs.Left) };
+        var right = new ColumnDefinition { Width = new(prefs.Right) };
         var lower = new RowDefinition { Height = new(0), MaxHeight = 360 };
-        var savedHeight = new GridLength(.64, GridUnitType.Star);
+        var savedHeight = new GridLength(prefs.Bottom, GridUnitType.Star);
         Stage.RowDefinitions.Add(new() { MinHeight = 200 });
         Stage.RowDefinitions.Add(new() { Height = GridLength.Auto });
         Stage.RowDefinitions.Add(lower);
@@ -81,26 +84,32 @@ sealed partial class GraphPanel
         var actual = Btn(zoomLabel, "恢复到 100% 缩放", () =>
             ZoomAt(new(viewport.ActualWidth / 2, viewport.ActualHeight / 2), 1));
         var arrange = Tool("tree", "按输入和输出顺序整理节点", ArrangeNodes);
-        var graphBar = PanelBar("tree", "材质图", Row(arrange, Line(), actual, fit), graphStats);
+        var report = Tool("list", "列出缺失的输入、未连接的节点和编译错误", () => { });
+        report.Click += (_, _) => Diagnostics(report);
+        var mapToggle = Tool("grid", "显示或隐藏小地图    M", ToggleMap);
+        var graphBar = PanelBar("tree", "材质图", Row(report, mapToggle, arrange, Line(), actual, fit), graphStats);
         graphStats.MouseLeftButtonDown+=(_,e)=>{LocateError(); e.Handled=true;};
         Hint.MouseLeftButtonDown+=(_,_)=>LocateError();
-        Place(Below(graphBar, viewport), 2);
+        Place(Below(graphBar, WithMinimap()), 2);
 
-        bool showDetails = true;
-        bool? showLibrary = null;
+        bool showDetails = prefs.Details;
+        bool? showLibrary = prefs.Library;
+        int dock = prefs.Dock;
         var toggleDetails = Btn(Caption("sliders", "细节"), "显示或隐藏预览和细节", () => { });
         var toggleLibrary = Btn(Caption("list", "节点库"), "显示或隐藏节点库    Ctrl+F 搜索", () => { });
         var palette = NodePalette();
+        var layout = Btn("布局 ▾", "停靠细节、保存或恢复个人布局", () => { });
+        panelTools.Children.Add(layout);
         panelTools.Children.Add(toggleDetails);
         panelTools.Children.Add(toggleLibrary.Margin(3));
         Place(palette, 4);
 
         // In split views use the full page width for the graph. Move the same controls
         // below it so the user's selection, scroll position and draft survive resizing.
-        var previewHeight = new RowDefinition { Height = new(.44, GridUnitType.Star), MinHeight = 138, MaxHeight = 460 };
-        var detailHeight = new RowDefinition { Height = new(.56, GridUnitType.Star), MinHeight = 120 };
-        var previewWidth = new ColumnDefinition { Width = new(.42, GridUnitType.Star), MinWidth = 212 };
-        var detailWidth = new ColumnDefinition { Width = new(.58, GridUnitType.Star), MinWidth = 244 };
+        var previewHeight = new RowDefinition { Height = new(prefs.Height, GridUnitType.Star), MinHeight = 138, MaxHeight = 460 };
+        var detailHeight = new RowDefinition { Height = new(1-prefs.Height, GridUnitType.Star), MinHeight = 120 };
+        var previewWidth = new ColumnDefinition { Width = new(prefs.Width, GridUnitType.Star), MinWidth = 212 };
+        var detailWidth = new ColumnDefinition { Width = new(1-prefs.Width, GridUnitType.Star), MinWidth = 244 };
         bool? stacked = null;
         void ArrangeSidebar(bool below)
         {
@@ -137,7 +146,7 @@ sealed partial class GraphPanel
         {
             double width = Stage.ActualWidth;
             bool hasLibrary = showLibrary ?? width >= 1150;
-            bool below = width < (hasLibrary ? 1030 : 890);
+            bool below = dock == 2 || width < (dock == 1 ? (hasLibrary ? 790 : 640) : (hasLibrary ? 1030 : 890));
             ArrangeSidebar(below);
             sidebar.Visibility = splitLeft.Visibility = showDetails ? Visibility.Visible : Visibility.Collapsed;
             palette.Visibility = splitRight.Visibility = hasLibrary ? Visibility.Visible : Visibility.Collapsed;
@@ -160,6 +169,53 @@ sealed partial class GraphPanel
             Highlight(toggleDetails, showDetails);
             Highlight(toggleLibrary, hasLibrary);
         }
+        void PlaceDetails(int next) { dock = next; showDetails = true; LayoutPanels(); }
+        SnapshotWorkspace=()=>
+        {
+            double height=previewHeight.Height.Value, width=previewWidth.Width.Value;
+            double ratio=lower.Height.IsStar ? lower.Height.Value/Stage.RowDefinitions[0].Height.Value : savedHeight.Value;
+            return new GraphLayout(left.Width.Value,right.Width.Value,ratio,height/(height+detailHeight.Height.Value),
+                width/(width+detailWidth.Width.Value),showDetails,showLibrary,dock);
+        };
+        LoadWorkspace=model=>
+        {
+            left.Width=new(Math.Clamp(model.Left,100,1000));right.Width=new(Math.Clamp(model.Right,100,1000));
+            double height=Math.Clamp(model.Height,.05,.95),width=Math.Clamp(model.Width,.05,.95);
+            previewHeight.Height=new(height,GridUnitType.Star);detailHeight.Height=new(1-height,GridUnitType.Star);
+            previewWidth.Width=new(width,GridUnitType.Star);detailWidth.Width=new(1-width,GridUnitType.Star);
+            savedHeight=new(Math.Clamp(model.Bottom,.05,9),GridUnitType.Star);
+            Stage.RowDefinitions[0].Height=new(1,GridUnitType.Star);
+            if(lower.Height.IsStar)lower.Height=savedHeight;
+            dock=Math.Clamp(model.Dock,0,2);showDetails=model.Details;showLibrary=model.Library;
+            LayoutPanels();
+        };
+        void SaveLayout()
+        {
+            try
+            {
+                SnapshotWorkspace().Save();
+                Status("已保存个人布局");
+            }
+            catch (Exception ex) { Error(ex.Message); }
+        }
+        void ResetLayout()
+        {
+            left.Width = new(314); right.Width = new(214);
+            previewHeight.Height = new(.44, GridUnitType.Star); detailHeight.Height = new(.56, GridUnitType.Star);
+            previewWidth.Width = new(.42, GridUnitType.Star); detailWidth.Width = new(.58, GridUnitType.Star);
+            Stage.RowDefinitions[0].Height = new(1, GridUnitType.Star);
+            savedHeight = new(.64, GridUnitType.Star);
+            if (lower.Height.IsStar) lower.Height = savedHeight;
+            showLibrary = null;
+            PlaceDetails(0);
+            SaveLayout();
+        }
+        layout.Click += (_, _) => Menu(layout,
+            ("自动停靠", "", () => PlaceDetails(0)),
+            ("细节停靠在左侧", "", () => PlaceDetails(1)),
+            ("细节停靠在下方", "", () => PlaceDetails(2)),
+            ("保存为个人布局", "", SaveLayout),
+            ("恢复默认布局", "", ResetLayout));
         toggleDetails.Click += (_, _) =>
         {
             showDetails = !showDetails;
@@ -174,14 +230,34 @@ sealed partial class GraphPanel
         Stage.SizeChanged += (_, _) => LayoutPanels();
         LayoutPanels();
         viewport.AllowDrop = true;
+        static string? DroppedTexture(IDataObject data)
+        {
+            var path = data.GetDataPresent("CuiGuang.Asset") ? ArtAssetDrag.Path :
+                data.GetData(DataFormats.FileDrop) is string[] files ? files.FirstOrDefault() : null;
+            return System.IO.Path.GetExtension(path)?.ToLowerInvariant() is
+                ".png" or ".jpg" or ".jpeg" or ".bmp" or ".tif" or ".tiff" ? path : null;
+        }
         viewport.DragOver += (_, e) =>
         {
-            if (paletteDrag == null) return;
+            if (paletteDrag == null && DroppedTexture(e.Data) == null) return;
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
         };
         viewport.Drop += (_, e) =>
         {
+            if (paletteDrag == null && DroppedTexture(e.Data) is { } path)
+            {
+                e.Handled = true;
+                var pt = e.GetPosition(board);
+                try
+                {
+                    viewport.Focus();
+                    Add(SurfaceNodeKind.Texture, new((float)pt.X - CardWidth / 2, (float)pt.Y - 15),
+                        new SurfaceNode { Kind = SurfaceNodeKind.Texture, Texture = ReadImage(path) });
+                }
+                catch (Exception ex) { Error("无法载入贴图 · " + ex.Message); }
+                return;
+            }
             if (paletteDrag is not { } kind) return;
             Point point = e.GetPosition(board);
             viewport.Focus();
@@ -201,7 +277,10 @@ sealed partial class GraphPanel
         };
         viewport.PreviewMouseLeftButtonDown += (_, _) => viewport.Focus();
         viewport.PreviewMouseLeftButtonUp += FinishLink;
-        viewport.MouseLeftButtonDown += (_, _) => { linking = 0; selected = null; Rebuild(); };
+        viewport.MouseLeftButtonDown += BeginSelection;
+        viewport.MouseMove += DragSelection;
+        viewport.MouseLeftButtonUp += EndSelection;
+        viewport.LostMouseCapture += (_, e) => { if (e.OriginalSource == viewport) CancelSelection(); };
         viewport.MouseWheel += (_, e) =>
         {
             ZoomAt(e.GetPosition(viewport), Math.Clamp(zoom * Math.Pow(1.15, e.Delta / 120d), .01, 3));
@@ -210,7 +289,7 @@ sealed partial class GraphPanel
         viewport.PreviewMouseRightButtonDown += (_, e) =>
         {
             if (dragging != null) { e.Handled = true; return; }
-            if (linking != 0) { linking = 0; Rebuild(); e.Handled = true; return; }
+            if (linking != 0 || dragLink) { linking = 0; Rebuild(); e.Handled = true; return; }
             viewport.Focus();
             if (viewport.CaptureMouse()) panOrigin = previous = e.GetPosition(viewport);
             e.Handled = true;
@@ -230,7 +309,7 @@ sealed partial class GraphPanel
         };
         viewport.MouseMove += (_, e) =>
         {
-            if (linking != 0) DrawPendingWire(e.GetPosition(board));
+            if (linking != 0 || dragLink) DrawPendingWire(e.GetPosition(board));
             if (panOrigin is not Point start) return;
             var point = e.GetPosition(viewport);
             if (!panning && (point - start).Length < 4) return;
@@ -245,6 +324,7 @@ sealed partial class GraphPanel
             if (dragLink)
             {
                 dragLink = false;
+                dragInput = null;
                 linking = 0;
                 Rebuild();
             }
@@ -263,7 +343,7 @@ sealed partial class GraphPanel
         };
         viewport.PreviewKeyDown += (_, e) =>
         {
-            if (dragging != null || panOrigin != null || linking != 0 && e.Key != Key.Escape) return;
+            if (dragging != null || panOrigin != null || (linking != 0 || dragLink || marquee != null) && e.Key != Key.Escape) return;
             switch (e.Key)
             {
                 case Key.F when Keyboard.Modifiers == ModifierKeys.Control:
@@ -272,12 +352,23 @@ sealed partial class GraphPanel
                     search.Focus(); search.SelectAll();
                     break;
                 case Key.F: FitGraph(); break;
+                case Key.H when Keyboard.Modifiers == ModifierKeys.None: ToggleFold(); break;
+                case Key.M when Keyboard.Modifiers == ModifierKeys.None: ToggleMap(); break;
+                case Key.A when Keyboard.Modifiers == ModifierKeys.Control: SelectNodes(graph.Nodes); Rebuild(); break;
+                case Key.C when Keyboard.Modifiers == ModifierKeys.Control: CopySelection(); break;
+                case Key.V when Keyboard.Modifiers == ModifierKeys.Control: PasteSelection(); break;
+                case Key.G when Keyboard.Modifiers == ModifierKeys.Control: MakeComment(); break;
+                case Key.C when Keyboard.Modifiers == ModifierKeys.None: MakeComment(); break;
                 case Key.D when Keyboard.Modifiers == ModifierKeys.Control: Duplicate(); break;
+                case Key.Space when Keyboard.Modifiers == ModifierKeys.None:
                 case Key.Tab when Keyboard.Modifiers == ModifierKeys.None: OpenPicker(null); break;
                 case Key.Delete: Remove(); break;
                 case Key.P when Keyboard.Modifiers == ModifierKeys.None && selected != null: ToggleSolo(selected); break;
                 case Key.Escape:
-                    if (linking == 0 && solo != null) ToggleSolo(null);
+                    if (dragLink) { linking = 0; ReleaseLink(); Rebuild(); }
+                    else if (marquee != null) { CancelSelection(); viewport.ReleaseMouseCapture(); }
+                    else if (linking == 0 && solo != null) ToggleSolo(null);
+                    else if (linking == 0 && additional.Count != 0) { selected = null; Rebuild(); }
                     else { linking = 0; Rebuild(); }
                     break;
                 default: return;
@@ -363,6 +454,7 @@ sealed partial class GraphPanel
         board.RenderTransform = new MatrixTransform(scale, 0, 0, scale, x, y);
         GraphPaper.Align(paper, scale, x, y);
         zoomLabel.Text = $"{scale:P0}";
+        DrawMinimap();
     }
 
     void FitGraph()
@@ -371,7 +463,8 @@ sealed partial class GraphPanel
         var area = new Rect(EndX, EndY, OutputWidth, OutputHeight);
         manualView = false;
         foreach (var node in graph.Nodes)
-            area.Union(new Rect(node.Position.X, node.Position.Y, CardWidth, CardHeight));
+            area.Union(new Rect(node.Position.X, node.Position.Y, CardWidth, NodeHeight(node)));
+        foreach (var comment in graph.Comments) area.Union(CommentBounds(comment));
         area.Inflate(32, viewport.ActualHeight < 350 ? 15 : 34);
         double scale = Math.Clamp(Math.Min(viewport.ActualWidth / area.Width, viewport.ActualHeight / area.Height), .01, 1.24);
         SetView(scale, (viewport.ActualWidth - area.Width * scale) / 2 - area.X * scale,
@@ -394,15 +487,29 @@ sealed partial class GraphPanel
         float bottom = EndY + OutputHeight;
         const float dx = CardWidth + 92, dy = CardHeight + 32;
         var positions = new Dictionary<SurfaceNode, Vector2>();
-        foreach (var column in depth.Keys.GroupBy(n => depth[n]))
+        // Give annotations their own vertical lanes, then order inputs by the centers of their consumers.
+        var groups = graph.Comments.SelectMany((c, index) => c.Members.Select(id => (id, index)))
+            .ToDictionary(pair => pair.id, pair => pair.index);
+        var lanes = depth.Keys.GroupBy(n => groups.GetValueOrDefault(n.Id, -1)).OrderBy(g => g.Key)
+            .Select(g => g.GroupBy(n => depth[n]).OrderBy(c => c.Key).ToArray()).ToArray();
+        static float Height(IEnumerable<SurfaceNode> nodes) => nodes.Sum(n => (float)NodeHeight(n) + 32) - 32;
+        float laneY = center - (lanes.Sum(lane => lane.Max(c => Height(c)) + 82) - 82) / 2;
+        foreach (var lane in lanes)
         {
-            float y = center - (column.Count() * dy - 32) / 2;
-            foreach (var node in column)
+            float height = lane.Max(c => Height(c));
+            foreach (var column in lane)
             {
-                positions[node] = new(EndX - column.Key * dx, y);
-                bottom = Math.Max(bottom, y + CardHeight);
-                y += dy;
+                float y = laneY + (height - Height(column)) / 2;
+                float Target(SurfaceNode n) => positions.Where(p => p.Key.A == n.Id || p.Key.B == n.Id || p.Key.Mask == n.Id)
+                    .Select(p => p.Value.Y + (float)NodeHeight(p.Key) / 2).DefaultIfEmpty(center).Average();
+                foreach (var node in column.OrderBy(Target))
+                {
+                    positions[node] = new(EndX - column.Key * dx, y);
+                    bottom = Math.Max(bottom, y + (float)NodeHeight(node));
+                    y += (float)NodeHeight(node) + 32;
+                }
             }
+            laneY += height + 82;
         }
         int i = 0;
         foreach (var node in graph.Nodes.Where(n => !depth.ContainsKey(n)))
@@ -411,6 +518,8 @@ sealed partial class GraphPanel
             ++i;
         }
         foreach (var (node, position) in positions) MoveNode(node, position);
+        DrawMinimap();
+        UpdateCommentBounds();
         Checkpoint();
         FitGraph();
     }

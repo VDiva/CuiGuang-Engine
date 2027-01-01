@@ -77,6 +77,13 @@ static partial class Program
             throw new InvalidDataException("Prefab inherited selection");
         _=WorldAsset.Load(Write(".cgworld","地形"));
         _=TimelineAsset.Load(Write(".cgtimeline","时间轴"));
+        var look = Write(".cgvolume","夜色");
+        (PostProcessProfile.Load(look) with { Exposure = -2 }).Save(look);
+        var interior = new GameObject("Interior");
+        interior.Add(new PostProcessVolumeComponent { IsGlobal = false, Priority = 5 });
+        CuiGuang.Editor.SceneAssetApplication.Apply(scene,db.RefreshFile(look)!,interior);
+        if (interior.Get<PostProcessVolumeComponent>() is not { Exposure: -2, IsGlobal: false, Priority: 5 })
+            throw new InvalidDataException("后处理资源未生效或覆盖了体积范围。");
         _=HudAsset.Load(Write(".cgui","界面"));
         var csv=Write(".csv","项目表格");
         if(!File.ReadAllText(csv).StartsWith("Id:string",StringComparison.Ordinal)) throw new InvalidDataException("CSV schema");

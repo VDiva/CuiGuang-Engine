@@ -15,6 +15,7 @@ pub enum Field {
     Rename,
     RenameInTree,
     Asset,
+    Clip(model_inspector::Input),
     NewAsset(project::NewAsset),
     Property(usize, usize),
 }
@@ -85,6 +86,12 @@ impl Studio {
     }
     pub fn editing(&self, field: Field) -> bool {
         self.session.text.as_ref().is_some_and(|t| t.field == field)
+    }
+    pub fn finish_clip_input(&mut self) {
+        if let Some(Field::Clip(input)) = self.session.text.as_ref().map(|t| t.field) {
+            let edit = self.session.text.take().unwrap();
+            self.session.models.set_input(input, edit.value);
+        }
     }
     pub fn finish_asset_input(
         &mut self,
@@ -228,6 +235,7 @@ impl Studio {
                 let edit = self.session.text.take().unwrap();
                 let id = self.doc.id;
                 match edit.field {
+                    Field::Clip(input) => self.session.models.set_input(input, edit.value),
                     Field::Search => {
                         if let Some(&(index, _, _)) = self.doc.rows().first() {
                             self.select(index);

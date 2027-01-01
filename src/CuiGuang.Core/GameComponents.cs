@@ -54,6 +54,7 @@ public abstract class GameComponent : Component
 [DisallowMultipleComponent]
 public sealed class MeshRendererComponent : GameComponent
 {
+    public bool ReceiveShadows { get; set; } = true;
     /// <summary>Allow surfaces eligible for shadow casting to enter the directional shadow passes.</summary>
     public bool CastShadows { get; set; } = true;
 }
@@ -82,6 +83,7 @@ public sealed class RigidBodyComponent : GameComponent
 /// <summary>First-class scene camera supporting perspective/orthographic projection, depth ordering, and parenting.</summary>
 public sealed class CameraComponent : GameComponent
 {
+    public int CullingMask { get; set; } = -1;
     float fieldOfView = 52f;
     float nearPlane = 0.045f;
     float farPlane = 350f;
@@ -148,6 +150,9 @@ public sealed class LightComponent : GameComponent
     float outerAngle = 50f;
 
     public LightKind Kind { get; set; } = LightKind.Directional;
+    public string CookiePath { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TextureMap? Cookie { get; set; }
     public Vector3 Color { get; set; } = Vector3.One;
     public float Intensity
     {

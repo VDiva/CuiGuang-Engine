@@ -1,6 +1,7 @@
 using System.IO;
 using CuiGuang.Core;
 using CuiGuang.Core.Audio;
+using CuiGuang.Runtime;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -51,7 +52,7 @@ internal sealed class GameAudio : ISampleProvider, IDisposable
     // Only local files below this project's Assets, without junctions or symlinks.
     static string LocalPath(string root, string file)
     {
-        if (CuiGuang.Runtime.RuntimeAssets.AudioPath(root,file) is not { } path)
+        if (RuntimeAssets.AudioPath(root,file) is not { } path)
             throw new InvalidDataException("找不到项目内的 WAV、MP3、M4A 或 WMA 文件。");
         return path;
     }
@@ -59,17 +60,18 @@ internal sealed class GameAudio : ISampleProvider, IDisposable
     float[]? TryGetCachedWav(string file)
     {
         if (!Path.GetExtension(file).Equals(".wav", StringComparison.OrdinalIgnoreCase)) return null;
-        var info = new FileInfo(file);
-        if (!info.Exists || info.Length > MaxCachedWavBytes) return null;
-        long ticks = info.LastWriteTimeUtc.Ticks;
-        long length = info.Length;
+        long length = GameFiles.Length(file);
+        if (length > MaxCachedWavBytes) return null;
+        // The mounted package is immutable for this play session.
+        long ticks = GameFiles.IsPacked(file) ? 0 : File.GetLastWriteTimeUtc(file).Ticks;
         lock (wavCache)
         {
             if (wavCache.TryGetValue(file, out var hit) && hit.LastWriteTicks == ticks && hit.Length == length)
                 return hit.Samples;
         }
         float[] decoded;
-        using (var reader = new WaveFileReader(file))
+        using (var stream = GameFiles.OpenRead(file))
+        using (var reader = new WaveFileReader(stream))
         {
             var format = reader.WaveFormat;
             if (format.Channels is not (1 or 2) || format.SampleRate is < 8000 or > 192000)
@@ -78,7 +80,7 @@ internal sealed class GameAudio : ISampleProvider, IDisposable
             if (format.Channels == 1) source = source.ToStereo();
             if (format.SampleRate != Rate) source = new WdlResamplingSampleProvider(source, Rate);
             var chunk = new float[8192];
-            var buffer = new List<float>((int)Math.Min(MaxCachedSamples, Math.Max(4096L, info.Length)));
+            var buffer = new List<float>((int)Math.Min(MaxCachedSamples, Math.Max(4096L, length)));
             int read;
             while ((read = source.Read(chunk, 0, chunk.Length)) > 0)
             {

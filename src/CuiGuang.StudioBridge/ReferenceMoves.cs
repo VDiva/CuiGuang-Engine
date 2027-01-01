@@ -6,7 +6,7 @@ using CuiGuang.Runtime;
 
 namespace CuiGuang.StudioBridge;
 
-internal static partial class SettingsHost
+internal sealed partial class SettingsHost
 {
     [DllImport("user32.dll", CharSet=CharSet.Unicode,ExactSpelling=true)]
     static extern int MessageBoxW(nint window,string text,string caption,uint flags);

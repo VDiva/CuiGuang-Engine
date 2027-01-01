@@ -292,7 +292,7 @@ internal sealed partial class ScriptProperties
             && p.GetIndexParameters().Length==0 && p.Name is not ("AssetPath" or "ClassName" or "GraphLayout" or "CameraId" or "ScriptId")
             && (p.PropertyType==typeof(int) || p.PropertyType==typeof(float) || p.PropertyType==typeof(bool)
                 || p.PropertyType==typeof(string) || p.PropertyType==typeof(Vector3) || p.PropertyType==typeof(Vector2)
-                || p.PropertyType == typeof(Vector4) && (c is Graphic2DComponent or RopeComponent ||
+                || p.PropertyType == typeof(Vector4) && (c is Graphic2DComponent or RopeComponent or VisualComponent ||
                     c is UiControllerComponent && p.Name == nameof(UiControllerComponent.Padding))
                 || p.PropertyType.IsEnum)).ToArray();
     }
@@ -630,7 +630,26 @@ internal sealed partial class ScriptProperties
                     throw new InvalidDataException("平面距离、缩放系数和参考分辨率必须为正数。");
                 if (name == "MatchWidthOrHeight") next = Math.Clamp((float)next,0,1);
             }
-            property.SetValue(c,next);
+            if (c is PostProcessVolumeComponent volume)
+            {
+                if (name is "ProfilePath" or "LutPath")
+                {
+                    // Validate the external file on a detached copy before updating
+                    // the live object so an invalid path cannot discard its old look.
+                    var candidate = (PostProcessVolumeComponent)volume.Clone();
+                    property.SetValue(candidate,next);
+                    candidate.RefreshProfile(root);
+                    volume.CopyLook(candidate);
+                    owner?.AssetLinks.Remove(".cgvolume");
+                }
+                else
+                {
+                    var look = volume.Profile;
+                    property.SetValue(volume,next);
+                    if (!ReferenceEquals(look,volume.Profile)) owner?.AssetLinks.Remove(".cgvolume");
+                }
+            }
+            else property.SetValue(c,next);
             return;
         }
         if (c is not ScriptComponent script) throw new InvalidDataException("无效属性。");

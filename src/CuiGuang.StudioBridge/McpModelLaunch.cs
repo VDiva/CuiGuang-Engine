@@ -25,8 +25,8 @@ static partial class Program
         foreach(var part in relative.Split('/')) StudioDocument.ValidateAssetName(part);
         var assets=ProjectDatabase.Inside(root,Path.Combine(root,"Assets"));
         string file=ProjectDatabase.Inside(assets,Path.Combine(root,relative));
-        if(Path.GetExtension(file).ToLowerInvariant() is not (".glb" or ".gltf" or ".obj" or ".fbx"))
-            throw new InvalidDataException("仅支持 FBX、OBJ、GLB 和 glTF 模型。");
+        if(Path.GetExtension(file).ToLowerInvariant() is not (".glb" or ".gltf" or ".obj" or ".fbx" or ".cgmodel"))
+            throw new InvalidDataException("仅支持 .cgmodel、FBX、OBJ、GLB 和 glTF 模型。");
         if(!Directory.Exists(Path.GetDirectoryName(file))) throw new DirectoryNotFoundException("目标文件夹不存在。");
         if(mustExist && !File.Exists(file)) throw new FileNotFoundException("项目中未找到该模型。");
         if(!mustExist && (Path.Exists(file) || Path.Exists(file+".meta")))
@@ -45,7 +45,11 @@ static partial class Program
             {
                 a.Only("path","staticOnly");
                 file=ModelAssetPath(root,a.Text("path",1024),true);
-                if(a.Flag("staticOnly",false)) mode="static";
+                if(a.Flag("staticOnly",false))
+                {
+                    if(file.EndsWith(".cgmodel",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("模型工程请直接打开。");
+                    mode="static";
+                }
             }
             else
             {
@@ -86,7 +90,7 @@ static partial class Program
             return AwaitModel(child,root);
         }
 
-        // Do not stall the viewport while Blender converts an imported FBX.
+        // Keep the viewport responsive while importing large models.
         static async Task<object> AwaitModel(Process child,string root)
         {
             bool ready=false;

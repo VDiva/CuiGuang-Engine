@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ApplicationIcon>VFX.ico</ApplicationIcon>
+    <AssemblyName>CuiGuang.VFX</AssemblyName>
+    <Product>淬光 VFX</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CuiGuang.Editor/CuiGuang.Editor.csproj" />
+  </ItemGroup>
+</Project>

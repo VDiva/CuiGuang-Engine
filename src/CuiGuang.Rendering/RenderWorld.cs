@@ -61,7 +61,7 @@ public sealed partial class Renderer
             MeshRendererComponent => Role.Renderer,
             AnimatorComponent => Role.Animator,
             LodGroupComponent => Role.Lod,
-            LocalLightComponent or LightComponent or RopeComponent or Graphic2DComponent => Role.Extra,
+            LocalLightComponent or LightComponent or LightVolumeComponent or RopeComponent or Graphic2DComponent or VisualComponent => Role.Extra,
             _ => Role.Ignore
         };
 

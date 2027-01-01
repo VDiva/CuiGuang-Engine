@@ -103,6 +103,8 @@ public static class RuntimeAssets
 
     internal static Stream OpenStream(string root,string relative)
     {
+        if (IsRuntimePath(relative) && GameFiles.At(root) is { } pack)
+            return pack.Open(pack.Find(relative) ?? throw new FileNotFoundException("资源不存在。",relative));
         if (!IsRuntimePath(relative) || !LocalRoot(root) ||
             ExactFile(root,relative.Split('/')) is not { } file)
             throw new FileNotFoundException("资源不存在或不在本地项目内。",relative);
@@ -121,6 +123,17 @@ public static class RuntimeAssets
         if (parts.Length == 0 || !IsRuntimePath(AssetIndex.Prefix + string.Join('/',parts))) return null;
         var ext = Path.GetExtension(name).ToLowerInvariant();
         if (video ? !Video(ext) : !Audio(ext)) return null;
+        if (GameFiles.At(root) is { } pack)
+        {
+            string? Match(string relative) => pack.Find(relative) is { } record
+                ? Path.GetFullPath(record.File.Path,pack.Root) : null;
+            if (Names.Equals(parts[0],"Assets")) return Match(string.Join('/',parts));
+            var key = string.Join('/',parts);
+            if (video && Match("Assets/StreamingAssets/"+key) is { } stream) return stream;
+            if (parts.Length > 1) return Match(AssetIndex.Prefix+key);
+            var matches = pack.Records.Where(r=>Names.Equals(Path.GetFileName(r.File.Path),key)).Take(2).ToArray();
+            return matches.Length == 1 ? Match(matches[0].File.Path) : null;
+        }
         try
         {
             if (!LocalRoot(root)) return null;
@@ -192,6 +205,18 @@ public static class RuntimeAssets
 
     internal static IEnumerable<AssetIndex.Entry> Enumerate(string root,bool scriptsOnly = false)
     {
+        if (GameFiles.At(root) is { } pack)
+        {
+            foreach (var row in pack.Records)
+            {
+                var file = row.File;
+                if (!file.Path.StartsWith(AssetIndex.Prefix,StringComparison.Ordinal) ||
+                    scriptsOnly && file.ScriptType == null) continue;
+                yield return new(file.Path,Path.GetFullPath(file.Path,pack.Root),file.Id,
+                    AssetIndex.KindOf(Path.GetExtension(file.Path))!,file.ScriptType);
+            }
+            yield break;
+        }
         var assets = Path.Combine(root,"Assets");
         if (!Directory.Exists(assets)) yield break;
         if (!LocalRoot(assets)) throw new IOException("运行资源必须位于本地项目，不能使用链接目录。");
@@ -209,6 +234,12 @@ public static class RuntimeAssets
     // linked and editor-only content. Scene paths are never supplied to File.Open by scripts.
     internal static IEnumerable<AssetIndex.Entry> SceneFiles(string root)
     {
+        if (GameFiles.At(root) != null)
+        {
+            foreach (var file in Enumerate(root).Where(f=>f.Kind == typeof(Scene)).OrderBy(f=>f.Relative,Names))
+                yield return file;
+            yield break;
+        }
         string assets = Path.Combine(root,"Assets");
         if (!Directory.Exists(assets) || !LocalRoot(assets)) yield break;
         foreach (var path in Files(assets,"*.cgs").Order(Names))
@@ -287,6 +318,13 @@ public static class RuntimeAssets
                     if (ext.StartsWith(".cg",StringComparison.OrdinalIgnoreCase)) Link(id);
                 foreach (var component in obj.Components)
                 {
+                    if (component is AnimatorComponent { MotionLibrary: { } library } animator)
+                    {
+                        if (!ids.TryGetValue(library.Asset,out var source) || source == null)
+                            throw new InvalidDataException($"找不到唯一的引用动作 · {obj.Name} · {library.Asset}");
+                        // Reject a renamed take or incompatible rig before shipping.
+                        ((AnimatorComponent)animator.Clone()).UseMotionLibrary(library,MotionLibrary.Read(source.FullName));
+                    }
                     if (component is Stage2DComponent stage)
                     {
                         stageIndex ??= new AssetIndex(root);

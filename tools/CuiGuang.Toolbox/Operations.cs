@@ -134,7 +134,7 @@ sealed class ReleasePanel : UserControl
     {
         var basis=delta?Picked:null;
         var version=Packages.Segment(tag.Text.Trim());
-        var folder=Folder("选择含 Game.exe 和 Game.cgs 的新版本目录");
+        var folder=Folder("选择含 Game.exe 和游戏数据的新版本目录");
         Packages.Outside(folder,library);
         var outFile=Save($"Game-{version}{(delta?"-delta":"")}.cgpack",Filter);
         return Job(()=>{

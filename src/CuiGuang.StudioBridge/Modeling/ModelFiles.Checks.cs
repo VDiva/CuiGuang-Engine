@@ -25,6 +25,8 @@ internal static partial class ModelFiles
         model.SetKey(30, [Quaternion.CreateFromAxisAngle(Vector3.UnitY,.5f),
             Quaternion.CreateFromAxisAngle(Vector3.UnitZ,MathF.PI/2)]);
         string glb = Path.Combine(root,"抬臂.glb");
+        CheckTracks(model.Clone(), root);
+        CheckTimelineData(model.Clone(), root);
         Save(model,glb);
         var copy = Load(glb);
         Require(copy.UV.SequenceEqual(model.UV) && copy.Indices.SequenceEqual(model.Indices), "UV 和索引");
@@ -107,6 +109,22 @@ internal static partial class ModelFiles
         painted.FaceMaterials[face] = painted.FaceMaterials[face+1] = 1;
         var paintedPath = Path.Combine(root, "分面材质.glb");
         Save(painted, paintedPath);
+        // Read the exported file directly, without the workbench's editable GLB cache.
+        var exchange = Path.Combine(root, "分面材质.fbx");
+        CuiGuang.Modeling.FbxWriter.Write(paintedPath, exchange);
+        var importedPath = Path.Combine(root, "分面材质回读.glb");
+        File.WriteAllBytes(importedPath, CuiGuang.Modeling.FbxReader.Read(exchange));
+        var fromFbx = Load(importedPath);
+        Require(fromFbx.Materials.Select(m => m.Name).SequenceEqual(painted.Materials.Select(m => m.Name)) &&
+            fromFbx.FaceMaterials.Count(i => i == 1) == 2 && fromFbx.FaceCount == painted.FaceCount,
+            "FBX 分面材质和未分配的材质槽");
+        var glaze = fromFbx.Materials[1];
+        Require(glaze.Alpha == finish.Alpha && glaze.DoubleSided && glaze.AlphaCutoff == finish.AlphaCutoff &&
+            glaze.Metallic == finish.Metallic && glaze.Roughness == finish.Roughness &&
+            glaze.Textures().Count() == 4 && glaze.Textures().All(t => t.Data.SequenceEqual(pixel.Data)),
+            "FBX 材质参数和内嵌共享贴图");
+        try { CuiGuang.Modeling.FbxWriter.Write(paintedPath, exchange); throw new Exception("FBX 覆盖了同名文件。"); }
+        catch (IOException) { }
         var roundTrip = Load(paintedPath);
         Require(roundTrip.Materials.Count == 3 && roundTrip.Materials[2].Name == "备用" &&
             roundTrip.FaceMaterials.SequenceEqual(painted.FaceMaterials), "槽顺序和三角面分配");
@@ -156,12 +174,60 @@ internal static partial class ModelFiles
         catch (IOException) { Require(Load(glb).Keys.Count == 2, "保护已有文件"); }
 
         var multi = BuildGlb(model);
-        multi.CreateAnimation("Other").CreateRotationChannel(multi.LogicalSkins[0].Joints[0],
+        var other = multi.CreateAnimation("Other");
+        other.Extras = new JsonObject { ["cuiguangFps"] = 60 };
+        other.CreateRotationChannel(multi.LogicalSkins[0].Joints[0],
             new Dictionary<float,Quaternion> { [0] = Quaternion.Identity, [1] = Quaternion.Identity },true);
         var animated = Path.Combine(root,"多动作.glb");
         multi.SaveGLB(animated);
-        try { Load(animated); throw new InvalidOperationException("多动作模型被静默简化。"); }
-        catch (ModelFeaturesException) { }
+        var actions = Load(animated);
+        Require(actions.ActiveClip == 0 && actions.Clips is [{ Name: "Action", Fps: 30 },
+            { Name: "Other", Fps: 60, EndFrame: 60 }] && actions.Keys.ContainsKey(30), "导入所有动作及独立帧率");
+        actions.ActiveClip = 1;
+        Require(actions.Fps == 60 && actions.Keys[60].All(q => q == Quaternion.Identity), "切换动作的独立关键帧");
+        actions.Clips[1].EndFrame = 75;
+        actions.SetKey(45, [Quaternion.Identity, Quaternion.CreateFromAxisAngle(Vector3.UnitX, .7f)]);
+        var snapshot = actions.Clone();
+        snapshot.Clips[0].Keys[30][0] = Quaternion.Identity;
+        snapshot.Keys[45][1] = Quaternion.Identity;
+        Require(snapshot.ActiveClip == 1 && actions.Clips[0].Keys[30][0] != Quaternion.Identity &&
+            actions.Keys[45][1] != Quaternion.Identity, "撤销副本不共享其他动作或当前动作的姿势");
+        snapshot.AddBone(1, Vector3.UnitY*2, Vector3.UnitY*3);
+        snapshot.Validate();
+        Require(snapshot.Clips.SelectMany(a => a.Keys.Values).All(p => p.Length == 3 && p[2] == Quaternion.Identity),
+            "增加骨骼时扩展所有动作");
+        snapshot.Clips[0].Fps = 0;
+        try { snapshot.Validate(); throw new InvalidOperationException("跳过了未选中动作的校验。"); }
+        catch (InvalidDataException) { }
+
+        var edited = Path.Combine(root, "多动作编辑.glb");
+        Save(actions, edited);
+        var exported = ReadSource(edited);
+        Require(exported.LogicalAnimations is [{ Duration: 1f }, { Duration: 1.25f }],
+            "保持末尾姿势至时间轴结束，不延长未设置范围的短动作");
+        var reloaded = Load(edited);
+        Require(reloaded.Clips is [{ Name: "Action", Fps: 30 }, { Name: "Other", Fps: 60, EndFrame: 75 }] &&
+            reloaded.Keys.Keys.SequenceEqual([0,30]) && reloaded.Clips[1].Keys.Keys.SequenceEqual([0,45,60]),
+            "保存时保留所有动作、原始顺序、独立帧率和时间轴范围");
+        var cropped = Path.Combine(root, "第二段裁剪.glb");
+        File.WriteAllBytes(cropped, ModelClipExporter.Trim(exported, 1, .25f, .75f, "裁剪"));
+        Require(Load(cropped).Clips is [{ Name: "裁剪", Fps: 60, EndFrame: 30 }], "裁剪沿用所选动作帧率并重置结束帧");
+        var multiCache = Path.Combine(root, "多动作缓存.glb");
+        CacheFbx(actions, multiCache, "multi");
+        Require(FromFbxCache(multiCache, "multi").Clips is [{ Name: "Action" }, { Name: "Other", Keys.Count: 3 }],
+            "FBX 编辑缓存保留所有动作");
+
+        other.CreateTranslationChannel(multi.LogicalSkins[0].Joints[0],
+            new Dictionary<float,Vector3> { [0] = default, [1] = Vector3.UnitX }, true);
+        multi.SaveGLB(animated);
+        var translated = Load(animated);
+        translated.ActiveClip = 1;
+        Require(translated.SamplePose(30).Translations[0] == Vector3.UnitX * .5f, "第二个动作的根位移");
+        other.CreateScaleChannel(multi.UseScene(0).CreateNode("外部节点"),
+            new Dictionary<float,Vector3> { [0] = Vector3.One, [1] = Vector3.One * 2 }, true);
+        multi.SaveGLB(animated);
+        try { Load(animated); throw new InvalidOperationException("未支持的第二个动作被静默简化。"); }
+        catch (ModelFeaturesException e) { Require(e.Message.Contains("Other"), "提示具体不支持的动作"); }
         var flattened = LoadStatic(animated);
         Require(flattened.Bones.Count == 0 && flattened.Keys.Count == 0 &&
             flattened.Vertices.SequenceEqual(model.Vertices) && flattened.UV.SequenceEqual(model.UV), "提取静态网格");

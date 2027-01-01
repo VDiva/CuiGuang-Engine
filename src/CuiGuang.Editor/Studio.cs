@@ -36,10 +36,22 @@ partial class Studio : Window
             var requested = args is ["--check", "--material-startup"] ? CreateMaterialCheck() : RequestedAsset(args);
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/CuiGuang.Editor;component/Styles.xaml", UriKind.Relative) });
+            if (args is [var manifest, "--asset-host"])
+            {
+                var db = manifest == "--check" ? CreateMaterialProject() : ProjectDatabase.Open(manifest);
+                var host = new Studio(args, null, db);
+                host.StartAssetHost();
+                return app.Run(); // Run(Window) would show the editor before the first request.
+            }
             return app.Run(new Studio(args, requested));
         }
         catch (Exception ex)
         {
+            if (args is [not "--check", "--asset-host"])
+            {
+                SendAssetHost("error:" + ex.GetBaseException().Message);
+                return 1;
+            }
             if (args is ["--create-asset-file", ..] || args.Contains("--edit-asset"))
             {
                 // The WinExe may have redirected pipes but no console code page.
@@ -103,9 +115,11 @@ partial class Studio : Window
     const string ModelFilter = "3D 模型|*.glb;*.gltf;*.obj|glTF 2.0|*.glb;*.gltf|Wavefront OBJ|*.obj";
     string SceneLabel => (loadedScene?.Name ?? Path.GetFileNameWithoutExtension(filePath) ?? "场景") + (dirty ? " *" : "");
 
-    Studio(string[] args, StartupAsset? requested)
+    Studio(string[] args, StartupAsset? requested, ProjectDatabase? host = null)
     {
         this.args = args;
+        assetHostProject = host;
+        bool assetOnly = host != null || requested?.IsMaterial == true;
         Title = "淬光引擎  ·  CuiGuang Engine 1.0 预览";
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Width = Math.Min(1580, SystemParameters.WorkArea.Width * .96);
@@ -131,7 +145,7 @@ partial class Studio : Window
         Background = B(Edge); Foreground = B(Fg); FontFamily = new("Microsoft YaHei UI"); FontSize = 12.5;
         UseLayoutRounding = true; SnapsToDevicePixels = true;
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
-        if (requested?.IsMaterial != true)
+        if (!assetOnly)
         {
             scene = Garden.Create();
             selected = scene.Objects.FirstOrDefault(o => o.Name == "朱漆山门") ?? Light;
@@ -143,21 +157,23 @@ partial class Studio : Window
         all.Children.Add(title); all.Children.Add(toolbar); all.Children.Add(bottom);
         SetupDesktop();
         InstallDocuments(all, toolbar); Content = all;
-        if (requested?.IsMaterial == true) desktop.Visibility = toolbar.Visibility = Collapsed;
+        if (assetOnly) desktop.Visibility = toolbar.Visibility = Collapsed;
         PreviewKeyDown += Shortcuts;
         Closing += (_, e) =>
         {
+            if (AssetHostConnected) { e.Cancel = true; HideAssetHost(); return; }
             if (!args.Contains("--check") && !CanDiscard(true)) { e.Cancel = true; return; }
             closingWorkspace = true;
+            modelJobs?.Writer.TryComplete();
             documentTimer.Stop();
             CloseMediaPreview();
             foreach (var d in documents) d.Page.Dispose();
-            SaveLayout();
+            if (IsLoaded) SaveLayout();
         };
         Closed += (_, _) => { CompositionTarget.Rendering -= Draw; ProjectShutdown(); EndGame(); EndTape(); sceneUI.Dispose(); gameUI.Dispose(); scripts?.Dispose(); Debug.Sink = null; directView?.Dispose(); secondRenderer?.Dispose(); sceneRenderer?.Dispose(); };
         BlueprintWatch.LocalScene=()=>scene;
         Closed+=(_,_)=>{ BlueprintWatch.Local.Stop(); BlueprintWatch.LocalScene=null; };
-        Loaded += (_, _) =>
+        if (host == null) Loaded += (_, _) =>
         {
             try
             {
@@ -225,7 +241,8 @@ partial class Studio : Window
             ("保存当前标签", "Ctrl+S", () => { if (FocusedPage is { } d) SaveDocument(d); else Save(); }),
             ("另存为…", "Ctrl+Shift+S", () => { if (FocusedPage is { } d) SaveAsAsset(d); else Save(true); }),
             ("全部保存", "", () => SaveDocuments(true)), separator,
-            ("导入模型…", "Ctrl+I", () => Import()), ("导出视口图片…", "F12", ExportImage), separator,
+            ("导入模型…", "Ctrl+I", () => Import()), ("导出视口图片…", "F12", ExportImage),
+            ("导出高清渲染图…", "", ExportStill), separator,
             build, run, separator, ("退出", "Alt+F4", Close)));
         void AddMenu(string label, Action<FrameworkElement?> open)
         {

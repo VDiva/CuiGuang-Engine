@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -18,9 +19,43 @@ internal sealed partial class ModelStudio
         if(Directory.Exists(folder) || File.Exists(folder)) throw new IOException("模型检查需要新目录。");
         Directory.CreateDirectory(folder);
         ModelGeometryChecks.Run();
+        ModelWardrobeChecks.Run();
         ModelShapesChecks.Run();
         ModelModifiersChecks.Run();
+        ModelMeshExchange.CheckBuiltIn();
+        ModelMeshBoolean.CheckBuiltIn();
         ModelFiles.Check(folder);
+        CheckWorkshop(folder);
+        CheckCreation(folder);
+        var topology=new ModelDocument();
+        topology.AddPrimitive("cube",default);
+        topology.PairQuads();
+        Require(topology.Quads.Count==6,"auto-pair 6 quads");
+        var cut=topology.CutLoop((4,5),.35f);
+        topology.Validate();
+        Require(cut.Length==4 && topology.Quads.Count==10 && topology.SelectLoop(cut[0],false).Count==4,"cut quad strip, select 4-edge loop");
+        topology.SlideLoop(cut[0],.25f);topology.Validate();
+        var voxels=topology.VoxelSurface(8,true);
+        Require(voxels.Quads.Count==384 && voxels.FaceCount==768,"voxel reconstruction and relaxed quads");
+        int countBefore=topology.Vertices.Count;
+        topology.RefineBrush(topology.Vertices[0],.4f,false);
+        topology.Validate();Require(topology.Vertices.Count>countBefore,"adaptive brush split");
+        topology.ShapeStroke(topology.Vertices[0],default,.5f,1,"mask",false);
+        var protectedPoint=topology.Vertices[0];
+        topology.Sculpt(protectedPoint,.5f,.1f,"inflate");
+        Require(topology.Vertices[0]==protectedPoint,"sculpt mask");
+        for(int template=0;template<4;template++)
+        {
+            var rig=new ModelDocument();rig.AddPrimitive("sphere",default);rig.FitTemplate(template);rig.Validate();
+            Require(rig.Bones.Count>=6 && rig.SuspiciousWeights().Count<=rig.Vertices.Count,"rig template "+template);
+        }
+        var plane=new ModelDocument();plane.AddPrimitive("plane",default);
+        var surface=plane.BakeSurface(plane,0,48);
+        Require(surface.Normal!=null && surface.Occlusion!=null && plane.RasterUv(96).Overlap.Count==0,"normal and AO ray bake");
+        plane.AddPrimitive("plane",Vector3.UnitY);
+        Require(plane.RasterUv(96).Overlap.Count==4,"overlap detection");
+        plane.ObjectParts();plane.Reparent(1,plane.Objects[0].Id);
+        Require(plane.Family(plane.Objects[0].Id).Count==2,"parenting");
         var scene=new StudioDocument();
         scene.CreateProject(Path.Combine(folder,"模型项目"));
         string models=Path.Combine(scene.ProjectRoot,"Assets","Models");
@@ -86,13 +121,31 @@ internal sealed partial class ModelStudio
         }
         try
         {
-            w.Show();Layout();
+            w.PrepareForReuse();
+            var helper=new WindowInteropHelper(w);
+            var hwnd=helper.Handle;
+            Require(hwnd!=0 && !w.IsVisible && w.endpoint==null && view.DeviceName!=null && view.EngineBitmap==null,
+                "hidden workbench warms the device without rendering or opening MCP");
+            Complete(w.OpenOrActivate(null));
             w.CheckEnginePreview();
             w.CheckMcpMesh();
             w.CheckMcpMaterials();
             w.CheckMcpRig();
-            Complete(w.OpenPath(projectFile));
+            w.CheckWorkshopInput(Image);
+            w.CheckWardrobeInput(Image);
+            Complete(w.OpenOrActivate(projectFile));
             Require(w.EditingFbx && w.path==projectFile && w.model.FaceCount==12,"open new FBX in place");
+            var cube=w.model;
+            w.AddShape("cube");
+            Complete(w.OpenOrActivate(projectFile));
+            Complete(w.OpenOrActivate(null));
+            Complete(w.OpenOrActivate(Path.Combine(folder,"unused.obj")));
+            w.Close(); // The check harness always declines discarding changes.
+            Require(w.IsVisible && w.model==cube && w.Modified && w.undo.Count==1,
+                "repeat, cancelled file switch and cancelled close keep the edits");
+            w.History(false);
+            w.ChooseSelection();
+            view.Fit();
             Image("project-fbx");
             w.SetSky(Path.Combine(folder,"project-fbx.png"));
             try { w.SetSky(Path.Combine(folder,"unknown.png")); throw new Exception("missing panorama accepted"); }
@@ -169,13 +222,12 @@ internal sealed partial class ModelStudio
                 && w.model.Vertices[^1].Y>1.01f,"move a separate connected part");
             w.DeleteFace();
             Require(w.model.Vertices.SequenceEqual(original),"delete the added part");
-            if(Environment.GetEnvironmentVariable("CUIGUANG_TEST_BLENDER")=="1")
             {
                 Complete(w.Save());
                 Require(!w.Modified && w.EditingFbx && File.ReadAllBytes(projectFile+".meta").SequenceEqual(meta),
                     "Ctrl+S writes edited FBX and preserves GUID");
                 using var reader=new ModelSource(projectFile);
-                Require(reader.Load().FaceCount==20,"reimport edited FBX using Blender");
+                Require(reader.Load().FaceCount==20,"reimport edited FBX without the project cache");
                 Complete(w.OpenPath(projectFile));
                 Require(w.EditingFbx && w.model.Vertices.SequenceEqual(original),"reopen precise project edit");
             }
@@ -202,18 +254,21 @@ internal sealed partial class ModelStudio
             Drag(mid,new(mid.X+70,mid.Y));
             Require(w.model.Keys.Count==2 && Math.Abs(w.model.Keys[24][1].Z)>.1,"auto-key bone rotation");
             w.Replace(Demo(),"机械臂");w.ChooseBone(1);w.Scrub(16);Image("animation");
+            w.CheckRigOverlay();
             var target=Path.Combine(folder,"机械臂.glb");
             WriteChecked(w.model,target,File.GetLastWriteTimeUtc(target));
             using var glbSource=new ModelSource(target);
             var imported=glbSource.Load();
             Require(imported.Bones.Count==2 && imported.Keys.Count==3,"arm GLB readback");
-            if(Environment.GetEnvironmentVariable("CUIGUANG_TEST_BLENDER")=="1")
             {
                 string fbx=Path.Combine(folder,"Arm.fbx");
                 WriteChecked(w.model,fbx,File.GetLastWriteTimeUtc(fbx));
                 using var fbxSource=new ModelSource(fbx);
                 var converted=fbxSource.Load();
-                Require(converted.Bones.Count==2 && converted.Keys.Count>=3,"FBX via local Blender");
+                Require(converted.Bones.Count==2 && converted.Keys.Count>=3 &&
+                    converted.Bones.Select(b=>b.Name).SequenceEqual(w.model.Bones.Select(b=>b.Name)) &&
+                    Math.Abs(Quaternion.Dot(converted.Sample(24)[1],w.model.Sample(24)[1]))>.999f,
+                    "built-in FBX preserves joint names, animation and pose");
                 var cache=ProjectFbx.CachePath(scene.ProjectRoot,projectFile)!;
                 WriteChecked(w.model,projectFile,File.GetLastWriteTimeUtc(projectFile),cache);
                 Complete(w.OpenPath(projectFile));
@@ -229,6 +284,90 @@ internal sealed partial class ModelStudio
             w.Scrub(24);w.RemoveKey();w.History(false);
             Require(w.model.Keys.Count==3,"delete key and undo");
             w.TogglePlay();Require(w.Playing,"preview timer");w.Stop();
+            // The single-file workflow must keep edits on other clips, including
+            // across a switch during playback and an undo/redo after trimming.
+            w.CreateAction("前臂片段",6,38,true);
+            Require(w.model.ActiveClip==1 && w.endFrame==32 && w.model.Keys.Keys.SequenceEqual([0,18,32]),
+                "trim adds two boundary poses and preserves interior keys");
+            var boundary=w.model.Sample(0)[1];
+            w.SwitchAction(0);
+            Require(Math.Abs(Quaternion.Dot(boundary,w.model.Sample(6)[1]))>.99999f && w.endFrame==48,
+                "clip starts with the interpolated source pose");
+            w.History(false);
+            Require(!w.Modified && w.model.Clips.Count==1,"undo embedded clip creation");
+            w.History(true);
+            Require(w.model.Clips.Count==2,"redo embedded clip creation");
+            w.SwitchAction(1);
+            w.Edit(()=>{w.model.Fps=32;w.frame=11;w.RotateBone(new(15,0,0));},"test");
+            var editedPose=w.model.Keys[11][1];
+            var revision=w.version;
+            w.TogglePlay();
+            var selector=(System.Windows.Controls.StackPanel)w.BuildActionSelector();
+            ((System.Windows.Controls.ListBox)selector.Children[0]).SelectedIndex=0;
+            Require(w.Playing && w.model.ActiveClip==0 && w.frame==0 && w.model.Fps==24 && w.endFrame==48 &&
+                w.model.Keys.Count==3 && w.version==revision,"switch actions during playback without dirtying the model");
+            w.SwitchAction(1);
+            w.Stop();
+            Require(w.model.Fps==32 && w.endFrame==32 && w.model.Keys[11][1]==editedPose,
+                "switching back preserves independent edits and time ranges");
+            string combined=Path.Combine(folder,"全部动作.glb");
+            WriteChecked(w.model,combined,File.GetLastWriteTimeUtc(combined));
+            w.savedVersion=w.version;
+            Complete(w.OpenPath(combined));
+            Require(w.model.Clips.Count==2 && w.model.ActiveClip==0 && w.stage==Stage.Pose,
+                "double-click path opens the full model in pose mode");
+            w.SwitchAction(1);
+            Require(!w.Modified && w.model.Fps==32 && w.CurrentAction.Name=="前臂片段" &&
+                Math.Abs(Quaternion.Dot(w.model.Keys[11][1],editedPose))>.99999f,"read back edited second clip");
+            var animated=w.model;
+            w.TogglePlay();
+            w.Close();Layout();
+            Require(!w.IsVisible && !w.Playing && helper.Handle==hwnd && view.DeviceName!=null && w.endpoint==null,
+                "close pauses playback and keeps the hidden workbench and device");
+            try { w.ExecuteModelMcp("model_get",JsonSerializer.SerializeToElement(new {}),0); throw new Exception("hidden model accepted MCP"); }
+            catch(InvalidOperationException) { }
+            Complete(w.OpenOrActivate(combined));
+            Require(w.IsVisible && w.model==animated && w.model.ActiveClip==1 && helper.Handle==hwnd,
+                "same-file reopen restores the selected clip without reloading");
+            Image("actions");
+            var complex=ModelFiles.BuildGlb(w.model);
+            complex.LogicalAnimations[1].CreateTranslationChannel(complex.DefaultScene.CreateNode("Independent motion"),
+                new Dictionary<float,Vector3> { [0]=default,[1]=Vector3.UnitX },true);
+            var advanced=Path.Combine(folder,"含位移动作.glb");
+            complex.SaveGLB(advanced);
+            Complete(w.OpenOrActivate(advanced));
+            var preview=w.actionPreview??throw new InvalidDataException("未进入只读预览。");
+            preview.Toggle();
+            preview.Select(1);
+            Require(preview.Playing && preview.SelectedClip==1 && preview.ClipCount==2,
+                "runtime preview retains mixed tracks and switches while playing");
+            w.Close();Layout();
+            Require(!w.IsVisible && !preview.Playing,"close pauses read-only animation playback");
+            Complete(w.OpenOrActivate(advanced));
+            Require(w.actionPreview==preview && preview.SelectedClip==1,"reuse read-only animation preview");
+            var timeout=System.Diagnostics.Stopwatch.StartNew();
+            while(!preview.HasFrame && timeout.ElapsedMilliseconds<8000) { Layout();Thread.Sleep(10); }
+            Image("complex-actions");
+            Require(preview.HasFrame,"runtime animation preview rendered "+preview.RenderStatus);
+            var preserved=Path.Combine(folder,"另存全部动作.glb");
+            ModelActionPreview.Read(advanced)!.Save(preserved);
+            Require(ModelFiles.ReadSource(preserved).LogicalAnimations[1].Channels.Count==3,
+                "runtime copy retains the translation track");
+            Complete(w.OpenOrActivate(combined));
+            Require(w.actionPreview==null && w.IsEnabled && w.view.IsEnabled && w.model.Clips.Count==2,
+                "return to editable animation");
+            var beforeReload=w.model;
+            File.SetLastWriteTimeUtc(combined,w.savedTime.AddSeconds(2));
+            Complete(w.OpenOrActivate(combined));
+            Require(w.model!=beforeReload && w.savedTime==File.GetLastWriteTimeUtc(combined),
+                "same file changed externally is reloaded in the existing workbench");
+            {
+                var multiFbx=Path.Combine(folder,"AllActions.fbx");
+                WriteChecked(w.model,multiFbx,File.GetLastWriteTimeUtc(multiFbx));
+                Complete(w.OpenPath(multiFbx));
+                Require((w.actionPreview?.ClipCount??w.model.Clips.Count)==2,"single FBX retains both actions");
+                Complete(w.OpenPath(combined));
+            }
             string obj=Path.Combine(folder,"External.OBJ");
             ModelFiles.Save(w.model,obj);
             Complete(w.OpenPath(obj));
@@ -252,7 +391,68 @@ internal sealed partial class ModelStudio
                 && loaded.Indices.SequenceEqual(w.model.Indices) && report.MissingImages==0
                 && runtime.Meshes.Any(m=>m.Material.Emission>1) && runtime.Meshes.Any(m=>m.BaseColorBgra!=null),
                 $"robot GLB, {loaded.Vertices.Count} vertices, {loaded.FaceCount} triangles, {loaded.Materials.Count} materials");
+            w.CheckPhysics(folder);
+            w.CheckTimeline(folder);
+            w.CheckCreationPanels(Image);
+            w.ResetDocument();w.ChooseSelection(parts:true);view.SelectFace(0);
+            w.Refresh();w.FourViews();Layout();Image("four-views");
+            Require(w.secondary.Count==3 && w.secondary.All(v=>v.ActualWidth>80),"orthographic reference views");
+            w.FourViews();Layout();view.Fit();w.Projection();Layout();
+            var projectionCenter=view.Project(Vector3.Zero);
+            Require(view.Pick(projectionCenter)!=null,"perspective hit testing");
+            w.Projection();
+            w.FlipPanels();w.FlipPanels();w.FullView();w.FullView();Layout();
+            var inputStart=w.model.Vertices[0];
+            w.drag=Gesture.Move;w.before=w.Capture();w.modalTransform=true;w.axis=2;
+            w.TypeTransform(Key.D2);w.TypeTransform(Key.OemPeriod);w.TypeTransform(Key.D5);w.Finish(false);
+            Require(w.model.Vertices[0]==inputStart+Vector3.UnitY*2.5f,"precise modal Y input");
+            w.History(false);w.SetStage(Stage.Material);w.painting=true;w.Refresh();Layout();view.Fit();
+            w.Begin(view.Project(Vector3.Zero),MouseButton.Left,false);w.Finish(false);
+            Require(w.CurrentMaterial.Paint?.Layers.Single().Dabs.Length>0,"brush paints actual model");
+            Image("surface-paint");
+            w.SetStage(Stage.Mesh);w.Page(1);w.uvHeat=true;w.RefreshPanel();Image("density");
+            w.SetStage(Stage.Sculpt);Image("sculpt-detail");
+            w.SetStage(Stage.Rig);Image("bind-options");
+            w.Width=970;w.Height=640;w.SetStage(Stage.Mesh);w.ChooseSelection(edges:true);
+            w.model.PairQuads();w.Refresh();Image("small-layout");
+            w.Width=1360;w.Height=850;Layout();
+            w.Replace(Demo(),"机械臂工程");
+            var native=Path.Combine(models,"可编辑.cgmodel");
+            w.stackSteps.Add(new("subdivision",1));
+            var paint=SurfacePaint.Start(w.CurrentMaterial).Add();
+            paint=paint.Change(0,paint.Layers[0] with{Dabs=[new(new(.5f,.5f),.1f,1,0,Vector3.UnitX,1)]});
+            w.model.Materials[0]=paint.Render(w.CurrentMaterial);
+            var pixels=Core.ImageDecoder.Decode(w.CurrentMaterial.Albedo!.Data,out int width,out int height)!;
+            Require(pixels[(256*width+256)*4+2]==255 && pixels[(256*width+256)*4]==0,"paint layer composite");
+            w.model.PairQuads();
+            w.model.ObjectParts();w.model.Reparent(1,w.model.Objects[0].Id);
+            w.expressions=new(w.model);
+            w.model.Vertices[0]+=Vector3.UnitY;
+            w.expressions.Store(w.model,"眨眼",.25f);
+            w.expressions.Show(w.model,-1);
+            w.view.Reference.SetImage(Path.Combine(folder,"robot-front.png"));
+            w.CurrentAction.Events.Add(new(2,"step"));
+            w.CurrentAction.Expressions["眨眼"]=new(){{3,.5f}};
+            w.model.Poses.Add(new("抬臂",w.model.SamplePose(12)));
+            w.CurrentAction.Track(0,SharpGLTF.Schema2.PropertyPath.rotation).Tangents[0]=(Vector4.UnitX,Vector4.UnitZ);
+            Complete(w.SaveProject(target:native));
+            Complete(w.SaveProject());
+            w.ResetDocument();Complete(w.OpenPath(native));
+            Require(w.NativeProject && w.CurrentMaterial.Paint?.Layers.Length==1 && w.model.Quads.Count>0 && w.model.Objects[1].Parent!=0 && w.expressions?.Count==1 && w.stackSteps.Count==1 && w.model.Bones.Count==2 &&
+                w.CurrentAction.Events.Single().Frame==2 && w.CurrentAction.Expressions["眨眼"][3]==.5f && w.model.Poses.Count==1 &&
+                w.CurrentAction.Tracks.Values.Single().Tangents[0].Out==Vector4.UnitZ && w.view.Reference.Source!=null &&
+                Directory.GetFiles(w.HistoryFolder,"*.cgmodel").Length>0,"editable project roundtrip, expressions, stack, image, poses, curves, events and version history");
+            w.Edit(()=>w.stackSteps.Add(new("mirror",0)),"改变堆栈");
+            Complete(w.RecoverPoint(true));
+            var recovery=Directory.GetFiles(w.HistoryFolder,"自动恢复-*.cgmodel").Single();
+            Require(ModelProject.Read(recovery).Modifiers.Length==2 && ModelProject.Read(native).Modifiers.Length==1,"automatic backup isolates edits");
+            w.History(false);Require(!w.Modified && w.stackSteps.Count==1,"stack undo after reopen");
+            Complete(w.OpenPath(recovery,recover:true));
+            Require(w.path==null && w.Modified && w.stackSteps.Count==2,"recovery opens a copy");
+            w.savedVersion=w.version;
+            w.Close();
+            Require(w.Shutdown() && helper.Handle==0 && view.DeviceName==null,"shutdown releases the hidden workbench");
         }
-        finally {w.savedVersion=w.version;w.Close();}
+        finally {w.savedVersion=w.version;w.Shutdown();}
     }
 }

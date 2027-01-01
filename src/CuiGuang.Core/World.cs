@@ -223,7 +223,11 @@ public static class World
         return result;
     }
 
-    public readonly record struct SurfaceHit(GameObject Object, Vector3 Position, Vector3 Normal, float Distance);
+    public readonly record struct SurfaceHit(GameObject Object, Vector3 Position, Vector3 Normal, float Distance)
+    {
+        /// <summary>Mesh slot hit by the ray, or -1 for generated graphics.</summary>
+        public int MeshIndex { get; init; } = -1;
+    }
 
     // Cache local bounds for groups of consecutive triangles. Copies share the immutable
     // mesh and its index, even when a parent moves. Unused meshes can still be collected.
@@ -341,7 +345,8 @@ public static class World
                         var n = Vector3.Normalize(ray.Normal);
                         if (Vector3.Dot(n, direction) > 0) n = -n;
                         closest = ray.Closest;
-                        hit = new(obj, origin + direction * closest, n, closest);
+                        hit = new(obj, origin + direction * closest, n, closest)
+                            { MeshIndex = m < obj.Meshes.Count ? m : -1 };
                     }
                     continue;
                 }
@@ -369,7 +374,8 @@ public static class World
                         if (n.LengthSquared() == 0) continue;
                         n = Vector3.Normalize(n);
                         if (Vector3.Dot(n, direction) > 0) n = -n;
-                        hit = new(obj, origin + direction * dist, n, dist);
+                        hit = new(obj, origin + direction * dist, n, dist)
+                            { MeshIndex = m < obj.Meshes.Count ? m : -1 };
                         closest = dist;
                     }
                 }
@@ -411,6 +417,13 @@ public sealed class FlyCamera
         Yaw = yaw;
         Roll = 0;
         Pitch = Math.Clamp(pitch, -MathF.PI / 2, MathF.PI / 2);
+    }
+
+    /// <summary>Resolve the authored lens against the actual render surface, including optional pixel alignment.</summary>
+    public void Match(GameObject camera, int width, int height)
+    {
+        Match(camera);
+        camera.Get<PixelPerfectCameraComponent>()?.Apply(this,width,height);
     }
 
     public void Match(GameObject camera)

@@ -12,7 +12,7 @@ public static partial class Resources
         {
             if (entry.ScriptType != null)
             {
-                var bytes = File.ReadAllBytes(entry.FullName);
+                var bytes = GameFiles.ReadAllBytes(entry.FullName);
                 return new(JsonSerializer.Deserialize<JsonElement>(bytes), bytes.LongLength);
             }
             var value = entry.Read(entry.Kind);
@@ -20,7 +20,7 @@ public static partial class Resources
             {
                 byte[] raw => raw.LongLength,
                 string text => (long)text.Length * sizeof(char),
-                _ => new FileInfo(entry.FullName).Length
+                _ => GameFiles.Length(entry.FullName)
             };
             return new(value,length);
         }

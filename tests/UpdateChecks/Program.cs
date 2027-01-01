@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using CuiGuang.Core;
 using CuiGuang.Editor;
+using CuiGuang.Runtime;
 using CuiGuang.Updates;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -81,7 +82,8 @@ try
     File.WriteAllBytes(Path.Combine(pluginDir.FullName,"VersionLabel.dll"),plugin);
     var config=Path.Combine(db.AssetRoot,"Balance.json");
     var obsolete=Path.Combine(db.AssetRoot,"Old.txt");
-    File.WriteAllText(config,"v1");
+    const string originalConfig = """{"balance_version":"v1"}""";
+    File.WriteAllText(config,originalConfig);
     File.WriteAllText(obsolete,"remove this");
     File.WriteAllText(Path.Combine(db.AssetRoot,"NotShipped.dll"),"ignored");
     Directory.CreateDirectory(Path.Combine(db.AssetRoot,"Editor"));
@@ -89,9 +91,19 @@ try
     void SetCode(int n) => File.WriteAllText(code,$$"""
         public sealed class Business : IGamePlugin
         {
+            public sealed class Balance
+            {
+                [System.Text.Json.Serialization.JsonPropertyName("balance_version")]
+                public string Version { get; set; }
+            }
+            private static string FormatVersion(int n)
+            {
+                var json=CuiGuang.Runtime.Resources.Load<string>("Balance");
+                return VersionLabel.Format(n)+" "+System.Text.Json.JsonSerializer.Deserialize<Balance>(json).Version;
+            }
             public void OnLoad(Scene scene)
             {
-                string result=VersionLabel.Format({{n}})+" "+CuiGuang.Runtime.Resources.Load<string>("Balance");
+                string result=FormatVersion({{n}});
                 Debug.Log(result);
                 if (System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory,"Game.exe")))
                     System.IO.File.WriteAllText(System.IO.Path.Combine(AppContext.BaseDirectory,"update-probe.txt"),result);
@@ -101,12 +113,12 @@ try
         }
         """);
     SetCode(1);
-    string Export(bool actual=false)
+    string Export(bool actual=false,byte[]? overrideScripts=null)
     {
         db.Refresh();
         var result=GameCompiler.Compile([code],forExport:true);
         if (result.Assembly==null) throw new Exception(string.Join("\n",result.Issues.Select(x=>x.Message)));
-        return GameBuilder.WriteGame(output,scene.Clone(),actual && player!=null ? player : fake,result.Assembly,db.Root);
+        return GameBuilder.WriteGame(output,scene.Clone(),actual && player!=null ? player : fake,overrideScripts ?? result.Assembly,db.Root);
     }
     PublishedUpdate Publish(string game,string version,PublishedUpdate? baseline=null)
     {
@@ -123,11 +135,15 @@ try
         var target=Path.Combine(folder,"Update-"+update.Revision);
         var files=Path.Combine(target,"files");
         var expected=new HashSet<string>{target,Path.Combine(target,"latest.json"),files};
-        foreach (var bytes in changed)
+        var blobs=Directory.GetFiles(files);
+        Check(blobs.Length==changed.Length,version+" exports only changed records");
+        foreach (var blob in blobs)
         {
-            var blob=Path.Combine(files,Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()+".bin");
+            var bytes=File.ReadAllBytes(blob);
             expected.Add(blob);
-            Check(File.ReadAllBytes(blob).SequenceEqual(bytes),version+" exports expected blob "+Path.GetFileName(blob));
+            Check(Path.GetFileName(blob)==Convert.ToHexStringLower(SHA256.HashData(bytes))+".bin" &&
+                !changed.Any(data=>data.Length>16 && bytes.AsSpan().IndexOf(data)>=0),
+                version+" exports hashed ciphertext "+Path.GetFileName(blob));
         }
         Check(update.Revision>baseline.Revision && update.Directory==target &&
             expected.SetEquals(Directory.EnumerateFileSystemEntries(folder,"*",SearchOption.AllDirectories)),
@@ -197,7 +213,8 @@ try
     Upload(a);
     var original=feed["latest.json"];
     var manifest=Encoding.UTF8.GetString(original);
-    Check(manifest.Contains("Scripts.dll") && !manifest.Contains("NotShipped") && !manifest.Contains("VersionLabel.dll") && !manifest.Contains("Editor/") &&
+    Check(!manifest.Contains("Scripts.dll") && !manifest.Contains("Assets/") && !manifest.Contains("Balance.json") &&
+        !manifest.Contains("NotShipped") && !manifest.Contains("VersionLabel.dll") && !manifest.Contains("Editor/") &&
         !manifest.Contains("Business.cs") && !File.Exists(Path.Combine(first,"ProjectSettings","Updates.json")),
         "signed feed excludes the editor, source files and arbitrary DLLs");
     using(var start=await UpdateSession.PrepareAsync(first))
@@ -221,16 +238,21 @@ try
     await RejectDelta<InvalidDataException>(a.Directory,"compiler error",expectDiagnostics:true);
     SetCode(1);
 
-    File.WriteAllText(config,"v2");
+    File.WriteAllText(config,"""{"balance_version":"v2"}""");
     File.Delete(obsolete);
     var big=new byte[2*1024*1024];
     new Random(52).NextBytes(big);
     var largeFile=Path.Combine(db.AssetRoot,"New.bytes");
     File.WriteAllBytes(largeFile,big);
     var b=await Delta(a,"1.1",File.ReadAllBytes(config),big);
+    var localMaps=Path.Combine(db.Root,"Library","BuildReports","ScriptSymbols");
+    var mapFile=Directory.GetFiles(localMaps,"*.json").Single();
+    Check(File.ReadAllText(mapFile).Contains("Business.FormatVersion") &&
+        !Directory.EnumerateFiles(first,Path.GetFileName(mapFile),SearchOption.AllDirectories).Any(),
+        "private script symbol map stays in the project");
     var resourceUpdate=Snapshot(b.Directory);
     Upload(b);
-    Check(b.Changed==2 && b.Bytes==big.Length+2 && b.Revision>a.Revision,
+    Check(b.Changed==2 && b.Bytes>big.Length+2 && b.Bytes<big.Length+4096 && b.Revision>a.Revision,
         "resource-only delta excludes unchanged DLL and removed files");
     var good=feed["latest.json"];
     feed["latest.json"]=Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(good).Replace("\"Version\":\"1.1\"","\"Version\":\"9.9\""));
@@ -248,9 +270,10 @@ try
         Check(changed.Version=="1.1" && changed.IsPending && requests.Any(x=>x.Range.StartsWith("bytes=")),
             "resume partially downloaded file with Range: "+changed.Notice);
         cache=Path.GetDirectoryName(changed.DataRoot);
-        Check(!File.Exists(Path.Combine(changed.DataRoot,"Assets","Old.txt")) &&
-            File.ReadAllBytes(Path.Combine(changed.DataRoot,"Assets","New.bytes")).SequenceEqual(big) &&
-            File.ReadAllText(Path.Combine(changed.DataRoot,"Assets","Balance.json.meta")).Contains(db.At(config)!.Id),
+        Check(!Directory.Exists(Path.Combine(changed.DataRoot,"Assets")) &&
+            !GameFiles.Exists(Path.Combine(changed.DataRoot,"Assets","Old.txt")) &&
+            GameFiles.ReadAllBytes(Path.Combine(changed.DataRoot,"Assets","New.bytes")).SequenceEqual(big) &&
+            RuntimeAssets.InspectAssets(changed.DataRoot).Single(f=>f.Path=="Assets/Balance.json").Id==db.At(config)!.Id,
             "deletion, bytes and GUIDs match the new version");
         using (var competing=await UpdateSession.PrepareAsync(first))
             Check(competing.Version=="1.0" && !competing.IsPending,"another launch cannot see unconfirmed content");
@@ -261,10 +284,13 @@ try
     SetCode(2);
     var scripts=GameCompiler.Compile([code],forExport:true).Assembly ?? throw new Exception("script fixture failed to compile");
     var c=await Delta(b,"2.0",scripts);
+    Check(Directory.GetFiles(localMaps,"*.json").Length==2 &&
+        File.Exists(Path.Combine(localMaps,Convert.ToHexStringLower(SHA256.HashData(scripts))+".json")),
+        "changed script has its own map and preserves the previous one");
     Check(originalBuild.SequenceEqual(Snapshot(output)) && resourceUpdate.SequenceEqual(Snapshot(b.Directory)),
         "standalone exports leave the original game and both signed baselines unchanged");
     Upload(c);
-    Check(c.Changed==1 && c.Bytes==scripts.Length,"code-only delta contains one blob");
+    Check(c.Changed==1 && c.Bytes>scripts.Length,"code-only delta contains one encrypted blob");
     var dll=Directory.GetFiles(Path.Combine(c.Directory,"files")).Single();
     string blob="files/"+Path.GetFileName(dll);
     feed[blob][10]^=1;
@@ -288,7 +314,7 @@ try
         SigningKeyPath=nextKey.SigningKeyPath,
         TrustedPublicKeys=[firstKey.ExportPublicKey()]
     }).Save(db.Root);
-    File.WriteAllText(config,"v3");
+    File.WriteAllText(config,"""{"balance_version":"v3"}""");
     var d=Publish(Export(),"3.0",c);
     Upload(d);
     using (var pending=await UpdateSession.PrepareAsync(first))
@@ -304,8 +330,7 @@ try
     }
     using (var confirmed=await UpdateSession.PrepareAsync(first))
         Check(!confirmed.IsPending && confirmed.Version=="3.0","retry can confirm and persist the same revision");
-    var invalidGame=Export();
-    File.WriteAllText(Path.Combine(invalidGame,"Scripts.dll"),"invalid managed code");
+    var invalidGame=Export(overrideScripts:"invalid managed code"u8.ToArray());
     var bad=Publish(invalidGame,"3.1",d);
     Upload(bad);
     if (player!=null) await RunPlayer("3.0","code2 v3");
@@ -319,17 +344,27 @@ try
         Check(!paused.IsPending && paused.Version=="3.0" && paused.Notice!=null,
             "only repeated failures pause the bad revision");
     await web.StopAsync();
+    string corrupt;
     using (var offline=await UpdateSession.PrepareAsync(first))
     {
         Check(offline.Version=="3.0" && offline.Notice!=null,"offline boot uses last known good version");
         VerifyGame(offline,"code2 v3");
-        File.WriteAllText(Path.Combine(offline.DataRoot,"Scripts.dll"),"altered");
-        try { offline.ReadScripts(); throw new Exception("accepted changed DLL"); }
-        catch (InvalidDataException) {}
+        var scriptsPath=Path.Combine(offline.DataRoot,"Scripts.dll");
+        File.WriteAllText(scriptsPath,"altered");
+        VerifyGame(offline,"code2 v3");
+        File.Delete(scriptsPath);
+        corrupt=Path.Combine(offline.DataRoot,"Game_Data","resources.cgdata");
+        if (OperatingSystem.IsWindows())
+        {
+            try { File.WriteAllText(corrupt,"altered"); throw new Exception("verified game data is writable"); }
+            catch (IOException) {}
+        }
     }
+    File.WriteAllText(corrupt,"altered");
     using (var repaired=await UpdateSession.PrepareAsync(first))
         Check(repaired.Version=="2.0" && !repaired.IsPending,"damaged active cache falls back to verified previous version");
-    Check(File.ReadAllText(Path.Combine(first,"Assets","Balance.json"))=="v1","original distribution remains untouched");
+    using (GameFiles.Mount(first))
+        Check(GameFiles.ReadAllText(Path.Combine(first,"Assets","Balance.json"))==originalConfig,"original distribution remains untouched");
 
     new ProjectSettings { DevelopmentBuild=true, AllowUnsafeCode=true, ScriptingDefineSymbols="PATCH_TEST" }.Save(db.Root);
     File.AppendAllText(code,"\n" + """
@@ -342,6 +377,7 @@ try
     Check(debug.Symbols is { Length: > 0 },"development patch includes embedded symbols");
     var patch=await Delta(d,"3.0-dev",debug.Assembly!,File.ReadAllBytes(Path.Combine(db.Root,"ProjectSettings","Player.json")));
     Check(patch.Changed==2,"incremental development build updates only player settings and scripts");
+    Check(Directory.GetFiles(localMaps,"*.json").Length==2,"development build skips obfuscation and symbol map");
 }
 finally
 {

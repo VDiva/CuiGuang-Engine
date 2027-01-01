@@ -16,7 +16,8 @@ static partial class Program
 
         float viewportDpi = 1;
         Renderer renderer = new();
-        RenderPipelineAsset? renderPipeline => session?.Settings.RenderPipeline ?? doc.Settings?.RenderPipeline;
+        readonly SettingsHost tools = new(hwnd);
+        RenderPipelineAsset? renderPipeline => ViewPipeline();
         int deviceFailures;
         readonly FlyCamera gameCamera = new();
         FlyCamera camera = new();
@@ -206,13 +207,14 @@ static partial class Program
             }
         }
         GameObject? SelectedEmitter => session==null && !game && scene!=null && doc.Object.Get<ParticlesComponent>() is ({Rate: > 0} or {Graph: not null})
-            && doc.Object.ActiveInHierarchy ? doc.Object : null;
+            && doc.Object.ActiveInHierarchy && !hidden.Contains(doc.Object) ? doc.Object : null;
         bool Continuous => flight.Moving || live || profiling || session != null && !paused || SelectedEmitter!=null;
         // A skipped Present must not leave an on-demand view waiting forever
         // for a new edit. Wait on the command queue so input stays responsive.
         int VideoTimeout => video?.NeedsTick == true ? 25 : reload != null || animationWatch != null || blueprintServer!=null ? 100 : Timeout.Infinite;
-        public int CommandTimeout => scene == null || width == 0 || height == 0 ? VideoTimeout
-            : retryPresent ? 80 : Continuous ? 0 : dirty ? 25 : VideoTimeout;
+        public int CommandTimeout => decoding != null && !Continuous ? 20
+            : scene == null || width == 0 || height == 0 ? VideoTimeout
+            : retryPresent ? 80 : Continuous ? 0 : dirty || auxDirty || auxPending ? 25 : VideoTimeout;
         string Device => $"{renderer.DeviceName}      {NativeEngine.Backend}";
 
         void Bind(Scene value)
@@ -471,8 +473,19 @@ static partial class Program
             }
             if (op is "load" or "new" or "newProject" or "restoreBackup" or "home" or "focus" or "play" or "planeView")
                 flight.Reset();
+            // Ignore input the game cannot consume before marking either view
+            // dirty. Previously a pointer event alone could wake a paused scene.
+            if (op is "pointer" or "click" or "scroll" or "text" && (session == null || !game || paused)) return;
+            if (op == "relative" && !cursorLocked) return;
+            if (op == "tileCursor")
+            {
+                var old = (tileOwner, tileCursor, tileStart, tileTool);
+                TrackTile(data);
+                if (old != (tileOwner, tileCursor, tileStart, tileTool))
+                    dirty = framePending = handlesDirty = true;
+                return;
+            }
             dirty = true;
-            if (op == "tileCursor") { TrackTile(data); return; }
             if (op is "play" or "load" or "new" or "newProject" or "restoreBackup" or "worldTool")
                 tileOwner = -1;
             if (op is not ("orbit" or "pan" or "look" or "fly" or "zoom" or "flight" or "profile" or "pointer" or "relative"))
@@ -490,12 +503,14 @@ static partial class Program
                     return;
                 }
                 var shape = data.TryGetProperty("shape", out var shapeName) ? shapeName.GetString() : null;
-                var pointer = new PlacementSample(shape ?? PathArg(), Float("x"), Float("y"), Float("snap"), shape);
+                var pointer = new PlacementSample(shape ?? PathArg(), Float("x"), Float("y"), Float("snap"), shape,
+                    Modeling.ModelPart.From(data));
                 if (op == "previewPlacement")
                 {
                     placementPointer = pointer;
                     return;
                 }
+                if (QueueCommit(op,data,reqId,pointer)) return;
                 Place(pointer);
                 Reply(doc.Message("changed", Device), reqId);
                 return;
@@ -531,6 +546,7 @@ static partial class Program
                 framePending = true;
                 handlesDirty = true;
                 Reply(doc.Message("loaded", Device), reqId);
+                tools.ResetReferences();
                 WatchLinkedAssets();
                 WarmReferences(doc.ProjectRoot);
                 blueprintServer?.Dispose();
@@ -581,6 +597,10 @@ static partial class Program
             switch (op)
             {
                 case "refreshLinks": UpdateLinkedAssets(data); return;
+                case "indexModelClip":
+                    try { doc.IndexModelClip(data.GetProperty("root").GetString()!, PathArg()); }
+                    catch (Exception ex) { Reply(new { kind = "syncWarning", message = ex.Message }); }
+                    return;
                 case "trackRenames":
                     try { doc.TrackAssetRenames(data); }
                     catch (IOException ex) { Reply(new { kind = "syncWarning", message = ex.Message }); }
@@ -808,6 +828,7 @@ static partial class Program
                 try
                 {
                     if (session != null) throw new InvalidOperationException("请先停止游戏再修改或保存场景。");
+                    long previousRevision = doc.EditRevision;
                     bool record = Bool("record");
                     if (op == "uiMove")
                     {
@@ -826,7 +847,8 @@ static partial class Program
                     }
                     pivot = null;
                     handlesDirty = true;
-                    if (record) Reply(new {kind="history",canUndo=doc.CanUndo,canRedo=doc.CanRedo,dirty=doc.Dirty}, reqId);
+                    if (doc.EditRevision != previousRevision)
+                        Reply(new {kind="history",canUndo=doc.CanUndo,canRedo=doc.CanRedo,dirty=doc.Dirty}, reqId);
                 }
                 catch
                 {
@@ -842,7 +864,7 @@ static partial class Program
             {
                 case "workspace":
                     flight.Reset();
-                    if (SettingsHost.OpenWorkspace(hwnd, data, doc, camera, renderer.IsSoftware))
+                    if (tools.OpenWorkspace(data, doc, camera, renderer.IsSoftware))
                     {
                         Bind(doc.Scene);
                         Reply(doc.Message("changed", Device), reqId);
@@ -857,7 +879,7 @@ static partial class Program
                     if (building is { IsCompleted:false }) throw new InvalidOperationException("正在导出游戏。");
                     flight.Reset();
                     string? root = doc.ProjectRoot.Length > 0 ? doc.ProjectRoot : null;
-                    var message = SettingsHost.Show(hwnd,data,doc,root,session == null,out bool lightingChanged,
+                    var message = tools.Show(data,doc,root,session == null,out bool lightingChanged,
                         (destination,choice,targetPlatform) => Task.Run(() => Export(ProjectSettings.ResolveScene(root,choice,doc.Scene.Clone()),
                             destination,root,doc.ExplicitProject,targetPlatform)),
                         (destination,choice,baseline) => Task.Run(() =>
@@ -891,6 +913,7 @@ static partial class Program
                     doc.Save(PathArg(), Bool("overwrite"));
                     if (doc.ProjectRoot.Length == 0)
                     {
+                        tools.ResetReferences();
                         WatchLinkedAssets();
                         blueprintServer?.Dispose(); blueprintServer=null; blueprints.Stop();
                     }
@@ -934,6 +957,7 @@ static partial class Program
                     Reply(doc.NodeUpdatedMessage([doc.Selected],message:"已完成瓦片绘制  ·  Ctrl+Z 撤销"),reqId);
                     return;
                 default:
+                    if (op is "import" or "modelPart" && session == null && QueueCommit(op,data,reqId)) return;
                     try { doc.Change(op, data, camera); }
                     catch { Bind(doc.Scene); throw; }
                     break;
@@ -949,6 +973,7 @@ static partial class Program
 
         public void Draw()
         {
+            CompleteModelRead();
             try { DrawFrame(); }
             catch (Exception) when (renderer.DeviceLost && deviceFailures < 2)
             {
@@ -986,7 +1011,17 @@ static partial class Program
                 video?.Tick(game:false,paused:true);
                 return;
             }
-            if (!Continuous && !dirty && video?.NeedsTick != true) return;
+            if (!Continuous && !dirty && !retryPresent && video?.NeedsTick != true)
+            {
+                // Companion panes have independent swap chains. A pane-only
+                // zoom or pending geometry needs no additional main Present.
+                if (auxDirty || auxPending)
+                {
+                    using var previewColor = session == null && multi == null ? colorPreview?.Show(doc.Object) : null;
+                    RefreshEditViews(placement?.View ?? VisibleScene, time.Elapsed.TotalSeconds);
+                }
+                return;
+            }
             if (chain == null)
             {
                 chain = new(renderer, hwnd, width, height);
@@ -1011,7 +1046,7 @@ static partial class Program
             // Navigation changes the editor camera only. Bind already resolved
             // scene cameras and lights, but scripts can switch them at any time.
             if (session != null || viewDirty) SelectView(session == null ? scene : VisibleScene);
-            if (game) gameCamera.Match(mainCamera);
+            if (game) gameCamera.Match(mainCamera,width,height);
             var view = game ? gameCamera : camera;
             UpdatePlacement();
             var tileMap = !game && session == null && tileOwner == doc.Selected && multi == null && brush == null &&
@@ -1023,7 +1058,7 @@ static partial class Program
                 selected != null && !hidden.Contains(selected) ? selected : null)
                 {
                     ViewMode = game ? SceneViewMode.Lit : sceneViewMode,
-                    CameraOverride = game || session != null ? null : EditorCameraOverride,
+                    CameraOverride = game || session != null ? (mainCamera==fallbackCamera ? null : mainCamera) : EditorCameraOverride,
                     Selection = game || cleanView || session != null || brush != null ? null : placement?.Highlight ?? multi,
                     AssetRoot = doc.ProjectRoot, Pipeline = renderPipeline
                 };
@@ -1053,7 +1088,7 @@ static partial class Program
             else if (brush == null && ShowMarkers && placement == null) handles.Markers(VisibleScene, frame, viewportDpi);
             if (session == null)
             {
-                var emitter = !game && hidden.Contains(doc.Object) ? null : SelectedEmitter;
+                var emitter = SelectedEmitter;
                 if (emitter != previewEmitter)
                 {
                     previewEmitter = emitter;
@@ -1106,7 +1141,7 @@ static partial class Program
                 }
             }
             // A stationary camera also needs the completed background build and finer pages.
-            dirty = renderer.HasPendingGeometry || auxDirty;
+            dirty = renderer.HasPendingGeometry;
         }
 
         static void WaitBounded(TimeSpan timeout, params Task?[] tasks)
@@ -1119,6 +1154,7 @@ static partial class Program
 
         public void Dispose()
         {
+            tools.Dispose();
             blueprintServer?.Dispose();
             blueprints.Stop();
             referenceWarmup?.Cancel();

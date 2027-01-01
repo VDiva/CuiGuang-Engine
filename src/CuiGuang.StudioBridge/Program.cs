@@ -49,7 +49,17 @@ static partial class Program
             return Modeling.ModelStudio.Run(args);
         CuiGuang.Gameplay.AdventureDemo.Register();
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
+        if (args is ["--model-host", var modelRoot]) return Modeling.ModelHost.Run(modelRoot);
         if (args is ["--thumbnail-worker"]) return ThumbnailWorker.Run();
+        if (args is ["--model-inspector"]) return Modeling.ModelInspectorWorker.Run();
+        if (args is ["--model-rig", _, _] or ["--check-model-rig", _])
+            return Modeling.ModelRigWindow.Run(args);
+        if (args is ["--check-model-inspector"])
+        {
+            Modeling.ModelInspection.Check();
+            Modeling.ModelInspectorWorker.Check();
+            return 0;
+        }
         if (args is ["--review-game", var projectPath, var targetName])
         {
             try

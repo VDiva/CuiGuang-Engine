@@ -11,7 +11,7 @@ namespace CuiGuang.Editor;
 
 partial class Studio
 {
-    static StartupAsset CreateMaterialCheck()
+    static ProjectDatabase CreateMaterialProject()
     {
         var db = ProjectDatabase.Create(Path.GetFullPath($"work/check/Material-{Guid.NewGuid():N}"));
         string path = Path.Combine(db.AssetRoot, "金属 & 涂层.cgmat");
@@ -25,9 +25,58 @@ partial class Studio
         surface.Apply(block, id);
         world.Objects.Add(block);
         SceneFile.Save(world, Path.Combine(db.AssetRoot, "测试场景.cgs"));
-        string[] launch = [db.ProjectFile, "--edit-asset", path];
+        db.Refresh();
+        return db;
+    }
+
+    static StartupAsset CreateMaterialCheck()
+    {
+        var db = CreateMaterialProject();
+        string[] launch = [db.ProjectFile, "--edit-asset", db.Items.Single(i => i.Extension == ".cgmat").Path];
         if (TryForwardMaterial(launch)) throw new InvalidOperationException("测试项目重复。");
         return RequestedAsset(launch)!;
+    }
+
+    async Task CheckAssetHost()
+    {
+        var db = project!;
+        var file = db.Items.Single(a => a.Extension == ".cgmat");
+        var instance = db.Items.Single(a => a.Extension == ".cgmi");
+        void Request(string path) => OpenHostedAsset(System.Text.Json.JsonSerializer.Serialize(new { path }));
+        if (IsVisible || !AssetHostConnected || loadedScene != null || sceneRenderer != null || timer.IsRunning)
+            throw new InvalidOperationException("预热时不应显示窗口、启动渲染或加载场景。");
+        try { Request(db.ProjectFile); throw new InvalidOperationException("不应接受 Assets 之外的文件。"); }
+        catch (IOException) { }
+        Request(file.Path);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var first = activePage!;
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        WindowState = WindowState.Minimized;
+        Request(file.Path);
+        if (WindowState == WindowState.Minimized || !IsVisible || activePage != first || documents.Count != 1)
+            throw new InvalidOperationException("重复打开资源应还原并激活原窗口。");
+        Close();
+        if (IsVisible || timer.IsRunning || documentTimer.IsEnabled || projectBackups.IsEnabled || closingWorkspace)
+            throw new InvalidOperationException("关闭后应隐藏并暂停工作台。");
+        Request(file.Path);
+        if (activePage != first || !first.Frame.IsVisible || new System.Windows.Interop.WindowInteropHelper(this).Handle != hwnd)
+            throw new InvalidOperationException("重新打开资源未复用窗口或标签。");
+        ((GraphPanel)first.Page.Content).ReplaceGraph(GraphPanel.Patina());
+        Request(instance.Path);
+        Request(file.Path);
+        if (activePage != first || documents.Count != 2 || !first.Page.Dirty())
+            throw new InvalidOperationException("切换资源时丢失了编辑中的草稿。");
+        Close(); // --check simulates declining to save.
+        Request(file.Path);
+        if (activePage == first || activePage!.Page.Dirty() || loadedScene != null || sceneRenderer != null)
+            throw new InvalidOperationException("放弃的草稿不应被复用，也不应提前加载场景。");
+        Close();
+        var sheet = Path.Combine(db.AssetRoot, "资源 表.csv");
+        CreateSheetAsset(sheet);
+        Request(sheet);
+        if (activePage?.Asset?.Path != sheet || documents.Count != 3 || loadedScene != null || sceneRenderer != null)
+            throw new InvalidOperationException("工作台应在同一窗口打开新资源并延迟加载场景。");
+        assetHostProject = null;
     }
 
     async Task CheckMaterialStartup()

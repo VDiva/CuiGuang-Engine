@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.Core;
 
@@ -234,7 +235,7 @@ public sealed partial class PrefabAsset
             tree.Objects.RemoveAll(o => o.Parent == null && o.Source is World.Camera or World.Light);
         var prefab = new PrefabAsset(tree);
         prefab.Root.PrefabId = asset.Id;
-        using var file = File.OpenRead(asset.Path);
+        using var file = GameFiles.OpenRead(asset.Path);
         prefab.Root.PrefabRevision = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
         return prefab;
     }
@@ -655,7 +656,7 @@ public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness
 
     public static MaterialAsset Load(string path)
     {
-        using var file = File.OpenRead(path);
+        using var file = GameFiles.OpenRead(path);
         using var stream = new GZipStream(file, CompressionMode.Decompress);
         var result = JsonSerializer.Deserialize<MaterialAsset>(stream, Json);
         return result?.Validate() ?? throw new InvalidDataException("材质文件无效。");
@@ -665,12 +666,19 @@ public sealed record MaterialAsset(Vector4 Tint, float Metallic, float Roughness
     {
         if (Slots == null || Slots.Any(s => s.Key < 0 || s.Value == null
             || s.Value.Albedo?.Valid == false || s.Value.Normal?.Valid == false || s.Value.Orm?.Valid == false
-            || s.Value.GraphOrmSource?.Original?.Valid == false))
+            || s.Value.EmissionMap?.Valid == false || s.Value.GraphEmissionSource?.Original?.Valid == false
+            || s.Value.GraphNormalSource?.Original?.Valid == false || s.Value.GraphOrmSource?.Original?.Valid == false))
             throw new InvalidDataException("材质文件无效。");
+        foreach (var slot in Slots.Values){slot.Animation?.Validate();slot.Finish?.Validate();}
         if (Graphs == null || Graphs.Any(s => s.Key < 0 || s.Value == null)) throw new InvalidDataException("材质图无效。");
         if (OriginalAlbedo == null || OriginalAlbedo.Any(s => s.Key < 0 || s.Value?.Valid != true))
             throw new InvalidDataException("原始底色贴图无效。");
-        foreach (var graph in Graphs.Values) graph.Validate();
+        foreach (var (index, graph) in Graphs)
+        {
+            graph.Validate();
+            if (Slots.TryGetValue(index, out var slot))
+                slot.Shader = graph.UsesShader ? graph.CompileShader() : null;
+        }
         return this;
     }
 }

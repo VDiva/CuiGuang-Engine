@@ -1,5 +1,7 @@
 import {gamepads,setupControls} from "./controls.js";
 import {openSaves} from "./saves.js";
+import * as gameData from "./game-data.js";
+import {createParticlePass} from "./particles.js";
 const scene = document.querySelector("#scene"), hud = document.querySelector("#hud");
 const state = document.querySelector("#state"), ctx = hud.getContext("2d");
 const gl = scene.getContext("webgl2", {alpha:false, antialias:true});
@@ -58,26 +60,62 @@ function renderer(){
         layout(location=2) in vec4 color;
         layout(location=3) in vec2 uv;
         uniform mat4 viewProjection,world;
-        uniform vec4 tint,uvTransform;
-        uniform float emission;
+        uniform vec4 tint,uvTransform,motion;
         out vec4 shade; out vec2 tex;
+        out vec3 worldPosition,worldNormal;
         void main(){
-            gl_Position=viewProjection*world*vec4(pos,1.);
+            vec4 p=world*vec4(pos,1.);
+            gl_Position=viewProjection*p;
             gl_Position.z=gl_Position.z*2.-gl_Position.w;
-            vec3 n=normalize(transpose(inverse(mat3(world)))*normal);
-            float brightness=emission<0.?1.:.32+max(0.,dot(n,normalize(vec3(.5,1.,.45))))*.8+emission;
-            shade=color*tint; shade.rgb*=brightness;
-            tex=uv*uvTransform.xy+uvTransform.zw;
+            worldNormal=transpose(inverse(mat3(world)))*normal;
+            worldPosition=p.xyz;
+            shade=color*tint;
+            vec2 sourceUV=motion.z>.5?p.xz:uv;
+            vec2 d=sourceUV-.5;
+            tex=(sourceUV+d*motion.y+vec2(-d.y,d.x)*motion.x)*uvTransform.xy+uvTransform.zw;
         }`);
     shader(gl.FRAGMENT_SHADER,`#version 300 es
         precision highp float;
         in vec4 shade; in vec2 tex;
-        uniform sampler2D albedo;
+        in vec3 worldPosition,worldNormal;
+        uniform sampler2D albedo,emissionMap;
+        uniform vec4 motion,glow,eye;
+        uniform float emission;
         uniform bool useTexture;
         out vec4 frag;
+        float randomCell(vec2 p){
+            vec3 q=fract(p.xyx*.1031);
+            q+=dot(q,q.yzx+33.33);
+            return fract((q.x+q.y)*q.z);
+        }
+        float grain(vec2 p){
+            vec2 i=floor(p),f=smoothstep(vec2(0.),vec2(1.),fract(p));
+            return mix(mix(randomCell(i),randomCell(i+vec2(1.,0.)),f.x),
+                       mix(randomCell(i+vec2(0.,1.)),randomCell(i+1.),f.x),f.y);
+        }
         void main(){
             vec4 surface=useTexture?texture(albedo,tex):vec4(1.);
-            frag=surface*vec4(pow(max(shade.rgb,vec3(0.)),vec3(.454545)),shade.a);
+            float brightness=1.;
+            if(emission>=0.){
+                vec3 n=normalize(worldNormal);
+                float rim=0.;
+                if(glow.x>0.){
+                    // A flat quad can have the same incidence at every corner.
+                    vec3 view=normalize(eye.xyz-worldPosition);
+                    rim=pow(1.-clamp(dot(n,view),0.,1.),glow.y)*glow.x;
+                }
+                brightness=.32+max(0.,dot(n,normalize(vec3(.5,1.,.45))))*.8+
+                    (rim+emission*(1.-glow.w))*glow.z;
+            }
+            frag=surface*vec4(pow(max(shade.rgb*brightness,vec3(0.)),vec3(.454545)),shade.a);
+            if(glow.w>.5)frag.rgb+=texture(emissionMap,tex).rgb*emission*glow.z;
+            if(motion.w>0.){
+                float distanceToEdge=grain(tex*17.)*.73+grain(tex*55.)*.27-motion.w;
+                if(distanceToEdge<.00001)discard;
+                frag.rgb+=surface.rgb*3.*(1.-smoothstep(0.,.045,distanceToEdge));
+            }
+            if(eye.w<0.)frag.a=1.;
+            if(eye.w>0.){if(frag.a<eye.w)discard;frag.a=1.;}
             if(frag.a<.01)discard;
         }`);
     gl.linkProgram(prog);
@@ -87,9 +125,12 @@ function renderer(){
     const uniform = name=>gl.getUniformLocation(prog,name);
     const vp=uniform("viewProjection"),world=uniform("world"),tint=uniform("tint"),uv=uniform("uvTransform");
     const emission=uniform("emission"),use=uniform("useTexture");
+    const motion=uniform("motion"),glow=uniform("glow"),eye=uniform("eye");
+    gl.uniform1i(uniform("emissionMap"),1);
     const objects=new Map(), live=new Set(), decoder=new TextDecoder();
     const stage=document.createElement("canvas"), raster=stage.getContext("2d");
     const playing=new Map(), gains=[1,1,1,1];
+    let drawParticles;
     return bytes=>{
         const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
         let i=0;
@@ -100,13 +141,14 @@ function renderer(){
         const blob=()=>take(integer()), text=()=>decoder.decode(blob());
         live.clear();
         gl.viewport(0,0,scene.width,scene.height);
-        gl.uniformMatrix4fv(vp,false,vec(16));
+        const camera=vec(16);
+        gl.uniformMatrix4fv(vp,false,camera);
         gl.clearColor(...vec(4)); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
         ctx.clearRect(0,0,hud.width,hud.height);
         lock=!!integer();
         if(!lock && document.pointerLockElement===scene)document.exitPointerLock();
         for(let cmd=integer();cmd!==0;cmd=integer()){
-            if(cmd===1){
+            if(cmd===1||cmd===10){
                 let id=integer();
                 if(id<0){
                     id=-id;
@@ -149,6 +191,27 @@ function renderer(){
                 if(tid){live.add(tid);gl.bindTexture(gl.TEXTURE_2D,objects.get(tid).texture);}
                 gl.uniform1i(use,tid!==0);gl.uniformMatrix4fv(world,false,vec(16));
                 gl.uniform4fv(tint,vec(4));gl.uniform4fv(uv,vec(4));gl.uniform1f(emission,number());
+                if(cmd===10){
+                    gl.uniform4fv(motion,vec(4));gl.uniform4fv(glow,vec(4));gl.uniform4fv(eye,vec(4));
+                    let mid=integer();
+                    if(mid){
+                        gl.activeTexture(gl.TEXTURE1);
+                        if(mid<0){
+                            mid=-mid;
+                            const w=integer(),h=integer(),pixels=blob(),texture=gl.createTexture();
+                            gl.bindTexture(gl.TEXTURE_2D,texture);
+                            gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+                            for(let p=0;p<pixels.length;p+=4){const b=pixels[p];pixels[p]=pixels[p+2];pixels[p+2]=b;}
+                            gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+                            objects.set(mid,{texture});
+                        }
+                        live.add(mid);
+                        gl.bindTexture(gl.TEXTURE_2D,objects.get(mid).texture);
+                        gl.activeTexture(gl.TEXTURE0);
+                    }
+                }else{
+                    gl.uniform4f(motion,0,0,0,0);gl.uniform4f(glow,0,4,1,0);gl.uniform4f(eye,0,0,0,0);
+                }
                 gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_INT,0);
             }else if(cmd===2){
                 const w=integer(),h=integer(),pixels=take(w*h*4);
@@ -199,11 +262,37 @@ function renderer(){
             }else if(cmd===8){
                 for(let j=0;j<3;j++) gains[j]=number();
                 for(const voice of playing.values()) voice.mix();
+            }else if(cmd===9 || cmd===11){
+                const count=integer(), style=integer(), blend=integer(), atlas=vec(4), axisX=vec(3), axisZ=vec(3);
+                let detail,clock,mesh;
+                if(cmd===11){
+                    detail=vec(4);clock=vec(2);
+                    let mid=integer();
+                    if(mid<0){
+                        mid=-mid;
+                        objects.set(mid,{faces:vec(integer())});
+                    }
+                    if(mid){live.add(mid);mesh=objects.get(mid).faces;}
+                }
+                let tid=integer();
+                if(tid<0){
+                    tid=-tid;
+                    const w=integer(),h=integer(),pixels=blob(),texture=gl.createTexture();
+                    gl.bindTexture(gl.TEXTURE_2D,texture);
+                    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+                    for(let p=0;p<pixels.length;p+=4){let b=pixels[p];pixels[p]=pixels[p+2];pixels[p+2]=b;}
+                    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+                    objects.set(tid,{texture});
+                }
+                if(tid)live.add(tid);
+                drawParticles??=createParticlePass(gl);
+                drawParticles(camera,style,blend,atlas,axisX,axisZ,tid?objects.get(tid).texture:null,count,take(count*64),detail,clock,mesh);
+                gl.useProgram(prog);
             }else throw Error("无效的绘图指令 "+cmd);
         }
         for(const [id,item] of objects) if(!live.has(id)){
             if(item.texture)gl.deleteTexture(item.texture);
-            else{gl.deleteVertexArray(item.vao);gl.deleteBuffer(item.vb);gl.deleteBuffer(item.ib);}
+            else if(item.vao){gl.deleteVertexArray(item.vao);gl.deleteBuffer(item.vb);gl.deleteBuffer(item.ib);}
             objects.delete(id);
         }
     };
@@ -219,9 +308,10 @@ async function boot(){
     const {dotnet}=await import("./_framework/dotnet.js");
     const runtime=await dotnet.create();
     const {WebPlayer}=await runtime.getAssemblyExports("CuiGuang.WebPlayer.dll");
-    const archive=await fetch("game.zip");
+    runtime.setModuleImports("gameData",gameData);
+    const archive=await fetch("game.cgdata");
     if(!archive.ok) throw Error("找不到游戏数据");
-    const options=JSON.parse(WebPlayer.Prepare(new Uint8Array(await archive.arrayBuffer())));
+    const options=JSON.parse(await WebPlayer.Prepare(new Uint8Array(await archive.arrayBuffer())));
     runtime.setModuleImports("saves",await openSaves(options.ApplicationIdentifier));
     setupControls(options,down,id=>held.delete(id));
     document.title=WebPlayer.Start();

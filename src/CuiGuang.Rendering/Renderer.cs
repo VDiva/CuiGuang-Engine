@@ -57,6 +57,9 @@ public sealed partial class Renderer : IDisposable
         public Vector4 Tint, Material, ObjectFlags, Uv, RenderFlags, Grain, Transmission, Swell, Contact, OuterContact;
         public Vector4 BakeOrigin, BakeScale, ProbeAmbient;
         public Vector4 Toon, Shade, DeepShade;
+        public Vector4 Motion, Glow;
+        public LayerData Layer;
+        public Vector4 UvFlags;
     }
 
     private readonly ID3D11Device _device;
@@ -66,6 +69,7 @@ public sealed partial class Renderer : IDisposable
     private readonly ID3D11VertexShader _shadowBatchVS, _farShadowBatchVS;
     private readonly ID3D11VertexShader _skinVS, _skinShadowVS, _skinFarShadowVS;
     private readonly ID3D11PixelShader _mainPS, _shadowMaskPS, _reflectorPS, _skyPS, _postPS;
+    private ID3D11PixelShader? _singlePostPS;
     private readonly ID3D11VertexShader _weatherVS, _sprayVS;
     private readonly ID3D11PixelShader _weatherPS, _sprayPS;
     private readonly ID3D11InputLayout _layout;
@@ -73,10 +77,9 @@ public sealed partial class Renderer : IDisposable
     private readonly ID3D11DepthStencilState _normalDepth, _skyDepth, _transparentDepth;
     private readonly ID3D11BlendState _alphaBlend;
     private readonly ID3D11RasterizerState _solid, _doubleSided, _wireframe, _shadowRasterizer;
-    private readonly ShadowCascade _near, _farDepth;
-    private ShadowCascade _far;
+    private ShadowCascade _near, _farDepth, _far;
     private ShadowCascade? _farReflective;
-    private readonly ID3D11SamplerState _shadowSampler;
+    private readonly ID3D11SamplerState _shadowSampler, _wrapSampler, _clampSampler;
     private readonly ID3D11ShaderResourceView _white;
 
     private readonly Stack<IDisposable> _resources = new();
@@ -99,7 +102,10 @@ public sealed partial class Renderer : IDisposable
         ID3D11ShaderResourceView? Albedo, ID3D11ShaderResourceView? Normal, ID3D11ShaderResourceView? Orm,
         int Revision = 0, float Depth = 0, bool DoubleSided = false, int SortingOrder = 0,
         ID3D11ShaderResourceView? Disturbance = null, ID3D11ShaderResourceView? NearShore = null,
-        ID3D11ShaderResourceView? Lightmap = null, ID3D11ShaderResourceView? Probe = null);
+        ID3D11ShaderResourceView? Lightmap = null,
+        ID3D11ShaderResourceView? EmissionMap = null, Vector2[]? SecondaryUV = null,
+        ID3D11ShaderResourceView? HeightMap = null, ID3D11ShaderResourceView? DetailMap = null,
+        SurfaceShaderProgram? Graph = null);
     private readonly List<DrawCommand> _draws = new(), _transparent = new();
     private readonly Dictionary<Mesh, GpuMesh> _uploaded = new();
     private readonly List<Mesh> _unused = new();
@@ -108,7 +114,10 @@ public sealed partial class Renderer : IDisposable
     public string DeviceName { get; }
     public int TriangleCount { get; private set; }
     public int VisibleTriangleCount { get; private set; }
-    public uint Samples { get; }
+    /// <summary>Sample count of the current view. Performance settings take effect on the next draw.</summary>
+    public uint Samples { get; private set; }
+    public uint MaxSamples { get; }
+    private RenderPerformance _performanceMode;
     public bool IsSoftware { get; }
     public bool DeviceLost { get; private set; }
     public int DeviceRemovedReason { get; private set; }
@@ -144,7 +153,7 @@ public sealed partial class Renderer : IDisposable
             using var dxgi = _device.QueryInterface<IDXGIDevice>();
             using var adapter = dxgi.GetAdapter();
             DeviceName = IsSoftware ? "Microsoft WARP" : adapter.Description.Description.TrimEnd('\0', ' ');
-            Samples = !IsSoftware && _device.CheckMultisampleQualityLevels(SceneColorFormat, 4) > 0
+            MaxSamples = Samples = !IsSoftware && _device.CheckMultisampleQualityLevels(SceneColorFormat, 4) > 0
                 && _device.CheckMultisampleQualityLevels(_maskFormat, 4) > 0
                 && _device.CheckMultisampleQualityLevels(ToonMaskFormat, 4) > 0
                 && _device.CheckMultisampleQualityLevels(DepthFormat, 4) > 0 ? 4u : 1u;
@@ -154,6 +163,7 @@ public sealed partial class Renderer : IDisposable
             _mainVS = Own(_device.CreateVertexShader(vertexCode.Span));
             _batchVS = Own(_device.CreateVertexShader(Code("VSBatch").Span));
             _mainPS = Own(_device.CreatePixelShader(Code("PSMain").Span));
+            baseStats = ShaderStats(Code("PSMain").Span);
             _shadowMaskPS = Own(_device.CreatePixelShader(Code("PSShadowMask").Span));
             _reflectorPS = Own(_device.CreatePixelShader(Code("PSReflector").Span));
             _shadowVS = Own(_device.CreateVertexShader(Code("VSShadow").Span));
@@ -192,12 +202,6 @@ public sealed partial class Renderer : IDisposable
                 ViewDimension = ShaderResourceViewDimension.Buffer,
                 Buffer = new BufferShaderResourceView { FirstElement = 0, NumElements = BatchSize }
             }));
-            _context.VSSetShaderResource(11, _instanceView);
-            _context.VSSetConstantBuffer(0, _frameBuffer);
-            _context.PSSetConstantBuffer(0, _frameBuffer);
-            _context.VSSetConstantBuffer(1, _objectBuffer);
-            _context.PSSetConstantBuffer(1, _objectBuffer);
-            _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             _normalDepth = Own(_device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.All, ComparisonFunction.Less)));
             _skyDepth = Own(_device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.Zero, ComparisonFunction.LessEqual)));
             _transparentDepth = Own(_device.CreateDepthStencilState(new DepthStencilDescription(true, DepthWriteMask.Zero, ComparisonFunction.Less)));
@@ -247,20 +251,35 @@ public sealed partial class Renderer : IDisposable
             {
                 BorderColor = new Color4(1f, 1f, 1f, 1f)
             }));
-            _context.PSSetSampler(0, _shadowSampler);
             _white = Own(UploadTexture(_device, _context, [255, 255, 255, 255], 1, 1));
-            _context.PSSetSampler(1, Own(_device.CreateSamplerState(
-                new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Wrap))));
-            var clamp = Own(_device.CreateSamplerState(
+            _wrapSampler = Own(_device.CreateSamplerState(
+                new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Wrap)));
+            _clampSampler = Own(_device.CreateSamplerState(
                 new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp)));
-            _context.PSSetSampler(2, clamp);
-            _context.VSSetSampler(2, clamp);
+            BindViewState();
         }
         catch
         {
             Dispose();
             throw;
         }
+    }
+
+    // Bindings which persist across frames on a dedicated context. Captures
+    // also restore these when returning the immediate context to the main view.
+    private void BindViewState()
+    {
+        _context.VSSetShaderResource(11, _instanceView);
+        _context.VSSetConstantBuffer(0, _frameBuffer);
+        _context.PSSetConstantBuffer(0, _frameBuffer);
+        _context.VSSetConstantBuffer(1, _objectBuffer);
+        _context.PSSetConstantBuffer(1, _objectBuffer);
+        _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        _context.PSSetSampler(0, _shadowSampler);
+        _context.PSSetSampler(1, _wrapSampler);
+        _context.VSSetSampler(1, _wrapSampler);
+        _context.PSSetSampler(2, _clampSampler);
+        _context.VSSetSampler(2, _clampSampler);
     }
 
     private T Own<T>(T resource, bool sizeDependent = false) where T : IDisposable
@@ -278,6 +297,8 @@ public sealed partial class Renderer : IDisposable
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         ReleaseDeferred();
         while (_sizeResources.TryPop(out var previous)) previous.Dispose();
+        ResetPostTargets();
+        ResetScale();
         ResetClusterDepth();
         _mirrorTarget = null;
         uint w = (uint)width, h = (uint)height;
@@ -305,14 +326,18 @@ public sealed partial class Renderer : IDisposable
         _depthView = Own(_device.CreateShaderResourceView(_depthBuffer,
             new ShaderResourceViewDescription(srvType, Format.R32_Float, mipLevels: 1)), true);
         _resolved = Samples == 1 ? null : Own(_device.CreateTexture2D(new Texture2DDescription(SceneColorFormat,
-            w, h, mipLevels: 1, bindFlags: BindFlags.ShaderResource)), true);
+            w, h, mipLevels: 1, bindFlags: BindFlags.ShaderResource | BindFlags.RenderTarget)), true);
         _colorView = Own(_device.CreateShaderResourceView(_resolved ?? _color), true);
         _resolvedMask = Samples == 1 ? null : Own(_device.CreateTexture2D(new Texture2DDescription(_maskFormat,
             w, h, mipLevels: 1, bindFlags: BindFlags.ShaderResource)), true);
         _maskView = Own(_device.CreateShaderResourceView(_resolvedMask ?? _mask), true);
-        _postColor = Own(_device.CreateTexture2D(new Texture2DDescription(ColorFormat,
-            w, h, mipLevels: 1, bindFlags: BindFlags.RenderTarget)), true);
-        _postTarget = Own(_device.CreateRenderTargetView(_postColor), true);
+        if (_captureOnly) CreateCaptureOutput(w, h);
+        else
+        {
+            _postColor = Own(_device.CreateTexture2D(new Texture2DDescription(ColorFormat,
+                w, h, mipLevels: 1, bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource)), true);
+            _postTarget = Own(_device.CreateRenderTargetView(_postColor), true);
+        }
         ResizePostDepth(w, h);
         Array.Clear(_staging);
         _pixels = [];
@@ -336,6 +361,11 @@ public sealed partial class Renderer : IDisposable
 
     internal ID3D11RenderTargetView AcquireRenderTargetView(ID3D11Texture2D image, out bool ownsView)
     {
+        if (ReferenceEquals(image, _postColor))
+        {
+            ownsView = false;
+            return _postTarget;
+        }
         if (ReferenceEquals(image, _cachedTarget) && _cachedTargetRtv != null)
         {
             ownsView = false;
@@ -455,14 +485,36 @@ public sealed partial class Renderer : IDisposable
         public ID3D11Buffer Vertices { get; private set; } = null!;
         public ID3D11Buffer Indices { get; private set; } = null!;
         public int LastConventionalUse;
-        public readonly CachedBaseColor? BaseColorEntry;
-        public ID3D11ShaderResourceView? BaseColor => BaseColorEntry?.View;
+        private CachedBaseColor? _baseColor;
+        public ID3D11ShaderResourceView? BaseColor
+        {
+            get
+            {
+                if (_baseColor == null && Source.BaseColorBgra is { } pixels)
+                    _baseColor = _owner.AcquireBaseColor(pixels, Source.TextureWidth, Source.TextureHeight);
+                if (_baseColor != null) _baseColor.LastUsed = _owner._frameNumber;
+                return _baseColor?.View;
+            }
+        }
         public Vector3 Center, Extents;
         public bool HasVertexAlpha;
         // A separate one-byte stream preserves the native vertex layout, UVs
         // and vertex alpha. Allocate it only on a shared face/body skin draw.
         public ID3D11ShaderResourceView? HeadWeights;
         public int HeadWeightBytes;
+        Vector2[]? uvSource;
+        ID3D11ShaderResourceView? uvView;
+        public ID3D11ShaderResourceView SecondaryView(Vector2[] stream)
+        {
+            if (uvView!=null && ReferenceEquals(uvSource,stream)) return uvView;
+            using var buffer=_owner._device.CreateBuffer(stream,BindFlags.ShaderResource,ResourceUsage.Immutable);
+            var desc=View(stream.Length);
+            desc.Format=Format.R32G32_Float;
+            var next=_owner._device.CreateShaderResourceView(buffer,desc);
+            uvView?.Dispose();
+            uvSource=stream;
+            return uvView=next;
+        }
         public void PrepareHeadWeights(byte[] weights)
         {
             if (HeadWeights != null) return;
@@ -475,23 +527,22 @@ public sealed partial class Renderer : IDisposable
         public readonly uint IndexCount;
         public int LastUsed;
 
-        public GpuMesh(Renderer owner, Mesh mesh, bool animated = false, bool paged = false)
+        public GpuMesh(Renderer owner, Mesh mesh, bool animated = false)
         {
             _owner = owner;
+            Source = mesh;
             var device = owner._device;
             var context = owner._context;
             var binding = animated && mesh.Skin != null ? owner.AcquireBinding(mesh.Skin) : null;
             try
             {
+                // Static meshes only need CPU bounds until a view requests geometry.
                 if (animated)
                 {
                     Vertices = binding?.Vertices ?? device.CreateBuffer(checked((uint)mesh.VertexCount * (uint)Unsafe.SizeOf<Vertex>()),
                         BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
                     Indices = binding?.Indices ?? device.CreateBuffer(mesh.Indices, BindFlags.IndexBuffer, ResourceUsage.Immutable);
                 }
-                else if (!paged) UploadStatic(device, mesh);
-                if (mesh.BaseColorBgra is { } color)
-                    BaseColorEntry = owner.AcquireBaseColor(color, mesh.TextureWidth, mesh.TextureHeight);
                 if (binding != null) Skin = new SkinStream(device, binding);
                 HasVertexAlpha = binding?.HasVertexAlpha ?? Array.Exists(mesh.FrameVertices, v => v.Color.W < 1f);
                 if (animated) StreamPose(context, mesh);
@@ -502,7 +553,6 @@ public sealed partial class Renderer : IDisposable
                 Skin?.Dispose();
                 if (binding != null) owner.ReleaseBinding(binding);
                 else { Vertices?.Dispose(); Indices?.Dispose(); }
-                owner.ReleaseBaseColor(BaseColorEntry);
                 throw;
             }
             IndexCount = (uint)mesh.Indices.Length;
@@ -520,6 +570,10 @@ public sealed partial class Renderer : IDisposable
         // A shared mesh may still be used conventionally by a different object.
         public void ReleaseGeometry()
         {
+            uvView?.Dispose(); uvView=null; uvSource=null;
+            HeadWeights?.Dispose();
+            HeadWeights = null;
+            HeadWeightBytes = 0;
             ReleaseReduced();
             Vertices?.Dispose();
             Indices?.Dispose();
@@ -539,16 +593,32 @@ public sealed partial class Renderer : IDisposable
             Extents = (max - min) * .5f;
         }
 
+        // Bounds stay cached for objects in the scene even when all views cull them.
+        public void RetireInactive()
+        {
+            if (Indices != null && _owner._frameNumber - LastConventionalUse > ResourceEvictionFrames)
+                ReleaseGeometry();
+            if (_baseColor != null && _owner._frameNumber - _baseColor.LastUsed > ResourceEvictionFrames)
+            {
+                _owner.ReleaseBaseColor(_baseColor);
+                _baseColor = null;
+            }
+        }
+
         public void Dispose()
         {
-            HeadWeights?.Dispose();
             if (Skin != null)
             {
+                uvView?.Dispose(); uvView=null; uvSource=null;
+                HeadWeights?.Dispose();
                 Skin.Dispose();
                 _owner.ReleaseBinding(Skin.Binding);
             }
             else ReleaseGeometry();
-            _owner.ReleaseBaseColor(BaseColorEntry);
+            _owner.ReleaseBaseColor(_baseColor);
+            _baseColor = null;
+            // A disabled auxiliary view may still reference its old draw list.
+            Source = null!;
         }
     }
 
@@ -557,11 +627,10 @@ public sealed partial class Renderer : IDisposable
         GpuMesh? gpu;
         if (stream) gpu = StreamMesh(obj, index, mesh);
         else if (!_uploaded.TryGetValue(mesh, out gpu))
-            _uploaded.Add(mesh, gpu = new GpuMesh(this, mesh, paged: paged));
-        if (!paged) gpu.LastConventionalUse = _frameNumber;
-        else if (gpu.Indices != null && _frameNumber - gpu.LastConventionalUse > 1) gpu.ReleaseGeometry();
+            _uploaded.Add(mesh, gpu = new GpuMesh(this, mesh));
+        if (paged && gpu.Indices != null && _frameNumber - gpu.LastConventionalUse > 1) gpu.ReleaseGeometry();
         gpu.LastUsed = _frameNumber;
-        if (gpu.BaseColorEntry != null) gpu.BaseColorEntry.LastUsed = _frameNumber;
+        if (stream) _ = gpu.BaseColor; // Keep active animation streams warm even when culled.
         return gpu;
     }
 
@@ -585,15 +654,18 @@ public sealed partial class Renderer : IDisposable
             bool paged = CanCluster(actor, mesh, lod, animated, material, ResolveSurface(mesh.Material, material));
             if (paged) _ = VirtualGeometry.PrepareAsync(mesh);
             var gpu = PrepareMesh(actor, i, mesh, animated || mesh.Skin != null, paged);
+            _ = gpu.BaseColor;
+            if (!paged) gpu.Geometry(0);
             if (!paged && lod != null)
             {
-                gpu.Geometry(_device, mesh, 1);
-                gpu.Geometry(_device, mesh, 2);
+                gpu.Geometry(1);
+                gpu.Geometry(2);
             }
             if (!actor.MaterialSlots.TryGetValue(i, out var slot)) continue;
             MapTexture(slot.Albedo, srgb: true);
             MapTexture(slot.Normal);
             MapTexture(slot.Orm);
+            MapTexture(slot.EmissionMap);
         }
         return end;
     }
@@ -601,6 +673,7 @@ public sealed partial class Renderer : IDisposable
     private void PrepareDraws(Scene scene, RenderFrame input, RenderPipelineAsset asset, ref FrameData frame)
     {
         _frameNumber++;
+        _surfaceTime = MathF.Max(0, input.Time);
         BeginClusterFrame();
         _draws.Clear();
         _transparent.Clear();
@@ -609,6 +682,7 @@ public sealed partial class Renderer : IDisposable
         _heads.Clear();
         _shadowHeads.Clear();
         BeginLighting(scene, input, asset.Preset, ref frame);
+        PrepareQuality(scene, input, asset, ref frame);
         bool lit = input.ViewMode == SceneViewMode.Lit;
         if (lit && asset.Weather) PrepareWeather(scene, input, ref frame);
         // Cel lighting uses the shadow depth, but never gathers diffuse bounce.
@@ -623,6 +697,9 @@ public sealed partial class Renderer : IDisposable
         TriangleCount = 0;
         int activeAnimated = 0;
         _ropeCount = 0;
+        _visuals.Clear();
+        _pointSprites = input.Projection.M44 == 1 &&
+            _frameCamera?.Get<PixelPerfectCameraComponent>() is { PointFiltering:true };
         GpuSkinnedMeshCount = 0;
         var renderWorld = renderWorlds.GetValue(scene, static _ => new RenderWorld());
         var entities = renderWorld.Sync(scene, out transformUpdates, out normalUpdates);
@@ -631,6 +708,7 @@ public sealed partial class Renderer : IDisposable
         {
             ref readonly var entity = ref entities[row];
             var obj = entity.Owner;
+            if ((input.CullingMask & (1 << obj.Layer)) == 0) continue;
             var lod = entity.Lod;
             int graphicIndex = 0;
             foreach (var component in renderWorld.Extras(in entity))
@@ -638,16 +716,22 @@ public sealed partial class Renderer : IDisposable
                 if (component is LocalLightComponent light)
                 {
                     var spot = light as SpotLightComponent;
-                    AddLight(obj.World, input.CameraPosition, light.Color, light.Intensity, light.Range,
-                        spot?.InnerAngle ?? 0, spot?.OuterAngle ?? 0, light.CastShadows);
+                    AddLight(obj, input.CameraPosition, light.Color, light.Intensity, light.Range,
+                        spot?.InnerAngle ?? 0, spot?.OuterAngle ?? 0, light.CastShadows, light as RectLightComponent,
+                        spot == null ? null : Atlas(input.AssetRoot,spot.CookiePath) ?? spot.Cookie);
                 }
                 else if (component is LightComponent { Kind: LightKind.Point or LightKind.Spot } local)
-                    AddLight(obj.World, input.CameraPosition, local.Color, local.Intensity, local.Range,
-                        local.InnerAngle, local.Kind == LightKind.Spot ? local.OuterAngle : 0, local.CastShadows);
+                    AddLight(obj, input.CameraPosition, local.Color, local.Intensity, local.Range,
+                        local.InnerAngle, local.Kind == LightKind.Spot ? local.OuterAngle : 0, local.CastShadows, null,
+                        local.Kind == LightKind.Spot ? Atlas(input.AssetRoot,local.CookiePath) ?? local.Cookie : null);
+                else if (component is LightVolumeComponent region && region.ValidSize && region.Strength > 0)
+                    _lightRegions.Add((obj.WorldPosition,region,_lightRegions.Count));
                 if (component is RopeComponent rope)
                     QueueRope(scene, obj, rope);
                 if (component is Graphic2DComponent graphic)
                     QueueGraphic2D(obj, graphic, graphicIndex++, input.AssetRoot);
+                if (component is VisualComponent visual)
+                    _visuals.Add((obj, visual, graphicIndex++));
             }
             ref readonly var transform = ref renderWorld.Transform(row);
             if (!entity.DrawMesh || !transform.Invertible) continue;
@@ -672,7 +756,7 @@ public sealed partial class Renderer : IDisposable
                 }
                 // A cluster page remaps vertex IDs. Keep the original indices
                 // when a separate head-weight stream is read by the Toon VS.
-                var clusters = (_maskFormat != ToonMaskFormat || mesh.ToonHeadWeights == null) &&
+                var clusters = slot?.Shader == null && slot?.SecondaryUV == null && (_maskFormat != ToonMaskFormat || mesh.ToonHeadWeights == null) &&
                     CanCluster(obj, mesh, lod, stream, slot, model) ? ReadyClusters(mesh) : null;
                 var gpu = PrepareMesh(obj, index, mesh, stream, clusters != null);
                 if (stream) activeAnimated++;
@@ -685,13 +769,19 @@ public sealed partial class Renderer : IDisposable
             }
         }
         AnimatedMeshCount = activeAnimated;
+        PrepareVisuals(input, frame.ViewProjection, passes);
+        QueueParticleLights(input);
         FinalizeLights(ref frame, lit && input.Shadows);
         if (_itemCount < previousCount) Array.Clear(_items, _itemCount, previousCount - _itemCount);
-        CollectDraws(scene, input, lit && asset.WaterReflections, ref frame);
+        CollectDraws(scene, input, lit && asset.WaterReflections && asset.PerformanceMode != RenderPerformance.Performance, ref frame);
         RetireWaterPatches();
         foreach (var (mesh, gpu) in _uploaded)
         {
-            if (_frameNumber - gpu.LastUsed <= ResourceEvictionFrames) continue;
+            if (_frameNumber - gpu.LastUsed <= ResourceEvictionFrames)
+            {
+                gpu.RetireInactive();
+                continue;
+            }
             gpu.Dispose();
             _unused.Add(mesh);
         }
@@ -737,7 +827,13 @@ public sealed partial class Renderer : IDisposable
             _context.PSSetShaderResource(18, draw.NearShore!);
         }
         if (draw.Lightmap != null) _context.PSSetShaderResource(25, draw.Lightmap);
-        if (draw.Probe != null) _context.PSSetShaderResource(26, draw.Probe);
+        if (draw.EmissionMap != null) _context.PSSetShaderResource(28, draw.EmissionMap);
+        if (draw.HeightMap != null) _context.PSSetShaderResource(72, draw.HeightMap);
+        if (draw.DetailMap != null) _context.PSSetShaderResource(73, draw.DetailMap);
+        if (shadow == null && draw.SecondaryUV != null)
+            _context.VSSetShaderResource(71,draw.Mesh.SecondaryView(draw.SecondaryUV));
+        if (draw.Data.Layer.Display.X > 0 && shadow == null)
+            _context.PSSetShaderResource(70, _captureTargets[(int)draw.Data.Layer.Display.X - 1].View!);
         if (shadow == null && draw.Data.Toon.X == (float)ToonMaterialKind.Skin)
             _context.VSSetShaderResource(27, draw.Mesh.HeadWeights!);
         _context.UpdateSubresource(draw.Data, _objectBuffer);
@@ -746,10 +842,13 @@ public sealed partial class Renderer : IDisposable
             _context.IASetVertexBuffer(0, _boundVertices = vertices, (uint)Unsafe.SizeOf<Vertex>());
         if (_boundIndices != draw.Geometry.Buffer)
             _context.IASetIndexBuffer(_boundIndices = draw.Geometry.Buffer, Format.R32_UInt, 0);
+        var graph = shadow == null && draw.Graph != null && !DisplacedWater(draw) ? draw.Graph : null;
+        if (writingGBuffer && shadow == null) BindGeometryShader(draw);
+        var live = graph == null ? null : BindGraph(graph, draw.Mesh.Skin != null, instances > 1);
         if (draw.Mesh.Skin is { } skin)
         {
             // Pose streams are keyed by (owner, mesh index), so a skin is never instanced.
-            _context.VSSetShader(shadow == null ? _skinVS :
+            _context.VSSetShader(shadow == null ? live?.Vertex ?? _skinVS :
                 ReferenceEquals(shadow, _shadowVS) ? _skinShadowVS : _skinFarShadowVS);
             _context.VSSetShaderResource(12, skin.Influences);
             _context.VSSetShaderResource(13, skin.Palette);
@@ -761,6 +860,11 @@ public sealed partial class Renderer : IDisposable
         else if (indirect != null) _context.DrawIndexedInstancedIndirect(indirect, 0);
         else if (instances > 1) _context.DrawIndexedInstanced(draw.Geometry.Count, (uint)instances, draw.Geometry.Start, 0, 0);
         else _context.DrawIndexed(draw.Geometry.Count, draw.Geometry.Start, 0);
+        if (live != null)
+        {
+            _context.PSSetShader(writingGBuffer ? _geometryPS! : _mainPS);
+            if (live.Vertex != null) _context.VSSetShader(instances > 1 ? _batchVS : _mainVS);
+        }
     }
 
     private void DrawShadowMap(ShadowCascade cascade, Matrix4x4 light, ID3D11VertexShader shader)
@@ -791,12 +895,16 @@ public sealed partial class Renderer : IDisposable
     {
         // Only Toon needs the extra channels for the hair and face masks.
         var maskFormat = asset.Preset == RenderPipelinePreset.Toon ? ToonMaskFormat : Format.R8G8_UNorm;
-        if (_width == 0 || _width != frame.Width || _height != frame.Height || _maskFormat != maskFormat)
+        uint samples = asset.PerformanceMode == RenderPerformance.Quality ? MaxSamples : 1u;
+        if (asset.PerformanceMode != _performanceMode) _viewKey = null;
+        _performanceMode = asset.PerformanceMode;
+        if (_resizeOutput || _width == 0 || _width != frame.Width || _height != frame.Height || _maskFormat != maskFormat || Samples != samples)
         {
+            Samples = samples;
             _maskFormat = maskFormat;
             Resize(frame.Width, frame.Height);
         }
-        var vp = frame.View * frame.Projection;
+        var vp = PreparePostVolumes(scene, frame, asset, frame.View * frame.Projection);
         if (!Matrix4x4.Invert(vp, out var inverse)) throw new ArgumentException("Singular view-projection matrix.");
         var sun = frame.SunDirection.LengthSquared() > 1e-8f ? Vector3.Normalize(frame.SunDirection) : Vector3.UnitY;
         constants = new FrameData
@@ -808,7 +916,7 @@ public sealed partial class Renderer : IDisposable
             SunIntensity = new Vector4(sun, frame.SunIntensity),
             WaterMirror = new(0, 0, 1f / _width, 1f / _height),
             ViewMode = new((float)frame.ViewMode, frame.TransparentBackground ? 1 : 0, Math.Clamp(frame.ToonOutlineWidth,1,4), 0),
-            Flags = new Vector4(1f / ShadowSize, frame.Shadows && frame.ViewMode == SceneViewMode.Lit ? 1 : 0,
+            Flags = new Vector4(1f / ShadowSize, frame.Shadows && frame.ViewMode is SceneViewMode.Lit or SceneViewMode.ShadowCascades ? 1 : 0,
                 frame.Grid ? 1 : 0, (float)_width / _height)
         };
         _bakedSun = sun;
@@ -836,6 +944,10 @@ public sealed partial class Renderer : IDisposable
 
     private void BeginScene(RenderFrame frame)
     {
+        GraphCompileError = null;
+        CompilingSurface = false;
+        (SurfacePixelInstructions,SurfaceTextureInstructions) = baseStats;
+        writingGBuffer = false;
         _context.OMSetRenderTargets(_sceneTargets, _depth);
         _context.ClearRenderTargetView(_target, new Color4(0f, 0f, 0f, 1f));
         _context.ClearRenderTargetView(_maskTarget, new Color4(0f, 0f, 0f, 0f));
@@ -875,7 +987,7 @@ public sealed partial class Renderer : IDisposable
     private void DrawTransparent(RenderFrame frame, out ID3D11DepthStencilView? waves, out bool capturedDepth)
     {
         // Transparent 3D geometry blends over opaque + sky with read-only depth testing.
-        MarkGpu(2);
+        MarkGpu(5);
         waves = null;
         capturedDepth = frame.ViewMode == SceneViewMode.Lit && !frame.Wireframe && frame.Time >= -5 &&
             PrepareWaterBackground(out waves);
@@ -910,7 +1022,8 @@ public sealed partial class Renderer : IDisposable
 
     private void ResolveScene(in FrameData constants, bool needDepth, ID3D11DepthStencilView? waves, bool capturedDepth)
     {
-        MarkGpu(3);
+        UnbindVisualMaps();
+        MarkGpu(6);
         if (constants.WaterMirror.Y > 0) _context.PSSetShaderResource(15, null!);
         if (profile != RenderProfile.Standard) _context.PSSetShaderResource(8, null!);
         if (LocalShadowFaces != 0) _context.PSSetShaderResource(14, null!);
@@ -918,8 +1031,12 @@ public sealed partial class Renderer : IDisposable
         if (_far.Reflective) _context.PSSetShaderResource(20, null!);
         for (uint i = 0; i <= 7; i++) _context.PSSetShaderResource(i, null!);
         _context.PSSetShaderResource(25, null!);
-        _context.PSSetShaderResource(26, null!);
+        _context.PSSetShaderResource(28, null!);
+        _context.PSSetShaderResource(70, null!);
+        _context.PSSetShaderResource(72, null!);
+        _context.PSSetShaderResource(73, null!);
         _context.VSSetShaderResource(27, null!);
+        _context.VSSetShaderResource(71, null!);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         if (_resolved != null) _context.ResolveSubresource(_resolved, 0, _color, 0, SceneColorFormat);
         if (_resolvedMask != null) _context.ResolveSubresource(_resolvedMask, 0, _mask, 0, _maskFormat);
@@ -946,22 +1063,27 @@ public sealed partial class Renderer : IDisposable
             constants.Lens.Z = 1;
             _context.UpdateSubresource(constants, _frameBuffer);
         }
-        _context.OMSetRenderTargets(_postTarget);
-        _context.PSSetShaderResource(2, _colorView);
+        var postSource = PreparePostEffects(in constants, effects);
+        _context.OMSetRenderTargets(_finishPost ? _finishSource!.Target : _postTarget);
+        _context.PSSetShaderResource(2, postSource);
         _context.PSSetShaderResource(3, _postDepthView);
         // Cel ink resolves coverage per opaque sample. With a single sample
         // PostDepth already holds that depth unless it includes displaced water.
         bool inkDepth = effects && constants.PipelineStyle.Z > 0 && (Samples > 1 || constants.PipelineStyle.W > 0);
         if (inkDepth) _context.PSSetShaderResource(9, _depthView);
         _context.PSSetShaderResource(10, _maskView);
-        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(0, _near.Resource);
-        _context.PSSetShader(_postPS);
+        bool postShadow = profile != RenderProfile.Standard || (ActiveFogVolumes > 0 && constants.Flags.Y > 0);
+        if (postShadow) _context.PSSetShaderResource(0, _near.Resource);
+        var post = Samples == MaxSamples ? _postPS :
+            _singlePostPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSPost",profile,1).Span));
+        _context.PSSetShader(post);
         _context.Draw(3, 0);
-        if (profile != RenderProfile.Standard) _context.PSSetShaderResource(0, null!);
+        if (postShadow) _context.PSSetShaderResource(0, null!);
         _context.PSSetShaderResource(2, null!);
         _context.PSSetShaderResource(3, null!);
         if (inkDepth) _context.PSSetShaderResource(9, null!);
         _context.PSSetShaderResource(10, null!);
+        FinishPostEffects();
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
     }
 
@@ -970,10 +1092,14 @@ public sealed partial class Renderer : IDisposable
         if (_disposed) return;
         if (_drawing) throw new InvalidOperationException("不能在绘制过程中释放渲染器。");
         _disposed = true;
+        foreach (var target in _captureTargets) target.Dispose();
+        foreach (var shader in graphCache.Values) shader.Dispose();
+        graphCache.Clear();
+        _captureTargets.Clear();
         DiscardPending();
         _cachedTarget = null;
         _cachedTargetRtv = null;
-        _context?.ClearState();
+        if (!_captureOnly) _context?.ClearState();
         _passCommands?.Dispose();
         _graph = null;
         ReleaseDeferred();

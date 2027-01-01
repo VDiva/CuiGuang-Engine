@@ -98,12 +98,57 @@ public sealed record SurfaceSettings
         model == SurfaceModel.Foliage ? new(2.24f, 1.25f, .42f) : Vector3.Zero;
 }
 
+/// <summary>Time is measured in seconds. Scroll is UVs per second, Rotation is turns per second.</summary>
+public sealed record SurfaceAnimation(Vector2 Scroll, float Rotation = 0, float Fresnel = 0,
+    float FresnelPower = 4, bool WorldXZ = false, float PulseHz = 0, float Dissolve = 0)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PlayKit.Effects.ParticleMaterialResponse? Particles { get; init; }
+
+    public void Validate()
+    {
+        Particles?.Validate();
+        if (!(MathF.Abs(Scroll.X) <= 100 && MathF.Abs(Scroll.Y) <= 100 && MathF.Abs(Rotation) <= 100
+            && Fresnel is >= 0 and <= 16 && FresnelPower is >= .1f and <= 32
+            && PulseHz is >= 0 and <= 100 && Dissolve is >= 0 and <= 1))
+            throw new InvalidDataException("动态表面参数超出范围或不是有限数值。");
+    }
+}
+
+/// <summary>Optional finish saved with a slot. A scene object's explicit layered component takes priority.</summary>
+public sealed record MaterialFinish(float ClearCoat=0, float CoatRoughness=.17f,float Sheen=0,
+    float Anisotropy=0,float Subsurface=0,float HeightScale=0,float Wetness=0,float Snow=0,
+    TextureMap? Height=null)
+{
+    public void Validate()
+    {
+        if(ClearCoat is not (>=0 and <=1) || CoatRoughness is not (>=.06f and <=1) ||
+            Sheen is not (>=0 and <=1) || Anisotropy is not (>=-.95f and <=.95f) ||
+            Subsurface is not (>=0 and <=1) || HeightScale is not (>=0 and <=.1f) ||
+            Snow is not (>=0 and <=1) || Wetness is not (>=0 and <=1) || Height?.Valid==false)
+            throw new InvalidDataException("材质涂层参数或视差高度图无效。");
+    }
+}
+
 public sealed class MaterialSlot
 {
+    // Generated only from the validated graph. Do not accept HLSL from serialized scenes.
+    [JsonIgnore] public SurfaceShaderProgram? Shader { get; set; }
+    // Optional second stream keeps Vertex compatible with native buffers. Treat as immutable like maps.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Vector2[]? SecondaryUV { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public SecondaryMaps UseSecondaryUV { get; set; }
+
+    [Flags] public enum SecondaryMaps { None=0, Normal=1, Occlusion=2, MetallicRoughness=4, Emissive=8 }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SurfaceAnimation? Animation { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ToonSettings? Toon { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public SurfaceSettings? Surface { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MaterialFinish? Finish { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public MaterialAlphaMode AlphaMode { get; set; }
     float alphaCutoff = .5f;
@@ -122,7 +167,26 @@ public sealed class MaterialSlot
     public Vector2 Tiling { get; set; } = Vector2.One;
     public Vector2 Offset { get; set; }
     public TextureMap? Albedo { get; set; }
-    public TextureMap? Normal { get; set; }
+    TextureMap? normal, emissionMap;
+    public TextureMap? Normal
+    {
+        get => normal;
+        set
+        {
+            if (normal != null && !ReferenceEquals(normal, value)) GraphNormalSource = null;
+            normal = value;
+        }
+    }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TextureMap? EmissionMap
+    {
+        get => emissionMap;
+        set
+        {
+            if (emissionMap != null && !ReferenceEquals(emissionMap, value)) GraphEmissionSource = null;
+            emissionMap = value;
+        }
+    }
     TextureMap? orm;
     public TextureMap? Orm // R occlusion, G roughness, B metallic, all linear.
     {
@@ -140,6 +204,10 @@ public sealed class MaterialSlot
     internal sealed record OrmSource(TextureMap? Original);
     [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     internal OrmSource? GraphOrmSource { get; set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal OrmSource? GraphNormalSource { get; set; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal OrmSource? GraphEmissionSource { get; set; }
     public MaterialSlot Clone() => (MaterialSlot)MemberwiseClone();
 
     // Same shallow copy as Clone, including immutable textures and the graph's
@@ -148,6 +216,7 @@ public sealed class MaterialSlot
     {
         Toon = source.Toon;
         Surface = source.Surface;
+        Finish = source.Finish;
         AlphaMode = source.AlphaMode;
         alphaCutoff = source.alphaCutoff;
         DoubleSided = source.DoubleSided;
@@ -159,7 +228,14 @@ public sealed class MaterialSlot
         Tiling = source.Tiling;
         Offset = source.Offset;
         Albedo = source.Albedo;
-        Normal = source.Normal;
+        Animation = source.Animation;
+        Shader = source.Shader;
+        SecondaryUV = source.SecondaryUV;
+        UseSecondaryUV = source.UseSecondaryUV;
+        normal = source.normal;
+        emissionMap = source.emissionMap;
+        GraphNormalSource = source.GraphNormalSource;
+        GraphEmissionSource = source.GraphEmissionSource;
         orm = source.orm;
         GraphOrmSource = source.GraphOrmSource;
     }
@@ -168,6 +244,13 @@ public sealed class MaterialSlot
 public partial class GameObject
 {
     private Dictionary<int, MaterialSlot> slots = new();
+    internal void RestoreSurfaceShaders()
+    {
+        if (Components.OfType<MaterialGraphComponent>().FirstOrDefault() is not { Graphs: { } graphs }) return;
+        foreach (var (i,graph) in graphs)
+            if (MaterialSlots.TryGetValue(i,out var slot) && graph != null && graph.UsesShader)
+                slot.Shader = graph.CompileShader();
+    }
     public Dictionary<int, MaterialSlot> MaterialSlots
     {
         get => slots;
@@ -195,6 +278,9 @@ public sealed class PointLightComponent : LocalLightComponent { }
 
 public sealed class SpotLightComponent : LocalLightComponent
 {
+    public string CookiePath { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TextureMap? Cookie { get; set; }
     // The cone faces the object's local -Z. Angles describe the full opening.
     public float InnerAngle { get; set; } = 24;
     public float OuterAngle { get; set; } = 50;

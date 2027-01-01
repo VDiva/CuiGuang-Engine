@@ -156,18 +156,23 @@ internal static partial class ModelFiles
             prim.IndexAccessor = glb.CreateAccessor();
             prim.IndexAccessor.SetIndexData(View(indices), 0, indices.Length, IndexEncodingType.UNSIGNED_INT);
             if (doc.Bones.Count == 0) continue;
-            var ids = new ushort[vertices.Length * 4];
-            var weights = new Vector4[vertices.Length];
-            for (int i = 0; i < weights.Length; i++)
+            int sets = vertices.Any(i => doc.Weights[i].Count > 4) ? 2 : 1;
+            for (int set = 0; set < sets; set++)
             {
-                var w = doc.Weights[vertices[i]];
-                ids[i*4] = checked((ushort)w.Joint0);
-                ids[i*4+1] = checked((ushort)w.Joint1);
-                float a = w.Joint0 == w.Joint1 ? 1 : w.Weight0;
-                weights[i] = new(a, 1-a, 0, 0);
+                var ids = new ushort[vertices.Length * 4];
+                var weights = new Vector4[vertices.Length];
+                for (int i = 0; i < weights.Length; i++)
+                {
+                    var w = doc.Weights[vertices[i]];
+                    for (int j = 0; j < 4 && set * 4 + j < w.Count; j++)
+                    {
+                        ids[i*4+j] = checked((ushort)w.Joint(set * 4 + j));
+                        weights[i][j] = w.Weight(set * 4 + j);
+                    }
+                }
+                Attribute("JOINTS_" + set, ids, DimensionType.VEC4, EncodingType.UNSIGNED_SHORT);
+                Attribute("WEIGHTS_" + set, weights, DimensionType.VEC4);
             }
-            Attribute("JOINTS_0", ids, DimensionType.VEC4, EncodingType.UNSIGNED_SHORT);
-            Attribute("WEIGHTS_0", weights, DimensionType.VEC4);
         }
         if (groups.Length > 1)
         {
@@ -179,10 +184,16 @@ internal static partial class ModelFiles
         }
     }
 
-    static ModelRoot BuildGlb(ModelDocument doc)
+    internal static ModelRoot BuildGlb(ModelDocument doc)
     {
         var glb = ModelRoot.CreateModel();
-        glb.Extras = new JsonObject { ["cuiguangFps"] = doc.Fps };
+        // Keep the original global frame rate for older readers. Selection in the
+        // editor must not change the exported order or any clip's time base.
+        var actions = doc.Clips.Where(action => action.Keys.Count > 0).ToArray();
+        glb.Extras = new JsonObject { ["cuiguangFps"] = (actions.FirstOrDefault() ?? doc.Clips[0]).Fps };
+        doc.Physics.Write(glb);
+        if (doc.Poses.Count > 0)
+            glb.Extras["cuiguangPoses"] = System.Text.Json.JsonSerializer.SerializeToNode(doc.Poses, TimelineJson);
         var scene = glb.UseScene(0);
         var shape = scene.CreateNode();
         shape.Mesh = glb.CreateMesh();
@@ -191,14 +202,14 @@ internal static partial class ModelFiles
 
         var rig = scene.CreateNode();
         var joints = new Node[doc.Bones.Count];
+        var offsets = doc.BindOffsets();
         Node Joint(int i)
         {
             if (joints[i] != null) return joints[i];
             var bone = doc.Bones[i];
             var parent = bone.Parent < 0 ? rig : Joint(bone.Parent);
-            var delta = bone.Head - (bone.Parent < 0 ? Vector3.Zero : doc.Bones[bone.Parent].Head);
             var joint = parent.CreateNode(bone.Name);
-            joint.LocalTransform = new SharpGLTF.Transforms.AffineTransform(Vector3.One, Quaternion.Identity, delta);
+            joint.LocalTransform = new SharpGLTF.Transforms.AffineTransform(bone.RestScale, bone.RestRotation, offsets[i]);
             joint.Extras = new JsonObject { ["cuiguangTail"] = new JsonArray(bone.Tail.X, bone.Tail.Y, bone.Tail.Z) };
             return joints[i] = joint;
         }
@@ -206,12 +217,23 @@ internal static partial class ModelFiles
         var skin = glb.CreateSkin();
         skin.BindJoints(Matrix4x4.Identity, joints);
         shape.Skin = skin;
-        if (doc.Keys.Count > 0)
+        foreach (var action in actions)
         {
-            var clip = glb.CreateAnimation("Action");
-            for (int i = 0; i < joints.Length; i++)
-                clip.CreateRotationChannel(joints[i],
-                    doc.Keys.ToDictionary(k => (float)k.Key / doc.Fps, k => Quaternion.Normalize(k.Value[i])), true);
+            var clip = glb.CreateAnimation(action.Name);
+            int last = action.Keys.Keys.Last();
+            int end = Math.Max(1, action.TimelineEnd ?? Math.Max(last, Math.Max(
+                action.Events.Select(e => e.Frame).DefaultIfEmpty().Max(),
+                action.Expressions.Values.Select(c => c.Keys.LastOrDefault()).DefaultIfEmpty().Max())));
+            var settings = new JsonObject { ["cuiguangFps"] = action.Fps, ["cuiguangEndFrame"] = end };
+            if (action.Events.Count > 0)
+                settings["cuiguangEvents"] = System.Text.Json.JsonSerializer.SerializeToNode(action.Events.OrderBy(e => e.Frame), TimelineJson);
+            if (action.Expressions.Count > 0)
+                settings["cuiguangExpressions"] = System.Text.Json.JsonSerializer.SerializeToNode(action.Expressions, TimelineJson);
+            // glTF derives the duration from the last key. Hold the final pose
+            // through the requested playback range without adding editor keys.
+            if (end > last) settings["cuiguangHoldFrom"] = last;
+            clip.Extras = settings;
+            WriteKeys(clip, action, joints, last, end);
         }
         return glb;
     }

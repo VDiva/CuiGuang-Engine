@@ -13,10 +13,10 @@ pub fn apply_op(path: &Path) -> Option<&'static str> {
         "cgmat" | "cgmi" => "material",
         "cgfx" => "effect",
         "cg2d" => "stage2d",
-        "cgclip" | "cgstate" | "cganim" | "cgbp" | "cgtimeline" | "cgui" | "cgworld"
+        "cgvolume" | "cgclip" | "cgstate" | "cganim" | "cgbp" | "cgtimeline" | "cgui" | "cgworld"
         | "cgbt" | "cgbb" | "cgdialogue" | "cgquest" | "cgskill" | "cgtable" => "applyAsset",
         "cs" => "attachScript",
-        "obj" | "glb" | "gltf" => "import",
+        "obj" | "glb" | "gltf" | "fbx" | "cgmodel" => "import",
         _ => return None,
     })
 }
@@ -49,6 +49,10 @@ impl Studio {
     }
 
     pub fn place_asset(&mut self, path: &Path, point: Point<Pixels>, ctrl: bool, commit: bool) {
+        self.place_part(path, None, point, ctrl, commit);
+    }
+
+    pub fn place_part(&mut self, path: &Path, part: Option<&model_inspector::Part>, point: Point<Pixels>, ctrl: bool, commit: bool) {
         let Some([x, y]) = viewport_point(self.viewport.bounds.get(), point).filter(|_| {
             self.has_frame && !self.loading && !self.saving && !self.session.busy
                 && !self.session.game && !self.session.playing && self.benchmark.is_none()
@@ -59,7 +63,7 @@ impl Studio {
         };
         let step = self.snap_steps(ctrl)[0];
         let op = if commit { "placeAsset" } else { "previewPlacement" };
-        let message = json!({"op":op, "path":path, "x":x, "y":y, "snap":step});
+        let message = json!({"op":op, "path":path, "part":part, "x":x, "y":y, "snap":step});
         self.session.placing_asset = !commit;
         if commit {
             self.session.selected_asset = None;
@@ -159,14 +163,14 @@ mod tests {
 
     #[test]
     fn model_studio_is_independent_from_scene_import() {
-        for ext in ["GLB", "glTf", "oBj", "FBX", "cgmat", "cs", "png"] {
+        for ext in ["GLB", "glTf", "oBj", "FBX", "cgmodel", "cgmat", "cs", "png"] {
             let file = PathBuf::from(format!("模型 文件.{ext}"));
             let entries = items(Some(&file));
             assert_eq!(
                 matches!(entries.first(), Some(Item::Command(label, Action::OpenAsset)) if label == "在模型工作台中打开"),
-                matches!(ext, "GLB" | "glTf" | "oBj" | "FBX")
+                matches!(ext, "GLB" | "glTf" | "oBj" | "FBX" | "cgmodel")
             );
-            let placeable = matches!(ext, "GLB" | "glTf" | "oBj");
+            let placeable = matches!(ext, "GLB" | "glTf" | "oBj" | "FBX" | "cgmodel");
             assert_eq!(apply_op(&file) == Some("import"), placeable);
             assert_eq!(
                 entries.iter().any(|item| matches!(item,
@@ -178,10 +182,10 @@ mod tests {
 
     #[test]
     fn viewport_drops_use_logical_scene_bounds_and_only_place_supported_assets() {
-        for ext in ["GLB", "gltf", "obj", "Prefab", "cgmat", "CGMI"] {
+        for ext in ["GLB", "gltf", "obj", "FbX", "Prefab", "cgmat", "CGMI"] {
             assert!(viewport_asset(Path::new(&format!("模型.{ext}"))));
         }
-        for ext in ["cs", "cgs", "cgclip", "txt", "cgfx", "FbX"] {
+        for ext in ["cs", "cgs", "cgclip", "txt", "cgfx"] {
             assert!(!viewport_asset(Path::new(&format!("文件.{ext}"))));
         }
         let bounds = Bounds {
@@ -198,7 +202,7 @@ mod tests {
     #[test]
     fn creative_assets_apply_from_menu_and_drop_with_the_same_operation() {
         for ext in [
-            ".cgclip", ".cgstate", ".cganim", ".cgbp", ".cgtimeline", ".cgui", ".cgworld",
+            ".cgvolume", ".cgclip", ".cgstate", ".cganim", ".cgbp", ".cgtimeline", ".cgui", ".cgworld",
             ".cgbt", ".cgbb", ".cgdialogue", ".cgquest", ".cgskill", ".cgtable",
         ] {
             let path = PathBuf::from(format!("示例 文件{}", ext.to_ascii_uppercase()));

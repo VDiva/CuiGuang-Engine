@@ -1,0 +1,162 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using CuiGuang.Core;
+using Vortice.Direct3D11;
+
+namespace CuiGuang.Rendering;
+
+public sealed partial class Renderer
+{
+    // Keep this layout and its position in the batch key in sync with ObjectData in Scene.hlsl.
+    [StructLayout(LayoutKind.Sequential)]
+    readonly record struct LayerData(Vector4 Coat, Vector4 Scatter, Vector4 Detail, Vector4 Glass,
+        Vector4 Highlight, Vector4 Display, Vector4 Maps);
+    string? _materialRoot;
+    static float Unit(float x) => float.IsFinite(x) ? Math.Clamp(x,0,1) : 0;
+    static Vector3 Positive(Vector3 x) => float.IsFinite(x.LengthSquared()) ? Vector3.Clamp(x,Vector3.Zero,new(100)) : Vector3.Zero;
+
+    LayerData MaterialLayer(GameObject obj, int index, MaterialSlot? slot, bool transparent,
+        out ID3D11ShaderResourceView? relief, out ID3D11ShaderResourceView? normals)
+    {
+        relief = normals = null;
+        Vector4 coat=default, scatter=default, detail=default, glass=default, highlight=default, display=default;
+        if (obj.Get<LayeredMaterialComponent>() is { } m && (m.Slot < 0 || m.Slot == index))
+        {
+            coat = new(Unit(m.ClearCoat),Math.Clamp(m.CoatRoughness,.06f,1),Unit(m.Sheen),Math.Clamp(m.Anisotropy,-.95f,.95f));
+            scatter = new(Positive(m.ScatterColor),Unit(m.Subsurface));
+            detail = new(Math.Clamp(m.DetailScale,.1f,64),Unit(m.DetailNormal),Unit(m.Snow),Unit(m.Wetness));
+            if (m.DetailNormal>0) normals=MapTexture(Atlas(_materialRoot,m.DetailNormalMap));
+            if (m.HeightScale>0)
+            {
+                relief=MapTexture(Atlas(_materialRoot,m.HeightMap));
+                if (relief!=null || (slot?.Orm != null && string.IsNullOrWhiteSpace(m.HeightMap)))
+                    display.Z = Math.Clamp(m.HeightScale,0,.1f);
+            }
+            if (transparent && m.Thickness > 0)
+            {
+                glass = new(Positive(m.Absorption),Math.Min(m.Thickness,10));
+                display.Y = Math.Clamp(m.RefractiveIndex,1,2.5f);
+            }
+        }
+        else if(slot?.Finish is {} finish)
+        {
+            coat=new(Unit(finish.ClearCoat),Math.Clamp(finish.CoatRoughness,.06f,1),Unit(finish.Sheen),Math.Clamp(finish.Anisotropy,-.95f,.95f));
+            scatter=new(1,.34f,.12f,Unit(finish.Subsurface));
+            detail=new(4,0,Unit(finish.Snow),Unit(finish.Wetness));
+            if(finish.HeightScale>0)
+            {
+                if(finish.Height?.Valid==true)relief=MapTexture(finish.Height);
+                if(relief!=null || slot.Orm!=null)display.Z=Math.Clamp(finish.HeightScale,0,.1f);
+            }
+        }
+        if (obj.Get<HighlightComponent>() is { } rim)
+        {
+            float pulse = rim.PulseHz > 0 ? .65f + .35f*MathF.Cos(_surfaceTime*rim.PulseHz*MathF.Tau) : 1;
+            highlight = new(Positive(rim.Color) * (Math.Clamp(rim.Intensity,0,100)*pulse),Math.Clamp(rim.RimPower,.05f,24));
+        }
+        if (!_captureOnly && obj.Get<CaptureDisplayComponent>() is { } screen && screen.Slot == index)
+        {
+            for (int i=0;i<_captureTargets.Count;i++)
+                if (_captureTargets[i].Channel == screen.Channel && _captureTargets[i].View != null)
+                {
+                    display.X = i+1;
+                    display.Y = Math.Clamp(screen.Brightness,0,32);
+                    break;
+                }
+        }
+        display.W = obj.Get<MeshRendererComponent>() is { ReceiveShadows:false } ? 1 : 0;
+        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,0,0));
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FogBox
+    {
+        public Matrix4x4 Inverse;
+        public Vector4 TintDensity, Settings;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Flare
+    {
+        public Vector4 Position, Color;
+    }
+    [InlineArray(8)] struct FogArray { FogBox first; }
+    [InlineArray(8)] struct FlareArray { Flare first; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct QualityData
+    {
+        public Vector4 Options, Sky, Clouds;
+        public FogArray Volumes;
+        public FlareArray Flares;
+    }
+
+    ID3D11Buffer? _qualityBuffer;
+    readonly ID3D11SamplerState?[] _qualitySamplers = new ID3D11SamplerState[4];
+    public int ActiveFogVolumes { get; private set; }
+    public int ActiveLensFlares { get; private set; }
+
+    void PrepareQuality(Scene scene, RenderFrame input, RenderPipelineAsset pipeline, ref FrameData frame)
+    {
+        _materialRoot=input.AssetRoot;
+        int filter=(int)pipeline.Filtering;
+        if ((uint)filter >= _qualitySamplers.Length) filter=0;
+        _qualitySamplers[filter] ??= Own(_device.CreateSamplerState(new SamplerDescription(
+            filter==0 ? Filter.MinMagMipLinear : Filter.Anisotropic,TextureAddressMode.Wrap)
+            {MaxAnisotropy=filter==0 ? 1u : 2u << filter}));
+        _context.PSSetSampler(3,_qualitySamplers[filter]!);
+        var data=new QualityData();
+        ActiveFogVolumes = ActiveLensFlares = 0;
+        if (pipeline.SmoothCutouts && Samples==4 && !input.Wireframe) data.Options.X=1;
+        if (pipeline.ContactShadows && frame.Flags.Y>0 && pipeline.PostProcessing) data.Options.Y=1;
+        if (pipeline.SpecularAA && input.ViewMode == SceneViewMode.Lit && pipeline.Preset != RenderPipelinePreset.Toon)
+            frame.ViewMode.W = 1;
+        if (input.ViewMode==SceneViewMode.Lit && !input.Wireframe)
+        foreach (var node in scene.Objects)
+        {
+            if (!node.ActiveInHierarchy || (input.CullingMask & (1 << node.Layer)) == 0) continue;
+            foreach (var component in node.Components)
+            {
+                if (!component.Enabled) continue;
+                switch(component)
+                {
+                    case LocalFogVolumeComponent fog when pipeline.Weather && pipeline.PostProcessing && ActiveFogVolumes<8 && fog.Density>0:
+                        var box = Matrix4x4.CreateScale(Vector3.Max(Vector3.Abs(fog.Size),new(.001f))) * node.World;
+                        if (!Matrix4x4.Invert(box,out var inv)) continue;
+                        data.Volumes[ActiveFogVolumes++] = new FogBox
+                        {
+                            Inverse=inv, TintDensity=new(Positive(fog.Color),Math.Min(10,fog.Density)),
+                            Settings=new(Math.Clamp(fog.EdgeFade,.001f,.5f),Unit(fog.Noise),fog.Speed,Unit(fog.LightScattering))
+                        };
+                        break;
+                    case LensFlareComponent lamp when pipeline.PostProcessing && ActiveLensFlares<8 && lamp.Intensity>0:
+                        if (lamp.UseSun && frame.SunIntensity.W<=0) continue;
+                        var sun=new Vector3(frame.SunIntensity.X,frame.SunIntensity.Y,frame.SunIntensity.Z);
+                        // Project a direction for a perspective camera, so the
+                        // far clip plane cannot hide a flare attached to the sun.
+                        var source=!lamp.UseSun ? new Vector4(node.WorldPosition,1) :
+                            input.Projection.M44==1 ? new Vector4(input.CameraPosition+sun,1) : new Vector4(sun,0);
+                        var p=Vector4.Transform(source,frame.ViewProjection);
+                        if (p.W<=0 || (!lamp.UseSun && (p.Z<0 || p.Z>p.W)) ||
+                            Math.Abs(p.X)>p.W || Math.Abs(p.Y)>p.W) continue;
+                        float power=lamp.Intensity*(lamp.UseSun ? Unit(frame.SunIntensity.W) : 1);
+                        data.Flares[ActiveLensFlares++]=new Flare
+                        {
+                            Position=new(.5f+.5f*p.X/p.W,.5f-.5f*p.Y/p.W,lamp.UseSun ? 1 : p.Z/p.W,Math.Clamp(lamp.Radius,.002f,1)),
+                            Color=new(Positive(lamp.Color)*Math.Min(power,100),Unit(lamp.Ghosts))
+                        };
+                        break;
+                    case SkyAtmosphereComponent sky when pipeline.Weather && data.Sky.W==0:
+                        data.Sky=new(Unit(sky.Haze),Math.Clamp(sky.SunDisk,0,10),Math.Clamp(sky.CloudHeight,5,5000),1);
+                        data.Clouds=new(Unit(sky.CloudCoverage),Math.Clamp(sky.CloudDensity,0,5),sky.CloudSpeed,0);
+                        break;
+                }
+            }
+        }
+        data.Options.Z=ActiveFogVolumes;
+        data.Clouds.W=(int)pipeline.PerformanceMode;
+        data.Options.W=ActiveLensFlares;
+        _qualityBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<QualityData>(),BindFlags.ConstantBuffer));
+        _context.UpdateSubresource(data,_qualityBuffer);
+        _context.PSSetConstantBuffer(9,_qualityBuffer);
+    }
+}

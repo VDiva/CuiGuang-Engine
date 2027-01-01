@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Numerics;
 using System.Text.Json.Serialization;
+using SecondaryMaps = CuiGuang.Core.MaterialSlot.SecondaryMaps;
 
 namespace CuiGuang.Core;
 
@@ -28,16 +29,115 @@ public sealed class BakedProbesComponent : Component
 
 public enum BakeQuality { Preview, Standard, High }
 public sealed record BakeSettings(BakeQuality Quality = BakeQuality.Standard, bool Shadows = true,
-    int ProbeGrid = 2, int TimeLimitSeconds = 120, bool StaticCollidersOnly = false, int ProbeAnchor = -1);
-public sealed record BakeStatistics(int Receivers, int Triangles, int Probes, long Bytes, double Seconds);
+    int ProbeGrid = 2, int TimeLimitSeconds = 120, bool StaticCollidersOnly = false, int ProbeAnchor = -1)
+{
+    /// <summary>One preserves the original single-hit bake. Higher values trace up to three further surfaces.</summary>
+    public int DiffuseBounces { get; init; } = 1;
+    public const int MaxDiffuseBounces = 4;
+}
+public sealed record BakeStatistics(int Receivers, int Triangles, int Probes, long Bytes, double Seconds)
+{
+    /// <summary>Continuation rays only. Does not include primary samples or light visibility tests.</summary>
+    public long SecondaryRays { get; init; }
+}
 
 /// <summary>CPU light transport for static scenes. Work on a snapshot and install only after the full bake succeeds.</summary>
 public static class LightBaker
 {
-    readonly record struct Face(Vector3 A, Vector3 B, Vector3 C, Vector3 N, Vector3 Color, bool Caster)
+    const float BounceGain = .64f;
+
+    readonly record struct Scatter(Vector3 Origin, Vector3 GeometricNormal, Vector3 Normal, Vector3 Reflectance);
+
+    // Stratified cosine-weighted hemisphere. The odd stride permutes the radial strata
+    // of a power-of-two sample set. Each bounce gets a different rotation and permutation.
+    // Integer seeds depend only on the receiver and depth, never on worker scheduling.
+    static Vector3 DiffuseDirection(Vector3 normal, uint seed, int sample, int count)
+    {
+        uint bits = unchecked((seed ^ (seed >> 16)) * 0x7feb352du);
+        bits = unchecked((bits ^ (bits >> 15)) * 0x846ca68bu);
+        bits ^= bits >> 16;
+        int rank = unchecked((int)((uint)sample * ((bits >> 8) | 1u) + bits)) & (count-1);
+        float r2 = (rank+.5f)/count;
+        var (s,c) = MathF.SinCos(sample*2.399963f + (bits >> 8)*(MathF.Tau/16777216f));
+        var t = Vector3.Normalize(Vector3.Cross(normal,MathF.Abs(normal.Y)>.9f ? Vector3.UnitZ : Vector3.UnitY));
+        return (t*c+Vector3.Cross(normal,t)*s)*MathF.Sqrt(r2)+normal*MathF.Sqrt(1-r2);
+    }
+
+    readonly record struct TriangleUV(Vector2 A, Vector2 AB, Vector2 AC)
+    {
+        public Vector2 At(Vector2 bary) => A + bary.X*AB + bary.Y*AC;
+    }
+    // Keep the UV streams on the mesh. Two million triangles can share one material
+    // without copying two complete UV charts into every face and its BVH copy.
+    sealed class BakeMaterial(GameObject owner, Mesh mesh, MaterialSlot? slot, TextureMap? albedo)
+    {
+        public readonly LightSampling? Albedo = albedo is {Valid:true} ? new(albedo,true) : null;
+        public readonly LightSampling? Glow = slot?.EmissionMap is {Valid:true} emission ? new(emission,false) : null;
+        public readonly LightSampling? Normal = slot?.Normal is {Valid:true} normal ? new(normal,false) : null;
+        public readonly LightSampling? Orm = slot?.Orm is {Valid:true} orm ? new(orm,false) : null;
+        public readonly float Emission = slot is {Emission:>=0} ? slot.Emission : mesh.Material.Emission;
+        public readonly float NormalStrength = slot?.NormalStrength ?? 1;
+        public readonly float Metal = Math.Clamp(slot is {Metallic:>=0} ? slot.Metallic :
+            owner.Metallic>=0 ? owner.Metallic : mesh.Material.Metallic,0,1);
+        public readonly float Rough = Math.Clamp(slot is {Roughness:>=0} ? slot.Roughness :
+            owner.Roughness>=0 ? owner.Roughness : mesh.Material.Roughness,.095f,1);
+        readonly Vector2 scale = slot?.Tiling ?? Vector2.One, offset = slot?.Offset ?? Vector2.Zero;
+        readonly bool worldXZ = slot?.Animation?.WorldXZ == true;
+        readonly Vertex[] vertices = mesh.Vertices;
+        readonly int[] indices = mesh.Indices;
+        readonly Vector2[]? second = slot?.SecondaryUV;
+        public readonly SecondaryMaps Flags = slot?.SecondaryUV?.Length == mesh.VertexCount &&
+            slot.Animation?.WorldXZ != true ? slot.UseSecondaryUV : SecondaryMaps.None;
+
+        public TriangleUV Coordinates(in Face face, bool secondary)
+        {
+            int first = face.First;
+            Vector2 UV(int i, Vector3 p)
+            {
+                var uv = worldXZ ? new Vector2(p.X,p.Z) : secondary ? second![indices[i]] : vertices[indices[i]].UV;
+                return uv*scale+offset;
+            }
+            var a=UV(first,face.A);
+            return new(a,UV(first+1,face.B)-a,UV(first+2,face.C)-a);
+        }
+    }
+    readonly record struct Face(Vector3 A, Vector3 B, Vector3 C, Vector3 N, Vector3 Color, bool Caster,
+        int First, BakeMaterial Surface)
     {
         public Vector3 Min => Vector3.Min(A,Vector3.Min(B,C));
         public Vector3 Max => Vector3.Max(A,Vector3.Max(B,C));
+    }
+    static Vector3 ShadingNormal(in Face f, TriangleUV chart, Vector2 uv)
+    {
+        if (f.Surface.Normal is not { } normal || !(f.Surface.NormalStrength>0)) return f.N;
+        var ab=f.B-f.A; var ac=f.C-f.A;
+        var du=chart.AB; var dv=chart.AC;
+        float det=du.X*dv.Y-du.Y*dv.X;
+        if (!(Math.Abs(det)>1e-12f)) return f.N;
+        var t=(ab*dv.Y-ac*du.Y)*Math.Sign(det);
+        t-=f.N*Vector3.Dot(t,f.N);
+        if (t.LengthSquared()<1e-22f) return f.N;
+        t=Vector3.Normalize(t);
+        var b=Vector3.Cross(f.N,t);
+        if (Vector3.Dot(b,(ac*du.X-ab*dv.X)*Math.Sign(det))<0) b=-b;
+        var map=2*normal.Sample(uv.X,uv.Y,true)-Vector3.One;
+        return Vector3.Normalize((t*map.X+b*map.Y)*f.Surface.NormalStrength+f.N*MathF.Max(map.Z,.001f));
+    }
+
+    // Only directional captures store view-dependent specular light. The lightmap
+    // and irradiance grid transport diffuse energy, so highlights do not get baked twice.
+    static Vector3 Specular(Vector3 f0, float rough, Vector3 n, Vector3 view, Vector3 l, float nl)
+    {
+        Vector3 h=view+l;
+        if (nl<=0 || h.LengthSquared()<1e-12f) return default;
+        h=Vector3.Normalize(h);
+        float nv=Math.Max(.001f,Vector3.Dot(n,view)), nh=Math.Clamp(Vector3.Dot(n,h),0,1);
+        float a=rough*rough, a2=a*a, denom=1+(a2-1)*nh*nh;
+        float distribution=a2/Math.Max(1e-6f,MathF.PI*denom*denom);
+        float smith=nl*MathF.Sqrt(nv*nv*(1-a2)+a2)+nv*MathF.Sqrt(nl*nl*(1-a2)+a2);
+        float edge=1-Math.Clamp(Vector3.Dot(view,h),0,1);
+        var fresnel=Vector3.Lerp(f0,Vector3.One,edge*edge*edge*edge*edge);
+        return fresnel*(distribution*.5f*nl/Math.Max(smith,1e-4f));
     }
     sealed class Tree
     {
@@ -66,14 +166,19 @@ public static class LightBaker
         }
 
         public int Ray(Face[] faces, Vector3 p, Vector3 d, float limit)
+            => Ray(faces, p, d, limit, out _, out _);
+
+        public int Ray(Face[] faces, Vector3 p, Vector3 d, float limit, out float distance, out Vector2 bary)
         {
             static float Inv(float a) => MathF.Abs(a) < 1e-10f ? 1e20f : 1f/a;
             int index = -1;
-            Visit(faces,p,d,new(Inv(d.X), Inv(d.Y), Inv(d.Z)),ref limit,ref index);
+            bary=default;
+            Visit(faces,p,d,new(Inv(d.X), Inv(d.Y), Inv(d.Z)),ref limit,ref index,ref bary);
+            distance = limit;
             return index;
         }
 
-        void Visit(Face[] f, Vector3 p, Vector3 d, Vector3 inv, ref float nearest, ref int hit)
+        void Visit(Face[] f, Vector3 p, Vector3 d, Vector3 inv, ref float nearest, ref int hit, ref Vector2 bary)
         {
             var a = (Lower-p)*inv; var b = (Upper-p)*inv;
             var lo = Vector3.Min(a,b); var hi = Vector3.Max(a,b);
@@ -81,8 +186,8 @@ public static class LightBaker
                 MathF.Min(nearest,MathF.Min(hi.X,MathF.Min(hi.Y,hi.Z)))) return;
             if (left != null)
             {
-                left.Visit(f,p,d,inv,ref nearest,ref hit);
-                right!.Visit(f,p,d,inv,ref nearest,ref hit);
+                left.Visit(f,p,d,inv,ref nearest,ref hit,ref bary);
+                right!.Visit(f,p,d,inv,ref nearest,ref hit,ref bary);
                 return;
             }
             for (int i=start; i<end; ++i)
@@ -100,7 +205,7 @@ public static class LightBaker
                 float v = Vector3.Dot(d,q)/det;
                 if (v < 0 || u+v > 1) continue;
                 float t = Vector3.Dot(g,q)/det;
-                if (t > .00025f && t < nearest) { nearest = t; hit = i; }
+                if (t > .00025f && t < nearest) { nearest = t; hit = i; bary = new(u,v); }
             }
         }
     }
@@ -109,6 +214,56 @@ public static class LightBaker
     {
         n = Vector3.Abs(n);
         return n.X >= n.Y && n.X >= n.Z ? 0 : n.Y >= n.Z ? 1 : 2;
+    }
+
+    readonly record struct BakeLight(Vector3 Position, Vector3 Axis, Vector3 Color, float Range,
+        bool Shadow, float Inner, float Outer, bool Rect)
+    {
+        public float Attenuation(Vector3 ray)
+        {
+            if (Outer < -1) return 1;
+            float cosine = Vector3.Dot(Axis,ray);
+            if (Rect) return Math.Max(0,cosine);
+            float t = Math.Clamp((cosine-Outer)/Math.Max(1e-6f,Inner-Outer),0,1);
+            return t*t*(3-2*t);
+        }
+    }
+
+    static List<BakeLight> BakeLights(Scene scene)
+    {
+        var result = new List<BakeLight>();
+        foreach (var obj in scene.Objects)
+        {
+            if (!obj.ActiveInHierarchy) continue;
+            foreach (var c in obj.Components)
+            {
+                if (!c.Enabled) continue;
+                Vector3 color;
+                float range, inner=0, outer=0;
+                bool shadow;
+                if (c is LocalLightComponent lamp)
+                {
+                    color = lamp.Color * lamp.Intensity;
+                    range = lamp.Range;
+                    shadow = lamp.CastShadows;
+                    if (lamp is SpotLightComponent spot) (inner,outer) = (spot.InnerAngle,spot.OuterAngle);
+                }
+                else if (c is LightComponent {Kind: not LightKind.Directional} light)
+                {
+                    color = light.Color * light.Intensity;
+                    range = light.Range;
+                    shadow = light.CastShadows;
+                    if (light.Kind == LightKind.Spot) (inner,outer) = (light.InnerAngle,light.OuterAngle);
+                }
+                else continue;
+                var axis = Vector3.TransformNormal(-Vector3.UnitZ,obj.World);
+                if (range<=0 || axis.LengthSquared()<1e-10f || color.LengthSquared()<=0) continue;
+                result.Add(new(obj.WorldPosition,Vector3.Normalize(axis),color,range,shadow,
+                    MathF.Cos(inner*.5f*GameObject.Rad), outer>0 ? MathF.Cos(outer*.5f*GameObject.Rad) :
+                    (c is RectLightComponent ? 0 : -2), c is RectLightComponent));
+            }
+        }
+        return result;
     }
 
     // Objects with live geometry, animation, scripts or physics are probe receivers.
@@ -126,7 +281,14 @@ public static class LightBaker
     public static void Clear(Scene scene)
     {
         foreach (var obj in scene.Objects)
+        {
             obj.Components.RemoveAll(c => c is BakedSurfaceComponent or BakedProbesComponent);
+            foreach (var c in obj.Components)
+            {
+                if (c is ReflectionProbeComponent reflection) reflection.Capture = null;
+                if (c is LightProbeVolumeComponent volume) volume.Capture = null;
+            }
+        }
     }
 
     public static void Apply(Scene target, Scene baked)
@@ -135,10 +297,22 @@ public static class LightBaker
             .All(pair => pair.First.Name == pair.Second.Name && pair.First.World == pair.Second.World))
             throw new InvalidOperationException("场景已更改，请重新烘焙。");
         if (ReferenceEquals(target,baked)) return;
+        for (int i=0;i<target.Objects.Count;i++)
+            if (!target.Objects[i].Components.OfType<LightVolumeComponent>().Select(c => (c.GetType(),c.Size))
+                .SequenceEqual(baked.Objects[i].Components.OfType<LightVolumeComponent>().Select(c => (c.GetType(),c.Size))))
+                throw new InvalidOperationException("探针区域已更改，请重新烘焙。");
         Clear(target);
         for (int i=0;i<target.Objects.Count;i++)
+        {
             foreach (var c in baked.Objects[i].Components)
                 if (c is BakedSurfaceComponent or BakedProbesComponent) target.Objects[i].Components.Add(c.Clone());
+            foreach (var pair in target.Objects[i].Components.OfType<LightVolumeComponent>()
+                .Zip(baked.Objects[i].Components.OfType<LightVolumeComponent>()))
+            {
+                if (pair.First is ReflectionProbeComponent a && pair.Second is ReflectionProbeComponent b) a.Capture = b.Capture;
+                if (pair.First is LightProbeVolumeComponent x && pair.Second is LightProbeVolumeComponent y) x.Capture = y.Capture;
+            }
+        }
     }
 
     public static BakeStatistics Bake(Scene scene, BakeSettings? settings = null, CancellationToken cancellationToken = default,
@@ -151,11 +325,29 @@ public static class LightBaker
         if (settings.ProbeGrid is < 0 or > 4 || settings.TimeLimitSeconds is < 1 or > 3600 ||
             settings.ProbeAnchor < -1 || settings.ProbeAnchor >= scene.Objects.Count)
             throw new ArgumentOutOfRangeException(nameof(settings));
+        if (settings.DiffuseBounces is < 1 or > BakeSettings.MaxDiffuseBounces)
+            throw new ArgumentOutOfRangeException(nameof(settings.DiffuseBounces));
+        bool multiBounce = settings.DiffuseBounces > 1;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(TimeSpan.FromSeconds(settings.TimeLimitSeconds));
         var token = limit.Token;
+        long deadline = Stopwatch.Frequency*(long)settings.TimeLimitSeconds;
+        void CheckBudget()
+        {
+            // During a CPU-heavy parallel bake the timer callback can be delayed.
+            // Check wall time as well, especially before publishing any results.
+            if (!token.IsCancellationRequested && timer.ElapsedTicks>=deadline) limit.Cancel();
+            token.ThrowIfCancellationRequested();
+        }
+        CheckBudget();
         var light = World.FindPrimaryLight(scene) ?? throw new InvalidOperationException("请先启用一盏平行光。");
         Vector3 sun = World.Sun(light);
+        var env = light.Get<EnvironmentComponent>();
+        var sky = env?.Panorama is { Valid:true } panorama ? new LightSampling(panorama,true) : null;
+        var directional = light.GetComponent<LightComponent>();
+        var solar = (env?.SunRadiance / 4 ?? Vector3.One) *
+            (directional?.Color ?? Vector3.One) * (directional?.Intensity ?? 1);
+        var lights = BakeLights(scene);
         var shapes = new List<(GameObject Obj, int Start, int End, Vector3 Min, Vector3 Span)>();
         var geometry = new List<Face>();
         foreach (var o in scene.Objects)
@@ -175,8 +367,13 @@ public static class LightBaker
                 if (mesh.Material.Kind == (int)SurfaceModel.Water || slot?.Surface?.Model == SurfaceModel.Water ||
                     slot?.AlphaMode == MaterialAlphaMode.Blend || tint.W < .99f) continue;
                 var v = mesh.Vertices;
+                TextureMap? albedo = slot?.Albedo;
+                if (albedo == null && mesh.BaseColorBgra is { } raw)
+                    albedo = new("Albedo",mesh.TextureWidth,mesh.TextureHeight,raw);
+                var surface = new BakeMaterial(o,mesh,slot,albedo);
                 for (int i=0;i+2<mesh.Indices.Length;i+=3)
                 {
+                    if ((i & 1023)==0) CheckBudget();
                     if (geometry.Count >= 2_000_000) throw new InvalidDataException("烘焙超过 200 万个三角形，请缩小静态集合。");
                     var x = v[mesh.Indices[i]]; var y = v[mesh.Indices[i+1]]; var z = v[mesh.Indices[i+2]];
                     var a = Vector3.Transform(x.Position,world);
@@ -186,7 +383,8 @@ public static class LightBaker
                     if (n.LengthSquared() < 1e-15f || !float.IsFinite(n.LengthSquared())) continue;
                     if (Vector3.Dot(n,Vector3.TransformNormal(x.Normal+y.Normal+z.Normal,normals)) < 0) n = -n;
                     var color = (x.Color+y.Color+z.Color)*tint/3;
-                    var face = new Face(a,b,c,Vector3.Normalize(n),new(color.X,color.Y,color.Z),caster);
+                    var face = new Face(a,b,c,Vector3.Normalize(n),LightSampling.Linear(new(color.X,color.Y,color.Z)),
+                        caster,i,surface);
                     lower=Vector3.Min(lower,face.Min); upper=Vector3.Max(upper,face.Max);
                     geometry.Add(face);
                 }
@@ -199,13 +397,118 @@ public static class LightBaker
         if (bytes > (128L<<20)) throw new InvalidDataException("光照贴图超过 128 MiB，请降低质量或缩小静态集合。");
         var faces = geometry.ToArray();
         var tree = new Tree(faces,0,faces.Length,token);
-        Vector3 Radiance(Vector3 p, Vector3 d, float max, out bool hit)
+        Vector3 Trace(Vector3 p, Vector3 d, float max, bool reflection, out bool hit,
+            out Vector3 highlights, out Scatter scatter)
         {
-            int index = tree.Ray(faces,p,d,max);
+            highlights=default;
+            scatter=default;
+            int index = tree.Ray(faces,p,d,max,out float distance,out var bary);
             hit = index >= 0;
-            if (!hit) return Vector3.Lerp(new(.19f,.17f,.16f),new(.58f,.73f,.94f),.5f+d.Y*.5f);
-            var f = faces[index];
-            return f.Color * (.16f + .72f*MathF.Max(0,Vector3.Dot(f.N,sun)));
+            if (!hit) return sky == null ?
+                Vector3.Lerp(new(.19f,.17f,.16f),new(.58f,.73f,.94f),.5f+d.Y*.5f)*
+                    (multiBounce ? Math.Max(0,env?.SkyBrightness ?? 1) : 1) :
+                sky.Panorama(d,(env!.SkyRotation*GameObject.Rad))*env.SkyBrightness;
+            ref readonly var f = ref faces[index];
+            var pos = p + d*distance;
+            var material=f.Surface;
+            var color=f.Color;
+            var normal=f.N;
+            Vector3 glow=color;
+            float ao=1, metal=material.Metal, rough=material.Rough;
+            if (material.Albedo != null || material.Glow != null || material.Normal != null || material.Orm != null)
+            {
+                var first=material.Coordinates(f,false);
+                var second=material.Flags==0 ? first : material.Coordinates(f,true);
+                var uv=first.At(bary);
+                var uv2=second.At(bary);
+                if (material.Albedo != null) color*=material.Albedo.Sample(uv.X,uv.Y,true);
+                // ImportGlow has already folded the linear emissive tint into this texture.
+                // It is independent of base colour, occlusion and metallic response.
+                var emissive=(material.Flags & SecondaryMaps.Emissive)!=0 ? uv2 : uv;
+                glow=material.Glow?.Sample(emissive.X,emissive.Y,true) ?? color;
+                if (material.Normal != null)
+                    normal=(material.Flags & SecondaryMaps.Normal)!=0 ?
+                        ShadingNormal(f,second,uv2) : ShadingNormal(f,first,uv);
+                if (material.Orm is { } orm)
+                {
+                    var mr=(material.Flags & SecondaryMaps.MetallicRoughness)!=0 ? uv2 : uv;
+                    var occlusion=(material.Flags & SecondaryMaps.Occlusion)!=0 ? uv2 : uv;
+                    var packed=orm.Sample(mr.X,mr.Y,true);
+                    ao=mr==occlusion ? packed.X : orm.Sample(occlusion.X,occlusion.Y,true).X;
+                    metal*=packed.Z;
+                    rough=Math.Max(.095f,rough*packed.Y);
+                }
+            }
+            // Offset on the incoming side of thin geometry. A normal map must never
+            // launch a continuation ray or a light visibility test through a wall.
+            var geometric=f.N;
+            if (multiBounce && Vector3.Dot(f.N,d)>0)
+            {
+                geometric=-geometric;
+                normal=-normal;
+            }
+            pos += geometric*.001f;
+            if (multiBounce)
+            {
+                var reflectance=Vector3.Clamp(color,Vector3.Zero,Vector3.One)*
+                    (BounceGain*Math.Clamp(1-metal,0,1)*Math.Clamp(ao,0,1));
+                scatter=new(pos,geometric,normal,reflectance);
+            }
+            float nl = MathF.Max(0,Vector3.Dot(normal,sun));
+            if (multiBounce && Vector3.Dot(geometric,sun)<=0) nl=0;
+            if (settings.Shadows && nl > 0 && tree.Ray(faces,pos,sun,float.MaxValue)>=0) nl=0;
+            // The old fill approximates missing secondary illumination. Keep it only
+            // on the compatibility path, never at each vertex of a traced light path.
+            var irradiance = new Vector3(multiBounce ? 0 : .16f*ao) + solar*(.72f*nl);
+            var f0=Vector3.Lerp(new(.04f),color,metal);
+            if (reflection) highlights=solar*(.72f*MathF.PI)*Specular(f0,rough,normal,-d,sun,nl);
+            foreach (var local in lights)
+            {
+                Vector3 ray = local.Position-pos;
+                float length = ray.Length();
+                if (length >= local.Range || length < .0001f) continue;
+                ray /= length;
+                float facing = Vector3.Dot(ray,normal);
+                if (facing <= 0 || (multiBounce && Vector3.Dot(geometric,ray)<=0)) continue;
+                float angular = local.Attenuation(-ray);
+                if (angular<=0 || (settings.Shadows && local.Shadow &&
+                    tree.Ray(faces,pos,ray,length)>=0)) continue;
+                float falloff = 1 - length*length/(local.Range*local.Range);
+                var incident=local.Color*(angular*falloff*falloff/Math.Max(.05f,length*length));
+                irradiance+=incident*(facing/MathF.PI);
+                if (reflection) highlights+=incident*Specular(f0,rough,normal,-d,ray,facing);
+            }
+            return color*(1-metal)*irradiance + glow*material.Emission;
+        }
+
+        // Each primary sample continues along one path. For a reflection pixel only,
+        // average a small fixed set of paths because it has no other angular samples.
+        // There is no branching at subsequent hits and no per-ray heap allocation.
+        Vector3 Radiance(Vector3 p, Vector3 d, float max, uint seed, int sample, int count,
+            ref long rays, out bool hit, out Vector3 highlights, bool reflection=false)
+        {
+            var direct=Trace(p,d,multiBounce ? float.MaxValue : max,reflection,out hit,out highlights,out var first);
+            if (!multiBounce || !hit) return direct;
+            int paths=reflection ? count : 1;
+            Vector3 extra=default;
+            for (int i=0;i<paths;i++)
+            {
+                Scatter current=first;
+                Vector3 weight=Vector3.One;
+                for (int depth=1;depth<settings.DiffuseBounces;depth++)
+                {
+                    weight*=current.Reflectance;
+                    if (Math.Max(weight.X,Math.Max(weight.Y,weight.Z))<1f/1024) break;
+                    token.ThrowIfCancellationRequested();
+                    var ray=DiffuseDirection(current.Normal,unchecked(seed+0x9e3779b9u*(uint)depth),sample+i,count);
+                    if (Vector3.Dot(ray,current.GeometricNormal)<=0) break;
+                    rays++;
+                    var incoming=Trace(current.Origin,ray,float.MaxValue,false,out bool found,out _,out current);
+                    extra+=weight*incoming;
+                    if (!found) break;
+                }
+            }
+            return direct+extra/paths;
         }
         static byte Pack(float v) => (byte)Math.Clamp((int)(v*255+.5f),0,255);
         static void Write(byte[] pixels,int k,Vector3 rgb,float visibility)
@@ -213,11 +516,13 @@ public static class LightBaker
             pixels[k]=Pack(rgb.Z); pixels[k+1]=Pack(rgb.Y); pixels[k+2]=Pack(rgb.X); pixels[k+3]=Pack(visibility);
         }
         var maps = new BakedSurfaceComponent[shapes.Count];
+        long secondaryRays=0;
         int done=0;
         Parallel.For(0,shapes.Count,new ParallelOptions { CancellationToken=token,
             MaxDegreeOfParallelism=Math.Clamp(Environment.ProcessorCount-1,1,8) }, index =>
         {
             var item = shapes[index];
+            long localRays=0;
             int width = size*3;
             var pixels = new byte[width*size*2*4];
             var depths = new float[width*size*2];
@@ -239,6 +544,7 @@ public static class LightBaker
                 for(int y=Math.Max((int)lo.Y,0);y<=Math.Min(size-1,(int)MathF.Ceiling(hi.Y));y++)
                 for(int x=Math.Max((int)lo.X,0);x<=Math.Min(size-1,(int)MathF.Ceiling(hi.X));x++)
                 {
+                    if ((x & 15)==0) CheckBudget();
                     var r=new Vector2(x,y)-a;
                     float s=Cross(r,c-a)/det, t=Cross(b-a,r)/det;
                     if (s<-.0001f || t<-.0001f || s+t>1.0001f) continue;
@@ -258,8 +564,9 @@ public static class LightBaker
                         float q=(sample+.5f)/count;
                         var (sn,cs)=MathF.SinCos(sample*2.399963f);
                         var d=(tangent*cs+side*sn)*MathF.Sqrt(q)+f.N*MathF.Sqrt(1-q);
-                        var incoming=Radiance(p,d,12,out bool hit);
-                        ambient+=hit ? incoming*.64f : incoming;
+                        uint seed=unchecked((uint)pos+0x85ebca6bu*(uint)index);
+                        var incoming=Radiance(p,d,12,seed,sample,count,ref localRays,out bool hit,out _);
+                        ambient+=hit ? incoming*BounceGain : incoming;
                     }
                     Write(pixels,pos*4,ambient/count,shadow ? 0 : 1);
                 }
@@ -268,16 +575,12 @@ public static class LightBaker
                 if (float.IsNegativeInfinity(depths[p])) Write(pixels,p*4,new(.45f,.49f,.53f),1);
             maps[index]=new(){ Lightmap=new("静态光照",width,size*2,pixels), Minimum=item.Min, Span=item.Span,
                 Transform=item.Obj.World, Direction=sun };
+            Interlocked.Add(ref secondaryRays,localRays);
             progress?.Report(Interlocked.Increment(ref done)*90/shapes.Count);
         });
         var probes = new List<BakedProbe>();
-        int grid=settings.ProbeAnchor>=0 ? 1 : settings.ProbeGrid;
-        for(int z=0;z<grid;z++)
-        for(int x=0;x<grid;x++)
+        BakedProbe CaptureAt(Vector3 p)
         {
-            Vector3 p = tree.Lower+(tree.Upper-tree.Lower)*new Vector3((x+.5f)/grid,.5f,(z+.5f)/grid);
-            p.Y = tree.Lower.Y + Math.Clamp(p.Y-tree.Lower.Y,1,2);
-            if(settings.ProbeAnchor>=0) p=scene.Objects[settings.ProbeAnchor].WorldPosition;
             int w=size*2;
             var pixels = new byte[w*size*4];
             bytes += pixels.Length;
@@ -285,23 +588,77 @@ public static class LightBaker
             float weights=0;
             for(int y=0;y<size;y++)
             {
-                token.ThrowIfCancellationRequested();
+                CheckBudget();
                 var (sy,cy)=MathF.SinCos((.5f-(y+.5f)/size)*MathF.PI);
                 for(int i=0;i<w;i++)
                 {
                     var (sn,cs)=MathF.SinCos(((i+.5f)/w-.5f)*MathF.Tau);
-                    var color=Radiance(p,new(cs*cy,sy,sn*cy),float.MaxValue,out _);
+                    var color=Radiance(p,new(cs*cy,sy,sn*cy),float.MaxValue,(uint)(y*w+i),0,size/8,
+                        ref secondaryRays,out _,out var highlights,reflection:true);
                     ambient+=color*cy; weights+=cy;
-                    Write(pixels,(y*w+i)*4,color,1);
+                    color+=highlights;
+                    float peak = Math.Max(color.X,Math.Max(color.Y,color.Z));
+                    if (peak <= 1e-15f) continue;
+                    int e = Math.Clamp(MathF.ILogB(peak)+1,-127,127);
+                    Write(pixels,(y*w+i)*4,color*MathF.ScaleB(256f/255,-e),(e+128)/255f);
                 }
             }
-            probes.Add(new(p,ambient/weights,new("反射探针",w,size,pixels)));
+            return new(p,ambient/weights,new("反射探针",w,size,pixels) { Radiance=true });
         }
-        token.ThrowIfCancellationRequested();
+        int grid=settings.ProbeAnchor>=0 ? 1 : settings.ProbeGrid;
+        for(int z=0;z<grid;z++)
+        for(int x=0;x<grid;x++)
+        {
+            Vector3 p = tree.Lower+(tree.Upper-tree.Lower)*new Vector3((x+.5f)/grid,.5f,(z+.5f)/grid);
+            p.Y = tree.Lower.Y + Math.Clamp(p.Y-tree.Lower.Y,1,2);
+            if(settings.ProbeAnchor>=0) p=scene.Objects[settings.ProbeAnchor].WorldPosition;
+            probes.Add(CaptureAt(p));
+        }
+        var reflections = new List<(ReflectionProbeComponent Probe, BakedProbe Capture)>();
+        var volumes = new List<(LightProbeVolumeComponent Volume, BakedLightVolume Capture)>();
+        foreach (var obj in scene.Objects)
+        {
+            if (!obj.ActiveInHierarchy) continue;
+            foreach (var component in obj.Components)
+            {
+                if (component is not LightVolumeComponent { Enabled:true, ValidSize:true }) continue;
+                if (component is ReflectionProbeComponent { Panorama:null } reflection &&
+                    string.IsNullOrWhiteSpace(reflection.PanoramaPath))
+                    reflections.Add((reflection,CaptureAt(obj.WorldPosition)));
+                if (component is not LightProbeVolumeComponent volume) continue;
+                int n=volume.Grid;
+                var samples = new LightSample[n*n*n];
+                for (int i=0; i<samples.Length; i++)
+                {
+                    CheckBudget();
+                    Vector3 point = obj.WorldPosition + volume.Size *
+                        (new Vector3(i%n,i/n%n,i/n/n)/(n-1) - new Vector3(.5f));
+                    Vector3 avg=default, sx=default, sy=default, sz=default;
+                    int rays = 4*size;
+                    for (int k=0;k<rays;k++)
+                    {
+                        float h = 1 - 2*(k+.5f)/rays;
+                        float r = MathF.Sqrt(1-h*h);
+                        var (sin,cos)=MathF.SinCos(k*2.399963f);
+                        Vector3 d = new(cos*r,h,sin*r);
+                        var value = Radiance(point,d,float.MaxValue,(uint)i,k,rays,ref secondaryRays,out _,out _);
+                        avg+=value; sx+=value*d.X; sy+=value*d.Y; sz+=value*d.Z;
+                    }
+                    // L1 radiance coefficients carry a factor of 3, cosine convolution contributes 2/3.
+                    samples[i]=new(avg/rays,sx*(2f/rays),sy*(2f/rays),sz*(2f/rays));
+                }
+                bytes += samples.Length * 48;
+                volumes.Add((volume,new(obj.WorldPosition,volume.Size,n,samples)));
+            }
+        }
+        CheckBudget();
         Clear(scene);
         for(int i=0;i<maps.Length;i++) shapes[i].Obj.Components.Add(maps[i]);
         if (probes.Count>0) light.Components.Add(new BakedProbesComponent { Probes=probes.ToArray() });
+        foreach (var pair in reflections) pair.Probe.Capture = pair.Capture;
+        foreach (var pair in volumes) pair.Volume.Capture = pair.Capture;
         progress?.Report(100);
-        return new(maps.Length,faces.Length,probes.Count,bytes,timer.Elapsed.TotalSeconds);
+        return new(maps.Length,faces.Length,probes.Count+reflections.Count+volumes.Sum(v=>v.Capture.Samples.Length),
+            bytes,timer.Elapsed.TotalSeconds) { SecondaryRays=secondaryRays };
     }
 }

@@ -14,9 +14,11 @@ partial class Studio
     {
         public readonly string Extension = extension;
         public readonly string Title = title;
-        public readonly EditorPage Page = page;
+        public EditorPage Page = page;
+        public ScrollViewer View = null!;
         public GameObject? Owner = owner;
         public ProjectAsset? Asset = asset;
+        public ProjectAsset? AnimationSource;
         public Window? Floating;
         public FrameworkElement Frame = null!;
         public readonly TextBlock Label = Text("");
@@ -139,6 +141,7 @@ partial class Studio
     void LayoutPages()
     {
         bool editing = activePage != null;
+        if (!editing && (hidingAssetHost || AssetHostConnected && !IsVisible)) return;
         bool firstScene = !editing && deferredDesktop;
         if (firstScene)
         {

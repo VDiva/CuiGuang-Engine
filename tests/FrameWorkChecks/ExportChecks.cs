@@ -167,7 +167,48 @@ static class ExportChecks
             Verify(!File.Exists(Exported(file)) && !File.Exists(Exported(file)+".meta"),"non-runtime file copied: "+file);
         Verify(RuntimeAssets.AudioPath(dest,snapshot.Objects.Single(o=>o.Name=="Left").Get<AudioSourceComponent>()!.File)==
             Exported("Sounds/A/hit.wav"),"cloned path not portable");
+        var packed = Path.Combine(temp,"Packed");
+        var second = Path.Combine(temp,"Second");
+        var streamBytes = new byte[620000];
+        new Random(7).NextBytes(streamBytes);
+        File.WriteAllBytes(Asset("zzz.bytes"),streamBytes);
+        GameFiles.Build(snapshot,db.Root,packed,null);
+        GameFiles.Build(snapshot,db.Root,second,null);
+        var archive = Directory.GetFiles(packed,"*",SearchOption.AllDirectories).Single();
+        var bytes = File.ReadAllBytes(archive);
+        Verify(!bytes.SequenceEqual(File.ReadAllBytes(Path.Combine(second,"Game_Data","resources.cgdata"))) &&
+            bytes.AsSpan().IndexOf("Scenery/Props/Crate.obj"u8)<0 && bytes.AsSpan().IndexOf(crate)<0 &&
+            bytes.AsSpan().IndexOf("difficulty"u8)<0 && bytes.AsSpan().IndexOf("物品"u8)<0,"archive exposed cleartext or reused ciphertext");
         Directory.Move(db.AssetRoot,Path.Combine(temp,"DisconnectedAssets"));
+        using (GameFiles.Mount(packed))
+        using (var encrypted = new PlaySession(SceneFile.Load(Path.Combine(packed,"Game.cgs"))))
+        {
+            encrypted.Start(projectRoot:packed);
+            CheckRuntimeFiles(packed);
+            Verify(RuntimeAssets.AudioPath(packed,"hit.wav")==null &&
+                RuntimeAssets.AudioPath(packed,"enemy.wav")==Path.Combine(packed,"Assets","Sounds","Foes","enemy.wav"),
+                "packed media lookup");
+            using var aStream = Resources.OpenStream("zzz.bytes");
+            using var bStream = Resources.OpenStream("zzz.bytes");
+            var chunk = new byte[1000];
+            aStream.Seek(262100,SeekOrigin.Begin);
+            aStream.ReadExactly(chunk);
+            Verify(chunk.SequenceEqual(streamBytes[262100..263100]) && bStream.ReadByte()==streamBytes[0],
+                "cross-block read and independent cursors");
+            aStream.Seek(-1000,SeekOrigin.End);
+            aStream.ReadExactly(chunk);
+            Verify(chunk.SequenceEqual(streamBytes[^1000..]) && aStream.ReadByte()==-1,"end-relative seek");
+        }
+        Verify(!GameFiles.Exists(Path.Combine(packed,"Game.cgs")) && !Directory.Exists(Path.Combine(packed,"Assets")),
+            "mount or cleartext survived session");
+        bytes[^1]^=1;
+        File.WriteAllBytes(archive,bytes);
+        using (GameFiles.Mount(packed))
+        {
+            try { GameFiles.ReadAllBytes(Path.Combine(packed,"Assets","zzz.bytes")); throw new Exception("tampered block accepted"); }
+            catch (InvalidDataException) { }
+        }
+        Console.WriteLine("PASS  encrypted asset contents, media, stream seeks, independent cursors, integrity and unmount");
         using var player = new PlaySession(snapshot);
         player.Start(projectRoot:dest);
         CheckRuntimeFiles(dest);

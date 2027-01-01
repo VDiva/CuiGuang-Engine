@@ -24,10 +24,11 @@ internal sealed class AssetIndex
 
         public object Read(Type requested)
         {
-            if (Kind == typeof(string)) return File.ReadAllText(FullName);
-            if (Kind == typeof(byte[])) return File.ReadAllBytes(FullName);
+            if (Kind == typeof(string)) return GameFiles.ReadAllText(FullName);
+            if (Kind == typeof(byte[])) return GameFiles.ReadAllBytes(FullName);
             if (Kind == typeof(Scene)) return SceneFile.Load(FullName);
             if (Kind == typeof(MaterialAsset)) return MaterialAsset.Load(FullName);
+            if (Kind == typeof(PostProcessProfile)) return PostProcessProfile.Load(FullName);
             if (Kind == typeof(MaterialInstanceAsset)) return MaterialInstanceAsset.Load(FullName);
             if (Kind == typeof(TimelineAsset)) return TimelineAsset.Load(FullName);
             if (Kind == typeof(HudAsset)) return HudAsset.Load(FullName);
@@ -59,6 +60,8 @@ internal sealed class AssetIndex
         ".prefab" => typeof(PrefabAsset),
         ".cgs" => typeof(Scene),
         ".cgmat" => typeof(MaterialAsset),
+        ".cgvolume" => typeof(PostProcessProfile),
+        ".cube" => typeof(byte[]),
         ".cgmi" => typeof(MaterialInstanceAsset),
         ".cgtimeline" => typeof(TimelineAsset),
         ".cgui" => typeof(HudAsset),

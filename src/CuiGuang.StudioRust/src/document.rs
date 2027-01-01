@@ -53,6 +53,8 @@ pub struct Node {
     pub controller: Option<PathBuf>,
     #[serde(default, rename = "animationSource")]
     pub animation_source: Option<String>,
+    #[serde(default, rename = "modelSource")]
+    pub model_source: Option<PathBuf>,
     pub parent: i32,
     #[serde(default, rename = "canEditAnchors")]
     pub can_edit_anchors: bool,
@@ -463,6 +465,7 @@ mod tests {
                 prefab: None,
                 controller: None,
                 animation_source: None,
+                model_source: None,
                 source: String::new(),
                 parent,
                 can_edit_anchors: false,
@@ -550,6 +553,7 @@ mod tests {
             prefab: None,
             controller: None,
             animation_source: None,
+            model_source: None,
             source: String::new(),
             parent,
             can_edit_anchors: false,
@@ -563,6 +567,21 @@ mod tests {
                 enabled: true,
             },
         }
+    }
+
+    #[test]
+    fn source_links_follow_a_renamed_model_and_its_folder() {
+        let mut doc = Document::default();
+        doc.nodes = vec![named_node("A", -1), named_node("B", -1)];
+        doc.nodes[0].model_source = Some("Assets/Art/Bot.cgmodel".into());
+        doc.nodes[1].model_source = Some("Assets/Art2/Bot.cgmodel".into());
+        doc.remap_model_sources("Assets/Art".as_ref(), "Assets/Characters".as_ref());
+        doc.remap_model_sources(
+            "Assets/Characters/Bot.cgmodel".as_ref(),
+            "Assets/Characters/New.cgmodel".as_ref(),
+        );
+        assert_eq!(doc.nodes[0].model_source, Some("Assets/Characters/New.cgmodel".into()));
+        assert_eq!(doc.nodes[1].model_source, Some("Assets/Art2/Bot.cgmodel".into()));
     }
 
     #[test]

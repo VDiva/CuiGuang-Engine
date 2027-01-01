@@ -25,7 +25,7 @@ public sealed partial class Renderer
         if (_streams.TryGetValue(key, out var stream))
         {
             if (stream.Source == mesh) return stream;
-            var old = stream.Source!;
+            var old = stream.Source;
             if (ReferenceEquals(old.Skin?.Attributes, mesh.Skin?.Attributes) && old.Skin?.Source == mesh.Skin?.Source &&
                 old.Skin?.Bones.Length == mesh.Skin?.Bones.Length &&
                 old.Indices == mesh.Indices && old.VertexCount == mesh.VertexCount && old.ToonHeadWeights == mesh.ToonHeadWeights &&
@@ -70,9 +70,11 @@ public sealed partial class Renderer
         Vector4 Flags, Vector4 Uv, Vector4 RenderFlags, Vector4 Grain, Vector4 Transmission, Vector4 Swell,
         bool DoubleSided, ID3D11ShaderResourceView? Albedo,
         ID3D11ShaderResourceView? Normal, ID3D11ShaderResourceView? Orm, ID3D11ShaderResourceView? Disturbance,
-        ID3D11ShaderResourceView? NearShore, ID3D11ShaderResourceView? Lightmap, ID3D11ShaderResourceView? Probe,
+        ID3D11ShaderResourceView? NearShore, ID3D11ShaderResourceView? Lightmap,
         Vector4 BakeOrigin, Vector4 BakeScale, Vector4 ProbeAmbient,
-        Vector4 Toon, Vector4 Shade, Vector4 DeepShade);
+        Vector4 Toon, Vector4 Shade, Vector4 DeepShade, Vector4 Motion, Vector4 Glow,
+        ID3D11ShaderResourceView? EmissionMap, LayerData Layer, Vector4 UvFlags, Vector2[]? SecondaryUV,
+        ID3D11ShaderResourceView? HeightMap, ID3D11ShaderResourceView? DetailMap, SurfaceShaderProgram? Graph);
 
     private readonly Dictionary<BatchKey, int> _heads = new();
     private readonly Dictionary<(GpuMesh, IndexSet, float, ShadowMask), int> _shadowHeads = new();
@@ -94,7 +96,7 @@ public sealed partial class Renderer
     private static (GpuMesh Mesh, IndexSet Geometry, float Kind, ShadowMask Mask) ShadowKeyFor(in DrawCommand draw) =>
         (draw.Mesh, draw.Geometry, draw.Data.Material.W,
             new ShadowMask(draw.Data.RenderFlags.Y, draw.Data.Tint, draw.Data.Uv,
-                draw.Albedo, draw.Data.Material.Y, draw.Orm));
+                draw.Albedo, draw.Data.Material.Y, draw.Orm, draw.Data.Motion));
 
     // Only reflective shadow maps need the full tint of opaque casters.
     private void DrawShadowBatches(List<DrawCommand> draws, ID3D11VertexShader single, ID3D11VertexShader instanced, bool reflective)
@@ -103,7 +105,7 @@ public sealed partial class Renderer
         ID3D11ShaderResourceView? texture = null, orm = null;
         void Submit(in DrawCommand command, int count)
         {
-            if (!reflective && cutout != (command.Data.RenderFlags.Y > 0))
+            if (!reflective && cutout != (command.Data.RenderFlags.Y > 0 || command.Data.Motion.W > 0))
             {
                 cutout = !cutout;
                 _context.PSSetShader(cutout ? _shadowMaskPS : null);
@@ -156,9 +158,10 @@ public sealed partial class Renderer
         draw.Data.RenderFlags.X == 0 && draw.Data.RenderFlags.Z == 0 &&
             draw.Data.Material.W != (float)SurfaceModel.Water ? default : draw.Data.Tint,
         draw.Data.ObjectFlags, draw.Data.Uv, draw.Data.RenderFlags, draw.Data.Grain, draw.Data.Transmission, draw.Data.Swell, draw.DoubleSided,
-        draw.Albedo, draw.Normal, draw.Orm, draw.Disturbance, draw.NearShore, draw.Lightmap, draw.Probe,
+        draw.Albedo, draw.Normal, draw.Orm, draw.Disturbance, draw.NearShore, draw.Lightmap,
         draw.Data.BakeOrigin, draw.Data.BakeScale, draw.Data.ProbeAmbient,
-        draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade);
+        draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade, draw.Data.Motion, draw.Data.Glow, draw.EmissionMap, draw.Data.Layer,
+        draw.Data.UvFlags,draw.SecondaryUV,draw.HeightMap,draw.DetailMap,draw.Graph);
 
     // Build index chains backwards so the earliest (nearest) occurrence determines draw order.
     // Shaders read the same material, rasterizer state and textures for every pose in a batch.
@@ -313,7 +316,7 @@ public sealed partial class Renderer
     {
         private IndexSet? _medium, _distant;
         public readonly SkinStream? Skin;
-        public Mesh? Source { get; private set; }
+        public Mesh Source { get; private set; }
         public int Revision { get; private set; }
 
         public unsafe void StreamPose(ID3D11DeviceContext context, Mesh mesh)
@@ -336,8 +339,13 @@ public sealed partial class Renderer
             UpdateBounds(mesh);
         }
 
-        public IndexSet Geometry(ID3D11Device device, Mesh mesh, int level)
+        public IndexSet Geometry(int level)
         {
+            // Use the prepared source: a procedural ocean grid can replace the
+            // owner's authored quad before culling, including on the first frame.
+            var mesh = Source;
+            var device = _owner._device;
+            LastConventionalUse = _owner._frameNumber;
             if (Indices == null) UploadStatic(device, mesh);
             if (level == 0 || IndexCount < 300) return new(Indices, IndexCount);
             var binding = Skin?.Binding;

@@ -2,7 +2,7 @@
 
 这是可由 Android Studio 打开的 Gradle 应用工程。需要 JDK 17、Gradle 8.9、Android SDK Platform 35 和 Android SDK Build Tools 35。首次同步需访问 Google Maven 和 Maven Central。设备需 Android 8.0 或更新版本，使用支持 WebAssembly 和 WebGL 2 的新版 Android System WebView。
 
-保留工程根目录的 game.json 和 wwwroot，与 app 目录平级。Gradle 从 game.json 读取应用 ID、版本号和构建号，将 wwwroot 中的 index.html、game.zip 及整个 _framework 打入 APK。
+保留工程根目录的 game.json 和 wwwroot，与 app 目录平级。Gradle 从 game.json 读取应用 ID、版本号和构建号，将 wwwroot 中的 index.html、game-data.js、加密游戏包 game.cgdata 及整个 _framework 打入 APK。
 
 1. 将 ANDROID_HOME 指向 Android SDK 或在 Android Studio 中指定 SDK 路径。确认 **gradle --version** 使用 JDK 17 和 Gradle 8.9。
 2. 在包含 settings.gradle 的目录执行 **gradle :app:assembleDebug**。若需要项目自带的启动脚本，可先执行 **gradle wrapper --gradle-version 8.9**，后续改用 gradlew。

@@ -30,7 +30,7 @@ public sealed class Stage2DComponent : GameComponent
     {
         if (asset.Extension != ".cg2d" || string.IsNullOrWhiteSpace(asset.Id))
             throw new InvalidDataException("请选择项目内的 .cg2d 资源。");
-        using var input = File.OpenRead(asset.Path);
+        using var input = GameFiles.OpenRead(asset.Path);
         _ = Stage.Read(input);
         var component = owner.GetComponent<Stage2DComponent>() ?? owner.Add(new Stage2DComponent());
         component.Asset = asset.Id;

@@ -1,0 +1,9 @@
+<Project>
+  <!-- Only authoring tools import FBX. Players consume the resulting GLB. -->
+  <ItemGroup>
+    <PackageReference Include="Ufbx.NET" Version="0.23.0-alpha.0.4" GeneratePathProperty="true" />
+    <Compile Include="$(MSBuildThisFileDirectory)Fbx*.cs;$(MSBuildThisFileDirectory)SmartUv.cs" LinkBase="ModelExchange" />
+    <None Include="$(PkgUfbx_NET)/LICENSE" Link="Licenses/Ufbx.NET.txt"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

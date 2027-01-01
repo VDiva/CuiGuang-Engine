@@ -24,16 +24,19 @@ public sealed partial class Renderer
     }
 
     private ID3D11Texture2D Staging(int slot) => _staging[slot] ??= Own(
-        _device.CreateTexture2D(new Texture2DDescription(ColorFormat, (uint)_width, (uint)_height,
+        _device.CreateTexture2D(new Texture2DDescription(ColorFormat, (uint)_outputWidth, (uint)_outputHeight,
             mipLevels: 1, bindFlags: BindFlags.None, usage: ResourceUsage.Staging,
             cpuAccessFlags: CpuAccessFlags.Read)), true);
 
     /// <summary>Submit only if the queue has room. Resizing supersedes all older frames.</summary>
     public bool TrySubmit(Scene scene, RenderFrame frame)
+        => TrySubmit(scene, frame, null);
+
+    public bool TrySubmit(Scene scene, RenderFrame frame, SceneParticles? particles)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_pending == Slots && frame.Width == _width && frame.Height == _height) return false;
-        var source = DrawScene(scene, frame);
+        if (_pending == Slots && frame.Width == _outputWidth && frame.Height == _outputHeight) return false;
+        var source = DrawWithParticles(scene, frame, particles);
         int slot = (_head + _pending) % Slots;
         _context.CopyResource(Staging(slot), source);
         // Offscreen rendering has no swap-chain Present to dispatch buffered commands.
@@ -49,7 +52,7 @@ public sealed partial class Renderer
         ObjectDisposedException.ThrowIf(_disposed, this);
         result = default;
         if (_pending == 0) return false;
-        if (stride < _width * 4 || destination.Length < (long)stride * (_height - 1) + _width * 4)
+        if (stride < _outputWidth * 4 || destination.Length < (long)stride * (_outputHeight - 1) + _outputWidth * 4)
             throw new ArgumentException("Buffer is too small for the submitted frame.", nameof(destination));
         for (int i = _pending - 1; i >= 0; i--)
         {
@@ -79,23 +82,23 @@ public sealed partial class Renderer
     private byte[] ReadPixels(ID3D11Texture2D source)
     {
         DiscardPending();
-        if (_pixels.Length == 0) _pixels = new byte[checked(_width * _height * 4)];
+        if (_pixels.Length == 0) _pixels = new byte[checked(_outputWidth * _outputHeight * 4)];
         var staging = Staging(0);
         _context.CopyResource(staging, source);
         var mapped = _context.Map(staging, 0, MapMode.Read);
-        try { CopyRows(mapped, _pixels, _width * 4); }
+        try { CopyRows(mapped, _pixels, _outputWidth * 4); }
         finally { _context.Unmap(staging, 0); }
         return _pixels;
     }
 
     private unsafe void CopyRows(MappedSubresource mapped, Span<byte> destination, int stride)
     {
-        int bytes = _width * 4;
+        int bytes = _outputWidth * 4;
         byte* start = (byte*)mapped.DataPointer;
         if (bytes == mapped.RowPitch && bytes == stride)
-            new ReadOnlySpan<byte>(start, bytes * _height).CopyTo(destination);
+            new ReadOnlySpan<byte>(start, bytes * _outputHeight).CopyTo(destination);
         else
-            for (int y = 0; y < _height; y++)
+            for (int y = 0; y < _outputHeight; y++)
                 new ReadOnlySpan<byte>(start + y * mapped.RowPitch, bytes)
                     .CopyTo(destination.Slice(y * stride, bytes));
     }

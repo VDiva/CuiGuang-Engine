@@ -108,6 +108,51 @@ public static class AnimationTests
         return path;
     }
 
+    static void CheckClipExport(string path)
+    {
+        var model = SharpGLTF.Schema2.ModelRoot.Load(path);
+        model.Extras = new System.Text.Json.Nodes.JsonObject { ["cuiguangFps"] = 24, ["cuiguangFbxHash"] = "original" };
+        var animation = model.LogicalAnimations[1];
+        var rigid = model.LogicalNodes[3];
+        animation.CreateScaleChannel(rigid, new Dictionary<float, Vector3>
+            { [.375f] = Vector3.One, [.5f] = new(2, 1, 1), [.625f] = new(3, 1, 1) }, false);
+        animation.CreateRotationChannel(rigid, new Dictionary<float, Quaternion>
+            { [0] = Quaternion.Identity, [1] = Quaternion.CreateFromAxisAngle(Vector3.UnitX, MathF.PI / 2) }, true);
+        animation.CreateTranslationChannel(model.LogicalNodes[0], new Dictionary<float, (Vector3, Vector3, Vector3)>
+            { [0] = (default, Vector3.Zero, Vector3.UnitY), [1] = (Vector3.UnitX, Vector3.UnitZ, default) });
+
+        var bytes = ModelClipExporter.Trim(model, 1, .25f, .75f, "伸展中段");
+        var exported = SharpGLTF.Schema2.ModelRoot.ParseGLB(bytes);
+        var clip = exported.LogicalAnimations.Single();
+        Check(clip.Name == "伸展中段" && clip.Duration == .5f && clip.Channels.Count == animation.Channels.Count,
+            "Trim must select one named clip and shift all channels to zero");
+        Check(model.LogicalAnimations.Count == 2 && animation.Duration == 1 && animation.Name == "Stretch" &&
+              model.Extras["cuiguangFbxHash"] != null && exported.Extras?["cuiguangFbxHash"] == null &&
+              exported.Extras?["cuiguangFps"]?.GetValue<int>() == 24, "Source model changed or Studio metadata lost");
+        foreach (float t in new[] { 0f, .125f, .25f, .375f, .5f })
+            foreach (var node in model.LogicalNodes)
+            {
+                var expected = node.GetWorldMatrix(animation, t + .25f);
+                var actual = exported.LogicalNodes[node.LogicalIndex].GetWorldMatrix(clip, t);
+                Check(Vector3.Distance(actual.Translation, expected.Translation) < 1e-5f &&
+                      Vector3.Distance(Vector3.Transform(Vector3.One, actual), Vector3.Transform(Vector3.One, expected)) < 1e-5f,
+                    $"Cropped pose mismatch at {t}, node {node.Name}");
+            }
+        var file = Path.ChangeExtension(path, ".glb");
+        File.WriteAllBytes(file, bytes);
+        var actor = ModelLoader.Load(file, Decode);
+        Check(actor.Meshes.Count == 2 && actor.MaterialSlots[0].Normal?.Valid == true &&
+              actor.Get<AnimatorComponent>()!.Clips.Single().Contains("伸展中段"), "Trimmed GLB failed to reimport");
+
+        foreach (var (index, start, end) in new[] { (-1, 0f, 1f), (2, 0f, 1f), (1, -.1f, .5f), (1, .5f, .5f),
+                     (1, .7f, .3f), (1, 0f, 1.1f), (1, float.NaN, .5f), (1, 0f, float.PositiveInfinity) })
+        {
+            try { ModelClipExporter.Trim(model, index, start, end, "Invalid"); throw new InvalidOperationException("Invalid trim accepted"); }
+            catch (InvalidDataException) { }
+        }
+        Console.WriteLine("PASS  Model clip export / interpolation / GLB reimport");
+    }
+
     static void CheckSampling()
     {
         var model = SharpGLTF.Schema2.ModelRoot.CreateModel();
@@ -508,6 +553,7 @@ public static class AnimationTests
             CheckStateBlends(folder);
             CheckAdvancedController(folder);
             CheckSampling();
+            CheckClipExport(path);
             CheckPoseQueries(original);
             var scene = World.Create(false);
             scene.Objects.Add(original);

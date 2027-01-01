@@ -3,10 +3,10 @@ using System.Text;
 
 static class TestVideo
 {
-    // 24-bit uncompressed AVI, 2 seconds of moving color bands, 10 frames per second.
+    // Two seconds of 24-bit color bands, long enough to cross a 256 KiB package block.
     public static void Write(string path)
     {
-        const int width=64,height=48,frames=20,fps=10,size=width*height*3;
+        const int width=64,height=48,fps=20,frames=2*fps,size=width*height*3;
         using var output = File.Create(path);
         using var writer = new BinaryWriter(output);
         void Tag(string name) => writer.Write(Encoding.ASCII.GetBytes(name));

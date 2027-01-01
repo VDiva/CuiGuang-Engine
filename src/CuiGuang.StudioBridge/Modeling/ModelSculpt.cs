@@ -53,6 +53,7 @@ internal sealed partial class ModelDocument
     {
         if (mode is not ("draw" or "inflate" or "smooth")) throw new InvalidDataException("未知雕刻笔刷。");
         var hits = Brush(center, radius, strength, mirrorX);
+        if(Mask.Count>0)hits.RemoveAll(h=>Mask.Contains(h.Id));
         if (hits.Count == 0) return;
         var next = new Vector3[hits.Count];
         if (mode == "smooth")
@@ -106,34 +107,63 @@ internal sealed partial class ModelDocument
         for (int i = 0; i < hits.Count; ++i) Vertices[hits[i].Id] = next[i];
     }
 
-    public void PaintWeight(int joint, Vector3 center, float radius, float strength)
+    public void PaintWeight(int joint, Vector3 center, float radius, float strength, IReadOnlySet<int>? locked = null)
     {
         CheckJoint(joint);
-        var hits = Brush(center, radius, strength);
-        if (Bones.Count < 2) return;
-        foreach (var (id, falloff) in hits)
+        if (Bones.Count < 2 || locked?.Contains(joint) == true) return;
+        Span<int> ids = stackalloc int[ModelWeight.Limit];
+        Span<float> amounts = stackalloc float[ModelWeight.Limit];
+        foreach (var (id, falloff) in Brush(center, radius, strength))
         {
             var old = Weights[id];
-            float current = (old.Joint0 == joint ? old.Weight0 : 0) + (old.Joint1 == joint ? old.Weight1 : 0);
-            float weight = Math.Clamp(current + strength * falloff, 0, 1);
-            if (weight == current) continue;
-            // Keep the strongest other influence. When painting away a rigid
-            // binding, give the remainder to its parent or nearest other bone.
-            int other = old.Joint0 == joint ? old.Joint1 : old.Joint1 == joint || old.Weight0 >= old.Weight1
-                ? old.Joint0 : old.Joint1;
-            if (other == joint) other = Bones[joint].Parent;
-            if (other < 0)
+            float current = old.Influence(joint);
+            float fixedWeight = 0, free = 0;
+            int omit = -1;
+            for (int i = 0; i < old.Count; i++)
             {
-                float best = float.PositiveInfinity;
-                for (int i = 0; i < Bones.Count; ++i)
-                {
-                    if (i == joint) continue;
-                    float d = BoneDistanceSquared(Vertices[id], Bones[i]);
-                    if (d < best) (best, other) = (d, i);
-                }
+                if (locked?.Contains(old.Joint(i)) == true) fixedWeight += old.Weight(i);
+                else if (old.Joint(i) != joint && (omit < 0 || old.Weight(i) < old.Weight(omit))) omit = i;
             }
-            Weights[id] = weight == 0 ? ModelWeight.Rigid(other) : weight == 1
-                ? ModelWeight.Rigid(joint) : new(joint, other, weight);
+            float weight = Math.Clamp(current + strength * falloff, 0, Math.Max(0, 1 - fixedWeight));
+            if (weight == current) continue;
+            if (current == 0 && old.Count == ModelWeight.Limit && omit < 0) continue;
+            if (current != 0 || old.Count < ModelWeight.Limit) omit = -1;
+            int count = 1;
+            ids[0] = joint;
+            amounts[0] = weight;
+            for (int i = 0; i < old.Count; ++i)
+            {
+                if (i == omit || old.Joint(i) == joint) continue;
+                ids[count] = old.Joint(i);
+                amounts[count++] = old.Weight(i);
+                if (locked?.Contains(old.Joint(i)) != true) free += old.Weight(i);
+            }
+            float remainder = Math.Max(0, 1 - fixedWeight - weight);
+            if (free > 0)
+            {
+                for (int i = 1; i < count; ++i)
+                    if (locked?.Contains(ids[i]) != true) amounts[i] *= remainder / free;
+            }
+            else if (remainder > 1e-6f)
+            {
+                // A rigid binding needs another, unlocked bone to receive the remainder.
+                int other = Bones[joint].Parent;
+                if (other < 0 || locked?.Contains(other) == true)
+                {
+                    float best = float.PositiveInfinity;
+                    other = -1;
+                    for (int i = 0; i < Bones.Count; ++i)
+                    {
+                        if (i == joint || locked?.Contains(i) == true) continue;
+                        float d = BoneDistanceSquared(Vertices[id], Bones[i]);
+                        if (d < best) (best, other) = (d, i);
+                    }
+                }
+                if (other < 0 || count == ModelWeight.Limit) continue;
+                ids[count] = other;
+                amounts[count++] = remainder;
+            }
+            Weights[id] = ModelWeight.From(ids[..count], amounts[..count]);
         }
     }
 }

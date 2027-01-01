@@ -9,6 +9,10 @@ namespace CuiGuang.Core;
 public abstract class Graphic2DComponent : GameComponent
 {
     public string Texture { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? NormalTexture { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Unlit { get; set; }
     public int AtlasColumns { get; set; } = 1;
     public int AtlasRows { get; set; } = 1;
     public int SortingOrder { get; set; }
@@ -29,10 +33,16 @@ public abstract class Graphic2DComponent : GameComponent
         vertices[2] = new(new(max, 0), Vector3.UnitZ, Vector4.One, uv + new Vector2(size.X, 0));
         vertices[3] = new(new(min.X, max.Y, 0), Vector3.UnitZ, Vector4.One, uv);
     }
-    internal Graphic2DComponent RenderCopy()
+    internal Graphic2DComponent RenderCopy(Component? cached = null)
     {
-        // Hold an immutable mesh for the render thread. Never read a live tile array there.
-        _ = Geometry;
+        if (this is SpriteRendererComponent sprite && cached is SpriteRendererComponent target &&
+            !ReferenceEquals(sprite,target))
+        {
+            target.CopyForRender(sprite);
+            return target;
+        }
+        // Freeze the tile array as immutable geometry. A sprite only needs its copied dimensions.
+        if (this is TilemapComponent) _ = Geometry;
         return (Graphic2DComponent)MemberwiseClone();
     }
 }
@@ -41,6 +51,8 @@ public abstract class Graphic2DComponent : GameComponent
 public sealed class SpriteRendererComponent : Graphic2DComponent
 {
     static readonly int[] indices = [0, 1, 2, 0, 2, 3];
+    internal static readonly Mesh UnitQuad = CreateQuad(Vector2.One);
+    internal Vector2 DrawSize => new(Math.Clamp(Width, .0001f, 100000f), Math.Clamp(Height, .0001f, 100000f));
     public float Width { get; set; } = 1;
     public float Height { get; set; } = 1;
     public bool FlipX { get; set; }
@@ -56,6 +68,36 @@ public sealed class SpriteRendererComponent : Graphic2DComponent
     double elapsed;
     Mesh? mesh;
     Vector2 size;
+
+    // Unlike a prefab clone, a render copy keeps the sampled frame and elapsed
+    // time. Sequences are immutable once parsed and replaced as a unit on edits.
+    internal void CopyForRender(SpriteRendererComponent source)
+    {
+        CopySnapshotState(source);
+        Started = source.Started;
+        Texture = source.Texture;
+        NormalTexture = source.NormalTexture;
+        Unlit = source.Unlit;
+        AtlasColumns = source.AtlasColumns;
+        AtlasRows = source.AtlasRows;
+        SortingOrder = source.SortingOrder;
+        Tint = source.Tint;
+        Width = source.Width;
+        Height = source.Height;
+        FlipX = source.FlipX;
+        FlipY = source.FlipY;
+        Frame = source.Frame;
+        FrameCount = source.FrameCount;
+        FramesPerSecond = source.FramesPerSecond;
+        Loop = source.Loop;
+        Playing = source.Playing;
+        sequence = source.sequence;
+        frames = source.frames;
+        cursor = source.cursor;
+        elapsed = source.elapsed;
+        mesh = source.mesh;
+        size = source.size;
+    }
 
     /// <summary>Optional atlas index sequence, e.g. "0:0.1,2:0.4,1". Durations are in seconds.</summary>
     public string FrameSequence
@@ -131,16 +173,23 @@ public sealed class SpriteRendererComponent : Graphic2DComponent
         }
     }
 
+    static Mesh CreateQuad(Vector2 size)
+    {
+        var vertices = new Vertex[4];
+        Quad(vertices, -size / 2, size / 2, default, Vector2.One);
+        return new Mesh(vertices, indices, Surface);
+    }
+
+    // Picking and WebGL still consume vertices in local coordinates.
     internal override Mesh Geometry
     {
         get
         {
-            Vector2 next = new(Math.Clamp(Width, .0001f, 100000f), Math.Clamp(Height, .0001f, 100000f));
+            Vector2 next = DrawSize;
+            if (next == Vector2.One) return UnitQuad;
             if (mesh != null && size == next) return mesh;
             size = next;
-            var vertices = new Vertex[4];
-            Quad(vertices, -size / 2, size / 2, default, Vector2.One);
-            return mesh = new Mesh(vertices, indices, Surface);
+            return mesh = CreateQuad(size);
         }
     }
     internal override void ApplyUV(MaterialSlot slot)

@@ -86,25 +86,16 @@ impl Editor {
         Ok(())
     }
 
-    fn for_asset(&self, project: &Path, asset: &Path) -> io::Result<Command> {
-        if !project.is_file() || !asset.is_file() {
+    pub fn asset_host(&self, project: &Path) -> io::Result<Command> {
+        if !project.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "项目或资源已移走。",
             ));
         }
         let mut cmd = self.command(project)?;
-        cmd.arg("--edit-asset").arg(std::path::absolute(asset)?);
+        cmd.arg("--asset-host");
         Ok(cmd)
-    }
-
-    pub fn edit_asset(&self, project: &Path, asset: &Path, animation_source: Option<&str>) -> io::Result<()> {
-        let mut cmd = self.for_asset(project, asset)?;
-        if let Some(id) = animation_source {
-            cmd.arg("--animation-source").arg(id);
-        }
-        cmd.spawn()?;
-        Ok(())
     }
 }
 
@@ -121,14 +112,10 @@ mod tests {
         let manifest = path.with_extension("cgproject");
         drop(std::fs::File::create_new(&manifest).unwrap());
         let both = editor.for_document(&path, Some(&manifest)).unwrap();
-        let edit = editor.for_asset(&manifest, &path).unwrap();
+        let edit = editor.asset_host(&manifest).unwrap();
         assert_eq!(
             edit.get_args().collect::<Vec<_>>(),
-            vec![
-                manifest.as_os_str(),
-                std::ffi::OsStr::new("--edit-asset"),
-                path.as_os_str()
-            ]
+            vec![manifest.as_os_str(), std::ffi::OsStr::new("--asset-host")]
         );
         assert_eq!(
             both.get_args().collect::<Vec<_>>(),
@@ -141,7 +128,7 @@ mod tests {
             vec![path.as_os_str()]
         );
         assert!(editor.command(&path).is_err());
-        assert!(editor.for_asset(&manifest, &path).is_err());
+        assert!(editor.asset_host(&manifest).is_err());
         assert_eq!(editor.command(Path::new("")).unwrap().get_args().count(), 0);
     }
 }

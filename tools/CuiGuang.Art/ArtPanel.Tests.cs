@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Text.Json;
 using System.Windows.Controls;
+using CuiGuang.Core;
 
 namespace CuiGuang.Art;
 
@@ -48,6 +49,26 @@ public partial class ArtPanel : UserControl
         var uv = ArtPipeline.Run(glb, tempDir, ArtTask.InspectUv);
         using var doc = JsonDocument.Parse(File.ReadAllText(uv.Paths[1]));
         Require(doc.RootElement.GetProperty("meshes")[0].GetProperty("overlapPixels").GetInt32() > 0, "UV 重叠检测");
+        // A deliberately invalid .blend adapter must not affect normal operations.
+        string BuiltIn(string input, ArtTask task) =>
+            ArtPipeline.Run(input, tempDir, task, Path.Combine(tempDir, "missing.exe")).Paths[0];
+        string fbx = BuiltIn(glb, ArtTask.Fbx);
+        var roundTrip = ModelLoader.Load(BuiltIn(fbx, ArtTask.Glb));
+        int indices = ModelLoader.Load(glb).Meshes.Sum(m => m.Indices.Length);
+        Require(roundTrip.Meshes.Sum(m => m.Indices.Length) == indices, "内置 FBX 导出与导入");
+        var unfolded = BuiltIn(glb, ArtTask.Unwrap);
+        var unfoldedScene = Load(BuiltIn(unfolded, ArtTask.Prefab));
+        var unfoldedWheel = unfoldedScene.Objects.Single(o => o.Name == "左车轮");
+        Require(unfoldedWheel.Parent?.Name == "车身" &&
+            unfoldedScene.Objects.SelectMany(o => o.Meshes).Sum(m => m.Indices.Length) == indices &&
+            unfoldedWheel.MaterialSlots[0].Orm!.Bgra.SequenceEqual(left.MaterialSlots[0].Orm!.Bgra),
+            "内置展开保持网格、层级与贴图");
+        var report = ArtPipeline.Run(unfolded, tempDir, ArtTask.InspectUv);
+        using var atlas = JsonDocument.Parse(File.ReadAllText(report.Paths[1]));
+        Require(atlas.RootElement.GetProperty("meshes").EnumerateArray().All(row =>
+            row.GetProperty("occupiedPixels").GetInt32() > 0 && row.GetProperty("outside").GetInt32() == 0 &&
+            row.GetProperty("degenerate").GetInt32() == 0 && row.GetProperty("overlapPixels").GetInt32() == 0),
+            "内置 UV 展开消除立方体重叠");
         foreach (var channel in new[] { "木头_BaseColor", "木头_AO", "木头_Roughness", "木头_Metallic", "石头_Normal" })
             ArtPipeline.Publish(tempDir, channel + ".png", p => File.WriteAllBytes(p, Images.Png(new TextureMap(channel, 1, 1, [3, 55, 192, 255]))));
         var mats = ArtPipeline.Run(tempDir, tempDir, ArtTask.Materials, flipNormalY: true);

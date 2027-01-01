@@ -19,6 +19,8 @@ internal static class PipelineChecks
             CheckViewModes(renderer);
             CheckRenderer(renderer);
             CheckPresets(renderer);
+            CheckSampling(renderer);
+            CheckStills(renderer);
             CheckToonEdges(renderer);
             CheckToonLights(renderer);
             CheckToonMaterials(renderer);
@@ -27,6 +29,115 @@ internal static class PipelineChecks
             CheckSky(renderer);
             Console.WriteLine($"PASS pipeline, {renderer.DeviceName}, {renderer.Samples}x MSAA");
         }
+    }
+
+    sealed class ProgressLog(CancellationTokenSource? stop=null) : IProgress<int>
+    {
+        public int Percent;
+        public void Report(int value)
+        {
+            Check(value > Percent && value <= 100,"Invalid still progress");
+            Percent = value;
+            stop?.Cancel();
+        }
+    }
+
+    static void CheckStills(Renderer gpu)
+    {
+        var scene = World.Create(true);
+        var cube = SceneObjectFactory.Create(scene,"cube");
+        cube.Rotation = new(0,0,23);
+        cube.Tint = new(.9f,.55f,.25f,1);
+        const int w=65, h=51;
+        var eye = new Vector3(0,0,4);
+        var frame = new RenderFrame(w,h,Matrix4x4.CreateLookAt(eye,Vector3.Zero,Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(3,2.35f,.1f,20),eye,Vector3.UnitZ,1,0,false,false,false,null)
+        {
+            Pipeline = new RenderPipelineAsset { Path=RenderPath.Deferred, AdaptiveShading=true },
+            TransparentBackground=true, ViewMode=SceneViewMode.Unlit
+        };
+        var report = new ProgressLog();
+        var still = gpu.RenderStill(scene,frame,16,report);
+        int center = w*h/2*4;
+        Check(still[3]==0 && still[center+3]==255 && report.Percent==100,"Still alpha and progress");
+        var edges = new HashSet<byte>();
+        for (int i=0; i<still.Length; i+=4)
+        {
+            if (still[i+3] is 0 or 255) continue;
+            edges.Add(still[i+3]);
+            for (int k=0; k<3; k++) Check(Math.Abs(still[i+k]-still[center+k])<=2,
+                "Transparent still has dark or tinted edges");
+        }
+        Check(edges.Count>4,"Still lost subpixel coverage");
+        using var stop = new CancellationTokenSource();
+        try
+        {
+            gpu.RenderStill(scene,frame,4,new ProgressLog(stop),stop.Token);
+            throw new InvalidOperationException("Still ignored cancellation");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) {}
+        Check(still.SequenceEqual(gpu.RenderStill(scene,frame,16)),"Still cancellation leaked into next render");
+        var volume = SceneObjectFactory.Create(scene,"empty").Add(new PostProcessVolumeComponent
+            { TemporalAA=true, Profile=new PostProcessProfile { MotionBlur=1 } });
+        var lit = frame with { TransparentBackground=false, ViewMode=SceneViewMode.Lit };
+        var stable = gpu.RenderStill(scene,lit,4);
+        volume.TemporalAA=false;
+        volume.Profile=volume.Profile with { MotionBlur=0 };
+        Check(stable.SequenceEqual(gpu.RenderStill(scene,lit,4)),"Still blended a temporal history");
+        Console.WriteLine($"PASS linear still export, straight alpha, shutter, cancellation, {gpu.DeviceName}");
+    }
+
+    static void CheckSampling(Renderer gpu)
+    {
+        const int w = 167, h = 109;
+        var scene = World.Create(true);
+        var sphere = SceneObjectFactory.Create(scene,"sphere");
+        sphere.Scale = new(1.4f);
+        sphere.Metallic = .96f;
+        sphere.Roughness = .1f;
+        var eye = new Vector3(0,0,4);
+        var frame = new RenderFrame(w,h,Matrix4x4.CreateLookAt(eye,Vector3.Zero,Vector3.UnitY),
+            Matrix4x4.CreateOrthographic(3.5f,2.3f,.1f,20),eye,new(.35f,.3f,1),1,0,false,false,false,null);
+        byte[] Draw(RenderPipelineAsset asset, SceneViewMode mode = SceneViewMode.Lit) =>
+            gpu.Render(scene,frame with { Pipeline=asset, ViewMode=mode }).ToArray();
+        var hd = RenderPipelineAsset.ForPreset(RenderPipelinePreset.HDRP) with { PostProcessing=false, AdaptiveShading=true };
+        Check(hd.SpecularAA && !new RenderPipelineAsset().SpecularAA, "Specular AA defaults");
+        foreach (var path in new[] { RenderPath.Forward,RenderPath.Deferred })
+        {
+            var filtered = hd with { Path=path };
+            var raw = filtered with { SpecularAA=false };
+            Check(!Draw(filtered).SequenceEqual(Draw(raw)), $"{path} specular AA ignored");
+            Check(Draw(filtered,SceneViewMode.Roughness).SequenceEqual(Draw(raw,SceneViewMode.Roughness)),
+                $"{path} specular AA changed authored roughness");
+        }
+        var plate = SceneObjectFactory.Create(scene,"cube");
+        plate.Rotation = new(3,4,21);
+        plate.Position = new(.61f,0,.55f);
+        plate.Tint = new(.05f,.7f,.1f,1);
+        sphere.Tint = new(.85f,.05f,.05f,1);
+        var perSample = hd with { AdaptiveShading=false };
+        var reference = Draw(perSample);
+        var bytes = gpu.GetResourceStats().TargetBytes;
+        var adaptive = Draw(hd);
+        CheckNear(reference,adaptive,"MSAA depth and material boundaries");
+        if (gpu.Samples==1) Check(adaptive.SequenceEqual(reference),"Adaptive path changed 1× output");
+        Check(reference.SequenceEqual(Draw(perSample)) && gpu.GetResourceStats().TargetBytes==bytes,
+            "Adaptive mask leaked after opt-out");
+        plate.Tint = plate.Tint with { W=.45f };
+        CheckNear(Draw(perSample),Draw(hd),"Adaptive MSAA with transparency");
+        if (!gpu.IsSoftware) return;
+        // Base and emission have different hues. A single scalar in the G-buffer
+        // cannot represent their combination, even when there's no emission map.
+        plate.Tint = Vector4.One;
+        plate.Position = new(0,0,1);
+        var graph = new SurfaceGraph { LiveShader=true, Output=1, EmissionMapInput=2, Emission=2,
+            Nodes=[new() { Id=1, Kind=SurfaceNodeKind.Color, Rgb=0x000000 },
+                   new() { Id=2, Kind=SurfaceNodeKind.Color, Rgb=0x00FF00 }] };
+        plate.MaterialSlots[0] = new MaterialSlot { Shader=graph.CompileShader() };
+        var lit = Draw(hd);
+        int at = (h/2*w+w/2)*4;
+        Check(gpu.GraphCompileError==null && lit[at+1]>lit[at+2]+90,
+            "Deferred graph lost independent emission " + gpu.GraphCompileError);
     }
 
     static void CheckViewModes(Renderer gpu)

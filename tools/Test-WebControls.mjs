@@ -11,7 +11,13 @@ const file=name=>pathToFileURL(resolve(folder,name));
 const {dotnet}=await import(file("_framework/dotnet.js"));
 const runtime=await dotnet.create();
 const {WebPlayer}=await runtime.getAssemblyExports("CuiGuang.WebPlayer.dll");
-const settings=JSON.parse(WebPlayer.Prepare(new Uint8Array(readFileSync(file("game.zip")))));
+runtime.setModuleImports("gameData",await import(file("game-data.js")));
+const archive=readFileSync(file("game.cgdata"));
+assert(!archive.includes("Assets/") && !archive.includes("Scripts.dll") && !archive.includes("Game.cgs"));
+archive[archive.length-1]^=1;
+await assert.rejects(()=>WebPlayer.Prepare(new Uint8Array(archive)),/校验失败/);
+archive[archive.length-1]^=1;
+const settings=JSON.parse(await WebPlayer.Prepare(new Uint8Array(archive)));
 assert.equal(settings.ApplicationIdentifier,"com.cuiguang.swinglab");
 assert.equal(settings.VirtualStick,true);
 assert.deepEqual(settings.Actions.map(a=>a.Name),["Jump","Attach","Release","Launch","Reset"]);
@@ -82,4 +88,4 @@ for(let tick=0;tick<300;tick++){
     if(won) break;
 }
 assert(attached && launched && won,"SwingLab did not complete the touch-only route.");
-console.log("PASS WebAssembly SwingLab / virtual stick / touch landing / gamepad mapping / save bridge");
+console.log("PASS WebAssembly SwingLab / encrypted package and tamper rejection / virtual stick / touch landing / gamepad mapping / save bridge");

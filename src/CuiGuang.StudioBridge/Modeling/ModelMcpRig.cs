@@ -52,7 +52,8 @@ internal sealed partial class ModelStudio
                 var tail = add || a.Has("tail") ? a.Vec("tail") : model.Bones[id].Tail;
                 if (Vector3.DistanceSquared(head, tail) < 1e-12f)
                     throw new InvalidDataException("骨骼首尾不能重合。");
-                var bone = new ModelBone(BoneName(id), parent, head, tail);
+                var bone = add ? new ModelBone(BoneName(id), parent, head, tail)
+                    : model.Bones[id] with { Name = BoneName(id), Head = head, Tail = tail, Parent = parent };
                 Edit(() =>
                 {
                     if (add) model.AddBone(parent, head, tail);
@@ -65,6 +66,7 @@ internal sealed partial class ModelStudio
             case "model_bind":
             {
                 if (model.FaceCount == 0) throw new InvalidOperationException("请先创建网格。");
+                RequireUnlocked();
                 string mode = a.Text("mode");
                 switch (mode)
                 {
@@ -73,9 +75,10 @@ internal sealed partial class ModelStudio
                         QuickRig(); // QuickRig already records the two bones and weights as one edit.
                         break;
                     case "auto":
-                        a.Only("mode");
+                        a.Only("mode", "influences");
+                        int limit = a.Has("influences") ? Integer("influences", 4, 8) : 4;
                         if (model.Bones.Count == 0) throw new InvalidOperationException("请先建立骨架。");
-                        Edit(model.AutoWeights, "已按骨段距离分配权重。");
+                        Edit(() => model.AutoWeights(limit), "已按骨段距离分配权重。");
                         break;
                     case "rigid":
                     case "part":
@@ -108,7 +111,7 @@ internal sealed partial class ModelStudio
                 Edit(() =>
                 {
                     var old = model.Weights.ToArray();
-                    foreach (var center in points) model.PaintWeight(bone, center, r, strength);
+                    foreach (var center in points) model.PaintWeight(bone, center, r, strength, lockedBones);
                     if (old.SequenceEqual(model.Weights))
                         throw new InvalidOperationException("笔刷没有改变权重，请检查中心、半径和当前权重。");
                     view.Bone = bone;
@@ -123,24 +126,24 @@ internal sealed partial class ModelStudio
                 switch (a.Text("action"))
                 {
                     case "set":
-                        a.Only("action", "frame", "bone", "rotation");
+                        a.Only("action", "frame", "bone", "rotation", "translation", "scale");
                         if (model.Bones.Count == 0) throw new InvalidOperationException("请先建立骨架。");
                         if (model.Keys.Count >= ModelDocument.MaxKeys && !model.Keys.ContainsKey(target))
                             throw new InvalidOperationException("已达到关键帧数量上限。");
                         int bone = a.Has("bone") ? Bone() : -1;
-                        bool rotate = a.Has("rotation");
-                        if (rotate && bone < 0) throw new InvalidDataException("设置 rotation 时必须指定 bone。");
-                        // An explicit rotation edits one joint of the target pose. Without
-                        // one, copy the current playhead pose, including interpolated frames.
-                        var pose = model.Sample(rotate ? target : frame);
-                        if (rotate)
+                        bool transform = a.Has("rotation") || a.Has("translation") || a.Has("scale");
+                        if (transform && bone < 0) throw new InvalidDataException("设置局部变换时必须指定 bone。");
+                        var pose = model.SamplePose(transform ? target : frame);
+                        if (a.Has("translation")) pose.Translations[bone] = a.Vec("translation");
+                        if (a.Has("scale")) pose.Scales[bone] = a.Vec("scale");
+                        if (a.Has("rotation"))
                         {
                             var angles = a.Vec("rotation") * Rad;
-                            pose[bone] = Quaternion.CreateFromYawPitchRoll(angles.Y, angles.X, angles.Z);
+                            pose.Rotations[bone] = Quaternion.CreateFromYawPitchRoll(angles.Y, angles.X, angles.Z);
                         }
                         Edit(() =>
                         {
-                            model.SetKey(target, pose);
+                            model.SetPose(target, pose);
                             if (bone >= 0) view.Bone = bone;
                             frame = target;
                         }, $"已记录第 {target} 帧。");
@@ -148,7 +151,7 @@ internal sealed partial class ModelStudio
                     case "delete":
                         a.Only("action", "frame");
                         if (!model.Keys.ContainsKey(target)) throw new InvalidOperationException("指定帧没有关键帧。");
-                        Edit(() => { model.Keys.Remove(target); frame = target; }, $"已删除第 {target} 帧。");
+                        Edit(() => { model.RemoveKey(target); frame = target; }, $"已删除第 {target} 帧。");
                         break;
                     default: throw new InvalidDataException("action 须为 set 或 delete。");
                 }
@@ -158,6 +161,10 @@ internal sealed partial class ModelStudio
             case "model_animation":
                 switch (a.Text("action"))
                 {
+                    case "select":
+                        a.Only("action","clip");
+                        SwitchAction(Integer("clip",0,model.Clips.Count-1));
+                        return;
                     case "seek":
                         a.Only("action", "frame");
                         Scrub(Integer("frame", 0, endFrame));
@@ -183,7 +190,7 @@ internal sealed partial class ModelStudio
                         Edit(() => { model.Fps = fps; endFrame = last; frame = next; }, "已更新动画时间范围。");
                         if (stage != Stage.Pose) SetStage(Stage.Pose);
                         return;
-                    default: throw new InvalidDataException("action 须为 seek、play、pause 或 settings。");
+                    default: throw new InvalidDataException("action 须为 select、seek、play、pause 或 settings。");
                 }
             default: throw new InvalidDataException("未知的骨架或动画工具。");
         }

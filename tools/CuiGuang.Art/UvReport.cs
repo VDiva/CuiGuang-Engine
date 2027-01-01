@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text.Json;
+using CuiGuang.Core;
 
 namespace CuiGuang.Art;
 

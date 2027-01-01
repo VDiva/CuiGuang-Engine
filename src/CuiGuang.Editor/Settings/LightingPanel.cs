@@ -18,6 +18,12 @@ internal sealed partial class StudioSettingsWindow
         var options=new StackPanel();
         panel.Children.Add(options);
         var quality=new ComboBox { ItemsSource=new[]{"预览 · 16 像素 / 面","标准 · 32 像素 / 面","精细 · 64 像素 / 面"}, SelectedIndex=1 };
+        var bounces=new ComboBox
+        {
+            ItemsSource=new[]{"1 次 · 兼容已有烘焙","2 次 · 室内推荐","3 次","4 次"},
+            SelectedIndex=0,
+            ToolTip="多次反弹可表现附近墙面和地面的反射色。反弹次数越多，烘焙耗时越长。"
+        };
         var count=new ComboBox { ItemsSource=new[]{"关闭","1 × 1","2 × 2","3 × 3","4 × 4"}, SelectedIndex=2 };
         var names=new[]{"自动网格"}.Concat(currentScene.Objects.Select((o,i)=>$"{i+1}    {o.Name}")).ToArray();
         var anchor=new ComboBox { ItemsSource=names,SelectedIndex=0,MaxDropDownHeight=190 };
@@ -34,6 +40,7 @@ internal sealed partial class StudioSettingsWindow
             options.Children.Add(Docked(text,null,control).Margin(0,0,0,9));
         }
         Line("烘焙质量",quality);
+        Line("漫反射反弹",bounces);
         Line("探针位置",anchor);
         Line("探针网格",count);
         Line("最长秒数",duration);
@@ -59,7 +66,8 @@ internal sealed partial class StudioSettingsWindow
             if (!int.TryParse(duration.Text,out int seconds) || seconds is <1 or >3600)
             { status.Text="时间上限需在 1 到 3600 秒之间。"; return; }
             var settings=new BakeSettings((BakeQuality)quality.SelectedIndex,shadows.IsChecked==true,
-                count.SelectedIndex,seconds,strict.IsChecked==true,anchor.SelectedIndex-1);
+                count.SelectedIndex,seconds,strict.IsChecked==true,anchor.SelectedIndex-1)
+                { DiffuseBounces=bounces.SelectedIndex+1 };
             try
             {
                 building=true;
@@ -67,13 +75,14 @@ internal sealed partial class StudioSettingsWindow
                 running=new();
                 stop.Visibility=progress.Visibility=Visibility.Visible;
                 progress.Value=0;
-                status.Text="正在计算可见性和间接光…";
+                status.Text=$"正在计算可见性与间接光，最多反弹 {settings.DiffuseBounces} 次…";
                 var copy=currentScene.Clone();
                 var info=new Progress<int>(p=>progress.Value=Math.Max(p,progress.Value));
                 var stats=await Task.Run(()=>LightBaker.Bake(copy,settings,running.Token,info));
                 ready=copy;
                 apply.IsEnabled=true;
-                status.Text=$"{stats.Receivers} 个物体    {stats.Probes} 个探针    {stats.Bytes/1048576d:F2} MiB    {stats.Seconds:F2} 秒。点击应用结果写回。";
+                var extra=settings.DiffuseBounces>1 ? $"  额外追踪 {stats.SecondaryRays:N0} 条光线。" : "";
+                status.Text=$"{stats.Receivers} 个物体    {stats.Probes} 个探针    {stats.Bytes/1048576d:F2} MiB    {stats.Seconds:F2} 秒。{extra}点击应用结果写回。";
             }
             catch (OperationCanceledException) { status.Text="已取消或达到时间上限，场景未改变。"; }
             catch (Exception e) { status.Text=e.GetBaseException().Message; }

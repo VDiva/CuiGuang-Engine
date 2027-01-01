@@ -30,7 +30,9 @@ public sealed partial class Renderer
     private readonly EnvironmentComponent _universal = EnvironmentComponent.ForPreset(RenderPipelinePreset.URP);
     private readonly EnvironmentComponent _highDefinition = EnvironmentComponent.ForPreset(RenderPipelinePreset.HDRP);
     private readonly EnvironmentComponent _toon = EnvironmentComponent.ForPreset(RenderPipelinePreset.Toon);
-    private readonly List<(float DistanceSq, int Order, LocalLight Light, bool Cast)> _pendingLights = new();
+    private readonly List<(float Cost, int Order, GameObject Owner, LocalLight Light, bool Cast,
+        Vector4 Right, Vector4 Up, TextureMap? Cookie)> _pendingLights = new();
+    private readonly HashSet<GameObject> _shadowOwners = new();
     private ID3D11ShaderResourceView? _panorama;
     private sealed class UploadedMap(ID3D11ShaderResourceView view)
     {
@@ -171,12 +173,14 @@ public sealed partial class Renderer
     private void BeginLighting(Scene scene, RenderFrame input, RenderPipelinePreset preset, ref FrameData frame)
     {
         ActiveLightCount = ShadowMapUpdates = 0;
-        if ((input.CameraOverride ?? World.FindMainCamera(scene))?.Get<CameraComponent>() is { SolidBackground: true } camera)
+        if (_frameCamera?.Get<CameraComponent>() is { SolidBackground: true } camera)
         {
             var c = camera.ClearColor;
             frame.Background = new(FromSrgb(new(c.X, c.Y, c.Z)), 1);
         }
         _pendingLights.Clear();
+        _lightRegions.Clear();
+        _lightAssetRoot=input.AssetRoot;
         _selection.Clear();
         if (input.Selected != null) _selection.Add(input.Selected);
         if (input.Selection != null) _selection.UnionWith(input.Selection);
@@ -198,6 +202,7 @@ public sealed partial class Renderer
                 if (component is EnvironmentComponent { Enabled: true } settings) env = settings;
         }
         _panorama = MapTexture(env.Panorama, srgb: true);
+        _skySource = _panorama == null || preset is RenderPipelinePreset.URP or RenderPipelinePreset.Toon ? null : env.Panorama;
         float level = _panorama == null ? 0 : 1 + MathF.Floor(MathF.Log2(Math.Max(env.Panorama!.Width, env.Panorama.Height)));
         var sunDir = new Vector3(frame.SunIntensity.X, frame.SunIntensity.Y, frame.SunIntensity.Z);
         var directional = lightObject?.GetComponent<LightComponent>();
@@ -229,15 +234,19 @@ public sealed partial class Renderer
         frame.Effects = new(MathF.Pow(2, Math.Clamp(env.Exposure, -10, 10)), env.Bloom, env.AmbientOcclusion, env.Vignette);
         frame.Grade = new(env.Saturation, env.Contrast, env.Temperature, env.Reflections);
         frame.Lens = new(env.FocusDistance, env.Aperture, input.Wireframe ? 1 : 0, env.Panorama?.Radiance == true ? 1 : 0);
+        BlendPostVolumes(ref frame);
         frame.SunColor = new Vector4(ComputeSunColor(sunDir, env, lightObject, input.Time < -5) *
             Vector3.Max(directional?.Color ?? Vector3.One, Vector3.Zero) * (directional?.Intensity ?? 1), bounce);
     }
 
-    private void AddLight(in Matrix4x4 world, Vector3 cameraPosition, Vector3 color,
-        float intensity, float range, float innerAngle, float outerAngle, bool cast)
+    private void AddLight(GameObject owner, Vector3 cameraPosition, Vector3 color,
+        float intensity, float range, float innerAngle, float outerAngle, bool cast, RectLightComponent? rect, TextureMap? cookie)
     {
+        var world = owner.World;
+        if (rect != null) (innerAngle,outerAngle) = (150,170);
         if (!(range > 0 && intensity > 0) || !float.IsFinite(range + intensity + innerAngle + outerAngle)) return;
         Vector3 forward = default;
+        Vector4 right = default, up = default;
         float inner = 0, outer = -2;
         if (outerAngle > 0)
         {
@@ -247,29 +256,60 @@ public sealed partial class Renderer
             float angle = Math.Clamp(outerAngle, 1, 179);
             outer = MathF.Cos(angle * .5f * GameObject.Rad);
             inner = MathF.Cos(Math.Clamp(innerAngle, 0, angle - .1f) * .5f * GameObject.Rad);
+            var side = Vector3.Cross(forward,Vector3.TransformNormal(Vector3.UnitY,world));
+            if (side.LengthSquared() < 1e-12f) return;
+            side = Vector3.Normalize(side);
+            right = new(side,rect == null ? 0 : .5f*Math.Clamp(rect.Width,.01f,1000));
+            up = new(Vector3.Cross(side,forward),rect == null ? 0 : .5f*Math.Clamp(rect.Height,.01f,1000));
         }
         float distanceSq = Vector3.DistanceSquared(world.Translation, cameraPosition);
-        _pendingLights.Add((distanceSq, _pendingLights.Count, new LocalLight
+        // A previously shadowed light keeps its slice through small camera movements.
+        float cost = (.25f + distanceSq) / (range * MathF.Sqrt(Math.Max(.01f,intensity*color.Length())));
+        if (cast && _shadowOwners.Contains(owner)) cost *= .80f;
+        _pendingLights.Add((cost, _pendingLights.Count, owner, new LocalLight
         {
             PositionRange = new(world.Translation, range),
             RadianceInner = new(color * intensity, inner),
             AxisOuter = new(forward, outer)
-        }, cast));
+        }, cast, right, up, outerAngle > 0 ? cookie : null));
     }
 
     private void FinalizeLights(ref FrameData frame, bool shadows)
     {
         if (_pendingLights.Count > 1)
-            _pendingLights.Sort(static (a, b) => a.DistanceSq == b.DistanceSq
-                ? a.Order.CompareTo(b.Order) : a.DistanceSq.CompareTo(b.DistanceSq));
+            _pendingLights.Sort(static (a, b) => a.Cost == b.Cost
+                ? a.Order.CompareTo(b.Order) : a.Cost.CompareTo(b.Cost));
         int count = Math.Min(_pendingLights.Count, MaxLocalLights);
         LocalShadowFaces = ShadowedLightCount = LocalShadowUpdates = 0;
+        _shadowOwners.Clear();
+        int cookies = 0;
+        bool extended = false;
         for (int i = 0; i < count; i++)
         {
-            frame.LocalLights[i] = _pendingLights[i].Light;
-            if (shadows && _pendingLights[i].Cast)
+            var pending = _pendingLights[i];
+            ref var light = ref frame.LocalLights[i];
+            light = pending.Light;
+            if (shadows && pending.Cast)
+            {
                 ReserveLocalShadows(ref frame, i);
+                if (light.Shadow.X > 0) _shadowOwners.Add(pending.Owner);
+            }
+            if (cookies < 4 && MapTexture(pending.Cookie, true) is { } cookie)
+            {
+                _context.PSSetShaderResource((uint)(42+cookies),cookie);
+                light.Shadow.Z = ++cookies;
+            }
+            light.Shadow.W = pending.Right.W;
+            if (light.Shadow.Z > 0 || light.Shadow.W > 0)
+            {
+                extended = true;
+                _lightQuality.Axes[2*i] = pending.Right;
+                _lightQuality.Axes[2*i+1] = pending.Up;
+            }
         }
+        for (int i=cookies;i<_boundCookies;i++) _context.PSSetShaderResource((uint)(42+i),null!);
+        _boundCookies=cookies;
+        UploadLightQuality(extended);
         for (int i = LocalShadowFaces; i < _localFaces.Length; i++) _localFaces[i]?.Begin(false);
         ActiveLightCount = count;
         frame.SceneFlags.Y = count;
@@ -298,6 +338,25 @@ public sealed partial class Renderer
 
     private BakedProbesComponent? _probes;
     private Vector3 _bakedSun;
+    float _surfaceTime;
+
+    // Use the same transform in the scene and shadow passes. Include the time-dependent
+    // values in the caster key so animated cutouts cannot reuse a stale shadow map.
+    Vector4 SurfaceTransform(MaterialSlot? slot, out Vector4 motion)
+    {
+        motion = default;
+        if (slot == null) return new(1, 1, 0, 0);
+        Vector2 offset = slot.Offset;
+        if (slot.Animation is { } anim)
+        {
+            Vector2 shift = anim.Scroll * _surfaceTime;
+            offset += new Vector2(shift.X % 1, shift.Y % 1);
+            var (sin, cos) = MathF.SinCos(MathF.Tau * ((anim.Rotation * _surfaceTime) % 1));
+            motion = new(sin, cos - 1, anim.WorldXZ ? 1 : 0, anim.Dissolve);
+        }
+        return new(slot.Tiling.X, slot.Tiling.Y, offset.X, offset.Y);
+    }
+
     private DrawCommand MakeDraw(in Item item, IndexSet geometry, ObjectData data, float depth)
     {
         var obj = item.Owner;
@@ -313,12 +372,19 @@ public sealed partial class Renderer
         data.ObjectFlags.Y = albedo != null ? 1 : 0;
         data.ObjectFlags.Z = normal != null ? slot!.NormalStrength : 0;
         data.ObjectFlags.W = orm != null ? 1 : 0;
-        data.Uv = slot == null ? new(1, 1, 0, 0) : new(slot.Tiling.X, slot.Tiling.Y, slot.Offset.X, slot.Offset.Y);
+        data.Uv = SurfaceTransform(slot, out data.Motion);
+        var emissionMap = MapTexture(slot?.EmissionMap, srgb: false);
+        var fx = slot?.Animation;
+        float pulse = fx is { PulseHz: > 0 } ? .5f + .5f * MathF.Cos(MathF.Tau * _surfaceTime * fx.PulseHz) : 1;
+        data.Glow = new(fx?.Fresnel ?? 0, fx?.FresnelPower ?? 4, pulse, emissionMap == null ? 0 : 1);
         data.Material = new Vector4(
             slot is { Roughness: >= 0 } ? slot.Roughness : obj.Roughness < 0 ? material.Roughness : obj.Roughness,
             MetalFactor(obj, item.Index, slot),
             slot is { Emission: >= 0 } ? slot.Emission : material.Emission, (float)model);
         var surface = slot?.Surface;
+        ID3D11ShaderResourceView? heightMap=null,detailMap=null;
+        if (item.Graphic == null && model != SurfaceModel.Water)
+            data.Layer = MaterialLayer(obj, item.Index, slot, transparent,out heightMap,out detailMap);
         if (_maskFormat == ToonMaskFormat && model != SurfaceModel.Water && item.Graphic == null)
         {
             var settings = slot?.Toon is { } custom && custom.IsValid() ? custom : ToonSettings.Default;
@@ -381,7 +447,7 @@ public sealed partial class Renderer
         bool doubleSided = data.World.GetDeterminant() < 0f || (slot?.DoubleSided ??
             (model is SurfaceModel.Water or SurfaceModel.Foliage || (int)model == 17 ||
                 gpu.Extents.X < 1e-4f || gpu.Extents.Y < 1e-4f || gpu.Extents.Z < 1e-4f));
-        ID3D11ShaderResourceView? lightmap = null, probe = null;
+        ID3D11ShaderResourceView? lightmap = null;
         if (model != SurfaceModel.Water && item.Graphic == null)
         {
             if (!transparent && obj.Get<BakedSurfaceComponent>() is { Lightmap: { Valid: true } map } bake &&
@@ -391,26 +457,44 @@ public sealed partial class Renderer
                 data.BakeOrigin = new(bake.Minimum, map.Width / 3f);
                 data.BakeScale = new(Vector3.One/bake.Span, Vector3.Dot(bake.Direction, _bakedSun) > .9999f ? 1 : 0);
             }
-            if (_probes is { Strength: > 0, Probes.Length: > 0 } set)
+            // Cel shading only needs an ambient tint. Keep the per-mesh path for
+            // that palette without sampling the specular atlas per fragment.
+            else if (_maskFormat==ToonMaskFormat && _probes is { Strength:>0, Probes.Length:>0 } set)
             {
-                float best = float.MaxValue;
-                BakedProbe? closest = null;
-                var center = Vector3.Transform(gpu.Center, data.World);
-                foreach (var sample in set.Probes)
+                var center=Vector3.Transform(gpu.Center,data.World);
+                Vector3 ambient=default;
+                float total=0;
+                foreach (var sample in set.Probes.AsSpan(0,Math.Min(16,set.Probes.Length)))
                 {
-                    if (sample?.Reflection is not {Valid:true}) continue;
-                    float distance = Vector3.DistanceSquared(center, sample.Position);
-                    if (distance < best) { best = distance; closest = sample; }
+                    if (sample?.Reflection is not { Valid:true }) continue;
+                    float w=1/(.04f+Vector3.DistanceSquared(center,sample.Position));
+                    ambient+=sample.Ambient*(w*w);
+                    total+=w*w;
                 }
-                if (closest != null)
-                {
-                    probe = MapTexture(closest.Reflection);
-                    data.ProbeAmbient = new(closest.Ambient, Math.Min(1,set.Strength));
-                }
+                if (total>0) data.ProbeAmbient=new(ambient/total,Math.Min(1,set.Strength));
             }
         }
+        Vector2[]? uv2=null;
+        if (slot?.SecondaryUV is { Length: > 0 } coordinates && coordinates.Length==gpu.Source.VertexCount)
+        {
+            uv2=coordinates;
+            int f=(int)slot.UseSecondaryUV;
+            data.UvFlags=new(f&1,(f>>1)&1,(f>>2)&1,(f>>3)&1);
+        }
+        if (MaterialHeatmap && item.Graphic == null)
+        {
+            // A relative authoring aid. No timing or GPU-instruction claims per pixel.
+            int reads = (albedo!=null?1:0)+(normal!=null?1:0)+(orm!=null?1:0)+(emissionMap!=null?1:0)+
+                (heightMap!=null?4:0)+(detailMap!=null?1:0)+(slot?.Shader?.Textures.Length??0);
+            float cost=Math.Clamp((reads*6+(slot?.Shader?.OperationCount??0)+(transparent?12:0))/48f,0,1);
+            data.Tint=cost<.5f ? Vector4.Lerp(new(.12f,.46f,.95f,1),new(.33f,.93f,.55f,1),cost*2)
+                : Vector4.Lerp(new(1,.84f,.2f,1),new(.98f,.14f,.08f,1),2*cost-1);
+            data.ObjectFlags.Y=0; data.Motion=default; data.RenderFlags=default;
+            return new DrawCommand(gpu,geometry,data,null,null,null,Depth:depth,DoubleSided:doubleSided);
+        }
         return new DrawCommand(gpu, geometry, data, albedo, normal, orm, Depth: depth, DoubleSided: doubleSided,
-            SortingOrder: item.Graphic?.SortingOrder ?? 0, Lightmap:lightmap, Probe:probe);
+            SortingOrder: item.Graphic?.SortingOrder ?? 0, Lightmap:lightmap, EmissionMap:emissionMap, SecondaryUV:uv2,
+            HeightMap:heightMap, DetailMap:detailMap, Graph:slot?.Shader);
     }
 
     private static float MetalFactor(GameObject obj, int index, MaterialSlot? slot) =>
@@ -418,21 +502,22 @@ public sealed partial class Renderer
         obj.Metallic < 0 ? obj.Meshes[index].Material.Metallic : obj.Metallic;
 
     private readonly record struct ShadowMask(float Cutoff, Vector4 Tint, Vector4 UV,
-        ID3D11ShaderResourceView? Texture, float Metal, ID3D11ShaderResourceView? Orm);
+        ID3D11ShaderResourceView? Texture, float Metal, ID3D11ShaderResourceView? Orm, Vector4 Motion = default);
 
     private ShadowMask CasterMask(GameObject obj, int index, GpuMesh mesh, bool reflective = false)
     {
         var slot = obj.MaterialSlots.GetValueOrDefault(index);
         bool opaque = slot?.AlphaMode == MaterialAlphaMode.Opaque || slot?.AlphaCutoff == 0;
-        if (!reflective && opaque) return default;
+        bool dissolve = slot?.Animation is { Dissolve: > 0 };
+        if (!reflective && opaque && !dissolve) return default;
         var tint = slot?.Tint ?? obj.Tint;
         var map = MapTexture(slot?.Albedo, srgb:true) ?? mesh.BaseColor;
-        if (!reflective && map == null && !mesh.HasVertexAlpha && tint.W >= 1) return default;
-        Vector4 uv = slot == null ? new(1, 1, 0, 0) : new(slot.Tiling.X, slot.Tiling.Y, slot.Offset.X, slot.Offset.Y);
-        if (!reflective) return new(slot?.AlphaCutoff ?? .5f, new(0,0,0,tint.W), uv, map, 0, null);
+        if (!reflective && !dissolve && map == null && !mesh.HasVertexAlpha && tint.W >= 1) return default;
+        Vector4 uv = SurfaceTransform(slot, out var motion);
+        if (!reflective) return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, new(0,0,0,tint.W), uv, map, 0, null, motion);
         float metal = MetalFactor(obj, index, slot);
         var orm = metal > 0 ? MapTexture(slot?.Orm, srgb:false) : null;
-        return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, tint, uv, map, metal, orm);
+        return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, tint, uv, map, metal, orm, motion);
     }
 
     // Each cascade caches its own depth map and caster list. Camera-only movement often reuses both.
@@ -494,7 +579,7 @@ public sealed partial class Renderer
                 if (old.Mesh == mesh && old.Geometry == geometry && old.Data.World == world && old.Data.Material.W == kind &&
                     old.Revision == mesh.Revision && old.Data.RenderFlags.Y == mask.Cutoff &&
                     old.Data.Tint == mask.Tint && old.Data.Material.Y == mask.Metal && old.Orm == mask.Orm &&
-                    old.Data.Uv == mask.UV && old.Albedo == mask.Texture) return;
+                    old.Data.Uv == mask.UV && old.Data.Motion == mask.Motion && old.Albedo == mask.Texture) return;
             }
             var data = new ObjectData { World = world };
             data.Material.W = kind;
@@ -502,6 +587,7 @@ public sealed partial class Renderer
             data.Tint = mask.Tint;
             data.Material.Y = mask.Metal;
             data.Uv = mask.UV;
+            data.Motion = mask.Motion;
             data.ObjectFlags.Y = mask.Texture == null ? 0 : 1;
             data.ObjectFlags.W = mask.Orm == null ? 0 : 1;
             var command = new DrawCommand(mesh, geometry, data, mask.Texture, null, mask.Orm, mesh.Revision);

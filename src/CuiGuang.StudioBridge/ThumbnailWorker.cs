@@ -94,9 +94,12 @@ internal sealed class ThumbnailWorker : IDisposable
         string? parent = instance is { ParentId.Length: > 0 } ? Parent(root, instance.ParentId) : null;
         // Hash the actual parent too: an editor may preserve a file's timestamp and size.
         string key = "studio-v1|" + ext + "|" + Digest(source) + (parent == null ? "" : "|" + Digest(parent));
+        if (ext == ".cgmodel")
+            key += "|" + System.Text.Json.JsonSerializer.Serialize(
+                Modeling.ModelImports.Read(Path.GetDirectoryName(root),source));
         // Prefabs and glTF can reference external geometry. Render them again after
         // invalidation and never reuse another project's relative references.
-        bool external = ext is ".prefab" or ".gltf";
+        bool external = ext is ".prefab" or ".gltf" or ".fbx";
         if (external) key += "|" + source;
         string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CuiGuang", "Studio", "Thumbnails");
@@ -145,6 +148,7 @@ internal sealed class ThumbnailWorker : IDisposable
                     animator.Update(model, animator.ClipDuration(animator.Clip) * .34f);
                 }
             }
+            else if (ext is ".fbx" or ".cgmodel") model = Modeling.ModelImports.Load(Path.GetDirectoryName(root), source, out _);
             else if (asset.IsModel) model = ModelLoader.Load(source);
             else throw new InvalidDataException("不支持的预览格式。");
 

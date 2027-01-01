@@ -405,13 +405,14 @@ internal sealed class Workshop : UserControl,IDisposable
         if(frame==null||frame.PixelWidth!=w||frame.PixelHeight!=h)
         {
             frame=new WriteableBitmap(w,h,96,96,PixelFormats.Bgra32,null);pixels=new byte[w*h*4];
-            var data=renderer.Render(scene,spec);frame.WritePixels(new Int32Rect(0,0,w,h),data,w*4,0);view.Source=frame;Frames++;
+            var data=surface.SceneEffects is {} particles ? renderer.RenderParticles(scene,spec,particles) : renderer.Render(scene,spec);
+            frame.WritePixels(new Int32Rect(0,0,w,h),data,w*4,0);view.Source=frame;Frames++;
         }
         else if(renderer.HasPendingFrame&&renderer.TryReadLatest(pixels,w*4,out _))
         {
             frame.WritePixels(new Int32Rect(0,0,w,h),pixels,w*4,0);Frames++;
         }
-        renderer.TrySubmit(scene,spec);
+        renderer.TrySubmit(scene,spec,surface.SceneEffects);
     }
     public void Dispose()
     {

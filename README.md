@@ -63,10 +63,12 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 ## 模型与资源
 
+在内容浏览器单击模型查看网格、骨架、内嵌动画和材质。点小箭头可展开动作，在右侧预览和裁剪。双击模型进入工作台，在「关键帧动画 → 动作片段」里切换动作，点视口右上角的「隐藏骨骼」查看播放效果。一个 GLB 可包含模型和全部动作，无需按动作拆分 FBX。[模型详情与动作裁剪](src/CuiGuang.StudioRust/README.md#模型详情与动作裁剪)
+
 | 模型工作台 | 从资源到场景 |
 | --- | --- |
 | [![模型工作台中的机械臂、骨骼和关键帧时间轴](docs/model-studio.png)](docs/model-studio.png) | [![材质实例、父材质、场景和预制体的引用关系](docs/asset-references.png)](docs/asset-references.png) |
-| 在内容浏览器点「＋ → 新建 FBX 模型…」，或双击 FBX、OBJ、GLB、glTF 打开工作台。点击顶部「机器人」体验[圆角、曲线管、镜像阵列和材质编辑](docs/modeling-plan.md#先试机器人)。工作台默认用[项目渲染管线](docs/modeling-plan.md#引擎预览)显示材质、阴影和全景反射。可对照三视图建模，另存 GLB 后拖入场景。写入 FBX 和导入外部 FBX 需要本机 Blender。[工作台截图](docs/model-materials.png) · [新建 FBX](docs/model-project-fbx.png) | 内容浏览器会在后台生成模型、材质球、动画、预制体和粒子缩略图。把模型或预制体拖入关卡视口，按住 Ctrl 吸附，Esc 取消。把材质拖到高亮的模型上即可应用。右键资源打开[引用关系图](docs/asset-references.png)，可逐级查看场景、预制体和父材质。 |
+| 在内容浏览器点「＋ → 新建 FBX 模型…」，或双击 FBX、OBJ、GLB、glTF 打开工作台。点击顶部「机器人」体验[圆角、曲线管、镜像阵列和材质编辑](docs/modeling-plan.md#先试机器人)。工作台默认用[项目渲染管线](docs/modeling-plan.md#引擎预览)显示材质、阴影和全景反射。可对照三视图建模，另存 GLB 后拖入场景。工作台内置 FBX 导入导出、倒角、布尔运算和 UV 展开，无需安装外部建模软件。[工作台截图](docs/model-materials.png) · [新建 FBX](docs/model-project-fbx.png) | 内容浏览器会在后台生成模型、材质球、动画、预制体和粒子缩略图。把模型或预制体拖入关卡视口，按住 Ctrl 吸附，Esc 取消。把材质拖到高亮的模型上即可应用。右键资源打开[引用关系图](docs/asset-references.png)，可逐级查看场景、预制体和父材质。 |
 
 | 预制体编辑器 | 预制体同步与覆写 |
 | --- | --- |
@@ -172,6 +174,8 @@ Studio 生成的脚本项目使用 `net10.0`，同步时会保留手动修改过
 | 在「项目设置 → 物理模拟」中选择三维物理后端，修改后下次运行生效。切换后请重新验证回放。[物理与兼容性](docs/compatibility.md) | 运行游戏时按 F8 查看脚本批处理、并行和回退数量。图中展示追光虫群示例对 1,024 个对象的追击计算。[ECS 脚本示例](docs/compatibility.md#保留-behaviour-写法使用-ecs-调度) |
 
 ## 构建与发布
+
+游戏构建默认加密场景、资源、脚本程序集和运行设置。Windows 将数据写入 `Game_Data/resources.cgdata`，其余平台生成 `game.cgdata`。分发新生成的完整目录，避免混入旧版的 `Assets/` 或 `game.zip`。项目源文件仍可正常编辑。详见[游戏资源包](docs/player.md#游戏资源包)。
 
 | 发布与运行 | 从场景到游戏 |
 | --- | --- |

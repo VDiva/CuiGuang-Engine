@@ -66,24 +66,29 @@ internal sealed class ReferenceExplorer : Window
 {
     const string Amber = "#FFC36A", Mint = "#7CDBB0", Red = "#FF8884";
     const double CardHeight = 92, Pitch = 115;
-    readonly ReferenceSnapshot source;
-    readonly string start;
-    string center;
+    bool reusable = true, closed;
+    string root = "", activeKey = "", start = "", center = "";
     readonly Stack<string> history = new();
+    readonly TextBlock projectName = Text("", Soft);
     readonly TextBlock pathText = Text("", Fg, 13, true), status = Text("正在读取项目引用…", Soft, 12);
     readonly Canvas canvas = new();
     readonly TextBox filter = new() { Height = 27 };
     readonly Button back;
     readonly ScrollViewer scroll;
-    readonly CancellationTokenSource cancel = new();
-    ReferenceMap? map;
+    CancellationTokenSource? scan;
+    internal ReferenceMap? CurrentMap { get; private set; }
     int page;
 
-    internal ReferenceExplorer(ReferenceSnapshot source, string path)
+    internal ReferenceExplorer(ReferenceSnapshot source, string path) : this()
     {
-        this.source = source;
-        start = center = source.Key(path);
-        Title = "引用关系图  ·  " + Path.GetFileName(path);
+        reusable = false;
+        SetTarget(source, source.Key(path));
+        Loaded += (_, _) => _ = ReadAsync(source);
+    }
+
+    internal ReferenceExplorer()
+    {
+        Title = "引用关系图";
         Resources.MergedDictionaries.Add(new ResourceDictionary {
             Source = new Uri($"/{GetType().Assembly.GetName().Name};component/Styles.xaml", UriKind.Relative)
         });
@@ -108,7 +113,7 @@ internal sealed class ReferenceExplorer : Window
         var close = Tool("close", "关闭  Esc", Close, 38);
         WindowChrome.SetIsHitTestVisibleInChrome(close, true);
         Bar(Docked(Row(Caption("tree", "引用关系图", Accent), Line()).Margin(12, 0, 0), close,
-            Text(Path.GetFileName(source.Root), Soft).Margin(6)), Dock.Top, Dark, 36);
+            projectName.Margin(6)), Dock.Top, Dark, 36);
         back = Btn("←  返回", "返回上一个资源", Back);
         var search = Search(filter, "筛选文件或对象", true);
         search.Width = 198;
@@ -127,7 +132,6 @@ internal sealed class ReferenceExplorer : Window
             ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, 20, 20) };
         shell.Children.Add(scroll);
         Content = shell;
-        pathText.Text = center;
         filter.TextChanged += (_, _) => { page = 0; Draw(); };
         scroll.SizeChanged += (_, _) => Draw();
         KeyDown += (_, e) =>
@@ -135,18 +139,93 @@ internal sealed class ReferenceExplorer : Window
             if (e.Key == Key.Escape) Close();
             if (e.Key == Key.F && e.KeyboardDevice.Modifiers.HasFlag(ModifierKeys.Control)) filter.Focus();
         };
-        Loaded += async (_, _) =>
+        Closing += (_, e) =>
         {
-            try
-            {
-                var token = cancel.Token;
-                var result = await Task.Run(() => source.Scan(token), token);
-                if (!token.IsCancellationRequested) RenderMap(result);
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception e) { status.Text = "读取引用失败  ·  " + e.GetBaseException().Message; }
+            if (!reusable) return;
+            e.Cancel = true;
+            Reset();
         };
-        Closed += (_, _) => { cancel.Cancel(); cancel.Dispose(); };
+        Closed += (_, _) => { closed = true; ClearSnapshot(); };
+    }
+
+    void SetTarget(ReferenceSnapshot source, string key)
+    {
+        root = source.Root;
+        activeKey = source.ActiveKey;
+        start = center = key;
+        projectName.Text = Path.GetFileName(root);
+        Title = "引用关系图  ·  " + Path.GetFileName(key);
+        pathText.Text = center;
+        status.Text = "正在读取项目引用…";
+    }
+
+    internal void OpenOrActivate(ReferenceSnapshot snapshot, string path)
+    {
+        if (closed) return;
+        string key = snapshot.Key(path);
+        var comparer = StringComparer.OrdinalIgnoreCase;
+        bool reuse = IsVisible && (scan != null || CurrentMap != null) && comparer.Equals(root, snapshot.Root)
+            && comparer.Equals(activeKey, snapshot.ActiveKey) && comparer.Equals(start, key);
+        if (!reuse)
+        {
+            ClearSnapshot();
+            SetTarget(snapshot, key);
+        }
+        if (!IsVisible) Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        if (ShowActivated) Activate();
+        if (!reuse) _ = ReadAsync(snapshot);
+    }
+
+    async Task ReadAsync(ReferenceSnapshot source)
+    {
+        using var request = new CancellationTokenSource();
+        scan = request;
+        var token = request.Token;
+        try
+        {
+            var result = await Task.Run(() => source.Scan(token), token);
+            // The previous project's scan may complete after another open or close.
+            if (scan == request) RenderMap(result);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception e)
+        {
+            if (scan == request) status.Text = "读取引用失败  ·  " + e.GetBaseException().Message;
+        }
+        finally { if (scan == request) scan = null; }
+    }
+
+    void ClearSnapshot()
+    {
+        scan?.Cancel();
+        scan = null;
+        CurrentMap = null;
+        root = activeKey = start = center = "";
+        history.Clear();
+        page = 0;
+        back.IsEnabled = false;
+        filter.Clear();
+        canvas.Children.Clear();
+        canvas.Height = double.NaN;
+        scroll.ScrollToTop();
+        pathText.ToolTip = null;
+        projectName.Text = pathText.Text = status.Text = "";
+    }
+
+    internal void Reset()
+    {
+        if (closed) return;
+        if (IsVisible) Hide();
+        Title = "引用关系图";
+        ClearSnapshot();
+    }
+
+    internal void Shutdown()
+    {
+        if (closed) return;
+        reusable = false;
+        Close();
     }
 
     void CopyPath()
@@ -155,7 +234,7 @@ internal sealed class ReferenceExplorer : Window
         catch (System.Runtime.InteropServices.ExternalException) { status.Text = "剪贴板正忙，请重试。"; }
     }
 
-    internal void RenderMap(ReferenceMap result) { map = result; Draw(); }
+    internal void RenderMap(ReferenceMap result) { CurrentMap = result; Draw(); }
 
     void Back()
     {
@@ -188,7 +267,7 @@ internal sealed class ReferenceExplorer : Window
 
     void Card(string key, string color, string details, double x, double y, double width, bool central = false, bool missing = false)
     {
-        bool active = key.Equals(source.ActiveKey, StringComparison.OrdinalIgnoreCase);
+        bool active = key.Equals(activeKey, StringComparison.OrdinalIgnoreCase);
         string kind = active ? "当前场景" : Path.GetExtension(key).ToLowerInvariant() switch
         {
             ".cgs" => "场景", ".prefab" => "预制体", ".cgmi" => "材质实例", ".cgmat" => "材质",
@@ -216,7 +295,7 @@ internal sealed class ReferenceExplorer : Window
 
     void Draw()
     {
-        if (map == null || scroll.ActualWidth < 1) return;
+        if (CurrentMap is not { } map || scroll.ActualWidth < 1) return;
         const int limit = 6;
         var incoming = map.Neighbors(center, true, filter.Text.Trim());
         var outgoing = map.Neighbors(center, false, filter.Text.Trim());

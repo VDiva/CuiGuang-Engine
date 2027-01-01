@@ -2,16 +2,23 @@ using System.Numerics;
 
 namespace CuiGuang.Core;
 
-internal sealed class SkinAttributes(Vector3[] positions, Vector3[]? normals, int[]? joints, Vector4[]? weights, int boneCount)
+internal sealed class SkinAttributes(Vector3[] positions, Vector3[]? normals, int[]? joints, Vector4[]? weights, int boneCount,
+    int[]? extraJoints = null, Vector4[]? extraWeights = null)
 {
     public readonly Vector3[] Positions = positions;
     public readonly Vector3[]? Normals = normals;
     public readonly int[]? Joints = joints;
     public readonly Vector4[]? Weights = weights;
+    public readonly int[]? ExtraJoints = extraJoints;
+    public readonly Vector4[]? ExtraWeights = extraWeights;
+    // The D3D stream stores a second block only for meshes with extra influences.
+    public bool CpuOnly { get; init; }
+    public bool GpuReady => !CpuOnly && Normals != null && (ExtraWeights == null || ExtraJoints != null);
     readonly record struct JointBounds(int Index, Vector3 Center, Vector3 Extents);
-    readonly JointBounds[] bounds = BuildBounds(positions, joints, weights, boneCount);
+    readonly JointBounds[] bounds = BuildBounds(positions, joints, weights, boneCount, extraJoints, extraWeights);
 
-    static JointBounds[] BuildBounds(Vector3[] positions, int[]? joints, Vector4[]? weights, int boneCount)
+    static JointBounds[] BuildBounds(Vector3[] positions, int[]? joints, Vector4[]? weights, int boneCount,
+        int[]? extraJoints, Vector4[]? extraWeights)
     {
         var min = new Vector3[boneCount + 1];
         var max = new Vector3[boneCount + 1];
@@ -22,10 +29,10 @@ internal sealed class SkinAttributes(Vector3[] positions, Vector3[]? normals, in
             bool weighted = false;
             if (boneCount > 0)
             {
-                for (int j = 0; j < 4; j++)
+                for (int j = 0; j < (extraWeights == null ? 4 : 8); j++)
                 {
-                    int id = joints![4 * i + j];
-                    if ((uint)id >= (uint)boneCount || !(weights![i][j] > 0)) continue;
+                    int id = (j < 4 ? joints : extraJoints)![4 * i + (j & 3)];
+                    if ((uint)id >= (uint)boneCount || !((j < 4 ? weights : extraWeights)![i][j & 3] > 0)) continue;
                     weighted = true;
                     min[id] = Vector3.Min(min[id], positions[i]);
                     max[id] = Vector3.Max(max[id], positions[i]);

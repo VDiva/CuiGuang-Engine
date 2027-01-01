@@ -56,8 +56,8 @@
                     <TextBlock Text="模型转换" Style="{StaticResource Category}"/>
                     <RadioButton x:Name="FirstTask" Tag="Prefab" Content="分层预制体"/>
                     <RadioButton Tag="Glb" Content="导出 GLB"/>
-                    <RadioButton Tag="Blend" Content="导出 Blender 工程"/>
                     <RadioButton Tag="Fbx" Content="导出 FBX"/>
+                    <RadioButton Tag="Blend" Content="导出 .blend（可选）"/>
                     <TextBlock Text="网格处理" Style="{StaticResource Category}"/>
                     <RadioButton Tag="Merge" Content="合并网格"/>
                     <RadioButton Tag="Split" Content="拆分网格"/>
@@ -82,7 +82,7 @@
                         <TextBox x:Name="Destination"/>
                     </DockPanel>
                     <StackPanel x:Name="BlenderOptions" Visibility="Collapsed">
-                        <TextBlock Text="Blender 程序" FontWeight="SemiBold"/>
+                        <TextBlock Text=".blend 专用 · Blender 程序（留空自动查找）" FontWeight="SemiBold"/>
                         <DockPanel Margin="0,3,0,10">
                             <Button DockPanel.Dock="Right" Style="{DynamicResource Soft}" Content="选择程序" Click="SelectBlender"/>
                             <TextBox x:Name="Executable" IsReadOnly="True"/>

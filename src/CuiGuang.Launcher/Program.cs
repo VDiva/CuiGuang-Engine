@@ -7,7 +7,8 @@ using System.Threading.Tasks;
 
 // IncludeAllContentForSelfExtract makes BaseDirectory the extracted bundle directory.
 var mcp = args is ["--mcp"];
-var bridge = mcp || args is ["--model-studio", ..] or ["--check-model-studio", ..];
+var bridge = mcp || args is ["--model-studio", ..] or ["--check-model-studio", ..]
+    or ["--model-rig", ..] or ["--check-model-rig", ..];
 var root = Path.Combine(AppContext.BaseDirectory, "Studio");
 var start = new ProcessStartInfo(bridge
     ? Path.Combine(root, "bridge", "CuiGuang.StudioBridge.exe")

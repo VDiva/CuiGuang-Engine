@@ -1,7 +1,10 @@
 use super::*;
 #[cfg(test)]
 mod tests;
-use std::{collections::HashSet, os::windows::fs::MetadataExt};
+use std::{
+    collections::{HashMap, HashSet},
+    os::windows::fs::MetadataExt,
+};
 
 // The first three queries also appear in the Favorites foldout.
 pub const ASSET_TYPES: &[(&str, &str)] = &[
@@ -27,6 +30,9 @@ pub struct TreeRow {
 pub struct Tree {
     pub rows: Vec<TreeRow>,
     expanded: HashSet<PathBuf>,
+    // Positions in the unfiltered directory / index, or in rows for the single tree.
+    pub expanded_models: HashMap<PathBuf, usize>,
+    pub reveal: std::cell::Cell<Option<usize>>,
     pub scroll: UniformListScrollHandle,
     pub one_column: bool,
     pub favorites: bool,
@@ -53,6 +59,8 @@ impl Default for Tree {
         Self {
             rows: Vec::new(),
             expanded: HashSet::new(),
+            expanded_models: HashMap::new(),
+            reveal: Default::default(),
             scroll: UniformListScrollHandle::new(),
             one_column: false,
             favorites: true,
@@ -72,7 +80,7 @@ impl Default for Tree {
 
 impl Tree {
     pub(super) fn reset_root(&mut self) {
-        self.expanded.clear();
+        self.collapse();
         self.scroll = UniformListScrollHandle::new();
         self.focus = false;
     }
@@ -85,6 +93,8 @@ impl Tree {
 
     pub fn collapse(&mut self) {
         self.expanded.clear();
+        self.expanded_models.clear();
+        self.reveal.set(None);
     }
 
     fn push_folder(&mut self, path: PathBuf, depth: usize, files: &mut Vec<Entry>) {
@@ -138,11 +148,53 @@ impl Browser {
     }
 
     pub fn reveal_path(&self, path: &Path) {
-        if let Some(index) = self.tree.rows.iter().position(|row| row.path == path) {
-            self.tree
-                .scroll
-                .scroll_to_item(self.header_rows() + index, ScrollStrategy::Nearest);
+        // Resolve to a visual row when rendering, once clip counts are known.
+        self.tree
+            .reveal
+            .set(self.tree.rows.iter().position(|row| row.path == path));
+    }
+
+    pub fn toggle_model(&mut self, file: usize) {
+        let Some(entry) = self.entries().get(file).filter(|e| e.icon == "cube") else {
+            return;
+        };
+        let path = entry.path.clone();
+        if self.tree.expanded_models.remove(&path).is_none() {
+            let slot = if self.single_tree() {
+                let Some(row) = self.tree.rows.iter().position(|row| row.file == Some(file)) else {
+                    return;
+                };
+                row
+            } else {
+                file
+            };
+            self.tree.expanded_models.insert(path, slot);
         }
+    }
+
+    // Rebind by path after external additions, moves and folder folds. Keep
+    // the steady-state cost of drawing proportional to the open models.
+    fn reindex_models(&mut self) {
+        if self.tree.expanded_models.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.tree.expanded_models);
+        self.tree.expanded_models = if self.single_tree() {
+            self.tree
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.file.is_some() && old.contains_key(&row.path))
+                .map(|(i, row)| (row.path.clone(), i))
+                .collect()
+        } else {
+            self.entries()
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.icon == "cube" && old.contains_key(&entry.path))
+                .map(|(i, entry)| (entry.path.clone(), i))
+                .collect()
+        };
     }
 }
 
@@ -198,10 +250,12 @@ impl Browser {
     pub fn read_current_directory(&mut self) {
         *self.tree.hits.get_mut() = None;
         self.files = Self::read_entries(&self.folder, false);
+        self.reindex_models();
     }
 
     pub fn go(&mut self, path: PathBuf) {
         self.shortcuts.folder_selected = false;
+        self.tree.expanded_models.clear();
         self.scroll = UniformListScrollHandle::new();
         self.reveal.set(None);
         self.filter.clear();
@@ -239,7 +293,11 @@ impl Browser {
             Self::read_entries(&self.folder, false)
         };
         self.tree.rows.clear();
+        self.tree.reveal.set(None);
         self.tree.push_folder(self.root.clone(), 0, &mut self.files);
+        if self.filter.is_empty() {
+            self.reindex_models();
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -378,6 +436,7 @@ impl Browser {
                 *browser.tree.hits.get_mut() = None;
                 browser.tree.index = Some(entries);
                 browser.tree.indexing = None;
+                browser.reindex_models();
                 if let Some(path) = browser.tree.restore_selection.take()
                     && !browser.filter.is_empty()
                     && s.session.selected_asset.is_none()

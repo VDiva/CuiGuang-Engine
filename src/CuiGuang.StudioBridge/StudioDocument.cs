@@ -23,8 +23,9 @@ internal sealed partial class StudioDocument
         return catalog;
     }
     readonly ScriptProperties properties = new();
-    record State(Scene Scene, int Selection, long Revision);
-    readonly List<State> undo = [], redo = [];
+    abstract record HistoryEntry(int Selection, long Revision);
+    sealed record State(Scene Scene, int Selection, long Revision) : HistoryEntry(Selection, Revision);
+    readonly List<HistoryEntry> undo = [], redo = [];
     long revision, saved, serial;
     public Scene Scene { get; private set; } = null!;
     public string FilePath { get; private set; } = "";
@@ -42,6 +43,7 @@ internal sealed partial class StudioDocument
     public int Selected { get; set; }
     public GameObject Object => Scene.Objects[Selected];
     public bool Dirty => revision != saved;
+    internal long EditRevision => revision;
     public bool CanUndo => undo.Count != 0;
     public bool CanRedo => redo.Count != 0;
     public GameObject MainCamera => World.FindMainCamera(Scene) ?? throw new InvalidDataException("场景缺少摄像机。");
@@ -96,7 +98,7 @@ internal sealed partial class StudioDocument
         FilePath = "";
         diskVersion = null;
         Selected = 0;
-        undo.Clear(); redo.Clear();
+        ClearHistory();
         properties.Reset();
         revision = ++serial;
         saved = -1;
@@ -108,7 +110,7 @@ internal sealed partial class StudioDocument
         if (projectDb == null || !FilePath.StartsWith(projectDb.AssetRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)) return;
         try
         {
-            if (projectDb.At(FilePath) == null) projectDb.Refresh();
+            if (projectDb.At(FilePath) == null) projectDb.RefreshFile(FilePath);
             projectDb.RememberScene(FilePath);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -200,7 +202,7 @@ internal sealed partial class StudioDocument
         properties.Reset();
         diskVersion = stamp;
         RememberBaseline();
-        undo.Clear(); redo.Clear();
+        ClearHistory();
         revision = ++serial;
         saved = converted ? -1 : revision;
         if (!project) RememberScene();
@@ -266,7 +268,13 @@ internal sealed partial class StudioDocument
         for (int i = 0; i < Scene.Objects.Count; ++i) viewIds.Add(copy.Objects[i], ViewId(Scene.Objects[i]));
         return new(copy, Selected, revision);
     }
-    void Commit(State state)
+    void ClearHistory()
+    {
+        dragBefore = null;
+        undo.Clear();
+        redo.Clear();
+    }
+    void Commit(HistoryEntry state)
     {
         if (undo.Count == 64) undo.RemoveAt(0);
         undo.Add(state);
@@ -283,8 +291,18 @@ internal sealed partial class StudioDocument
     {
         var (from, to) = forward ? (redo, undo) : (undo, redo);
         if (from.Count == 0) return;
-        to.Add(Capture(false));
-        Restore(from[^1]);
+        var entry = from[^1];
+        if (entry is State snapshot)
+        {
+            to.Add(Capture(false));
+            Restore(snapshot);
+        }
+        else
+        {
+            to.Add(SwapFields(entry));
+            Selected = entry.Selection;
+            revision = entry.Revision;
+        }
         from.RemoveAt(from.Count - 1);
     }
 
@@ -314,6 +332,18 @@ internal sealed partial class StudioDocument
         : ProjectDatabase.Open(ProjectFile.Length==0 ? ProjectRoot : ProjectFile);
     ProjectDatabase ResourceDatabase() => projectDb ?? (directAssets ??= AssetDatabase());
 
+    // The inspector worker only publishes the new file. The live project's
+    // database must own its GUID before it can be linked to scene objects.
+    internal void IndexModelClip(string root, string path)
+    {
+        if (root.Length == 0 || !string.Equals(root, ProjectRoot, StringComparison.OrdinalIgnoreCase)) return;
+        var project = ResourceDatabase();
+        path = ProjectDatabase.Inside(project.AssetRoot, path);
+        if (Path.GetExtension(path) is not (".glb" or ".cganim")) return;
+        if (project.RefreshFile(path) is not { IsFolder: false })
+            throw new IOException("片段已写入，但未建立索引。请检查资源目录。");
+    }
+
     ProjectAsset CreateAsset(string type, string directory, string name, GameObject target, AssetTemplates templates, string config)
     {
         if (ProjectRoot.Length == 0) throw new InvalidOperationException("请先新建或打开项目。");
@@ -321,7 +351,8 @@ internal sealed partial class StudioDocument
         if (!script && type is not ("folder" or "prefab" or "config")) throw new InvalidDataException("未知资源类型。");
         ValidateAssetName(name);
         if (script) ScriptTemplate.ValidateName(name, uiBindings: type == "uiBindings");
-        var project = AssetDatabase();
+        var project = ResourceDatabase();
+        if (script) project.Refresh(); // A class name must be unique across the project.
         if (type == "folder") return project.CreateFolder(directory,name);
         if (type == "uiBindings") directory = Path.Combine(project.AssetRoot, ProjectDatabase.AutoScriptFolder);
         string path = project.Destination(directory,name + (script ? ".cs" : type=="config" ? ".asset" : ".prefab"));
@@ -352,8 +383,7 @@ internal sealed partial class StudioDocument
             File.Move(temp,path,false);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
-        project.Refresh();
-        return project.At(path) ?? throw new IOException("资源已写入，但未建立索引。请检查资源目录。");
+        return project.RefreshFile(path) ?? throw new IOException("资源已写入，但未建立索引。请检查资源目录。");
     }
 
     string? PrefabPath(GameObject target)
@@ -430,6 +460,7 @@ internal sealed partial class StudioDocument
         return new
         {
             name = node.Name, parent, layer = node.Layer, prefab = PrefabPath(node),
+            modelSource = play == null ? SceneModelSource(node) : null,
             controller = node.AssetLinks.TryGetValue(".cgstate", out var linked) &&
                 projectDb?.Find(linked) is { Extension: ".cgstate" } file ? file.Path : null,
             animationSource = node.Get<AnimatorComponent>() == null ? null :
@@ -534,10 +565,13 @@ internal sealed partial class StudioDocument
         };
     }
 
-    void BeginDragEdit(bool record)
+    void BeginDragEdit(bool record, ReadOnlySpan<int> ids, bool ui = false)
     {
-        if (record) Commit(Capture(true));
-        else if (!Dirty) { revision = ++serial; redo.Clear(); }
+        // A continued sample may arrive after a save, undo, or target change.
+        // Never fold a different set of objects into the previous field edit.
+        if (!record && Dirty && !CanRedo && CanUndo &&
+            undo[^1] is TransformState previous && previous.Matches(ids, ui)) return;
+        Commit(CaptureTransforms(ids, ui, continuous: true));
     }
 
     RectTransformComponent? MovableRect() => Object.ActiveInHierarchy && UiLayout.CanEditAnchors(Object)
@@ -572,7 +606,7 @@ internal sealed partial class StudioDocument
             throw new InvalidOperationException("所选控件已改变或位置由布局组控制。");
         if (!float.IsFinite(anchoredPosition.X) || !float.IsFinite(anchoredPosition.Y) || !float.IsFinite(z ?? 0))
             throw new InvalidDataException("无效的 UI 锚点坐标。");
-        BeginDragEdit(record);
+        BeginDragEdit(record, [id], ui: true);
         rect.AnchoredPosition = anchoredPosition;
         if (z.HasValue) Object.Position = Object.Position with { Z = z.Value };
     }
@@ -591,7 +625,7 @@ internal sealed partial class StudioDocument
             var ids = data.GetProperty("ids").Deserialize<int[]>() ?? [];
             if ((uint)axis >= 9 || !ids.Contains(index) || ids.Any(i => (uint)i >= (play?.Count ?? Scene.Objects.Count)))
                 throw new InvalidOperationException("所选变换已改变。");
-            if (play == null) BeginDragEdit(record);
+            if (play == null) BeginDragEdit(record, ids);
             else play.Validate(ids);
             foreach (int id in ids)
             {
@@ -604,7 +638,7 @@ internal sealed partial class StudioDocument
             }
             return;
         }
-        if (play == null) BeginDragEdit(record);
+        if (play == null) BeginDragEdit(record, [index]);
         else if (index < play.Initial.Length) play.Touched.Add(index);
         target.Position = new(v[0],v[1],v[2]);
         target.Rotation = new(v[3],v[4],v[5]);
@@ -635,7 +669,7 @@ internal sealed partial class StudioDocument
         }
         if(changed)
         {
-            Commit(Capture(true));
+            Commit(CaptureTransforms(ids));
             foreach(int i in ids)
             {
                 var source=initial[i];
@@ -649,7 +683,9 @@ internal sealed partial class StudioDocument
         return changed;
     }
 
-    public AssetPlacement PreviewPlacement(string path, Scene? visible = null) => new(Scene, Asset(path), visible);
+    public AssetPlacement PreviewPlacement(string path, Scene? visible = null, Modeling.ModelPart? part = null,
+        PreparedModel? prepared = null) =>
+        new(Scene, Asset(path), visible, projectRoot: ProjectRoot, part: part, prepared: prepared);
 
     public void Place(AssetPlacement preview, FlyCamera camera)
     {
@@ -662,9 +698,15 @@ internal sealed partial class StudioDocument
         }
         var path = preview.Asset!.Path;
         int id = Selected;
-        if (preview.Root == null)
+        if (preview.Root == null || preview.Part?.kind == "clip" && preview.MaterialTarget != null)
         {
             id = preview.MaterialTarget == null ? -1 : Scene.Objects.IndexOf(preview.MaterialTarget);
+            if (preview.Part is {} part)
+            {
+                if (id < 0) throw new InvalidOperationException("请将此子资源拖到模型上。");
+                Change("modelPart", JsonSerializer.SerializeToElement(new { path, id, part }), camera, preview);
+                return;
+            }
             if (id < 0) throw new InvalidOperationException("请把材质拖到带网格的模型上。");
         }
         string op = preview.Root == null ? "material" : preview.Prefab == null ? "import" : "instantiate";
@@ -680,7 +722,7 @@ internal sealed partial class StudioDocument
         return name;
     }
 
-    void Change(string op, JsonElement data, FlyCamera camera, AssetPlacement? preview)
+    void Change(string op, JsonElement data, FlyCamera camera, AssetPlacement? preview, PreparedModel? prepared = null)
     {
         GameObject Node(int index) => (uint)index < Scene.Objects.Count ? Scene.Objects[index] :
             throw new InvalidOperationException("所选对象已不存在。");
@@ -690,6 +732,11 @@ internal sealed partial class StudioDocument
         if (op == "skySettings")
         {
             SelectSkySettings();
+            return;
+        }
+        if (op == "createAsset" && Text("type") == "modelVariant")
+        {
+            MakeVariant(Text("path"), data.TryGetProperty("rebind", out var bind) && bind.GetBoolean() ? Number("id") : null);
             return;
         }
         if (op == "createAsset" && Text("type") == "fbx")
@@ -708,7 +755,8 @@ internal sealed partial class StudioDocument
             catch (Exception ex) { CuiGuang.Debug.Log("UI 已创建，C# 工程同步失败 · " + ex.GetBaseException().Message); }
             return;
         }
-        var target = data.TryGetProperty("id", out var id) ? Node(id.GetInt32()) : Object;
+        int targetId = data.TryGetProperty("id", out var id) ? id.GetInt32() : Selected;
+        var target = Node(targetId);
         if (op == "panorama")
         {
             SetPanorama(data, target);
@@ -748,7 +796,6 @@ internal sealed partial class StudioDocument
                 var previous = Capture(true);
                 if(type=="prefab")
                 {
-                    projectDb?.Refresh();
                     PrefabAsset.Load(created).Link(target);
                     prefabVersions[created.Id]=Stamp(created.Path);
                 }
@@ -764,11 +811,21 @@ internal sealed partial class StudioDocument
             createdAsset = created.Path;
             return;
         }
+        bool multiple = data.TryGetProperty("ids", out var ids) && ids.ValueKind == JsonValueKind.Array && ids.GetArrayLength() > 1;
+        if (op == "rename")
+        {
+            if (multiple) throw new InvalidOperationException("不支持此批量操作。");
+            string name = ObjectName(Text("name"));
+            Commit(new NameState(targetId, ViewId(target), target.Name, Selected, revision));
+            target.Name = name;
+            Selected = targetId;
+            return;
+        }
         GameObject? Parent() => data.TryGetProperty("parent", out var p) && p.GetInt32() >= 0 ? Node(p.GetInt32()) : null;
         var before = Capture(true);
         try
         {
-            if (data.TryGetProperty("ids",out var ids) && ids.ValueKind==JsonValueKind.Array && ids.GetArrayLength()>1)
+            if (multiple)
             {
                 var group=ids.EnumerateArray().Select(n=>Node(n.GetInt32())).Distinct().ToList();
                 var set=group.ToHashSet();
@@ -828,17 +885,30 @@ internal sealed partial class StudioDocument
                     if (data.TryGetProperty("initialName", out var initialName) && initialName.ValueKind != JsonValueKind.Null)
                         target.Name = ObjectName(initialName.GetString() ?? "");
                     break;
+                case "modelPart":
+                    var part = Modeling.ModelPart.From(data) ?? throw new InvalidDataException("缺少模型子资源。");
+                    target = part.Apply(ProjectRoot, Asset(Text("path")), Scene, target, preview?.MaterialMesh,
+                        (prepared ?? preview?.Prepared)?.Item);
+                    break;
                 case "import":
                     var modelAsset = preview?.Asset ?? Asset(Text("path"));
-                    var report = preview?.Report ?? default;
-                    var item = preview?.Root?.Clone() ?? ModelLoader.Load(modelAsset.Path, out report);
-                    if (modelAsset.Id == "" && ProjectRoot.Length != 0 &&
-                        modelAsset.Path.StartsWith(Path.Combine(ProjectRoot, "Assets") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    var report = preview?.Report ?? prepared?.Report ?? default;
+                    var item = preview?.Root?.Clone() ?? prepared?.Item ?? Modeling.ModelImports.Load(ProjectRoot, modelAsset.Path, out report);
+                    if (ProjectRoot.Length != 0 &&
+                        modelAsset.Path.StartsWith(Path.Combine(ProjectRoot, "Assets") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                        (modelAsset.Id == "" || ResourceDatabase().At(modelAsset.Path)?.Id != modelAsset.Id))
                     {
-                        ResourceDatabase().Refresh();
+                        ResourceDatabase().RefreshFile(modelAsset.Path);
                         modelAsset = Asset(modelAsset.Path);
                     }
-                    item.AssetId = modelAsset.Id;
+                    preview?.Part?.Check(modelAsset.Path);
+                    if (preview?.Part?.kind != "mesh")
+                    {
+                        item.AssetId = ProjectRoot.Length > 0 && modelAsset.Id.Length > 0
+                            ? PublishModel(ResourceDatabase(), modelAsset).Id : modelAsset.Id;
+                        Modeling.MotionLink.ApplyController(ProjectRoot, modelAsset.Path, item);
+                        if (preview?.Part is { kind: "clip" } clip) clip.SelectClip(item);
+                    }
                     CuiGuang.Debug.Log($"导入 {item.Name} · {report}");
                     var parent = Parent();
                     string name = item.Name;
@@ -852,14 +922,15 @@ internal sealed partial class StudioDocument
                     var asset = preview?.Asset ?? Asset(Text("path"));
                     if (asset.Extension!=".prefab") throw new InvalidDataException("请选择预制体。");
                     target=(preview?.Prefab ?? PrefabAsset.Load(asset)).Instantiate(Scene, Parent());
-                    if(asset.Id!="" && projectDb?.Find(asset.Id)==null) projectDb?.Refresh();
+                    if(asset.Id!="" && projectDb?.Find(asset.Id)==null) projectDb?.RefreshFile(asset.Path);
                     break;
                 case "applyAsset":
                     var database = ResourceDatabase();
                     var linkedPath = ProjectDatabase.Inside(database.AssetRoot,Path.GetFullPath(Text("path")));
-                    database.Refresh();
-                    var linked = database.At(linkedPath) ?? throw new InvalidDataException("项目中找不到此资源。");
-                    target = SceneAssetApplication.Apply(Scene,linked,target);
+                    var linked = database.RefreshFile(linkedPath) ?? throw new InvalidDataException("项目中找不到此资源。");
+                    if (linked.Extension != ".cgstate" ||
+                        !Modeling.MotionLink.ApplyController(ProjectRoot, database.Find(target.AssetId)?.Path, target, linked))
+                        target = SceneAssetApplication.Apply(Scene,linked,target);
                     SceneAssetApplication.Link(target,linked);
                     break;
                 case "stage2d":
@@ -868,8 +939,7 @@ internal sealed partial class StudioDocument
                     var mapPath = ProjectDatabase.Inside(maps.AssetRoot,Path.GetFullPath(Text("path")));
                     if (!File.Exists(mapPath) || !mapPath.EndsWith(".cg2d",StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("请选择项目内的 .cg2d 资源。");
-                    maps.Refresh();
-                    var stageFile = maps.At(mapPath) ?? throw new InvalidDataException("找不到项目中的 2D 资源。");
+                    var stageFile = maps.RefreshFile(mapPath) ?? throw new InvalidDataException("找不到项目中的 2D 资源。");
                     Stage2DComponent.Attach(target,stageFile);
                     break;
                 case "effect":
@@ -888,11 +958,11 @@ internal sealed partial class StudioDocument
                     {
                         if (!Path.GetExtension(material).Equals(".cgmat",StringComparison.OrdinalIgnoreCase))
                             throw new InvalidDataException("请打开材质所属工程。");
-                        MaterialAsset.Load(material).Apply(target,"");
+                        Modeling.ModelPart.ApplySurface(target, MaterialAsset.Load(material), "", preview?.MaterialMesh);
                         break;
                     }
                     var (materialId,surface)=ResourceFiles.LoadSurface(ResourceDatabase(),material);
-                    surface.Apply(target,materialId);
+                    Modeling.ModelPart.ApplySurface(target, surface, materialId, preview?.MaterialMesh);
                     break;
                 case "attachScript":
                     var source=Asset(Text("path"));
@@ -906,9 +976,6 @@ internal sealed partial class StudioDocument
                     var selected=data.TryGetProperty("className",out var className) ? className.GetString() : null;
                     var requested=registry.FromFile(source.Path,selected);
                     target.Components.AddRange(registry.Plan(target,requested));
-                    break;
-                case "rename":
-                    target.Name = ObjectName(Text("name"));
                     break;
                 case "duplicate": target = Scene.DuplicateTree(target); break;
                 case "delete":
@@ -978,6 +1045,29 @@ internal sealed partial class StudioDocument
             "CharacterController" => new CharacterComponent(), "FollowCamera" => new CameraFollowComponent(),
             "Particles" => new ParticlesComponent(), "Pickup" => new PickupComponent(), "HUD" => new HudComponent(),
             "LODGroup" => new LodGroupComponent(),
+            "RectLight" => new RectLightComponent(),
+            "ReflectionProbe" => new ReflectionProbeComponent(),
+            "LightProbeVolume" => new LightProbeVolumeComponent(),
+            "PostProcessVolume" => new PostProcessVolumeComponent(),
+            "DecalProjector" => new DecalProjectorComponent(),
+            "LayeredMaterial" => new LayeredMaterialComponent(),
+            "LocalFogVolume" => new LocalFogVolumeComponent(),
+            "SkyAtmosphere" => new SkyAtmosphereComponent(),
+            "LensFlare" => new LensFlareComponent(),
+            "WindZone" => new WindZoneComponent(),
+            "FoliagePatch" => new FoliagePatchComponent(),
+            "TerrainRenderer" => new TerrainRendererComponent(),
+            "SceneCapture" => new SceneCaptureComponent(),
+            "CaptureDisplay" => new CaptureDisplayComponent(),
+            "Highlight" => new HighlightComponent(),
+            "LineRenderer" => new LineRendererComponent(),
+            "TrailRenderer" => new TrailRendererComponent(),
+            "Billboard" => new BillboardComponent(),
+            "Light2D" => new Light2DComponent(),
+            "ShadowCaster2D" => new ShadowCaster2DComponent(),
+            "SpriteMask" => new SpriteMaskComponent(),
+            "PixelPerfectCamera" => new PixelPerfectCameraComponent(),
+            "SortingGroup2D" => new SortingGroup2DComponent(),
             "Environment" => EnvironmentComponent.ForPreset(Settings?.RenderPipeline.Preset ?? RenderPipelinePreset.BuiltIn),
             "VideoPlayer" => new VideoPlayerComponent(),
             "RectTransform" => new RectTransformComponent(), "VisualLogic" => new VisualLogicComponent(),

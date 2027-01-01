@@ -13,6 +13,7 @@ public sealed partial class Renderer
     AssetIndex? atlasIndex;
     string? atlasRoot;
     long atlasVersion;
+    bool _pointSprites;
 
     TextureMap? Atlas(string? root, string address)
     {
@@ -40,7 +41,7 @@ public sealed partial class Renderer
             {
                 atlasIndex ??= new AssetIndex(root);
                 var file = atlasIndex.Find(typeof(byte[]), address, true)!;
-                stamp = File.GetLastWriteTimeUtc(file.FullName).Ticks;
+                if (!GameFiles.IsPacked(file.FullName)) stamp = File.GetLastWriteTimeUtc(file.FullName).Ticks;
                 if (entry != null && stamp == entry.Timestamp)
                 {
                     atlases[address] = entry with { CheckAt = now + 1000 };
@@ -51,14 +52,23 @@ public sealed partial class Renderer
                 bytes = new byte[checked((int)stream.Length)];
                 stream.ReadExactly(bytes);
             }
-            var data = ImageDecoder.Decode(bytes, out int width, out int height)
-                ?? throw new InvalidDataException("请选择有效的 PNG、JPEG 或 BMP 图集，尺寸不超过 4096。");
-            texture = new TextureMap(address, width, height, data);
+            // Light cookies and probe panoramas share the asset index, hot reload and archive cache.
+            if (bytes.AsSpan().StartsWith("#?RADIANCE"u8) || bytes.AsSpan().StartsWith("#?RGBE"u8))
+            {
+                using var hdr = new MemoryStream(bytes,writable:false);
+                texture = RadiancePanorama.Read(hdr,address);
+            }
+            else
+            {
+                var data = ImageDecoder.Decode(bytes, out int width, out int height)
+                    ?? throw new InvalidDataException("请选择有效的 PNG、JPEG、BMP 或 HDR 贴图，尺寸不超过 4096。");
+                texture = new TextureMap(address, width, height, data);
+            }
         }
         catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException
             or UnauthorizedAccessException or InvalidDataException)
         {
-            if (entry == null || entry.Map != null) Debug.Log($"2D 图集 {address} · {error.Message}");
+            if (entry == null || entry.Map != null) Debug.Log($"贴图 {address} · {error.Message}");
             atlasIndex = null;
         }
         atlases[address] = new(texture, stamp, now + 1000);
@@ -67,7 +77,15 @@ public sealed partial class Renderer
 
     void QueueGraphic2D(GameObject owner, Graphic2DComponent graphic, int index, string? root)
     {
-        if (graphic.Geometry is not { } mesh || !Matrix4x4.Invert(owner.World, out var inverse)) return;
+        // Keep sprite dimensions in the instance transform. Tilemaps still own mutable streams.
+        var sprite = graphic as SpriteRendererComponent;
+        var mesh = sprite != null ? SpriteRendererComponent.UnitQuad : graphic.Geometry;
+        if (mesh == null) return;
+        var world = owner.World;
+        var size = sprite?.DrawSize ?? Vector2.One;
+        if (size != Vector2.One)
+            world = Matrix4x4.CreateScale(size.X, size.Y, 1) * world;
+        if (!Matrix4x4.Invert(world, out var inverse)) return;
         var styles = graphicStyles.GetValue(owner, _ => []);
         while (styles.Count <= index)
         {
@@ -80,11 +98,16 @@ public sealed partial class Renderer
         proxy.Meshes.Add(mesh);
         var slot = proxy.MaterialSlots[0];
         slot.Tint = owner.Tint * graphic.Tint;
-        slot.Albedo = Atlas(root, graphic.Texture);
+        // Point sampling already isolates adjacent frames. Bilinear's half-texel
+        // padding would stretch the first and last pixels at integer zoom.
+        var texture = Atlas(root, graphic.Texture);
+        slot.Albedo = _pointSprites ? null : texture;
+        slot.Normal = string.IsNullOrWhiteSpace(graphic.NormalTexture) ? null : Atlas(root, graphic.NormalTexture);
         graphic.ApplyUV(slot);
-        var gpu = PrepareMesh(proxy, 0, mesh, stream: true);
+        slot.Albedo = texture;
+        var gpu = PrepareMesh(proxy, 0, mesh, stream: sprite == null);
         TriangleCount += mesh.Indices.Length / 3;
-        QueueMesh(proxy, 0, gpu, IsSelected(owner), owner.World, Matrix4x4.Transpose(inverse),
-            null, 1u, slot, SurfaceModel.Standard, graphic);
+        QueueMesh(proxy, 0, gpu, IsSelected(owner), world, Matrix4x4.Transpose(inverse),
+            null, 1u, slot, SurfaceModel.Standard, graphic, spriteOwner:owner);
     }
 }
