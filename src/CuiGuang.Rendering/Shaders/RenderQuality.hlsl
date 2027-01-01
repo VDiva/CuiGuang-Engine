@@ -9,8 +9,10 @@ struct CameraFlare { float4 position; float4 color; };
 cbuffer QualitySettings : register(b9)
 {
     float4 QualityOptions; // coverage, contact shadows, local volumes, flares
-    float4 AirProfile;
+    float4 AirProfile; // haze, sun disk, cloud base, 0 off / 1 sky / sun map size
     float4 CloudProfile; // coverage, density, speed, RenderPerformance
+    float4 CloudLighting; // thickness / base height, self-shadow, ground shadow, multiple scattering
+    float4 SkyScattering; // shafts, silver lining, cumulus detail, aerial perspective
     MistBox MistVolumes[8];
     CameraFlare CameraFlares[8];
 };
@@ -19,7 +21,9 @@ Texture2D<float4> CaptureImage : register(t70);
 Texture2D<float4> HeightTexture : register(t72);
 Texture2D<float4> DetailTexture : register(t73);
 
-float3 qualitySky(float3 sky,float3 ray)
+// CG_CLOUDS
+
+float3 qualitySky(float3 sky,float3 ray,SkyVertex input)
 {
     float elevation=max(.025,ray.y);
     float trans=exp(-AirProfile.x*.105/elevation);
@@ -28,27 +32,24 @@ float3 qualitySky(float3 sky,float3 ray)
     float day=saturate(SunIntensity.w*max(.1,SunIntensity.y*3+.2));
     sky=lerp(haze*day,sky,trans);
     sky+=SunColor.rgb*SunIntensity.w*AirProfile.y*(exp2(-44000*(1-mu))+.07*exp2(-280*(1-mu)));
-    if (ray.y<=.012 || CloudProfile.x<=0 || CloudProfile.y<=0) return sky;
-    float thickness=AirProfile.z*.16;
-    float nearHeight=max(0,AirProfile.z-CameraTime.y);
-    float through=1;
-    float3 sum=0;
-    [loop] for (int i=0;i<8;++i)
+    float4 cloud=0;
+    [branch] if (CloudProfile.x>0 && CloudProfile.y>0)
     {
-        float h=(i+.5)/8;
-        float3 p=CameraTime.xyz + ray*((nearHeight+h*thickness)/elevation);
-        float2 uv=(p.xz+CameraTime.w*CloudProfile.z*float2(1,.31))/AirProfile.z;
-        // Reduce high frequencies near the horizon where one pixel spans
-        // many metres of cloud. Gradually converge to a smooth distant haze.
-        float2 coord=uv*2.8 + float2(h*.1,h*.08);
-        float density=lerp(.5,fbm(coord),smoothstep(.045,.23,elevation));
-        float d=saturate(4*(density + CloudProfile.x - 1) - 3*(h-.5)*(h-.5));
-        float a=1-exp(-d*CloudProfile.y*.48/max(.35,elevation));
-        float light=.45+.63*h+.27*pow(mu,6);
-        sum+=through*a*light*lerp(float3(.53,.69,.89),float3(1,.965,.9),h)*day;
-        through*=1-a;
+        float2 uv=input.Position.xy*WaterMirror.zw;
+        cloud=CloudLayer.SampleLevel(PostSampler,uv,0);
+        // Resolve the narrow sun-facing fringe at display resolution, using
+        // the change in optical coverage towards the projected sun.
+        [branch] if (SkyScattering.y>0 && mu>.35 && SunIntensity.y>0)
+        {
+            float3 tangent=SunIntensity.xyz-ray*mu;
+            float2 towards=mul(float4(tangent,0),ViewProjection).xy*float2(.5,-.5);
+            float2 stepUV=towards*rsqrt(max(1e-6,dot(towards,towards)))*WaterMirror.zw;
+            float thinner=CloudLayer.SampleLevel(PostSampler,uv+stepUV*3,0).a;
+            float rim=saturate(cloud.a-thinner)*pow(mu,5)*SkyScattering.y;
+            cloud.rgb+=SunColor.rgb*(SunIntensity.w*rim*.54);
+        }
     }
-    return lerp(sky,sky*through+sum,smoothstep(.035,.18,ray.y));
+    return scatterAir(sky,cloud,skyRayOrigin(input.Ray,ray),ray,1e20,1);
 }
 
 float3 composeAtmosphere(float3 color, float3 p, float2 uv)
@@ -91,6 +92,12 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
                 lit=ShadowMap.SampleCmpLevelZero(ShadowSampler,clipPos.xy*float2(.5,-.5)+.5,clipPos.z-.00015);
             }
             float aFog=1-exp(-stepLen*density);
+            if (Flags.y>.5 && fog.settings.w>0 && AirProfile.w>1 && q.y<AirProfile.z && CloudLighting.z>0)
+            {
+                float2 sunUV=cloudSunUV(q/AirProfile.z);
+                if (all(sunUV>=0) && all(sunUV<=1))
+                    lit*=lerp(1,CloudSun.SampleLevel(PostSampler,sunUV,0),CloudLighting.z*smoothstep(.01,.1,SunIntensity.y));
+            }
             float phase=.16+.32*pow(saturate(dot(ray,SunIntensity.xyz)),8);
             scatter+=trans*aFog*fog.tintDensity.rgb*(.52+fog.settings.w*phase*lit*SunIntensity.w*SunColor.rgb);
             trans*=1-aFog;
@@ -154,8 +161,10 @@ float2 reliefUV(Surface s,float3 view)
     return uv;
 }
 
-float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis)
+float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis,
+                     out float4 refraction)
 {
+    refraction=0;
     if(DisplayParams.x>0) return CaptureImage.Sample(PostSampler,uv).rgb*DisplayParams.y;
     float nv=saturate(dot(n,v));
     float3 l=SunIntensity.xyz;
@@ -186,7 +195,8 @@ float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2
             if (projected.w<=0 || any(tap<0) || any(tap>1)) tap=screen;
             if (PostDepth.SampleLevel(PostSampler,tap,0)<PostDepth.SampleLevel(PostSampler,screen,0)-.002) tap=screen;
             float3 bed=PostColor.SampleLevel(PostSampler,tap,0).rgb;
-            color=lerp(bed*exp(-GlassParams.rgb*GlassParams.w/max(.18,nv)),color,f);
+            refraction=float4(bed*exp(-GlassParams.rgb*GlassParams.w/max(.18,nv))*(1-f),1-f);
+            color*=f;
         }
     }
     if (RimParams.w>0) color+=RimParams.rgb*pow(1-nv,RimParams.w);

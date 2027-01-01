@@ -32,6 +32,7 @@ internal static class ModelShapesChecks
     public static void Run()
     {
         RoundExistingBox();
+        ProfileTubes();
         var arc = ModelDocument.QuadraticPath(-Vector3.UnitX, Vector3.UnitY, Vector3.UnitX);
         Require(arc.Length == 25 && arc[0] == -Vector3.UnitX && arc[^1] == Vector3.UnitX
             && arc[12] == Vector3.UnitY*.5f, "quadratic path");
@@ -69,14 +70,16 @@ internal static class ModelShapesChecks
         Require(curve.AddRoundCylinder(default, 1, .2f, .1f, slot:slot) == first &&
             curve.FaceMaterials.Take(first).All(s => s == 0) && curve.FaceMaterials.Skip(first).All(s => s == slot),
             "first face and per-part material");
-        int count = curve.FaceCount;
+        var before = curve.Clone();
         void Reject(Action action)
         {
             try { action(); }
             catch (Exception e) when (e is InvalidOperationException or InvalidDataException)
             {
                 curve.Validate();
-                Require(curve.FaceCount == count && curve.Indices.Distinct().Count() == curve.Vertices.Count, "atomic failure");
+                Require(curve.Vertices.SequenceEqual(before.Vertices) && curve.UV.SequenceEqual(before.UV)
+                    && curve.Weights.SequenceEqual(before.Weights) && curve.Indices.SequenceEqual(before.Indices)
+                    && curve.FaceMaterials.SequenceEqual(before.FaceMaterials), "atomic failure");
                 return;
             }
             throw new InvalidDataException("未拒绝无效的形状参数。");
@@ -87,8 +90,34 @@ internal static class ModelShapesChecks
         Reject(() => curve.AddTube([default, default], 1));
         Reject(() => curve.AddTube(path, 1, ribs:int.MaxValue));
         Reject(() => curve.AddTube(path, 1, slot:-1));
+        Reject(() => curve.AddProfileTube(default, Vector3.UnitX, Vector3.UnitY, -.1f, 1, 0));
+        Reject(() => curve.AddProfileTube(default, Vector3.UnitX, Vector3.UnitY, 1, 0, 1));
+        Reject(() => curve.AddProfileTube(default, Vector3.UnitX, Vector3.UnitY, 0, 1, float.NaN));
+        Reject(() => curve.AddProfileTube(default, Vector3.UnitX, Vector3.UnitY, 0, 1, 0, aspect:0));
+        Reject(() => curve.AddProfileTube(default, Vector3.UnitX, Vector3.UnitY, 0, 1, 0, slot:-1));
         Reject(() => ModelDocument.QuadraticPath(default, Vector3.UnitY, Vector3.UnitX, 1));
-        Console.WriteLine("PASS rounded box, bevel cylinder, torus, capped path, hose ribs and material assignment");
+        Console.WriteLine("PASS rounded box, bevel cylinder, torus, capped path, tapered profiles, hose ribs and material assignment");
+    }
+
+    static void ProfileTubes()
+    {
+        var straight = new ModelDocument();
+        straight.AddProfileTube(-Vector3.UnitY, default, Vector3.UnitY, .1f, .4f, .2f, .5f);
+        Closed(straight);
+        foreach (var (y, radius) in new[] { (-1f,.1f), (0f,.4f), (1f,.2f) })
+        {
+            var section = straight.Vertices.Where(p => MathF.Abs(p.Y - y) < 1e-5f);
+            Require(MathF.Abs(section.Max(p => p.X) - radius) < 1e-5f
+                && MathF.Abs(section.Max(p => p.Z) - radius * .5f) < 1e-5f, "elliptical profile radii");
+        }
+        foreach (float start in new[] { 0f, .1f })
+        {
+            var tail = new ModelDocument();
+            tail.AddProfileTube(-Vector3.UnitX, Vector3.UnitY, Vector3.UnitX, start, .3f, 0, .5f);
+            Closed(tail);
+            Require(tail.Vertices.Count(p => p == Vector3.UnitX) == 1 &&
+                MathF.Abs(tail.Vertices.Max(p => p.Z) - .15f) < 1e-5f, "single tip and flat bend");
+        }
     }
 
     static void RoundExistingBox()

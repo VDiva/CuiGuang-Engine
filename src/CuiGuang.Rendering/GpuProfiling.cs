@@ -211,6 +211,8 @@ public sealed partial class Renderer
                 shared.Key.Source.Indices.Length * 4L + LodBytes(shared.Indices, shared.Medium) +
                 LodBytes(shared.Indices, shared.Distant);
         long textures = 0;
+        if (_cloudNoise != null)
+            for (int side = CloudSize; side > 0; side >>= 1) textures += side * side * side * CloudTexelBytes;
         foreach (var map in _allBaseColors) textures += MipBytes(map.Width, map.Height, 4);
         foreach (var (map, _) in _maps.Keys)
             textures += map.Compression == TextureCompression.None
@@ -223,6 +225,8 @@ public sealed partial class Renderer
         targets += _near.TargetBytes + _farDepth.TargetBytes + (_farReflective?.TargetBytes ?? 0);
         if (_localShadowView != null) targets += 4L * MaxLocalShadowFaces * LocalShadowSize * LocalShadowSize;
         if (_mirrorTarget != null) targets += 12L * ((_width + 1) / 2) * ((_height + 1) / 2);
+        if (_cloudTarget != null) targets += 8L * ((_width + 1) / 2) * ((_height + 1) / 2);
+        if (_cloudSunTarget != null) targets += MipBytes(CloudSunSize, CloudSunSize, 1);
         if (_waterCopy != null) targets += 8L * _width * _height;
         return new(_uploaded.Count + _streams.Count, _allBaseColors.Count + _maps.Count,
             geometry, textures, targets, usage, budget);

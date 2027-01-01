@@ -115,7 +115,13 @@ public sealed partial class Renderer
             if (!overlay) EndGpuFrame();
             return image;
         }
-        finally { _frameCamera = null; _drawing = false; }
+        finally
+        {
+            // Local mist samples cloud transmittance during the post pass.
+            if (_cloudSunEnabled) _context.PSSetShaderResource(76, null!);
+            _frameCamera = null;
+            _drawing = false;
+        }
     }
 
     private void ExecutePass(RenderGraph.Step step, Scene scene, RenderFrame frame,

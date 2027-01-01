@@ -1,10 +1,53 @@
+using System.Numerics;
 using System.Text.Json;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CuiGuang.Core;
 
 namespace CuiGuang.StudioBridge;
 
 static partial class Program
 {
+    // A deterministic transparent PNG keeps portrait checks independent of editor
+    // screenshots, the user's project files and any network services.
+    static byte[] McpPortraitFixture()
+    {
+        const int w = 192, h = 320;
+        byte[] pixels = new byte[w * h * 4];
+        void Limb(Vector2 a, Vector2 b, float r)
+        {
+            Vector2 axis = b - a;
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    var p = new Vector2(x, y);
+                    float t = Math.Clamp(Vector2.Dot(p - a, axis) / Math.Max(1, axis.LengthSquared()), 0, 1);
+                    if (Vector2.DistanceSquared(p, a + axis * t) > r * r) continue;
+                    int i = (y * w + x) * 4;
+                    pixels[i] = 210;
+                    pixels[i + 1] = 140;
+                    pixels[i + 2] = 45;
+                    pixels[i + 3] = 255;
+                }
+        }
+        Limb(new(96, 43), new(96, 43), 32);
+        Limb(new(96, 66), new(96, 100), 13);
+        Limb(new(96, 109), new(96, 157), 33);
+        foreach (int s in new[] { -1, 1 })
+        {
+            Limb(new(96, 96), new(96 + 35 * s, 96), 13);
+            Limb(new(96 + 35 * s, 96), new(96 + 76 * s, 176), 10);
+            Limb(new(96 + 15 * s, 171), new(96 + 29 * s, 290), 13);
+            Limb(new(96 + 29 * s, 290), new(96 + 43 * s, 293), 11);
+        }
+        var bitmap = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(bitmap));
+        using var output = new MemoryStream();
+        encoder.Save(output);
+        return output.ToArray();
+    }
+
     static int CheckMcpTools()
     {
         static void Verify(bool value, string label)
@@ -36,6 +79,8 @@ static partial class Program
             Reject("scene_save");
             Reject("asset_list");
             Reject("rig2d_create", new { path = "Assets/test.cgrig2d" });
+            Reject("rig2d_recognize", new { image = "Assets/test.png" });
+            Reject("rig2d_from_image", new { image = "Assets/test.png", path = "Assets/test.cgrig2d" });
             Reject("history_undo");
             Reject("play_control", new { action = "pause" });
             Reject("openScript", new { path = "unused" });
@@ -195,6 +240,60 @@ static partial class Program
             var cutoutState = Call("rig2d_update", bind);
             Verify(Call("rig2d_capture", new { path = cutout, setup = true }).GetProperty("png").GetBytesFromBase64().Length > 1000, "image attachment preview");
             CheckSkin(cutout, cutoutState.GetProperty("version").GetString()!);
+            CheckPortrait();
+
+            void CheckPortrait()
+            {
+                const string image = "Assets/立绘.png", path = "Assets/小人.cgrig2d";
+                string source = Path.Combine(root, image);
+                var bytes = McpPortraitFixture();
+                File.WriteAllBytes(source, bytes);
+                foreach (var bad in new[] { "Assets/../立绘.png", "Assets/con.png", "Assets/bad.jpg", "Assets/missing.png", source })
+                    Reject("rig2d_recognize", new { image = bad });
+                Reject("rig2d_recognize", new { image, background = "bad" });
+                Reject("rig2d_recognize", new { image, path });
+                Reject("rig2d_recognize", new { image, joints = new { wrist = new[] { 12, 90 } } });
+                Reject("rig2d_recognize", new { image, joints = new { head = new[] { 44 } } });
+                Reject("rig2d_recognize", new { image, joints = new { head = new[] { 193, 44 } } });
+                var estimate = Call("rig2d_recognize", new { image });
+                var report = estimate.GetProperty("report");
+                string ifImageVersion = report.GetProperty("imageVersion").GetString()!;
+                Verify(estimate.GetProperty("png").GetBytesFromBase64().AsSpan(1, 3).SequenceEqual("PNG"u8) &&
+                    report.GetProperty("width").GetInt32() == 192 && report.GetProperty("height").GetInt32() == 320 &&
+                    report.GetProperty("confidence").GetSingle() is >= 0 and <= 1 && report.GetProperty("method").GetString()!.Length > 0 &&
+                    McpCatalog.PortraitJointNames.All(j => report.GetProperty("joints").GetProperty(j).GetArrayLength() == 2), "portrait estimate and overlay");
+                var joints = new { head = new[] { 96, 45 } };
+                var corrected = Call("rig2d_recognize", new { image, ifImageVersion, joints, background = "keep", preview = false });
+                Verify(corrected.GetProperty("png").ValueKind == JsonValueKind.Null &&
+                    corrected.GetProperty("report").GetProperty("correctedJoints")[0].GetString() == "head" &&
+                    corrected.GetProperty("report").GetProperty("joints").GetProperty("head")[1].GetSingle() == 45, "correct one joint without preview");
+                var create = new { path, image, ifImageVersion, joints, background = "keep" };
+                File.WriteAllBytes(source, png);
+                Reject("rig2d_from_image", create);
+                File.WriteAllBytes(source, bytes);
+                Reject("rig2d_from_image", new { image, path = "Assets/../bad.cgrig2d" });
+                Reject("rig2d_from_image", new { image, path = "Assets/bad.exe" });
+                Reject("rig2d_from_image", new { image, path, joints = new { neck = new[] { -1, 21 } } });
+                File.WriteAllText(Path.Combine(root, "Assets/taken.parts.meta"), "reserved");
+                Reject("rig2d_from_image", new { image, path = "Assets/taken.cgrig2d" });
+                Verify(!File.Exists(Path.Combine(root, path)) && !Directory.Exists(Path.Combine(root, "Assets/小人.parts")) &&
+                    !File.Exists(Path.Combine(root, "Assets/taken.cgrig2d")), "invalid portrait edits leave no output");
+                var saved = Call("rig2d_from_image", create);
+                var textures = saved.GetProperty("textures").Deserialize<string[]>()!;
+                Verify(saved.GetProperty("joints").GetProperty("head")[1].GetSingle() == 45 &&
+                    saved.GetProperty("directory").GetString() == "Assets/小人.parts" && saved.GetProperty("filledPixels").GetInt32() > 0 &&
+                    new[] { "待机", "行走", "挥手", "攻击" }.All(n => saved.GetProperty("clips").EnumerateArray().Any(c => c.GetProperty("name").GetString() == n)) &&
+                    saved.GetProperty("meshes").GetArrayLength() > 0 && saved.GetProperty("ik").GetArrayLength() == 4 && textures.Length > 1 &&
+                    textures.All(t => t.StartsWith("Assets/小人.parts/") && File.Exists(Path.Combine(root, t)) && File.Exists(Path.Combine(root, t + ".meta"))),
+                    "portrait committed native parts, rig, skin, IK and motion");
+                var disk = Call("rig2d_get", new { path, summary = true });
+                Verify(disk.GetProperty("version").GetString() == saved.GetProperty("version").GetString() &&
+                    File.ReadAllBytes(source).SequenceEqual(bytes), "created rig version and unchanged source");
+                Verify(Call("rig2d_capture", new { path, clip = "挥手", time = .8 }).GetProperty("png").GetBytesFromBase64().Length > 1000, "capture portrait");
+                Reject("rig2d_from_image", create);
+                var simple = Call("rig2d_from_image", new { image, path = "Assets/原始分片.cgrig2d", ifImageVersion, fill = false });
+                Verify(simple.GetProperty("filledPixels").GetInt32() == 0, "optional seam fill");
+            }
 
             void CheckSkin(string path, string version)
             {

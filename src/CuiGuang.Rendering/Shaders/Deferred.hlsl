@@ -85,7 +85,8 @@ float4 deferredLight(float2 at, float depth, float4 base, float4 normal, float4 
     float3 p = world.xyz / world.w;
     float3 v = EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p);
     float vis = visibility(p,saturate(dot(m.Normal,SunIntensity.xyz)));
-    return float4(shadeMaterial(m,p,v,at,vis,0,0),1);
+    float3 color=shadeMaterial(m,p,v,at,vis,vis*cloudSunVisibility(p),0,0);
+    return float4(cloudsToSurface(color,p,v,at,1),1);
 }
 
 #if SAMPLES == 4

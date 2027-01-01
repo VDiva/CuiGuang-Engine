@@ -37,6 +37,7 @@ partial class Studio : Window
             var app = new Application();
             app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("/CuiGuang.Editor;component/Styles.xaml", UriKind.Relative) });
             if (args is ["--check", "--rig2d", var output]) { RigEditor.Check(output); return 0; }
+            if (args is ["--check", "--portrait", var art, var target]) { RigEditor.CheckPortrait(art, target); return 0; }
             if (args is ["--check", "--rig2d-spine", var folder]) { RigEditor.CheckSpine(folder); return 0; }
             if (args is [var manifest, "--asset-host"])
             {

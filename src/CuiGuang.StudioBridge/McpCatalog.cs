@@ -96,8 +96,8 @@ internal static partial class McpCatalog
         var offset=new {type="integer",minimum=0};
         var limit=new {type="integer",minimum=1,maximum=200};
         yield return new("model_list","List open model workbenches for this Windows user, including manually opened models. IDs are separate from scenes.",new {},[],ReadOnly:true);
-        yield return new("model_create","Open a workbench. Default is an unsaved cube. Use empty=true for a blank mesh, path for a new Assets/...fbx cube, or template for an unsaved editable repair robot or animated arm. Choose at most one.",
-            new {path,empty=flag,template=new {type="string",@enum=new[]{"robot","arm"}}},[]);
+        yield return new("model_create","Open a workbench. Default is an unsaved cube. Use empty=true for a blank mesh, path for a new Assets/...fbx cube, or template for an unsaved editable plush fox, repair robot or animated arm. Choose at most one.",
+            new {path,empty=flag,template=new {type="string",@enum=new[]{"robot","arm","fox"}}},[]);
         yield return new("model_open","Open an existing project .cgmodel, FBX, OBJ, GLB or glTF in a new workbench. Use staticOnly for unsupported rigs. Imported originals are protected.",
             new {path,staticOnly=flag},["path"]);
         yield return new("model_get","Inspect the live document, selection, counts, bounds, frame, paths and undo status.",new {},[],ReadOnly:true);

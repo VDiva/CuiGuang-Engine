@@ -24,6 +24,201 @@ internal static class RenderQualityChecks
             $"{channel} must sample the GPU render target directly as sRGB");
     }
 
+    static void CheckClouds(Renderer gpu)
+    {
+        const int size=48;
+        var scene=World.Create(true);
+        var sun=World.FindPrimaryLight(scene)!;
+        sun.Add(new EnvironmentComponent{Bloom=0,AmbientOcclusion=0,Vignette=0,FogDensity=0,Cascades=false});
+        var sky=sun.Add(new SkyAtmosphereComponent
+        {
+            Haze=0,SunDisk=0,CloudSpeed=0,CloudHeight=10,CloudThickness=.4f,CloudDensity=1.5f,
+            CloudSelfShadow=1,CloudMultiScattering=0,CloudGroundShadow=0,SunShafts=0,AerialPerspective=0,
+            CloudSilverLining=0
+        });
+        var pipeline=new RenderPipelineAsset(RenderPipelinePreset.HDRP);
+        RenderFrame View(float height,Vector3 direction)
+        {
+            var eye=new Vector3(0,height,0);
+            var cameraUp=direction.Y==0 ? Vector3.UnitY : Vector3.UnitZ;
+            return new RenderFrame(size,size,Matrix4x4.CreateLookAt(eye,eye+direction,cameraUp),
+                Matrix4x4.CreatePerspectiveFieldOfView(.8f,1,.05f,60),eye,
+                new(.4f,.8f,.3f),1,1,true,false,false,null){Pipeline=pipeline};
+        }
+        byte[] Draw(RenderFrame frame,float coverage=1)
+        {
+            sky.CloudCoverage=coverage;
+            return gpu.Render(scene,frame).ToArray();
+        }
+        static int Brightness(byte[] pixels)
+        {
+            int sum=0;
+            for (int i=0;i<pixels.Length;i+=4) sum+=pixels[i]+pixels[i+1]+pixels[i+2];
+            return sum;
+        }
+
+        // Compare against the same atmosphere without clouds, keeping the sun and camera fixed.
+        var up=View(4,Vector3.UnitY);
+        var down=View(20,-Vector3.UnitY);
+        var clear=Draw(up,0);
+        var overcast=Draw(up);
+        Check(!clear.SequenceEqual(overcast),"Clouds missing from below");
+        Check(!Draw(down,0).SequenceEqual(Draw(down)),"Clouds missing from above");
+        foreach (var away in new[]{View(4,-Vector3.UnitY),View(20,Vector3.UnitY)})
+            Check(Draw(away,0).SequenceEqual(Draw(away)),"Clouds drawn behind the camera");
+        sky.Enabled=false;
+        var baseline=Draw(up);
+        sky.Enabled=true;
+        Check(baseline.SequenceEqual(Draw(up with {Pipeline=pipeline with {Weather=false}})),"Weather switch left clouds");
+        foreach (var mode in Enum.GetValues<RenderPerformance>())
+        {
+            var resized=up with {Width=57,Height=39,Pipeline=pipeline with {PerformanceMode=mode,PostProcessing=false}};
+            var cloudy=Draw(resized);
+            sky.CloudDensity=0;
+            Check(!cloudy.SequenceEqual(Draw(resized)),$"{mode} cloud layer missing after resize");
+            sky.CloudDensity=1.5f;
+            Check(cloudy.SequenceEqual(Draw(resized)),$"{mode} cloud layer changed after re-enabling");
+        }
+        var partial=Draw(up,.55f);
+        sky.CloudSpeed=8;
+        Check(!partial.SequenceEqual(Draw(up,.55f)),"Cloud speed did not move the density field");
+        sky.CloudSpeed=0;
+        sky.CloudSelfShadow=0;
+        Check(Brightness(Draw(up))>Brightness(overcast),"Cloud self-shadow did not attenuate sunlight");
+        sky.CloudSelfShadow=1;
+        sky.CloudMultiScattering=1;
+        Check(Brightness(Draw(up))>Brightness(overcast),"Cloud scattering did not fill shaded regions");
+
+        // Parallel rays span heights 8..16. Only the middle rows cross the 10..14 cloud layer.
+        var inside=View(12,-Vector3.UnitZ) with {Projection=Matrix4x4.CreateOrthographic(8,8,.05f,60)};
+        var empty=Draw(inside,0);
+        var band=Draw(inside);
+        bool SameRow(byte[] image,int y) => empty.AsSpan(y*size*4,size*4).SequenceEqual(image.AsSpan(y*size*4,size*4));
+        Check(!SameRow(band,size/2) && SameRow(band,0) && SameRow(band,size-1),"Orthographic cloud ray origins");
+        sky.CloudThickness=.1f;
+        Check(SameRow(Draw(inside),size/2),"Horizontal ray above reduced cloud ceiling");
+        sky.CloudThickness=.4f;
+
+        // Fill both downward views with opaque geometry so sky pixels cannot mask a missing surface pass.
+        var ground=SceneObjectFactory.Create(scene,"cube");
+        ground.Scale=new(40,1,40);
+        ground.Tint=new(.65f,.25f,.1f,1);
+        foreach (var path in Enum.GetValues<RenderPath>())
+        {
+            var asset=pipeline with {Path=path};
+            var high=down with {Pipeline=asset};
+            var low=View(4,-Vector3.UnitY) with {Pipeline=asset};
+            sky.CloudGroundShadow=0;
+            Check(!Draw(high,0).SequenceEqual(Draw(high)),$"{path} clouds missing in front of terrain");
+            ground.Position=new(0,16,0);
+            Check(Draw(high,0).SequenceEqual(Draw(high)),$"{path} clouds visible through foreground terrain");
+            ground.Position=Vector3.Zero;
+            var lit=Draw(low,0);
+            Check(lit.SequenceEqual(Draw(low)),$"{path} cloud shadow strength ignored");
+            sky.CloudGroundShadow=1;
+            Check(Brightness(Draw(low))<Brightness(lit),$"{path} cloud shadow missing on terrain");
+            Check(lit.SequenceEqual(Draw(low with {Pipeline=asset with {Weather=false}})),$"{path} stale cloud shadow");
+            var noShadows=low with {Shadows=false};
+            Check(Draw(noShadows,0).SequenceEqual(Draw(noShadows)),$"{path} disabled shadows still receive clouds");
+        }
+    }
+
+    static void CheckSkyScattering(Renderer gpu)
+    {
+        const int size=64;
+        var scene=World.Create(true);
+        var sun=World.FindPrimaryLight(scene)!;
+        sun.Add(new EnvironmentComponent{Bloom=0,AmbientOcclusion=0,Vignette=0,FogDensity=0,Cascades=false});
+        var sky=sun.Add(new SkyAtmosphereComponent
+        {
+            Haze=0,SunDisk=0,CloudHeight=30,CloudThickness=.35f,CloudCoverage=.48f,CloudDensity=1.2f,
+            CloudGroundShadow=0,CloudSpeed=0,CloudDetail=0,CloudSilverLining=0,SunShafts=0,AerialPerspective=0
+        });
+        var eye=new Vector3(0,3,0);
+        var light=Vector3.Normalize(new(.3f,.4f,-1));
+        var pipeline=new RenderPipelineAsset{PostProcessing=false};
+        var frame=new RenderFrame(size,size,Matrix4x4.CreateLookAt(eye,eye+light,Vector3.UnitY),
+            Matrix4x4.CreatePerspectiveFieldOfView(.8f,1,.05f,180),eye,light,1,1,true,false,false,null)
+            {Pipeline=pipeline};
+        byte[] Draw()=>gpu.Render(scene,frame).ToArray();
+        var smooth=Draw();
+        sky.CloudDetail=1;
+        var detailed=Draw();
+        Check(!smooth.SequenceEqual(detailed),"Cumulus detail did not change cloud shapes");
+        sky.CloudSilverLining=2;
+        Check(!detailed.SequenceEqual(Draw()),"Missing backlit cloud edges");
+        sky.CloudSilverLining=0;
+        Check(detailed.SequenceEqual(Draw()),"Cloud edge lighting remained enabled");
+
+        // A dark wall fills the view below the cloud base. Without ground shadows
+        // or fog, changes as the clouds move can only come from light in the air.
+        var wall=SceneObjectFactory.Create(scene,"cube");
+        wall.Add(new MeshRendererComponent{CastShadows=false});
+        wall.Scale=new(140,140,1);
+        wall.Tint=new(.06f,.06f,.06f,1);
+        frame=frame with {View=Matrix4x4.CreateLookAt(eye,eye-Vector3.UnitZ,Vector3.UnitY)};
+        foreach (var path in Enum.GetValues<RenderPath>())
+        {
+            frame=frame with {Pipeline=pipeline with {Path=path}};
+            wall.Position=new(0,3,-50);
+            sky.CloudCoverage=.48f;
+            sky.CloudSpeed=0;
+            var unlit=Draw();
+            sky.SunShafts=2;
+            var lit=Draw();
+            int min=255,max=-255;
+            for (int i=1;i<lit.Length;i+=4)
+            {
+                int gain=lit[i]-unlit[i];
+                min=Math.Min(min,gain);
+                max=Math.Max(max,gain);
+            }
+            Check(max>0 && max-min>1,$"{path} missing spatial variation in sun shafts");
+            sky.CloudSpeed=13;
+            Check(!lit.SequenceEqual(Draw()),$"{path} shafts did not move with the clouds");
+            sky.CloudCoverage=0;
+            Check(unlit.SequenceEqual(Draw()),$"{path} stale shafts after clearing clouds");
+            sky.CloudCoverage=.48f;
+            frame=frame with {Pipeline=frame.Pipeline! with {Weather=false}};
+            Check(unlit.SequenceEqual(Draw()),$"{path} stale shafts after disabling weather");
+            frame=frame with {Pipeline=pipeline with {Path=path}};
+            sky.SunShafts=0;
+            Check(unlit.SequenceEqual(Draw()),$"{path} stale shafts after disabling scattering");
+
+            // Compare the same material at two distances, independently of cloud cover.
+            sky.CloudCoverage=0;
+            int AerialChange(float distance)
+            {
+                wall.Position=new(0,3,-distance);
+                var clear=Draw();
+                sky.AerialPerspective=2;
+                var hazy=Draw();
+                sky.AerialPerspective=0;
+                int change=0;
+                for (int i=0;i<hazy.Length;i++) change+=Math.Abs(hazy[i]-clear[i]);
+                return change;
+            }
+            Check(AerialChange(100)>AerialChange(2),$"{path} aerial perspective did not increase with distance");
+        }
+
+        // Shafts keep the sun map bound even with scene shadows off. Local
+        // fog must still obey the scene shadow switch when reading the map.
+        var mist=new GameObject("Mist"){Position=new(0,3,-6)};
+        mist.Add(new LocalFogVolumeComponent{Size=new(12,12,8),LightScattering=1,Noise=0});
+        scene.AddObject(mist);
+        wall.Enabled=false;
+        sky.CloudCoverage=1;
+        sky.SunShafts=1;
+        frame=frame with {Shadows=false,Pipeline=pipeline with {PostProcessing=true}};
+        var noShadow=Draw();
+        sky.CloudGroundShadow=1;
+        Check(noShadow.SequenceEqual(Draw()),"Cloud shadows remained in fog after disabling scene shadows");
+        frame=frame with {Shadows=true};
+        var shadow=Draw();
+        sky.CloudGroundShadow=0;
+        Check(!shadow.SequenceEqual(Draw()),"Cloud shadows missing in local fog");
+    }
+
     public static void Run()
     {
         var pipeline = RenderPipelineAsset.ForPreset(RenderPipelinePreset.HDRP);
@@ -202,6 +397,8 @@ internal static class RenderQualityChecks
             snapshot.Capture(scene);
             Check(snapshot.Scene.Objects.Last().GetComponent<LocalFogVolumeComponent>() is {Density:1} z && z!=fog,
                 "Snapshot should not retain the original component.");
+            CheckClouds(gpu);
+            CheckSkyScattering(gpu);
             Console.WriteLine($"Scene quality checks passed on {gpu.DeviceName} ({gpu.Samples}x)");
         }
     }

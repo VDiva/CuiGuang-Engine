@@ -24,7 +24,13 @@ public static partial class PortraitRig
     public static Rig2D Create(IReadOnlyDictionary<string, Vector2> joints, IReadOnlyList<PortraitPiece> parts,
         string textureDirectory)
     {
+        ArgumentNullException.ThrowIfNull(joints);
+        ArgumentNullException.ThrowIfNull(parts);
+        ArgumentException.ThrowIfNullOrWhiteSpace(textureDirectory);
         if (parts.Count is < 1 or > 15) throw new InvalidDataException("请提供 1 至 15 张角色部件图。");
+        if (parts.Any(p => p == null || p.Width is < 1 or > 4096 || p.Height is < 1 or > 4096 ||
+            p.Pixels?.Length != p.Width * p.Height * 4 || string.IsNullOrWhiteSpace(p.Name)))
+            throw new InvalidDataException("请提供有效的部件名称、图片尺寸和 BGRA 像素。");
         Vector2 Point(string key)
         {
             if (!joints.TryGetValue(key, out var p) || !float.IsFinite(p.X) || !float.IsFinite(p.Y))

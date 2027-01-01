@@ -297,6 +297,10 @@ public sealed partial class Renderer : IDisposable
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
         ReleaseDeferred();
         while (_sizeResources.TryPop(out var previous)) previous.Dispose();
+        _cloudTarget = null;
+        _cloudLayer = null;
+        _cloudSunTarget = null;
+        _cloudSunView = null;
         ResetPostTargets();
         ResetScale();
         ResetClusterDepth();
@@ -948,7 +952,9 @@ public sealed partial class Renderer : IDisposable
         CompilingSurface = false;
         (SurfacePixelInstructions,SurfaceTextureInstructions) = baseStats;
         writingGBuffer = false;
+        if (_cloudsEnabled) DrawCloudLayer();
         _context.OMSetRenderTargets(_sceneTargets, _depth);
+        if (_cloudsEnabled) _context.PSSetShaderResource(75, _cloudLayer!);
         _context.ClearRenderTargetView(_target, new Color4(0f, 0f, 0f, 1f));
         _context.ClearRenderTargetView(_maskTarget, new Color4(0f, 0f, 0f, 0f));
         _context.ClearDepthStencilView(_depth, DepthStencilClearFlags.Depth, 1, 0);
@@ -1035,6 +1041,11 @@ public sealed partial class Renderer : IDisposable
         _context.PSSetShaderResource(70, null!);
         _context.PSSetShaderResource(72, null!);
         _context.PSSetShaderResource(73, null!);
+        if (_cloudsEnabled)
+        {
+            _context.PSSetShaderResource(74, null!);
+            _context.PSSetShaderResource(75, null!);
+        }
         _context.VSSetShaderResource(27, null!);
         _context.VSSetShaderResource(71, null!);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());

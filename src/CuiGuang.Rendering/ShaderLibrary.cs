@@ -26,6 +26,7 @@ namespace CuiGuang.Rendering
             source = "#define SAMPLES " + samples + "\n" +
                 source.Replace("// CG_VISUAL_COMPONENTS", read("VisualComponents"))
                       .Replace("// CG_RENDER_QUALITY", read("RenderQuality"))
+                      .Replace("// CG_CLOUDS", read("Clouds"))
                       .Replace("// CG_WEATHER_FUNCTIONS", read("Weather"))
                       .Replace("// CG_SURFACE_FUNCTIONS", read("Surface"))
                       .Replace("// CG_DEFERRED_FUNCTIONS", read("Deferred"));
@@ -154,7 +155,7 @@ namespace CuiGuang.Rendering
             add("ObjectMotion","Standard",1,"VSMotion PSMotion");
             add("Spatial","Standard",1,"PSScale");
             add("PostEffects","Standard",1,"PSMeter PSBloom PSReduce PSUpsample PSFinish PSTemporal");
-            add("Scene","Standard",1,"PSAmbientOcclusion");
+            add("Scene","Standard",1,"PSAmbientOcclusion PSCloudLayer PSCloudSun");
             add("ClusterDepth","Standard",1,"CSDepthTiles CSDepthReduce");
             add("ClusterDepth","Standard",4,"CSDepthTiles");
             add("ClusterCull","Standard",1,"CSCompact");

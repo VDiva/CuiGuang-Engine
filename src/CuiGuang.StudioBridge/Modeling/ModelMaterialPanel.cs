@@ -276,6 +276,24 @@ internal sealed partial class ModelStudio
         quick.Children.Add(Command("生成旧漆磨损", "sliders", () => ChangeMaterial(ModelPatina.Weather(m)),
             tip:"用程序生成的磨损覆盖当前基础色贴图，可撤销"));
         actions.Children.Add(new Expander { Header = "快速换色与磨损", Content = quick, Foreground = B(Soft), Margin = new(4,8,4,0) });
+
+        Section(actions, "织物与皮革");
+        var fabrics = new UniformGrid { Columns = 3 };
+        void Fabric(string label, TextileKind kind)
+        {
+            fabrics.Children.Add(Wrap(label, () =>
+            {
+                if (m.Paint is { Resolution: > 1024 })
+                    _ = BlockUi("正在合成织物贴图…", async () =>
+                        ChangeMaterial(await Task.Run(() => ModelTextile.Apply(m, kind))));
+                else ChangeMaterial(ModelTextile.Apply(m, kind));
+            }));
+        }
+        Fabric("短绒", TextileKind.Plush);
+        Fabric("织布", TextileKind.Weave);
+        Fabric("皮革", TextileKind.Leather);
+        actions.Children.Add(fabrics);
+        actions.Children.Add(Note("替换底图、法线和金属粗糙通道，保留颜色和绘制图层。可在 UV 编辑中调整纹理大小。"));
     }
 
     void SlotPanel(ModelMaterial m)

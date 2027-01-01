@@ -13,7 +13,9 @@ public sealed partial class Renderer
     readonly record struct LayerData(Vector4 Coat, Vector4 Scatter, Vector4 Detail, Vector4 Glass,
         Vector4 Highlight, Vector4 Display, Vector4 Maps);
     string? _materialRoot;
-    static float Unit(float x) => float.IsFinite(x) ? Math.Clamp(x,0,1) : 0;
+    static float Bounded(float x, float min, float max, float fallback = 0) =>
+        float.IsFinite(x) ? Math.Clamp(x,min,max) : fallback;
+    static float Unit(float x) => Bounded(x,0,1);
     static Vector3 Positive(Vector3 x) => float.IsFinite(x.LengthSquared()) ? Vector3.Clamp(x,Vector3.Zero,new(100)) : Vector3.Zero;
 
     LayerData MaterialLayer(GameObject obj, int index, MaterialSlot? slot, bool transparent,
@@ -85,7 +87,7 @@ public sealed partial class Renderer
     [StructLayout(LayoutKind.Sequential)]
     struct QualityData
     {
-        public Vector4 Options, Sky, Clouds;
+        public Vector4 Options, Sky, Clouds, CloudLighting, SkyScattering;
         public FogArray Volumes;
         public FlareArray Flares;
     }
@@ -145,15 +147,26 @@ public sealed partial class Renderer
                             Color=new(Positive(lamp.Color)*Math.Min(power,100),Unit(lamp.Ghosts))
                         };
                         break;
-                    case SkyAtmosphereComponent sky when pipeline.Weather && data.Sky.W==0:
-                        data.Sky=new(Unit(sky.Haze),Math.Clamp(sky.SunDisk,0,10),Math.Clamp(sky.CloudHeight,5,5000),1);
-                        data.Clouds=new(Unit(sky.CloudCoverage),Math.Clamp(sky.CloudDensity,0,5),sky.CloudSpeed,0);
+                    case SkyAtmosphereComponent sky when pipeline.Weather && data.Sky.W==0 &&
+                        input.Time >= -5 && frame.Background.W==0 && !input.TransparentBackground:
+                        float speed = float.IsFinite(input.Time * sky.CloudSpeed) ? sky.CloudSpeed : 0;
+                        data.Sky=new(Unit(sky.Haze),Bounded(sky.SunDisk,0,10),Bounded(sky.CloudHeight,5,5000,110),1);
+                        data.Clouds=new(Unit(sky.CloudCoverage),Bounded(sky.CloudDensity,0,5),speed,0);
+                        data.CloudLighting=new(Bounded(sky.CloudThickness,.02f,2,.22f),Unit(sky.CloudSelfShadow),
+                            Unit(sky.CloudGroundShadow),Unit(sky.CloudMultiScattering));
+                        data.SkyScattering=new(Bounded(sky.SunShafts,0,3),Bounded(sky.CloudSilverLining,0,2),
+                            Unit(sky.CloudDetail),Bounded(sky.AerialPerspective,0,2));
                         break;
                 }
             }
         }
         data.Options.Z=ActiveFogVolumes;
         data.Clouds.W=(int)pipeline.PerformanceMode;
+        _cloudsEnabled = data.Clouds.X > 0 && data.Clouds.Y > 0;
+        _cloudSunEnabled = _cloudsEnabled && frame.SunIntensity.Y > .01f && frame.SunIntensity.W > 0 &&
+            (data.SkyScattering.X > 0 || (data.CloudLighting.Z > 0 && frame.Flags.Y > 0));
+        if (_cloudSunEnabled) data.Sky.W = CloudSunSize;
+        if (_cloudsEnabled) BindCloudNoise();
         data.Options.W=ActiveLensFlares;
         _qualityBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<QualityData>(),BindFlags.ConstantBuffer));
         _context.UpdateSubresource(data,_qualityBuffer);

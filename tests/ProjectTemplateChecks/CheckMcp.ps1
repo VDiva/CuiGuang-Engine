@@ -87,7 +87,7 @@ try {
     Invoke-McpRequest 'notifications/initialized' @{} -Notification
     $tools = (Invoke-McpRequest 'tools/list' @{}).tools
     if ($tools.Count -lt 22 -or $tools.name -notcontains 'viewport_capture') { throw 'Incomplete tool catalog' }
-    foreach ($name in 'rig2d_create','rig2d_update','rig2d_get','rig2d_pose','rig2d_capture',
+    foreach ($name in 'rig2d_create','rig2d_update','rig2d_get','rig2d_pose','rig2d_capture','rig2d_recognize','rig2d_from_image',
         'rig2d_bind','rig2d_weight','rig2d_weights','rig2d_ik','rig2d_animate','rig2d_spine_import','rig2d_spine_export') {
         if ($tools.name -notcontains $name) { throw "Missing $name" }
     }
@@ -128,6 +128,40 @@ try {
     $png = Invoke-StudioTool 'rig2d_capture' ($pose + @{showBones=$true})
     if ($png.mimeType -ne 'image/png' -or !$png.data.StartsWith('iVBORw0KGgo')) { throw 'Expected a PNG rig image' }
     [IO.File]::WriteAllBytes("$work\rig2d.png", [Convert]::FromBase64String($png.data))
+    # Treat the rendered character as a flat PNG. No bone data is passed into recognition.
+    $art = Invoke-StudioTool 'rig2d_capture' ($rig + @{setup=$true})
+    $photo = @{sessionId=$first;image='Assets/立绘.png';background='remove'}
+    [IO.File]::WriteAllBytes((Join-Path $before.projectRoot $photo.image), [Convert]::FromBase64String($art.data))
+    $recognize = Invoke-McpRequest 'tools/call' @{name='rig2d_recognize';arguments=$photo}
+    if ($recognize.isError) { throw $recognize.content[0].text }
+    $analysis = $recognize.structuredContent
+    $overlay = $recognize.content | Where-Object type -eq 'image'
+    if (!$analysis.imageVersion -or !$analysis.method -or !$analysis.joints.'wrist.L' -or !$analysis.previewWidth -or !$analysis.previewHeight -or
+        !$overlay.data -or $overlay.mimeType -ne 'image/png' -or $analysis.png) { throw 'Missing joint report or preview' }
+    [IO.File]::WriteAllBytes("$work\portrait-joints.png", [Convert]::FromBase64String($overlay.data))
+    # This stylized demo has an oversized head, an antenna and a long scarf. Use
+    # hand-checked landmarks from the overlay and keep the detected knees and ankles.
+    $points = @{
+        head=@(433,267); neck=@(432,373); pelvis=@(431,501)
+        'shoulder.L'=@(507,424); 'elbow.L'=@(522,470); 'wrist.L'=@(538,526); 'hand.L'=@(549,561)
+        'shoulder.R'=@(358,424); 'elbow.R'=@(341,470); 'wrist.R'=@(329,526); 'hand.R'=@(318,561)
+        'hip.L'=@(477,513); 'foot.L'=@(520,667); 'hip.R'=@(390,513); 'foot.R'=@(367,667)
+    }
+    $correction = $photo + @{ifImageVersion=$analysis.imageVersion;joints=$points}
+    $adjusted = Invoke-McpRequest 'tools/call' @{name='rig2d_recognize';arguments=$correction}
+    if ($adjusted.structuredContent.joints.head[1] -ne $points.head[1]) { throw 'Expected a corrected joint' }
+    $marked = $adjusted.content | Where-Object type -eq 'image'
+    [IO.File]::WriteAllBytes("$work\portrait-adjusted.png", [Convert]::FromBase64String($marked.data))
+    $portrait = @{sessionId=$first;path='Assets/立绘角色.cgrig2d'}
+    Invoke-StudioTool 'rig2d_from_image' ($photo + @{path=$portrait.path;ifImageVersion='stale'}) -Reject
+    $generate = $correction + @{path=$portrait.path;fill=$true}
+    $character = Invoke-StudioTool 'rig2d_from_image' $generate
+    Invoke-StudioTool 'rig2d_from_image' $generate -Reject
+    if ($character.joints.head[1] -ne $points.head[1] -or !$character.meshes.Count -or !$character.ik.Count -or
+        $character.clips.Count -lt 2 -or $character.textures.Count -lt 2) { throw 'Incomplete native portrait' }
+    if ((Invoke-StudioTool 'rig2d_get' ($portrait + @{summary=$true})).version -ne $character.version) { throw 'Portrait revision mismatch' }
+    $still = Invoke-StudioTool 'rig2d_capture' ($portrait + @{clip='挥手';time=0.8})
+    [IO.File]::WriteAllBytes("$work\portrait-result.png", [Convert]::FromBase64String($still.data))
     $scarf = $rig + @{slot='scarf.ribbon'}
     $bound = Invoke-StudioTool 'rig2d_bind' ($scarf + @{ifVersion=$animated.version;prefix='cloth';count=3;columns=8;rows=4})
     if ($bound.generatedBones.Count -ne 3) { throw 'Expected a three-bone chain' }
@@ -170,6 +204,7 @@ try {
         if ($action -eq 'play') {
             Invoke-StudioTool 'object_delete' $target -Reject
             Invoke-StudioTool 'rig2d_bind' ($scarf + @{ifVersion=$motion.version}) -Reject
+            Invoke-StudioTool 'rig2d_from_image' ($photo + @{path='Assets/播放中.cgrig2d'}) -Reject
             $null = Invoke-StudioTool 'rig2d_weights' ($scarf + @{limit=1})
         }
     }

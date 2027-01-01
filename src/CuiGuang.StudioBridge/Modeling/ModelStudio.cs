@@ -80,6 +80,7 @@ internal sealed partial class ModelStudio : Window
                     {
                         if(remote && args[3]=="empty") window.Replace(new(),"新模型");
                         if(remote && args[3]=="robot") window.OpenRobot();
+                        if(remote && args[3]=="fox") window.OpenFox();
                         if(remote && args[3]=="arm") window.Replace(Demo(),"机械臂");
                         if(!string.IsNullOrEmpty(file)) await window.OpenPath(file,remote && args[3]=="static");
                         if(!window.IsLoaded) return;

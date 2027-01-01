@@ -52,6 +52,33 @@ internal static class ComponentTests
         loaded.Update(.5f);
         Require(copy.Position.Y == 3.5f && copy.Rotation.Y == -45, "Loaded components execute");
 
+        File.WriteAllText(path, """
+            {"format":"CGS2","version":2,"objects":[
+              {"Name":"Main","Source":"camera"},
+              {"Name":"Sky","Source":"empty","Components":[{"$component":"skyAtmosphere","CloudHeight":90,"CloudSpeed":-2}]}
+            ]}
+            """);
+        var skyScene = SceneFile.Load(path);
+        var sky = skyScene.Objects.Last().Get<SkyAtmosphereComponent>()
+            ?? throw new InvalidOperationException("Missing legacy atmosphere component");
+        Require(sky.CloudHeight == 90 && sky.CloudSpeed == -2 && sky.CloudThickness == .22f &&
+            sky.CloudSelfShadow == .75f && sky.CloudGroundShadow == .45f && sky.CloudMultiScattering == .45f &&
+            sky.SunShafts == .45f && sky.CloudSilverLining == .65f && sky.CloudDetail == .7f && sky.AerialPerspective == .4f,
+            "Legacy atmosphere defaults");
+        sky.CloudThickness = .35f;
+        sky.CloudSelfShadow = .8f;
+        sky.CloudGroundShadow = 0;
+        sky.CloudMultiScattering = .62f;
+        sky.SunShafts = 1.6f;
+        sky.CloudSilverLining = 1.2f;
+        sky.CloudDetail = .85f;
+        sky.AerialPerspective = 0;
+        SceneFile.Save(skyScene, path);
+        Require(SceneFile.Load(path).Objects.Last().Get<SkyAtmosphereComponent>() is
+            { CloudSpeed: -2, CloudThickness: .35f, CloudSelfShadow: .8f, CloudGroundShadow: 0, CloudMultiScattering: .62f,
+              SunShafts: 1.6f, CloudSilverLining: 1.2f, CloudDetail: .85f, AerialPerspective: 0 },
+            "Volumetric cloud settings round trip");
+
         var changing = new Scene();
         var events = new List<string>();
         GameObject Trace(string name) => new(name) { Components = { new Callback(

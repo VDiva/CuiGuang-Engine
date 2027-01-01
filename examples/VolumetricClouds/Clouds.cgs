@@ -1,0 +1,79 @@
+{
+  "format": "CGS2",
+  "version": 2,
+  "name": "云下丘陵",
+  "sunIntensity": 1,
+  "shadows": true,
+  "objects": [
+    {
+      "Name": "主摄像机",
+      "Source": "camera",
+      "Position": { "X": 0, "Y": 6, "Z": 0 },
+      "Rotation": { "X": 15, "Y": 0, "Z": 0 },
+      "Components": [ { "$component": "camera", "FieldOfView": 61, "FarPlane": 600 } ]
+    },
+    {
+      "Name": "平行光",
+      "Source": "light",
+      "Position": { "X": 0, "Y": 12, "Z": 0 },
+      "Rotation": { "X": 28, "Y": -31, "Z": 0 },
+      "Components": [
+        { "$component": "light" },
+        { "$component": "environment", "FogDensity": 0.65, "Exposure": -0.25, "Bloom": 0.3, "Vignette": 0.4 }
+      ]
+    },
+    {
+      "Name": "体积云",
+      "Source": "empty",
+      "Components": [
+        {
+          "$component": "skyAtmosphere",
+          "Haze": 0.26,
+          "SunDisk": 0.7,
+          "CloudHeight": 30,
+          "CloudThickness": 0.4,
+          "CloudCoverage": 0.48,
+          "CloudDensity": 0.75,
+          "CloudSpeed": 0.65,
+          "CloudSelfShadow": 0.78,
+          "CloudGroundShadow": 0.75,
+          "CloudMultiScattering": 0.42
+        }
+      ]
+    },
+    {
+      "Name": "草地", "Source": "平面",
+      "Components": [ { "$component": "meshRenderer", "CastShadows": false } ],
+      "Scale": { "X": 90, "Y": 1, "Z": 90 },
+      "Tint": { "X": 0.53, "Y": 0.66, "Z": 0.36, "W": 1 }
+    },
+    {
+      "Name": "远山", "Source": "球体",
+      "Components": [ { "$component": "meshRenderer", "CastShadows": false } ],
+      "Position": { "X": 48, "Y": -32, "Z": -128 },
+      "Scale": { "X": 215, "Y": 106, "Z": 126 },
+      "Tint": { "X": 0.26, "Y": 0.51, "Z": 0.44, "W": 1 }
+    },
+    {
+      "Name": "西岭", "Source": "球体",
+      "Components": [ { "$component": "meshRenderer", "CastShadows": false } ],
+      "Position": { "X": -74, "Y": -47, "Z": -90 },
+      "Scale": { "X": 204, "Y": 131, "Z": 147 },
+      "Tint": { "X": 0.39, "Y": 0.56, "Z": 0.31, "W": 1 }
+    },
+    {
+      "Name": "向阳坡", "Source": "球体",
+      "Components": [ { "$component": "meshRenderer", "CastShadows": false } ],
+      "Position": { "X": 39, "Y": -34, "Z": -42 },
+      "Scale": { "X": 131, "Y": 90, "Z": 110 },
+      "Tint": { "X": 0.67, "Y": 0.76, "Z": 0.37, "W": 1 }
+    },
+    {
+      "Name": "近丘", "Source": "球体",
+      "Components": [ { "$component": "meshRenderer", "CastShadows": false } ],
+      "Position": { "X": -24, "Y": -19, "Z": -20 },
+      "Scale": { "X": 92, "Y": 52, "Z": 72 },
+      "Tint": { "X": 0.52, "Y": 0.71, "Z": 0.31, "W": 1 }
+    }
+  ]
+}

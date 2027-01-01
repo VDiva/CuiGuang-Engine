@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text.Json;
 using CuiGuang.Core;
@@ -65,9 +66,20 @@ static partial class Program
             {
                 ["image"] = image, ["imageVersion"] = imageVersion, ["background"] = background,
                 ["width"] = analysis.Width, ["height"] = analysis.Height, ["method"] = analysis.Method,
-                ["confidence"] = analysis.Confidence, ["joints"] = analysis.Joints, ["warnings"] = analysis.Warnings
+                ["confidence"] = analysis.Confidence, ["joints"] = analysis.Joints, ["warnings"] = analysis.Warnings,
+                ["correctedJoints"] = joints?.Keys.ToArray() ?? []
             };
-            if (destination == null || built == null) return new { report, png };
+            if (destination == null || built == null)
+            {
+                if (png != null)
+                {
+                    // The overlay spans the entire image. Read its actual IHDR dimensions
+                    // so a vision client can map clicked pixels back to source coordinates.
+                    report["previewWidth"] = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16));
+                    report["previewHeight"] = BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20));
+                }
+                return new { report, png };
+            }
 
             // Create commits textures and the rig together. Never write a second copy.
             doc.RefreshMcpRigAssets();
@@ -77,9 +89,11 @@ static partial class Program
             report["path"] = Path.GetRelativePath(root, destination).Replace('\\', '/');
             report["version"] = rig.Revision;
             report["directory"] = built.Directory;
+            report["fill"] = fill;
             report["filledPixels"] = built.FilledPixels;
             report["warnings"] = analysis.Warnings.Concat(built.Warnings).Distinct();
             report["bones"] = rig.Bones.Select(b => b.Name);
+            report["slotCount"] = rig.Slots.Count;
             report["slots"] = rig.Slots.Select(s => s.Name);
             report["textures"] = rig.Slots.Select(s => s.Texture).Where(t => t != "").Distinct();
             report["meshes"] = rig.Slots.Where(s => s.Mesh != null).Select(s => new

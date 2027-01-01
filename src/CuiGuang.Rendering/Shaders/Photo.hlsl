@@ -23,11 +23,14 @@ float3 photoSky(float3 r)
     float lum = dot(c,float3(.25,.61,.14));
     float3 sky = lerp(float3(.015,.042,.112),float3(.276,.46,.58),exp2(-5.5*h));
     float3 finalSky = sky * (.2 + .83*smoothstep(.29,.98,lum));
-    float2 st = r.xz/max(.20,h+.2)*float2(1.88,4.45);
-    float wisps = fbm(st + .67*noise(st*1.54));
-    float weather = smoothstep(.31,.77,wisps);
-    float cloudBand = smoothstep(.04,.205,h);
-    finalSky = lerp(finalSky,finalSky*float3(.81,.84,.96) + float3(.17,.095,.11)*weather,cloudBand);
+    [branch] if (AirProfile.w==0)
+    {
+        float2 st = r.xz/max(.20,h+.2)*float2(1.88,4.45);
+        float wisps = fbm(st + .67*noise(st*1.54));
+        float weather = smoothstep(.31,.77,wisps);
+        float cloudBand = smoothstep(.04,.205,h);
+        finalSky = lerp(finalSky,finalSky*float3(.81,.84,.96) + float3(.17,.095,.11)*weather,cloudBand);
+    }
     finalSky += float3(.39,.47,.516)*exp2(-d*8.7);
     finalSky += float3(.16,.14,.103)*exp2(-d*36);
     finalSky = lerp(finalSky,float3(.106,.22,.307)+.105*exp2(-d*4),1-smoothstep(-.05,.007,r.y));

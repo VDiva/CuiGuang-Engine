@@ -1,0 +1,11 @@
+<Project>
+  <!-- Offline authoring only. Native .cgrig2d files and their PNGs need no inference runtime. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.23.2" GeneratePathProperty="true" />
+    <EmbeddedResource Include="$(MSBuildThisFileDirectory)pose_estimation_mediapipe_2023mar.onnx" LogicalName="Portrait.Pose" />
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" LinkBase="Rig2D/Portrait" />
+    <None Include="$(MSBuildThisFileDirectory)MediaPipe-LICENSE.txt" Link="Licenses/MediaPipe-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime)/LICENSE" Link="Licenses/OnnxRuntime-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_ML_OnnxRuntime)/ThirdPartyNotices.txt" Link="Licenses/OnnxRuntime-ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

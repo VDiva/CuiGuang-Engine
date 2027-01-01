@@ -25,6 +25,7 @@ internal sealed partial class RigEditor : DockPanel, IDisposable
 {
     const string Panel = "#212731", Bar = "#282F3A", Ink = "#AFBDCD", Mint = "#66DCC2", Picked = "#254E61";
     readonly string root;
+    string documentPath;
     readonly Rig2DPreview preview;
     readonly Board board;
     readonly RigTimeline timeline;
@@ -59,6 +60,7 @@ internal sealed partial class RigEditor : DockPanel, IDisposable
     internal RigEditor(string root, string path)
     {
         this.root = root;
+        documentPath = path;
         rig = Rig2D.Load(path);
         revision = rig.Revision;
         data = saved = Encode();
@@ -76,7 +78,9 @@ internal sealed partial class RigEditor : DockPanel, IDisposable
         drawButton = Btn(Caption("plus", "画骨"), "在画布拖出子骨，靠近父骨末端会自动吸附  N", DrawTool);
         overlayButton = Btn(Caption("eye", "骨骼"), "显示或隐藏骨骼  B", ToggleBones);
         var actions = Row(setupButton, animateButton, Line(), moveButton, rotateButton, drawButton, Line(), overlayButton,
-            Tool("expand", "适合窗口  F", board.Fit), Line(), WeightMenu(), IkMenu(), MotionMenu(), SpineMenu(), TemplateMenu());
+            Tool("expand", "适合窗口  F", board.Fit), Line(),
+            Btn(Caption("import", "立绘建角", Mint), "单张 PNG 自动拆图、补全、蒙皮和生成动作", ImportPortrait),
+            WeightMenu(), IkMenu(), MotionMenu(), TemplateMenu(), SpineMenu());
         AddEdge(Box(Docked(actions.Margin(8), null, title.Margin(10)), Bar, 42), Dock.Top);
         AddEdge(Box(hint.Margin(12), Panel, 27), Dock.Bottom);
 
@@ -123,6 +127,7 @@ internal sealed partial class RigEditor : DockPanel, IDisposable
         board.Finish();
         bool existing = File.Exists(path);
         rig.Save(path, overwrite: existing, expectedRevision: existing ? revision : null);
+        documentPath = path;
         revision = rig.Revision;
         saved = data;
     }

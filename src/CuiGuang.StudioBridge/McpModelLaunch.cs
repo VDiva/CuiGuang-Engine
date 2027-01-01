@@ -67,7 +67,7 @@ static partial class Program
                         throw new InvalidDataException("使用示例模板时请省略 empty 和 path，完成后另存 GLB。");
                     mode=a.Text("template") switch
                     {
-                        "robot"=>"robot", "arm"=>"arm", _=>throw new InvalidDataException("模型模板可选 robot 或 arm。")
+                        "robot"=>"robot", "arm"=>"arm", "fox"=>"fox", _=>throw new InvalidDataException("模型模板可选 robot、fox 或 arm。")
                     };
                 }
                 if(a.Has("path"))

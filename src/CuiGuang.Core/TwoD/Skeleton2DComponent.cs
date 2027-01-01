@@ -14,6 +14,9 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
     // Loaded rigs are shared read-only. Time and sampled poses belong to each instance.
     Rig2D? rig;
     double time;
+    // Copy-on-write: a shallow render snapshot can outlive the current game tick.
+    Dictionary<string, Vector2>? targets;
+    Matrix3x2[]? sampled;
     Part[]? parts;
     Mesh? geometry;
     public string Asset
@@ -35,7 +38,7 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
         {
             if (field == value) return;
             field = value ?? "";
-            ResetRuntimeState();
+            ResetClock();
         }
     } = "";
     public float PixelsPerUnit
@@ -55,6 +58,9 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
     } = 1;
     public bool Playing { get; set; } = true;
     [JsonIgnore] public float CurrentTime => (float)time;
+    [JsonIgnore] public float CurrentDuration => ActiveClip?.Duration ?? 0;
+    [JsonIgnore] public IReadOnlyList<string> ClipNames => rig?.Clips.Select(c => c.Name).ToArray() ?? [];
+    [JsonIgnore] public IReadOnlyList<string> IkTargets => rig?.Ik.Select(k => k.Target).Distinct().ToArray() ?? [];
     internal Skeleton2DComponent Defaults() => new() { Asset = Asset, rig = rig };
     internal IReadOnlyList<RigClip2D>? Clips => rig?.Clips;
     RigClip2D? ActiveClip => rig?.Clips.Find(c => c.Name == Clip) ?? rig?.Clips.FirstOrDefault();
@@ -96,6 +102,76 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
         Bind(Rig2D.Read(stream));
     }
 
+    /// <summary>Load a project .cgrig2d by Assets path or GUID during a PlaySession.
+    /// The current character and playback are preserved if loading fails.</summary>
+    public void Load(string pathOrId, string? clip = null, bool play = true)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pathOrId);
+        if (!pathOrId.EndsWith(".cgrig2d", StringComparison.OrdinalIgnoreCase) && !Guid.TryParse(pathOrId, out _))
+            throw new ArgumentException("请提供项目中 .cgrig2d 的路径或 GUID。", nameof(pathOrId));
+        using var input = Resources.OpenStream(pathOrId);
+        var data = Rig2D.Read(input);
+        if (clip is { Length: > 0 } && !data.Clips.Exists(c => c.Name == clip))
+            throw new ArgumentException("找不到 2D 骨骼动作 · " + clip, nameof(clip));
+        Asset = pathOrId;
+        Bind(data);
+        Clip = clip ?? "";
+        Playing = play;
+    }
+
+    Rig2D RequireRig() => rig ?? throw new InvalidOperationException("请先加载 2D 骨骼角色。");
+    Matrix3x2[] SamplePose() => sampled ??= RequireRig().Pose(ActiveClip, CurrentTime, targets);
+
+    /// <summary>Seek in seconds. Clamp to the active clip without changing playback state.</summary>
+    public void Seek(float seconds)
+    {
+        RequireRig();
+        if (!float.IsFinite(seconds)) throw new ArgumentOutOfRangeException(nameof(seconds));
+        time = Math.Clamp(seconds, 0, CurrentDuration);
+        Invalidate();
+    }
+
+    /// <summary>Override a target bone in character-local pixels, +Y up. This takes
+    /// precedence over its animation until cleared, stopped or another rig is loaded.</summary>
+    public void SetIkTarget(string target, Vector2 position)
+    {
+        if (!RequireRig().Ik.Exists(k => k.Target == target))
+            throw new ArgumentException("找不到 IK 目标骨骼 · " + target, nameof(target));
+        if (!float.IsFinite(position.X) || !float.IsFinite(position.Y))
+            throw new ArgumentOutOfRangeException(nameof(position));
+        if (targets != null && targets.TryGetValue(target, out var old) && old == position) return;
+        var updated = targets == null ? new Dictionary<string, Vector2>() : new(targets);
+        updated[target] = position;
+        targets = updated;
+        Invalidate();
+    }
+
+    /// <summary>Restore the animated goal on one target, or on all targets when omitted.</summary>
+    public void ClearIkTarget(string? target = null)
+    {
+        if (targets == null) return;
+        if (target == null) targets = null;
+        else
+        {
+            if (!targets.ContainsKey(target)) return;
+            var updated = new Dictionary<string, Vector2>(targets);
+            updated.Remove(target);
+            targets = updated.Count == 0 ? null : updated;
+        }
+        Invalidate();
+    }
+
+    /// <summary>Sample a joint after IK in character-local pixels. Use along=1 for the tip.</summary>
+    public Vector2 GetBonePosition(string bone, float along = 0)
+    {
+        var source = RequireRig();
+        int index = source.BoneIndex(bone);
+        if (index < 0) throw new ArgumentException("找不到骨骼 · " + bone, nameof(bone));
+        if (!float.IsFinite(along)) throw new ArgumentOutOfRangeException(nameof(along));
+        var matrix = SamplePose()[index];
+        return Vector2.Transform(new Vector2(source.Bones[index].Length * along, 0), matrix);
+    }
+
     public void Play(string? clip = null, bool restart = true)
     {
         if (clip != null)
@@ -104,13 +180,14 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
                 throw new ArgumentException("找不到 2D 骨骼动作 · " + clip, nameof(clip));
             Clip = clip;
         }
-        if (restart) ResetRuntimeState();
+        if (restart) ResetClock();
         Playing = true;
     }
     public void Pause() => Playing = false;
     public void Stop() { Playing = false; ResetRuntimeState(); }
-    void Invalidate() { parts = null; geometry = null; }
-    public override void ResetRuntimeState() { time = 0; Invalidate(); }
+    void Invalidate() { sampled = null; parts = null; geometry = null; }
+    void ResetClock() { time = 0; Invalidate(); }
+    public override void ResetRuntimeState() { targets = null; ResetClock(); }
 
     public override void Update(GameObject owner, float dt)
     {
@@ -154,7 +231,7 @@ public sealed class Skeleton2DComponent : Graphic2DComponent
         {
             if (rig == null) return [];
             if (parts != null) return parts;
-            var pose = rig.Pose(ActiveClip, CurrentTime);
+            var pose = SamplePose();
             Dictionary<string, Matrix3x2>? transforms = null;
             var result = new Part[rig.Slots.Count];
             for (int i = 0; i < result.Length; i++)

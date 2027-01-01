@@ -46,8 +46,18 @@ public sealed class SkyAtmosphereComponent : GameComponent
     public float SunDisk { get; set; } = 1;
     public float CloudCoverage { get; set; } = .48f;
     public float CloudDensity { get; set; } = .8f;
+    /// <summary>World-space altitude of the cloud base in metres.</summary>
     public float CloudHeight { get; set; } = 110;
     public float CloudSpeed { get; set; } = 1;
+    /// <summary>Layer thickness as a fraction of <see cref="CloudHeight"/>.</summary>
+    public float CloudThickness { get; set; } = .22f;
+    public float CloudSelfShadow { get; set; } = .75f;
+    public float CloudGroundShadow { get; set; } = .45f;
+    public float CloudMultiScattering { get; set; } = .45f;
+    public float SunShafts { get; set; } = .45f;
+    public float CloudSilverLining { get; set; } = .65f;
+    public float CloudDetail { get; set; } = .7f;
+    public float AerialPerspective { get; set; } = .4f;
 }
 
 [ComponentDiscriminator("lensFlare")]

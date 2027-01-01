@@ -254,12 +254,20 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Density" => new("密度"),
                 "Noise" => new("噪声"),
                 "LightScattering" => new("光线散射"),
-                "Haze" => new("大气薄雾"),
-                "SunDisk" => new("日轮亮度"),
-                "CloudCoverage" => new("云量"),
-                "CloudDensity" => new("云层密度"),
-                "CloudHeight" => new("云层高度"),
-                "CloudSpeed" => new("云层速度"),
+                "Haze" => new("大气薄雾", Range: (0, 1)),
+                "SunDisk" => new("日轮亮度", Range: (0, 10)),
+                "CloudCoverage" => new("云量", "设为 0 关闭体积云。", (0, 1)),
+                "CloudDensity" => new("云层密度", Range: (0, 5)),
+                "CloudHeight" => new("云底高度 (米)", "云层底部的世界坐标 Y。", (5, 5000)),
+                "CloudSpeed" => new("云层速度", "负值反向飘动，设为 0 停止。"),
+                "CloudThickness" => new("云层相对厚度", "云层厚度与云底高度的比值。例如云底高 100 米时，0.22 表示厚 22 米。", (.02f, 2)),
+                "CloudSelfShadow" => new("云层自阴影", "调节云层内部遮挡阳光的强度。", (0, 1)),
+                "CloudGroundShadow" => new("地面云影", "调节云层投在场景表面的阴影强度，设为 0 关闭。", (0, 1)),
+                "CloudMultiScattering" => new("多重散射", "调节云层中散射光对暗部的提亮程度。", (0, 1)),
+                "SunShafts" => new("云隙光束", "调节阳光穿过云隙后在空气中形成的光束强度，设为 0 关闭。", (0, 3)),
+                "CloudSilverLining" => new("云边辉光", "调节逆光下云层边缘的亮度。", (0, 2)),
+                "CloudDetail" => new("积云细节", "调节云团表面和边缘的细小起伏。", (0, 1)),
+                "AerialPerspective" => new("大气透视", "调节空气散射对远景色彩和对比度的影响。", (0, 2)),
                 "Ghosts" => new("鬼影强度"),
                 "UseSun" => new("跟随主光"),
                 "RimPower" => new("边缘指数"),
@@ -421,8 +429,10 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         if (component is UiControllerComponent { Kind:UiControllerKind.ScrollView } &&
             value is < 0f or System.Numerics.Vector2 { X: < 0 } or System.Numerics.Vector2 { Y: < 0 })
             throw new InvalidDataException("滑动框的内容尺寸、滚动偏移和滚轮灵敏度不能为负。");
-        if (component is ClimateComponent or EnvironmentComponent && value is float amount)
+        if (component is ClimateComponent or EnvironmentComponent or SkyAtmosphereComponent && value is float amount)
         {
+            if (component is SkyAtmosphereComponent && !float.IsFinite(amount))
+                throw new InvalidDataException("天空大气与云的参数必须是有限数值。");
             if (Describe(component, property.Name)?.Range is { } range) return Math.Clamp(amount,range.Min,range.Max);
             if (property.Name == nameof(ClimateComponent.DaySeconds) && amount < 0)
                 throw new InvalidDataException("一天时长不能为负。");

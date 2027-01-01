@@ -6,6 +6,10 @@ Rust Studio 使用 GPUI、gpui_platform 和 Windows 系统接口。解析后的�
 
 编辑器及可选的三维物理运行时使用 BepuPhysics 和 BepuUtilities 2.4.0，编辑器在 `AssetEditors/Licenses/`、导出游戏在 `Licenses/` 附带 `Apache-2.0.txt` 和 `README.md`。音频编辑、游戏预览和播放器使用 [NAudio.Core、NAudio.WinMM 和 NAudio.Wasapi 2.2.1](https://github.com/naudio/NAudio)，Copyright (c) Mark Heath 2023。适用下方的 MIT 许可，同一目录另附 `NAudio.txt`。
 
+## 本地立绘识别
+
+编辑器和 StudioBridge 使用 [OpenCV Zoo 的 MediaPipe Pose 模型](https://github.com/opencv/opencv_zoo/tree/main/models/pose_estimation_mediapipe)。仓库中的 `pose_estimation_mediapipe_2023mar.onnx` 是未修改的模型，许可证见 `src/Shared/Portrait/MediaPipe-LICENSE.txt`（Apache 2.0）。推理使用 [Microsoft ONNX Runtime 1.23.2](https://github.com/microsoft/onnxruntime/tree/v1.23.2)（MIT）。发行包的 `Licenses/` 目录附带模型、推理库和第三方声明。游戏播放器读取已生成的角色和 PNG，无需加载这些推理组件。
+
 ## 音视频播放
 
 编辑器和播放器通过 [LibVLCSharp 3.10.2](https://code.videolan.org/videolan/LibVLCSharp/-/tree/3082c09ca955131c705fc4767fde03e9c4a14999) 动态加载 [LibVLC 3.0.24](https://code.videolan.org/videolan/vlc/-/tree/3.0.24)。LibVLC 版权所有 © 1996–2026 VideoLAN and VLC Authors。

@@ -196,6 +196,21 @@ internal sealed partial class ModelStudio
             Require(w.CurrentMaterial==gold && w.CenterPixel()==savedGold,"toon material undo restores GPU output");
             view.Configure(pipeline);
             w.RefreshPanel();
+            var clothPaint=SurfacePaint.Start(gold).Add();
+            clothPaint=clothPaint.Change(0,clothPaint.Layers[0] with { Dabs=[new(new(.5f,.5f),.08f,1,0,Vector3.UnitX,1)] });
+            var painted=clothPaint.Render(gold);
+            foreach(var kind in Enum.GetValues<TextileKind>())
+            {
+                var finish=ModelTextile.Apply(gold,kind);
+                var layered=ModelTextile.Apply(painted,kind);
+                Require(finish.Albedo!=null && finish.Normal!=null && finish.BaseColor==gold.BaseColor &&
+                    layered.Paint?.Color==finish.Albedo && layered.Paint.Normal==finish.Normal &&
+                    layered.Paint.Layers.SequenceEqual(clothPaint.Layers) && layered.Paint.Tint==gold.BaseColor &&
+                    layered.Albedo!=finish.Albedo && layered.Metallic==0,"textile preserves tint and paint · "+kind);
+            }
+            w.ChangeMaterial(ModelTextile.Apply(gold,TextileKind.Plush));
+            w.History(false);
+            Require(w.CurrentMaterial==gold,"textile preset undoes in one step");
             string projectSurface=Path.Combine(folder,"项目材质.cgmat");
             Core.MaterialAsset.Create().Save(projectSurface);
             ModelMaterial.FromAsset(projectSurface,scene.ProjectRoot).Validate();
@@ -393,6 +408,34 @@ internal sealed partial class ModelStudio
                 && loaded.Indices.SequenceEqual(w.model.Indices) && report.MissingImages==0
                 && runtime.Meshes.Any(m=>m.Material.Emission>1) && runtime.Meshes.Any(m=>m.BaseColorBgra!=null),
                 $"robot GLB, {loaded.Vertices.Count} vertices, {loaded.FaceCount} triangles, {loaded.Materials.Count} materials");
+            w.OpenFox();
+            Image("fox-front");
+            Require(view.EngineBitmap!=null && view.RenderError==null && w.smooth,"plush fox engine preview");
+            var beforeViews=view.Project(Vector3.UnitX);
+            var sheet=view.Turnaround();
+            Require(sheet.PixelWidth==2304 && sheet.PixelHeight==1152 &&
+                Enumerable.Range(0,3).All(i=>SamplePixel(sheet,384+768*i,576)!=SamplePixel(sheet,0,576)) &&
+                view.Project(Vector3.UnitX)==beforeViews
+                && !w.Modified && view.RenderError==null,"three orthographic renders preserve the workbench camera and document");
+            var png=new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(sheet));
+            using(var output=File.Create(Path.Combine(folder,"fox-views.png"))) png.Save(output);
+            string fox=Path.Combine(folder,"橡果小游侠.glb");
+            WriteChecked(w.model,fox,File.GetLastWriteTimeUtc(fox));
+            var plush=ModelFiles.Load(fox);
+            _=Core.ModelLoader.Load(fox,out var foxReport);
+            Require(foxReport.MissingImages==0 && plush.Indices.SequenceEqual(w.model.Indices) &&
+                plush.FaceMaterials.SequenceEqual(w.model.FaceMaterials) &&
+                plush.Materials.Count(m=>m.Normal!=null && m.Albedo!=null)>=3 &&
+                plush.UV.SequenceEqual(w.model.UV),"textile maps, repeating UVs and material assignments in fox GLB");
+            var project=Path.Combine(folder,"橡果小游侠.cgmodel");
+            w.ProjectSnapshot().Write(project,File.GetLastWriteTimeUtc(project));
+            var reopened=ModelProject.Read(project).Mesh;
+            Require(reopened.Objects.SequenceEqual(w.model.Objects) && reopened.Objects.Any(o=>o.Parent!=0),
+                "fox part hierarchy in editable project");
+            w.Look(MathF.PI/2,0);Image("fox-side");
+            w.Look(MathF.PI,0);Image("fox-back");
+            w.OpenRobot();
             w.CheckPhysics(folder);
             w.CheckTimeline(folder);
             w.CheckCreationPanels(Image);

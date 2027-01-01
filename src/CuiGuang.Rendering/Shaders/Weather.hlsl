@@ -54,7 +54,10 @@ float3 lightningSky(float3 ray)
 
 float3 weatherSky(float3 sky,float3 ray)
 {
-    [branch] if (!any(Weather) && Atmosphere.z <= 0) return sky;
+    // The atmosphere component supplies its own 3D layer. Keep precipitation,
+    // mist and lightning, without painting the older flat layer behind it.
+    float cover = AirProfile.w>0 ? 0 : Atmosphere.z;
+    [branch] if (!any(Weather) && cover <= 0) return sky;
     float3 mist = hazeRadiance();
     float h = saturate(ray.y);
     float wet = Weather.x + Weather.y + Weather.w;
@@ -62,7 +65,7 @@ float3 weatherSky(float3 sky,float3 ray)
     layer.x -= CameraTime.w * Atmosphere.x*.014;
     float billow = fbm(layer*1.25+19.7);
     float cloud = fbm(layer*3.6+billow*1.7);
-    float opacity = smoothstep(.30,.74,billow*.66+cloud*.34)*Atmosphere.z;
+    float opacity = smoothstep(.30,.74,billow*.66+cloud*.34)*cover;
     float3 light = (.09+.91*Atmosphere.w)*float3(.72,.82,.97);
     float3 cloudLight = lerp(light,mist,wet)*(.61+.56*cloud);
     cloudLight *= 1-.56*Weather.z*billow;

@@ -133,17 +133,26 @@ internal sealed partial class ModelStudio
         }
         menu.IsOpen=true;
     }
-    void SaveView()
+    void SaveView(bool turnaround)
     {
-        var dialog=new SaveFileDialog{InitialDirectory=assets,FileName=stem+"-渲染.png",Filter="PNG|*.png",OverwritePrompt=true};
+        var dialog=new SaveFileDialog{InitialDirectory=assets,FileName=stem+(turnaround?"-三视图.png":"-渲染.png"),Filter="PNG|*.png",OverwritePrompt=true};
         if(dialog.ShowDialog(this)!=true)return;
-        Stop();view.FlushFrame();
-        var bitmap=new RenderTargetBitmap(Math.Max(1,(int)view.ActualWidth),Math.Max(1,(int)view.ActualHeight),96,96,PixelFormats.Pbgra32);
-        view.RenderPreview(bitmap);
-        var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(bitmap));
-        using var file=File.Create(dialog.FileName);png.Save(file);Tell("已导出当前视口渲染图。");
+        Stop();
+        BitmapSource image;
+        if(turnaround) image=view.Turnaround();
+        else
+        {
+            view.FlushFrame();
+            var bitmap=new RenderTargetBitmap(Math.Max(1,(int)view.ActualWidth),Math.Max(1,(int)view.ActualHeight),96,96,PixelFormats.Pbgra32);
+            view.RenderPreview(bitmap);
+            image=bitmap;
+        }
+        var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(image));
+        using var file=File.Create(dialog.FileName);png.Save(file);
+        Tell(turnaround?"已导出同一比例的正、侧、背三视图。":"已导出当前视口渲染图。");
     }
-    void LayoutMenu()=>Pop(("渲染当前视图为 PNG",SaveView),("正交 / 透视    5",Projection),("单视图 / 四视图    Ctrl+Alt+Q",FourViews),
+    void LayoutMenu()=>Pop(("渲染当前视图为 PNG",()=>SaveView(false)),("导出三视图 PNG",()=>SaveView(true)),
+        ("正交 / 透视    5",Projection),("单视图 / 四视图    Ctrl+Alt+Q",FourViews),
         ("专注视口    F11",FullView),("折叠工具栏    T",()=>Collapse(toolDock)),("折叠属性栏    N",()=>Collapse(infoDock)),
         ("交换左右停靠",FlipPanels),("保存当前布局与按键",SaveLayout),("重置布局",()=>
         {

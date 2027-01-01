@@ -63,6 +63,7 @@
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" Private="true" />
   </ItemGroup>
   <Import Project="../Shared/VlcMedia.props" />
+  <Import Project="../Shared/Portrait/Portrait.props" />
   <Import Project="../Shared/ModelExchange.props" />
   <Import Project="../Shared/GameBuilder.props" />
 </Project>

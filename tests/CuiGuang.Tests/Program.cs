@@ -211,6 +211,8 @@ try
     Rig2DTests.Run(temporary.FullName);
     RigSkinTests.Run(temporary.FullName);
     RigIkTests.Run(temporary.FullName);
+    PortraitRigTests.Run(temporary.FullName);
+    PortraitPartsTests.Run(temporary.FullName);
     ProductionTests.Run(temporary.FullName);
     ComponentTests.Run(temporary.FullName);
     HierarchyTests.Run();

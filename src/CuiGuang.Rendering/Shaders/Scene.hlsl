@@ -328,6 +328,8 @@ float3 horizonTint(float3 r)
         exp2(-4.15*length(r-SunIntensity.xyz)));
 }
 
+// CG_RENDER_QUALITY
+
 float3 sunset(float3 r)
 {
     float2 d = r.xz * rsqrt(max(dot(r.xz,r.xz), .0001));
@@ -345,7 +347,7 @@ float3 sunset(float3 r)
     sky += float3(.06,.108,.108) * exp2(-7 * dist);
 
     // Long streaks of stratified cloud between gold and cool blue.
-    [branch] if (y > .02)
+    [branch] if (y > .02 && AirProfile.w==0)
     {
         float2 uv = r.xz / max(y + .22,.15) * float2(1.8,4.1);
         uv.x += CameraTime.w * .005;
@@ -440,7 +442,6 @@ float3 toneMap(float3 c)
 }
 
 // CG_WEATHER_FUNCTIONS
-// CG_RENDER_QUALITY
 
 SceneOutput PSSky(SkyVertex input)
 {
@@ -472,7 +473,8 @@ SceneOutput PSSky(SkyVertex input)
 #endif
     }
     if (ViewMode.x < .5 && Background.w < .5) sky = weatherSky(sky,r);
-    [branch] if (ViewMode.x < .5 && Background.w < .5 && AirProfile.w>0) sky = qualitySky(sky,r);
+    [branch] if (ViewMode.x < .5 && Background.w < .5 && AirProfile.w>0)
+        sky=qualitySky(sky,r,input);
     // Front/back orthographic views use the sprite plane. Orthographic
     // input.Ray contains a per-pixel world offset, not a view direction.
     if (Flags.z > .5 && EyeAxis.w > .5 && abs(r.z) > .999)
@@ -1263,14 +1265,14 @@ float3 celLighting(SurfaceMaterial m, float3 v, float vis)
     return color;
 }
 
-float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float vis,
+float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float vis, float sunVis,
                      float3 waterColor, float flow)
 {
     float3 base = m.Base, n = m.Normal, l = SunIntensity.xyz;
     float rough = m.Roughness, metal = m.Metallic, materialAO = m.AO;
     float3 color = waterColor;
     [branch] if (PipelineStyle.z > .5 && m.Kind != MODEL_WATER)
-        color = celLighting(m,v,vis);
+        color = celLighting(m,v,sunVis);
     else if (m.Kind != MODEL_WATER)
     {
         float3 diffuse = base*(1-metal);
@@ -1320,10 +1322,10 @@ float3 shadeMaterial(SurfaceMaterial m, float3 p, float3 v, float2 pixel, float 
         {
             IBL = diffuse*.405 + fresnel*env*(1-.65*rough);
         }
-        color = IBL * (.30 + .70*SunIntensity.w) + sun * direct * vis;
+        color = IBL * (.30 + .70*SunIntensity.w) + sun * direct * sunVis;
         [branch] if (SunColor.w > 0)
             color += diffuse * sun * bouncedSun(p,n) * (materialAO * SunColor.w);
-        color = surfaceLighting(color,base,n,v,l,p,rough,vis,m.Kind,m.Transmission) + base * m.Emission;
+        color = surfaceLighting(color,base,n,v,l,p,rough,sunVis,m.Kind,m.Transmission) + base * m.Emission;
     }
     [branch] if (SceneFlags.y > 0)
         color += localLighting(m,p,v,pixel);
@@ -1379,12 +1381,16 @@ SceneOutput shadeForward(Surface s, SurfaceMaterial m, float3 v, float alpha, fl
         m.StaticAmbient = float4(baked.rgb,1);
         if (BakeScale.w > 0 && DisplayParams.w==0) vis = min(vis,baked.a);
     }
+    float sunVis = DisplayParams.w>0 ? 1 : vis*cloudSunVisibility(p);
     float3 water = 0;
     [branch] if (surfaceIsWater())
-        water = surfaceWater(p,v,vis,m.Base,s.LocalPos,s.Position.xy,s.Compression,m.Normal);
-    float3 color = shadeMaterial(m,p,v,s.Position.xy,vis,water,Grain.w);
+        water = surfaceWater(p,v,sunVis,m.Base,s.LocalPos,s.Position.xy,s.Compression,m.Normal);
+    float3 color = shadeMaterial(m,p,v,s.Position.xy,vis,sunVis,water,Grain.w);
+    float4 refraction=0;
     [branch] if (layered())
-        color = layerLighting(color,m.Base,m.Normal,v,p,s.UV,s.Position.xy*WaterMirror.zw,vis);
+        color = layerLighting(color,m.Base,m.Normal,v,p,s.UV,s.Position.xy*WaterMirror.zw,sunVis,refraction);
+    // The refracted background was already drawn through the cloud layer.
+    color = cloudsToSurface(color,p,v,s.Position.xy,1-refraction.a)+refraction.rgb;
     output.Color = float4(color, RenderFlags.x > .5 ? alpha : 1.0);
     float cover = RenderFlags.x > .5 ? alpha : 1;
     output.Mask = float4(m.Selected ? 1.0 : 0.0, saturate(surfaceReflection(m.Roughness,m.Metallic)),

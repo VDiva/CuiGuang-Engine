@@ -221,7 +221,13 @@ internal sealed partial class ModelDocument
 
     public int AddTube(IReadOnlyList<Vector3> path, float radius, int sides = 12, int ribs = 0, int slot = 0)
     {
-        CheckLength(radius); CheckSides(sides);
+        CheckLength(radius);
+        return SweepTube(path, new(radius, radius, radius, 1), sides, ribs, slot);
+    }
+
+    int SweepTube(IReadOnlyList<Vector3> path, TubeProfile profile, int sides, int ribs, int slot)
+    {
+        CheckSides(sides);
         if (path == null || path.Count < 2 || path.Count > MaxVertices / sides)
             throw new InvalidDataException("管道路径至少需要两个点，且不能超出顶点上限。");
         if (ribs < 0 || ribs > MaxVertices / sides / 8)
@@ -245,25 +251,30 @@ internal sealed partial class ModelDocument
         }
         var axis = tangent[0];
         var u = Vector3.Normalize(Vector3.Cross(MathF.Abs(axis.Y) > .9f ? Vector3.UnitX : Vector3.UnitY, axis));
+        // Flatten perpendicular to the bend plane. Straight paths keep the fallback frame.
+        var normal = Vector3.Cross(axis, tangent[^1]);
+        if (profile.Aspect < 1 && normal.LengthSquared() > 1e-8f) u = Vector3.Normalize(normal);
         var v = Vector3.Cross(axis, u);
         int[]? previous = null;
-        float cap = ribs > 0 ? radius * .8f : radius;
-        double lengthWithCaps = distance[^1] + 2*cap;
+        float startCap = ribs > 0 ? profile.Start * .8f : profile.Start;
+        float endCap = ribs > 0 ? profile.End * .8f : profile.End;
+        double lengthWithCaps = distance[^1] + startCap + endCap;
         void Ring(Vector3 p, float r, double d)
         {
-            var next = shape.Ring(sides, p, u, v, r, (float)((d + cap) / lengthWithCaps));
+            var next = shape.Ring(sides, p, u * profile.Aspect, v, r, (float)((d + startCap) / lengthWithCaps));
             if (previous != null) shape.Join(previous, next);
             previous = next;
         }
         int steps = Math.Clamp((sides + 3) / 4, 2, 16);
-        void Cap(int index, int k, int sign)
+        void Cap(int index, int k, int sign, float cap)
         {
             var (sin, cos) = MathF.SinCos(k * MathF.PI / (2*steps));
             float offset = sign * cap * cos;
             Ring(path[index] + offset * axis, cap * sin, distance[index] + offset);
         }
-        for (int k = 0; k < steps; k++) Cap(0,k,-1);
-        Ring(path[0], cap, 0);
+        if (startCap > 0)
+            for (int k = 0; k < steps; k++) Cap(0,k,-1,startCap);
+        Ring(path[0], startCap, 0);
         for (int i = 1; i < path.Count; i++)
         {
             double span = distance[i] - distance[i-1];
@@ -279,11 +290,13 @@ internal sealed partial class ModelDocument
                 u = Vector3.Cross(v, next);
                 axis = next;
                 double d = distance[i-1] + span * t;
-                float r = ribs == 0 ? radius : radius * (.8f + .2f * (float)Math.Abs(Math.Sin(Math.PI * ribs * d / distance[^1])));
+                float r = ribs == 0 ? profile.Radius((i - 1 + t) / (path.Count - 1))
+                    : profile.Middle * (.8f + .2f * (float)Math.Abs(Math.Sin(Math.PI * ribs * d / distance[^1])));
                 Ring(Vector3.Lerp(path[i-1], path[i], t), r, d);
             }
         }
-        for (int k = steps-1; k >= 0; k--) Cap(path.Count-1,k,1);
+        if (endCap > 0)
+            for (int k = steps-1; k >= 0; k--) Cap(path.Count-1,k,1,endCap);
         return shape.Append();
     }
 }

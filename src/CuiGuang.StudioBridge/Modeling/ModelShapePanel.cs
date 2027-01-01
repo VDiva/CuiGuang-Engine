@@ -90,12 +90,12 @@ internal sealed partial class ModelStudio
     void ShapePanel()
     {
         Section(actions,"创建部件");
-        var options = new ComboBox { ItemsSource = new[]{"圆角盒","圆角圆柱","圆环","曲线管 / 波纹管"},
+        var options = new ComboBox { ItemsSource = new[]{"圆角盒","圆角圆柱","圆环","曲线管 / 波纹管","渐变曲线管"},
             SelectedIndex = form, Margin = new(2,1,2,6) };
         options.SelectionChanged += (_,_) => { form=options.SelectedIndex; RefreshPanel(); };
         actions.Children.Add(options);
         float x = model.Vertices.Count == 0 ? 0 : model.Vertices.Max(p=>p.X)+1.3f;
-        var center = form==3 ? null : Triplet(actions,"中心",new(x,0,0),"center");
+        var center = form>=3 ? null : Triplet(actions,"中心",new(x,0,0),"center");
         Func<int> create;
         switch (form)
         {
@@ -119,6 +119,20 @@ internal sealed partial class ModelStudio
                 var around = Integer(actions,"环分段",40,"around");
                 var profile = Integer(actions,"管分段",12,"profile");
                 create = () => model.AddTorus(center!(),ring(),tube(),around(),profile(),activeSlot);
+                break;
+            case 4:
+                var start = Triplet(actions,"起点",new(x-.65f,-.6f,0),"tailStart");
+                var control = Triplet(actions,"控制点",new(x+.85f,-.9f,0),"tailControl");
+                var end = Triplet(actions,"终点",new(x+.4f,.93f,0),"tailEnd");
+                var root = Numeric(actions,"起点半径",.15f,"rootRadius");
+                var middle = Numeric(actions,"中段半径",.42f,"midRadius");
+                var tip = Numeric(actions,"末端半径",0,"tipRadius");
+                var aspect = Numeric(actions,"厚宽比",.8f,"tailAspect");
+                var tailSides = Integer(actions,"边数",24,"tailSides");
+                var tailSteps = Integer(actions,"分段",32,"tailSteps");
+                create = () => model.AddProfileTube(start(),control(),end(),root(),middle(),tip(),
+                    aspect(),tailSides(),tailSteps(),activeSlot);
+                actions.Children.Add(Note("首尾半径设为 0 可收尖。厚宽比为 1 时截面为圆形，减小可压扁尾巴或耳朵。"));
                 break;
             default:
                 var a = Triplet(actions,"起点",new(x-.7f,.6f,0),"from");

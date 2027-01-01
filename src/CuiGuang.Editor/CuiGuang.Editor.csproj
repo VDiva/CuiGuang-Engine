@@ -44,5 +44,6 @@
   </ItemGroup>
   <Import Project="../../extensions/CuiGuang.PlayKit/AssetEditors.props" />
   <Import Project="../Shared/VlcMedia.props" />
+  <Import Project="../Shared/Portrait/Portrait.props" />
   <Import Project="../Shared/GameBuilder.props" />
 </Project>

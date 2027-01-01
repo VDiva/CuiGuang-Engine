@@ -306,11 +306,14 @@ float3 surfaceCoordinates(Vertex v, float4x4 world)
     return float3((v.UV.x-.5)*width, v.UV.y*scale.y, .5*width);
 }
 
-float3 waterLight(float3 v, float vis, float3 color, float3 r, float fres, float ripple)
+float3 waterLight(float3 p, float3 v, float vis, float3 color, float3 r, float fres, float ripple)
 {
     float3 base = lerp(float3(.008,.227,.282), color*.57,.38);
     float separation = length(r.xz-SunIntensity.xz);
     float3 reflection = lerp(float3(.116,.37,.419),float3(1,.61,.24),exp2(-4.8*separation));
+    float3 sky = SceneFlags.x>0 ? environment(r,.13)*Sky.z : reflection;
+    sky=cloudReflection(sky,p,r);
+    if (SceneFlags.x<=0) reflection=sky;
     float bright = exp2(-21*separation);
     float glint = exp2(-49*length(r-SunIntensity.xyz));
     float3 col = lerp(base, reflection, fres * .87 + .12);
@@ -318,7 +321,7 @@ float3 waterLight(float3 v, float vis, float3 color, float3 r, float fres, float
     col = lerp(col,float3(.081,.34,.376), saturate(v.y)*.17);
     col += float3(1,.565,.146) * (glint*6+bright*fres*.52) * vis;
     [branch] if (SceneFlags.x > 0)
-        col = lerp(col, environment(r,.13)*Sky.z, .18+.73*fres);
+        col = lerp(col, sky, .18+.73*fres);
     return col * (.34+.66*SunIntensity.w);
 }
 
@@ -333,7 +336,7 @@ float3 lake(float3 p, float3 v, float vis, float3 color)
     float ripple = (wave-.5)*.18 + (fine-.5)*.16*detail;
     float3 r = reflect(-v, normalize(float3(ripple*.38,1,ripple)));
     float fres = .04 + .96 * pow5(1-saturate(v.y + ripple));
-    return waterLight(v,vis,color,r,fres,ripple);
+    return waterLight(p,v,vis,color,r,fres,ripple);
 }
 
 Texture2D<float4> FlowReflection : register(t15);
@@ -568,6 +571,8 @@ float3 flowingWater(float3 p, float3 v, float vis, float3 tint, float3 uvw, floa
         mirror += FlowReflection.SampleLevel(PostSampler,reflectedUV-blur,0)*.25;
         mirror *= 1-smoothstep(.025,.40,planeError);
     }
+    [branch] if (mirror.a<1 && Transmission.w>0)
+        sky=cloudReflection(sky,p,r);
     float3 reflected = sky*(1-mirror.a)+mirror.rgb;
     float reflectivity = lerp(.092+.18*mirror.a,1,saturate(fresnel+.18*(1-facing)));
     if (Swell.z>0) reflectivity=lerp(.035+.085*mirror.a,1,fresnel);

@@ -84,6 +84,8 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 
 ### 2D 骨骼角色
 
+**单张人物立绘 → 游戏角色**　打开 2D 骨骼角色，点「立绘建角」选择 PNG。可以直接预览关节与分层，自动补绘遮挡、蒙皮、建立四肢 IK 并制作待机、行走、挥手和攻击。MCP 可用 `rig2d_from_image` 一步完成，游戏脚本通过 `Skeleton2DComponent` 播放动作和控制目标。[操作和游戏接口](docs/portrait.md)
+
 在内容浏览器选「＋ → 动画与演出 → 2D 骨骼角色」，双击新建的 `.cgrig2d`。选「模板 → 星灯 · 围巾与挥手」，切到「挥手」并按空格预览。暂停后拖动粉色菱形给手臂 IK 打帧，选围巾附件可刷多骨权重。外部 AI 可用 MCP 建骨、蒙皮、调整 IK、制作动画和交换 Spine 工程。[编辑与播放](docs/rig2d.md) · [Spine 导入导出](docs/rig2d-spine.md) · [MCP 示例](docs/mcp.md#2d-骨骼角色)
 
 [![星灯的手臂 IK 目标与挥手关键帧](docs/screenshots/rig2d-ik.png)](docs/rig2d.md)

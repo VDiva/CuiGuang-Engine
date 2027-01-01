@@ -52,7 +52,7 @@ public sealed partial class Rig2D
     }
 
     // Work in the parent frame of the chain, before any ancestor scaling or reflection.
-    void SolveIk(Matrix3x2[] local, Matrix3x2[] pose)
+    void SolveIk(Matrix3x2[] local, Matrix3x2[] pose, IReadOnlyDictionary<string, Vector2>? targets)
     {
         static float Angle(Vector2 v) => MathF.Atan2(v.Y, v.X);
         static float Wrap(float a) => MathF.IEEERemainder(a, MathF.Tau);
@@ -91,6 +91,7 @@ public sealed partial class Rig2D
             {
                 int p = BoneIndex(Bones[j].Parent);
                 pose[j] = p < 0 ? local[j] : local[j] * pose[p];
+                if (targets != null && targets.TryGetValue(Bones[j].Name, out var goal)) pose[j].Translation = goal;
             }
         }
     }

@@ -112,7 +112,9 @@ public sealed partial class Rig2D
         return -1;
     }
 
-    public Matrix3x2[] Pose(RigClip2D? clip, float time)
+    public Matrix3x2[] Pose(RigClip2D? clip, float time) => Pose(clip, time, null);
+
+    internal Matrix3x2[] Pose(RigClip2D? clip, float time, IReadOnlyDictionary<string, Vector2>? targets)
     {
         if (clip != null)
             time = clip.Loop && time > clip.Duration ? time % clip.Duration : Math.Clamp(time, 0, clip.Duration);
@@ -127,8 +129,9 @@ public sealed partial class Rig2D
                 * Matrix3x2.CreateTranslation(bone.X + (delta?.X ?? 0), bone.Y + (delta?.Y ?? 0));
             if (locals != null) locals[i] = local;
             result[i] = bone.Parent.Length == 0 ? local : local * result[BoneIndex(bone.Parent)];
+            if (targets != null && targets.TryGetValue(bone.Name, out var target)) result[i].Translation = target;
         }
-        if (locals != null) SolveIk(locals, result);
+        if (locals != null) SolveIk(locals, result, targets);
         return result;
     }
 

@@ -75,7 +75,7 @@ internal static partial class McpCatalog
         };
         var ifImageVersion = new { type = "string", description = "Optional imageVersion from rig2d_recognize. Reject edits if the source PNG changed." };
         yield return new("rig2d_recognize",
-            "Estimate 19 joints in a project PNG without writing files. Returns original dimensions, joint coordinates, method, confidence, warnings and a marked preview. Review it and retry with partial joint corrections.",
+            "Estimate 19 joints in a project PNG without writing files. Returns original dimensions, joint coordinates, method, confidence, warnings and a marked preview. Scale preview XY by width/previewWidth and height/previewHeight before correcting joints.",
             new { image, background, joints, ifImageVersion, preview = new { type = "boolean", @default = true } },
             ["image"], ReadOnly: true);
         yield return new("rig2d_from_image",

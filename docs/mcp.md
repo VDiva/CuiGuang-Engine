@@ -117,6 +117,26 @@ args = ["--mcp"]
 
 **保存和冲突。** 资源路径必须位于当前项目已存在的 `Assets/` 目录内。创建时同名文件和对应 `.meta` 都不能存在。工具读取磁盘上的版本，不包含编辑器中尚未保存的改动。创建和更新立即写入资源文件，版本不符时先重新读取并核对差异。`history_undo` 可撤销场景挂载，无法撤销文件写入。
 
+### 从一张 PNG 生成角色
+
+> 先识别 Assets/立绘.png，给我看关节标注图。对照图片检查人物左右手和膝盖，纠正偏移后生成 Assets/立绘角色.cgrig2d。保留原图，自动拆分身体部件、补全关节处的遮挡、绑定网格和 IK，展示一个生成动作的关键姿势。
+
+两项工具直接使用当前项目里的 PNG 和淬光骨骼资源，无需安装 Spine。先用 `asset_list` 找到图片，再调用 `rig2d_recognize`。每次调用均需使用目标场景的 `sessionId`。下表中的 `H` 替换成第一次识别返回的 `imageVersion`，示例坐标和动作名称以实际图片及返回值为准。
+
+| 工具 | arguments |
+| --- | --- |
+| `rig2d_recognize` | `{"image":"Assets/立绘.png","background":"auto"}` |
+| `rig2d_recognize` | `{"image":"Assets/立绘.png","background":"auto","ifImageVersion":"H","joints":{"wrist.L":[375,296]}}` |
+| `rig2d_from_image` | `{"image":"Assets/立绘.png","path":"Assets/立绘角色.cgrig2d","background":"auto","ifImageVersion":"H","joints":{"wrist.L":[375,296]},"fill":true}` |
+| `rig2d_capture` | `{"path":"Assets/立绘角色.cgrig2d","setup":true,"showBones":true}` |
+| `rig2d_capture` | `{"path":"Assets/立绘角色.cgrig2d","clip":"挥手","time":0.8}` |
+
+- **素材。** 建议用单个正面全身人物，四肢与躯干之间留出空隙。PNG 每边 32 至 4096 像素，文件最多 32 MiB。长边超过 1600 像素时缩小处理。背景参数 `background` 支持自动处理 `auto`、保留 `keep` 和去背景 `remove`。
+- **检查识别。** `rig2d_recognize` 只读，返回原图 `width`、`height`、识别方法 `method`、置信度 `confidence`、关节 `joints` 和提示 `warnings`。MCP 响应里有一张单独的标注 PNG，传 `preview:false` 可省略。若从标注图取点，横坐标乘 `width / previewWidth`，纵坐标乘 `height / previewHeight`。大头角色、肢体交叉或衣物遮挡时，应对照原画检查关节。
+- **纠正关节。** 每个点用原图像素 `[x,y]`，左上角为原点，向右、向下为正，即使预览图已缩放也相同。中线为 `head`（头中心）、`neck`、`pelvis`。左右各有 `shoulder`、`elbow`、`wrist`、`hand`（指尖）、`hip`、`knee`、`ankle`、`foot`（脚尖），加后缀 `.L` 或 `.R`。`.L` 是人物左侧，正面朝向观者时位于画面右边。只传需要修正的点。识别不会保存修正，创建时须再传入同一组 `joints` 和 `background`。
+- **创建。** 可直接调用 `rig2d_from_image`，只需 `image` 和新文件 `path`。传入 `ifImageVersion` 后，原图发生变化会拒绝生成，便于重新校正。角色文件和同名 `.parts` 贴图目录一起创建，已存在时拒绝覆盖。默认用邻近颜色延伸关节遮挡，`filledPixels` 返回补全像素数，可传 `fill:false` 关闭。原图中被完全挡住的图案仍需手工补画。
+- **查看动作。** `clips` 包含待机、行走、挥手和攻击，`ik` 返回手脚的四个目标约束。先用 `rig2d_capture` 核对动作，再根据 `directory`、`textures`、`bones` 和 `meshes` 查找需要修改的部件。继续刷权重或修改动画时，`ifVersion` 使用角色文件的 `version`。
+
 ### 自动绑骨、刷权重与 IK
 
 > 用项目里的正面人物 PNG 做一份新角色。按图片大小建一个图片附件，自动生成正面人形骨架和网格。检查手腕附近的权重，减弱前臂对手指的影响。给左前臂加双骨 IK，移动目标骨做一秒钟的抬手动作。给我看起始和抬手时的图片及手腕坐标。
@@ -180,7 +200,7 @@ args = ["--mcp"]
 
 ### 让 AI 编辑现成的机器人
 
-用 `model_create` 传入 `sessionId` 和 `"template":"robot"` 即可打开一份未保存的修理机器人。也可传 `"template":"arm"` 打开带动作的机械臂。使用模板时省略 `path` 和 `empty`。
+用 `model_create` 传入 `sessionId` 和 `"template":"robot"` 即可打开一份未保存的修理机器人。也可传 `"template":"fox"` 打开[毛绒狐狸](modeling-plan.md#毛绒狐狸)，或传 `"template":"arm"` 打开带动作的机械臂。使用模板时省略 `path` 和 `empty`。
 
 调用 `model_geometry` 时传入返回的 `modelId` 和 `"kind":"parts"`，可以分页读取每个连通部件的包围盒、面数、材质槽和代表面 `face`。用这个 `face` 作为 `model_select` 的 `index`，并指定 `"mode":"part"`，即可变换部件。也可以直接把 `face` 传给 `model_material` 或 `model_copy_part`。改变拓扑后需重新查询。
 
@@ -236,5 +256,5 @@ args = ["--mcp"]
 
 在 Windows 上构建后，执行 `src\CuiGuang.StudioBridge\bin\Release\net10.0-windows\CuiGuang.StudioBridge.exe --check-mcp-tools` 检查编辑命令。以下集成检查使用临时项目。
 
-- `pwsh -File tests/ProjectTemplateChecks/CheckMcp.ps1` 验证 stdio 握手、工具发现、窗口隔离、2D 自动绑骨、权重读写、IK、动作、Spine JSON 往返、截图、挂载、场景编辑、撤销、保存和运行控制。已安装并激活 Spine 时可加 `-CheckSpineProject` 验证原生工程往返。
+- `pwsh -File tests/ProjectTemplateChecks/CheckMcp.ps1` 验证 stdio 握手、工具发现、窗口隔离、立绘识别与校正、角色生成、2D 自动绑骨、权重读写、IK、动作、Spine JSON 往返、截图、挂载、场景编辑、撤销、保存和运行控制。已安装并激活 Spine 时可加 `-CheckSpineProject` 验证原生工程往返。
 - `pwsh -File tests/ProjectTemplateChecks/CheckModelMcp.ps1` 验证多工作台、版本冲突、建模、绑骨、动画、文件保护和场景放置。默认检查 FBX 保存和导出。
