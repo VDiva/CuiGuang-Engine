@@ -57,8 +57,11 @@ internal sealed partial class ModelStudio
             case "edit":
             {
                 a.Only("action", "slot", "assetPath", "sourceSlot", "name", "color", "metallic", "roughness", "emission",
-                    "opacity", "alphaMode", "alphaCutoff", "doubleSided", "weathered");
+                    "opacity", "alphaMode", "alphaCutoff", "doubleSided", "weathered", "preset", "keepColor");
                 if (add && a.Has("slot")) throw new InvalidDataException("添加材质时应省略 slot。");
+                if (a.Has("preset") && a.Has("assetPath")) throw new InvalidDataException("preset 与 assetPath 只能指定一个。");
+                if (a.Has("keepColor") && (add || !a.Has("preset")))
+                    throw new InvalidDataException("keepColor 仅适用于使用 preset 编辑已有槽。");
                 var old = add ? ModelMaterial.Default with { Name = $"材质 {slot + 1}" } : model.Materials[slot];
                 if (a.Has("assetPath"))
                 {
@@ -67,6 +70,14 @@ internal sealed partial class ModelStudio
                         a.Has("sourceSlot") ? McpInteger(a, "sourceSlot", 0, int.MaxValue) : null);
                 }
                 else if (a.Has("sourceSlot")) throw new InvalidDataException("指定 sourceSlot 时需要提供 assetPath。");
+                else if (a.Has("preset"))
+                {
+                    string key = a.Text("preset", 96).Trim();
+                    var preset = ModelSurfaceLibrary.All.FirstOrDefault(p => p.Name == key ||
+                        p.Id.ToString().Equals(key, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new InvalidDataException($"未知内置材质预设「{key}」。");
+                    old = ModelSurfaceLibrary.Apply(preset, add ? null : old, a.Flag("keepColor", false));
+                }
                 var tint = old.BaseColor;
                 if (a.Has("color"))
                 {

@@ -52,6 +52,17 @@ internal sealed partial class ModelStudio
                 "project material and local overrides");
             Run("model_undo", new { });
             Require(version == first && CurrentMaterial.Engine == null, "undo project material");
+            Reject("model_material", new { action = "add", preset = "unknown" });
+            Reject("model_material", new { action = "add", preset = "Gold", assetPath = "Assets/表面.cgmat" });
+            Reject("model_material", new { action = "edit", slot = 0, keepColor = true });
+            Run("model_material", new { action = "add", preset = "Gold", color = "#2088FF" });
+            Require(CurrentMaterial.Metallic == 1 && activeSlot == 1, "preset by ID");
+            Run("model_material", new { action = "edit", slot = 1, preset = "胡桃木", keepColor = true, roughness = .42 });
+            Require(ModelMaterial.Hex(CurrentMaterial.BaseColor) == "#FF2088FF" && CurrentMaterial.Normal != null &&
+                CurrentMaterial.Engine?.Slots[0].Roughness == .42f, "preset by name, tint and overrides");
+            Run("model_undo", new { });
+            Run("model_undo", new { });
+            Require(version == first && model.Materials.Count == 1, "undo preset edits");
             Reject("model_material", new { action = "add", emission = 17 });
             Run("model_material", new { action = "add", name = "蓝光", color = "#2088FF", metallic = .75,
                 roughness = .24, emission = 3, ifVersion = first });

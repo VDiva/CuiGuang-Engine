@@ -117,22 +117,40 @@ internal sealed partial record ModelMaterial
     internal ModelMaterial AsEngine() => Engine != null ? this : this with { Engine = ToAsset() };
 
     internal float FiberScatter => Engine?.Slots[0].Finish?.FiberScatter ?? 0;
+    internal MaterialFinish Finish => Engine?.Slots[0].Finish??new();
+    internal ModelMaterial WithNormalScale(float value)=>ApplyEdits(this with {NormalScale=value});
 
     // Keep the graph and the evaluated slot in sync, without mutating a shared
     // history snapshot. A legacy material needs no engine payload at zero.
     internal ModelMaterial WithFiberScatter(float value)
     {
         if (value==FiberScatter) return this;
+        return WithFinish(Finish with { FiberScatter=value });
+    }
+
+    internal ModelMaterial WithFinish(MaterialFinish finish)
+    {
+        if(finish==Finish) return this;
+        finish.Validate();
+        return UpdateSurface(slot=>slot.Finish=finish,graph=>graph.Finish=finish);
+    }
+
+    internal ModelMaterial WithTiling(Vector2 tiling)
+    {
+        if(tiling==(Engine?.Slots[0].Tiling??Vector2.One))return this;
+        return UpdateSurface(slot=>slot.Tiling=tiling,graph=>graph.Tiling=tiling);
+    }
+
+    ModelMaterial UpdateSurface(Action<MaterialSlot> update,Action<SurfaceGraph> updateGraph)
+    {
         var source=ToAsset();
         var slot=source.Slots[0].Clone();
-        var finish=(slot.Finish??new MaterialFinish()) with { FiberScatter=value };
-        finish.Validate();
-        slot.Finish=finish;
+        update(slot);
         var asset=source with { Slots=new() { [0]=slot } };
         if (source.Graphs.TryGetValue(0,out var original))
         {
             var graph=original.Copy();
-            graph.Finish=finish;
+            updateGraph(graph);
             asset=asset with { Graphs=new() { [0]=graph } };
         }
         return this with { Engine=asset };
@@ -155,6 +173,7 @@ internal sealed partial record ModelMaterial
                 ? prior with { W = next.BaseColor.W } : tint;
         }
         if (next.Normal != Normal) slot.Normal = Decode(next.Normal);
+        if (next.NormalScale != NormalScale) slot.NormalStrength = next.NormalScale;
         if (orm || ao) slot.Orm = next.PackedMap();
         if (next.Albedo != Albedo)
         {
@@ -170,7 +189,7 @@ internal sealed partial record ModelMaterial
         slot.Toon = next.Toon;
 
         if (Engine.Graphs.TryGetValue(0, out var original) &&
-            (orm || ao || next.Albedo != Albedo || next.Normal != Normal || next.Metallic != Metallic ||
+            (orm || ao || next.Albedo != Albedo || next.Normal != Normal || next.NormalScale != NormalScale || next.Metallic != Metallic ||
              next.Roughness != Roughness || next.Emission != Emission || next.Alpha != Alpha ||
              next.AlphaCutoff != AlphaCutoff || next.DoubleSided != DoubleSided))
         {
@@ -181,6 +200,7 @@ internal sealed partial record ModelMaterial
                 if (graph.AlphaInput != 0 && slot.Albedo != null) asset.OriginalAlbedo[0] = slot.Albedo;
             }
             if (next.Normal != Normal) graph.NormalInput = 0;
+            if (next.NormalScale != NormalScale) graph.NormalStrength = next.NormalScale;
             if (ao) graph.OcclusionInput = 0;
             if (orm || next.Metallic != Metallic) { graph.MetallicInput = 0; graph.Metallic = next.Metallic; }
             if (orm || next.Roughness != Roughness) { graph.RoughnessInput = 0; graph.Roughness = next.Roughness; }

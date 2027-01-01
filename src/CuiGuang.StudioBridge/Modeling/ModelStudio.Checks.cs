@@ -431,6 +431,8 @@ internal sealed partial class ModelStudio
                 && loaded.Indices.SequenceEqual(w.model.Indices) && report.MissingImages==0
                 && runtime.Meshes.Any(m=>m.Material.Emission>1) && runtime.Meshes.Any(m=>m.BaseColorBgra!=null),
                 $"robot GLB, {loaded.Vertices.Count} vertices, {loaded.FaceCount} triangles, {loaded.Materials.Count} materials");
+            Complete(w.OpenGallery());
+            w.CheckSurfaceLibrary(folder,Image,Complete);
             w.OpenFox(false);
             int baseVertices=w.model.Vertices.Count;
             var baseFox=Path.Combine(folder,"狐狸基础网格.cgmodel");

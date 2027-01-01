@@ -182,6 +182,12 @@ namespace CuiGuang.StudioBridge
                     slot, face, mode = new { type = "string", @enum = new[] { "face", "part", "whole" } },
                     assetPath = new { type = "string", maxLength = 1024, description = "Project-relative Assets/... material path." },
                     sourceSlot = new { type = "integer", minimum = 0 },
+                    preset = new
+                    {
+                        type = "string", @enum = Modeling.ModelSurfaceLibrary.All.SelectMany(p => new[] { p.Id.ToString(), p.Name }).ToArray(),
+                        description = "Built-in finish for add/edit. Use its ID or Chinese name. Excludes assetPath and sourceSlot. Explicit properties override the preset."
+                    },
+                    keepColor = new { type = "boolean", description = "Only for edit with preset. Keep the current RGB tint before applying any color override." },
                     name = new { type = "string", minLength = 1, maxLength = 96 },
                     color = new { type = "string", pattern = "^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$" },
                     metallic = unit, roughness = unit, opacity = unit, emission = new { type = "number", minimum = 0, maximum = 16 },

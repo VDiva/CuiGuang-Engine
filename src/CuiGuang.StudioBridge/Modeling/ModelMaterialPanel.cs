@@ -123,12 +123,13 @@ internal sealed partial class ModelStudio
         finally { model.Materials[activeSlot] = old; }
     }
 
-    void MaterialSlider(string label, float value, Func<float,ModelMaterial> change, float max = 1)
+    void MaterialSlider(string label, float value, Func<float,ModelMaterial> change, float max = 1,
+        float min = 0,Panel? panel = null)
     {
         var number = Text(value.ToString("0.00"), Blue);
-        var slider = new Slider { Maximum = max, Value = value, Height = 23, SmallChange = .01,
+        var slider = new Slider { Maximum = max, Minimum=min, Value = value, Height = 23, SmallChange = .01,
             LargeChange = .1, IsMoveToPointEnabled = true, Focusable = false };
-        inspector.Children.Add(Docked(Text(label,Soft).Margin(0,0,9,0), number.Margin(9,0,0,0), slider).Margin(4,4));
+        (panel??inspector).Children.Add(Docked(Text(label,Soft).Margin(0,0,9,0), number.Margin(9,0,0,0), slider).Margin(4,4));
         slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_,_) => adjustingMaterial = true));
         slider.ValueChanged += (_,_) =>
         {
@@ -227,6 +228,12 @@ internal sealed partial class ModelStudio
 
     void MaterialPanel()
     {
+        if(!painting)
+        {
+            actions.Children.Add(Wrap(libraryOpen?"返回材质工具":$"材质库 · {ModelSurfaceLibrary.All.Length} 种",
+                ()=>{libraryOpen=!libraryOpen;RefreshPanel();leftScroll.ScrollToTop();},true));
+            if(libraryOpen){SurfaceLibraryPanel();SlotPanel(CurrentMaterial);return;}
+        }
         actions.Children.Add(Wrap(painting?"退出绘制":"在表面绘制",()=>{painting=!painting;Refresh();},painting));
         Section(actions,"分配范围");
         Duo(actions, Wrap("面", () => ChooseSelection(), !view.PartMode),
@@ -352,9 +359,8 @@ internal sealed partial class ModelStudio
         inspector.Children.Add(Docked(null, Wrap("改名",Rename), name));
 
         var graph = m.Engine?.Graphs.GetValueOrDefault(0);
-        inspector.Children.Add(Note(graph == null
-            ? "在材质编辑器中调整颜色、金属度、粗糙度、透明模式和双面渲染。"
-            : $"材质图 · {graph.Nodes.Count} 个节点{(m.Engine!.Slots[0].Shader != null ? " · 实时着色器" : "")}"));
+        if(graph!=null)inspector.Children.Add(Note($"材质图 · {graph.Nodes.Count} 个节点{(m.Engine!.Slots[0].Shader != null ? " · 实时着色器" : "")}"));
+        SurfaceControls(m);
         if (m.Alpha != AlphaMode.OPAQUE)
             MaterialSlider("不透明度",m.BaseColor.W,v=>m with {BaseColor=m.BaseColor with { W=v }});
         if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon) ToonPanel(m);

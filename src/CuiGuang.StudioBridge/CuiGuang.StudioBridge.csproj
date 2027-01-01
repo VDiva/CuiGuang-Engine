@@ -13,6 +13,7 @@
     <Using Include="System.IO" />
     <InternalsVisibleTo Include="ProjectTemplateChecks" />
     <EmbeddedResource Include="Modeling/StarterCube.fbx" LogicalName="Modeling.StarterCube.fbx" />
+    <EmbeddedResource Include="Modeling/SurfaceSamples.png" LogicalName="Modeling.SurfaceSamples.png" />
     <Compile Include="../CuiGuang.Editor/Kit.cs" Link="Kit.cs" />
     <Compile Include="../CuiGuang.Editor/Rig2D/Rig2DPreview.cs" Link="Rig2DPreview.cs" />
     <Compile Include="../CuiGuang.Editor/LogicAssets/StateActor.cs" Link="LogicAssets/StateActor.cs" />

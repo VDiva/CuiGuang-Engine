@@ -27,6 +27,8 @@ internal static partial class ModelFiles
                     images.Add(map, image);
                 }
                 channel.SetTexture(0, image);
+                if(source.Engine?.Slots[0] is {} slot && (slot.Tiling!=Vector2.One || slot.Offset!=Vector2.Zero))
+                    channel.SetTransform(slot.Offset,slot.Tiling,0,null);
                 return channel;
             }
             var color = Channel("BaseColor", source.Albedo);

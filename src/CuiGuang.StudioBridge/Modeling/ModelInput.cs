@@ -365,6 +365,9 @@ internal sealed partial class ModelStudio
             else if (e.Data.GetData("CuiGuang.SurfacePreset") is string name &&
                 RobotModel.Finishes.FirstOrDefault(m => m.Name == name) is { } preset)
                 Assign(preset.AsEngine());
+            else if(e.Data.GetData("CuiGuang.SurfacePreset") is string id &&
+                ModelSurfaceLibrary.All.FirstOrDefault(p=>p.Id.ToString()==id) is {} surface)
+                Assign(ModelSurfaceLibrary.Apply(surface));
         });
         view.MouseDown+=(_,e)=>Pointer(()=>Begin(e.GetPosition(view),e.ChangedButton));
         view.MouseUp+=(_,_)=>Pointer(()=>{if(!modalTransform)Finish(false);});
