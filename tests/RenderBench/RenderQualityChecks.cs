@@ -270,14 +270,22 @@ internal static class RenderQualityChecks
                     int wanted=mode==SceneViewMode.Roughness ? 166 : 69;
                     Check(Math.Abs(value-wanted)<3,$"{path} {mode}: expected {wanted}, got {value}");
                 }
+                gpu.EnableGpuProfiling = true;
                 capture.Enabled=display.Enabled=true;
                 var tv=Draw();
+                int captureFrame = gpu.FrameNumber;
                 Check(gpu.LastCaptureUpdates==1 && gpu.CaptureView("Monitor")!=null && !before.SequenceEqual(tv),
                     "Scene capture did not reach receiver");
                 CheckCaptureTarget(gpu,"Monitor",64,64);
                 var initial=gpu.CaptureView("Monitor");
                 Draw();
                 Check(gpu.LastCaptureUpdates==0 && initial==gpu.CaptureView("Monitor"),"Capture ignored update interval");
+                if (gpu.TimingFor(captureFrame) is { } timing)
+                {
+                    Check(timing.Captures >= 0 && timing.Total >= timing.Captures,"Capture GPU interval");
+                    Console.WriteLine($"Capture GPU {timing.Captures:F3}ms of {timing.Total:F3}ms on {gpu.DeviceName}");
+                }
+                gpu.EnableGpuProfiling = false;
                 capture.Width=80;
                 capture.UpdateInterval=600;
                 Draw();

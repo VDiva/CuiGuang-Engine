@@ -90,6 +90,7 @@ public sealed partial class Renderer
     unsafe void UploadMotionPoses(ReadOnlySpan<MotionDraw> batch)
     {
         // Reuse the opaque instance buffer once all scene passes have finished.
+        _instanceUploads++;
         var mapped = _context.Map(_instanceBuffer,0,MapMode.WriteDiscard);
         try
         {

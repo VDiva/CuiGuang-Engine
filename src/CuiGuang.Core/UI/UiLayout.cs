@@ -16,7 +16,7 @@ public sealed class RectTransformComponent : GameComponent
     internal UiLayout.Node? Layout;
     internal Rect Resolved => Layout is { Applied:true } node ? node.Placement : Authored;
     Rect Current => Layout is { Playing:true } ? Resolved : Authored;
-    void Invalidate() { if (Layout != null) Layout.Applied = false; }
+    void Invalidate() => Layout?.Invalidate();
     public Vector2 AnchorMin { get => Current.AnchorMin; set { Authored.AnchorMin = value; Invalidate(); } }
     public Vector2 AnchorMax { get => Current.AnchorMax; set { Authored.AnchorMax = value; Invalidate(); } }
     public Vector2 AnchoredPosition { get => Current.AnchoredPosition; set { Authored.AnchoredPosition = value; Invalidate(); } }

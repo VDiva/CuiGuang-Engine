@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Reflection;
+using System.Text.Json;
 using CuiGuang.Core;
 
 namespace CuiGuang.StudioBridge;
@@ -10,6 +12,40 @@ internal sealed partial class StudioDocument
     // Keep its session identity instead of retaining the object and its tree.
     sealed record NameState(int Index, object Identity, string Name, int Selection, long Revision)
         : HistoryEntry(Selection, Revision);
+    sealed record LayerState(int Index, object Identity, int Layer, int Selection, long Revision)
+        : HistoryEntry(Selection, Revision);
+    sealed record FieldState(int Index, object Identity, int Slot, PropertyInfo Property, object Value,
+        int Selection, long Revision) : HistoryEntry(Selection, Revision);
+
+    // Only isolated value properties can be replayed without invalidating a
+    // different inspector, changing a link, or creating a reference target.
+    // New properties and scripts continue to take the transactional snapshot.
+    bool TryEditField(int index, GameObject owner, JsonElement data)
+    {
+        int slot = data.GetProperty("index").GetInt32();
+        if ((uint)slot >= owner.Components.Count) return false;
+        var component = owner.Components[slot];
+        string name = data.GetProperty("name").GetString() ?? "";
+        bool isolated = component switch
+        {
+            MeshRendererComponent => name is "ReceiveShadows" or "CastShadows" or "Enabled",
+            LightComponent => name is "Intensity" or "Range" or "CastShadows" or "InnerAngle" or "OuterAngle",
+            CameraComponent => name is "FieldOfView" or "NearPlane" or "FarPlane" or "Orthographic" or "OrthographicSize",
+            RigidBodyComponent => name is "Gravity" or "Drag" or "Mass",
+            ColliderComponent => name is "Trigger" or "Static" or "Bounce",
+            RotateComponent => name == "DegreesPerSecond",
+            _ => false
+        };
+        if (!isolated || component.GetType().GetProperty(name) is not { CanWrite: true } property ||
+            !property.PropertyType.IsValueType) return false;
+        var before = new FieldState(index, ViewId(owner), slot, property, property.GetValue(component)!, Selected, revision);
+        // The same setter validates and normalizes edits as on the snapshot path.
+        // Each allowlisted setter either succeeds or throws before changing state.
+        SetProperty(owner, [owner], data);
+        Commit(before);
+        Selected = index;
+        return true;
+    }
     sealed record TransformState(LocalValues[] Values, int Selection, long Revision, bool Continuous = false)
         : HistoryEntry(Selection, Revision)
     {
@@ -68,6 +104,26 @@ internal sealed partial class StudioDocument
     // Check every target before writing any part of a multi-object change.
     HistoryEntry SwapFields(HistoryEntry entry)
     {
+        if (entry is LayerState layer)
+        {
+            var owner = HistoryNode(layer.Index, layer.Identity);
+            var inverse = layer with { Layer = owner.Layer, Selection = Selected, Revision = revision };
+            owner.Layer = layer.Layer;
+            affected = [layer.Index];
+            return inverse;
+        }
+        if (entry is FieldState field)
+        {
+            var owner = HistoryNode(field.Index, field.Identity);
+            if ((uint)field.Slot >= owner.Components.Count ||
+                owner.Components[field.Slot].GetType() != field.Property.ReflectedType)
+                throw new InvalidOperationException("组件已改变，无法还原编辑。");
+            var component = owner.Components[field.Slot];
+            var inverse = field with { Value = field.Property.GetValue(component)!, Selection = Selected, Revision = revision };
+            field.Property.SetValue(component, field.Value);
+            affected = [field.Index];
+            return inverse;
+        }
         if (entry is NameState rename)
         {
             var node = HistoryNode(rename.Index, rename.Identity);
@@ -84,6 +140,11 @@ internal sealed partial class StudioDocument
             current[i] = ReadLocal(item.Index, item.Anchor.HasValue);
         }
         foreach (ref readonly var item in values.AsSpan()) item.Apply(Scene.Objects[item.Index]);
+        // A toggle can change the active camera/light and environment hints.
+        // Keep the full response for that case, group edits and all renames
+        // (the latter also change labels in other objects' reference fields).
+        if (values.Length == 1 && current[0].Enabled == values[0].Enabled)
+            affected = [values[0].Index];
         return new TransformState(current, Selected, revision);
     }
 }

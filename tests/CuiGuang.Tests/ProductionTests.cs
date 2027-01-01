@@ -152,6 +152,12 @@ internal static class ProductionTests
         var after=ReleaseReview.Scan(scene,db.Root,"Web");
         Require(after.Previous!=null && after.Total==before.Total+3 && after.Report().Contains("+3 B"),"Incremental size report");
         Require(ReleaseReview.Scan(scene,db.Root,"Windows").Previous==null,"Platform baselines mixed");
+        File.WriteAllText(Path.Combine(db.AssetRoot,"Copy.txt"),"abcdef");
+        File.WriteAllText(Path.Combine(db.AssetRoot,"Other.txt"),"abcdeg");
+        var duplicate=ReleaseReview.Scan(scene,db.Root,"Windows");
+        Require(duplicate.Duplicates.Any(g=>g.Paths.Contains("Assets/Optional.txt") &&
+            g.Paths.Contains("Assets/Copy.txt") && !g.Paths.Contains("Assets/Other.txt") && g.ExtraBytes>=6) &&
+            duplicate.Report().Contains("重复内容"),"Content duplicates must not be inferred from size alone");
         Console.WriteLine("PASS  Export inventory, platform diagnostics and previous build comparison");
     }
 }

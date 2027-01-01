@@ -60,6 +60,8 @@ public sealed partial class Renderer : IDisposable
         public Vector4 Motion, Glow;
         public LayerData Layer;
         public Vector4 UvFlags;
+        public uint InstanceOffset;
+        public Vector3 Padding;
     }
 
     private readonly ID3D11Device _device;
@@ -535,31 +537,13 @@ public sealed partial class Renderer : IDisposable
         {
             _owner = owner;
             Source = mesh;
-            var device = owner._device;
-            var context = owner._context;
-            var binding = animated && mesh.Skin != null ? owner.AcquireBinding(mesh.Skin) : null;
-            try
-            {
-                // Static meshes only need CPU bounds until a view requests geometry.
-                if (animated)
-                {
-                    Vertices = binding?.Vertices ?? device.CreateBuffer(checked((uint)mesh.VertexCount * (uint)Unsafe.SizeOf<Vertex>()),
-                        BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
-                    Indices = binding?.Indices ?? device.CreateBuffer(mesh.Indices, BindFlags.IndexBuffer, ResourceUsage.Immutable);
-                }
-                if (binding != null) Skin = new SkinStream(device, binding);
-                HasVertexAlpha = binding?.HasVertexAlpha ?? Array.Exists(mesh.FrameVertices, v => v.Color.W < 1f);
-                if (animated) StreamPose(context, mesh);
-                else UpdateBounds(mesh);
-            }
-            catch
-            {
-                Skin?.Dispose();
-                if (binding != null) owner.ReleaseBinding(binding);
-                else { Vertices?.Dispose(); Indices?.Dispose(); }
-                throw;
-            }
             IndexCount = (uint)mesh.Indices.Length;
+            if (animated) StagePose(mesh);
+            else
+            {
+                HasVertexAlpha = Array.Exists(mesh.FrameVertices, v => v.Color.W < 1f);
+                UpdateBounds(mesh);
+            }
         }
 
         [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(Vertices), nameof(Indices))]
@@ -578,10 +562,20 @@ public sealed partial class Renderer : IDisposable
             HeadWeights?.Dispose();
             HeadWeights = null;
             HeadWeightBytes = 0;
-            ReleaseReduced();
-            Vertices?.Dispose();
-            Indices?.Dispose();
+            if (Skin != null)
+            {
+                Skin.Dispose();
+                _owner.ReleaseBinding(Skin.Binding);
+                Skin = null;
+            }
+            else
+            {
+                ReleaseReduced();
+                Vertices?.Dispose();
+                Indices?.Dispose();
+            }
             Vertices = Indices = null!;
+            if (Revision != 0) _pendingPose = true;
         }
 
         private void UpdateBounds(Mesh mesh)
@@ -611,14 +605,7 @@ public sealed partial class Renderer : IDisposable
 
         public void Dispose()
         {
-            if (Skin != null)
-            {
-                uvView?.Dispose(); uvView=null; uvSource=null;
-                HeadWeights?.Dispose();
-                Skin.Dispose();
-                _owner.ReleaseBinding(Skin.Binding);
-            }
-            else ReleaseGeometry();
+            ReleaseGeometry();
             _owner.ReleaseBaseColor(_baseColor);
             _baseColor = null;
             // A disabled auxiliary view may still reference its old draw list.
@@ -634,7 +621,6 @@ public sealed partial class Renderer : IDisposable
             _uploaded.Add(mesh, gpu = new GpuMesh(this, mesh));
         if (paged && gpu.Indices != null && _frameNumber - gpu.LastConventionalUse > 1) gpu.ReleaseGeometry();
         gpu.LastUsed = _frameNumber;
-        if (stream) _ = gpu.BaseColor; // Keep active animation streams warm even when culled.
         return gpu;
     }
 
@@ -677,6 +663,8 @@ public sealed partial class Renderer : IDisposable
     private void PrepareDraws(Scene scene, RenderFrame input, RenderPipelineAsset asset, ref FrameData frame)
     {
         _frameNumber++;
+        _poseUploads = _instanceUploads = _localShadowTests = 0;
+        _poseUploadBytes = 0;
         _surfaceTime = MathF.Max(0, input.Time);
         BeginClusterFrame();
         _draws.Clear();
@@ -706,7 +694,7 @@ public sealed partial class Renderer : IDisposable
             _frameCamera?.Get<PixelPerfectCameraComponent>() is { PointFiltering:true };
         GpuSkinnedMeshCount = 0;
         var renderWorld = renderWorlds.GetValue(scene, static _ => new RenderWorld());
-        var entities = renderWorld.Sync(scene, out transformUpdates, out normalUpdates);
+        var entities = renderWorld.Sync(scene, _atlasCache, input.CullingMask, out transformUpdates, out normalUpdates);
         entityCount = entities.Length;
         for (int row = 0; row < entities.Length; row++)
         {
@@ -764,7 +752,7 @@ public sealed partial class Renderer : IDisposable
                     CanCluster(obj, mesh, lod, stream, slot, model) ? ReadyClusters(mesh) : null;
                 var gpu = PrepareMesh(obj, index, mesh, stream, clusters != null);
                 if (stream) activeAnimated++;
-                if (gpu.Skin != null) GpuSkinnedMeshCount++;
+                if (mesh.Skin != null) GpuSkinnedMeshCount++;
                 TriangleCount += mesh.Indices.Length / 3;
                 uint meshPasses = !entity.CastShadows || model == SurfaceModel.Distant || Blended(slot, alpha, model)
                     ? 1u : passes | LocalCaster;
@@ -817,7 +805,7 @@ public sealed partial class Renderer : IDisposable
 
     private ID3D11Buffer? _boundVertices, _boundIndices;
     private void Draw(in DrawCommand draw, int instances = 1, ID3D11VertexShader? shadow = null,
-        ID3D11Buffer? indirect = null)
+        ID3D11Buffer? indirect = null, uint firstInstance = 0)
     {
         if (draw.Disturbance != null)
         {
@@ -840,7 +828,9 @@ public sealed partial class Renderer : IDisposable
             _context.PSSetShaderResource(70, _captureTargets[(int)draw.Data.Layer.Display.X - 1].View!);
         if (shadow == null && draw.Data.Toon.X == (float)ToonMaterialKind.Skin)
             _context.VSSetShaderResource(27, draw.Mesh.HeadWeights!);
-        _context.UpdateSubresource(draw.Data, _objectBuffer);
+        var constants = draw.Data;
+        constants.InstanceOffset = firstInstance;
+        _context.UpdateSubresource(constants, _objectBuffer);
         var vertices = draw.Geometry.PageVertices ?? draw.Mesh.Vertices;
         if (_boundVertices != vertices)
             _context.IASetVertexBuffer(0, _boundVertices = vertices, (uint)Unsafe.SizeOf<Vertex>());
@@ -927,7 +917,7 @@ public sealed partial class Renderer : IDisposable
         _probes = World.FindPrimaryLight(scene)?.Get<BakedProbesComponent>();
         PrepareDraws(scene, frame, asset, ref constants);
         PrepareLightTiles(ref constants, asset.LightTiles);
-        BeginGpuFrame();
+        MarkGpu(0);
         ShadowDrawCalls = 0;
         _boundVertices = _boundIndices = null;
         _context.UpdateSubresource(constants, _frameBuffer);
@@ -1107,6 +1097,7 @@ public sealed partial class Renderer : IDisposable
         foreach (var shader in graphCache.Values) shader.Dispose();
         graphCache.Clear();
         _captureTargets.Clear();
+        if (!_captureOnly) _atlasCache.Clear();
         DiscardPending();
         _cachedTarget = null;
         _cachedTargetRtv = null;

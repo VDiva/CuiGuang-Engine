@@ -20,6 +20,7 @@ mod motion;
 mod native_menu;
 mod object_menu;
 mod play_input;
+mod performance;
 mod preferences;
 mod profile_capture;
 mod project;
@@ -61,6 +62,8 @@ struct Scrub {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Profile {
+    configuration: Option<String>,
+    memory: Option<performance::Memory>,
     #[serde(default)]
     timeline: Vec<FrameSample>,
     #[serde(skip)]
@@ -83,6 +86,8 @@ struct Profile {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct FrameSample {
+    #[serde(default)]
+    extra: performance::Extra,
     id: i32, simulation: f64, submit: f64, present: f64, step: StepTimes, gpu: Option<GpuTiming>,
     #[serde(rename = "stepBytes")]
     step_bytes: Option<u64>,
@@ -92,18 +97,25 @@ struct FrameSample {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct StepTimes {
     loading: f64, #[serde(rename="fixedPhysics")] physics: f64, scripts: f64, animation: f64, components: f64,
+    #[serde(flatten)]
+    detail: performance::StepDetail,
 }
 
 impl Profile {
     fn save_frames(&self) -> std::io::Result<std::path::PathBuf> {
+        self.write_frames(false)
+    }
+    fn write_frames(&self, extended: bool) -> std::io::Result<std::path::PathBuf> {
         use std::io::Write;
         let path=std::env::temp_dir().join(format!("CuiGuang-frames-{}.csv",std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         let mut file=std::io::BufWriter::new(std::fs::File::create_new(&path)?);
-        writeln!(file,"frame,interval_ms,simulation_ms,loading_ms,fixed_physics_ms,scripts_ms,animation_ms,components_ms,submission_ms,present_ms,gpu_ms,shadow_ms,opaque_ms,transparent_ms,post_ms,overlay_ms")?;
+        let header=if extended {performance::EXTRA_COLUMNS} else {""};
+        writeln!(file,"frame,interval_ms,simulation_ms,loading_ms,fixed_physics_ms,scripts_ms,animation_ms,components_ms,submission_ms,present_ms,gpu_ms,shadow_ms,opaque_ms,transparent_ms,post_ms,overlay_ms{header}")?;
         for (f,t) in self.timeline.iter().zip(&self.samples) {
             let gpu=f.gpu.as_ref().map(|g|format!("{},{},{},{},{},{}",g.total,g.shadows,g.opaque,g.transparent,g.post,g.overlay)).unwrap_or_else(||",,,,,".into());
-            writeln!(file,"{},{},{},{},{},{},{},{},{},{},{}",f.id,t,f.simulation,f.step.loading,f.step.physics,f.step.scripts,f.step.animation,f.step.components,f.submit,f.present,gpu)?;
+            let extra=if extended {f.csv_details()} else {String::new()};
+            writeln!(file,"{},{},{},{},{},{},{},{},{},{},{}{extra}",f.id,t,f.simulation,f.step.loading,f.step.physics,f.step.scripts,f.step.animation,f.step.components,f.submit,f.present,gpu)?;
         }
         file.flush()?;
         Ok(path)
@@ -141,6 +153,8 @@ struct BehaviourBatchStats {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct RenderEcsStats {
+    #[serde(flatten)]
+    detail: performance::DrawDetail,
     entities: u32,
     transform_updates: u32,
     normal_updates: u32,
@@ -151,6 +165,7 @@ struct RenderEcsStats {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct GpuTiming {
+    captures: Option<f64>,
     total: f64,
     shadows: f64,
     opaque: f64,
@@ -166,6 +181,9 @@ struct GpuTiming {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct RenderResources {
+    geometry_bytes: Option<u64>,
+    texture_bytes: Option<u64>,
+    target_bytes: Option<u64>,
     meshes: u32,
     textures: u32,
     estimated_bytes: u64,
@@ -344,6 +362,7 @@ struct Session {
     source: Option<Source>,
     profiling: bool,
     profile: Option<Profile>,
+    perf: performance::Controls,
     review: Option<profile_capture::Review>,
     assets: project::Browser,
     thumbnails: thumbnails::Cache,
@@ -720,6 +739,7 @@ impl Studio {
                 }
             }
             Some("loaded") => {
+                self.session.perf=Default::default();
                 self.session.views = views::State::default();
                 self.release_keys();
                 self.session.world = world::World::default();
@@ -864,6 +884,7 @@ impl Studio {
                 }
             }
             Some("changed") => {
+                self.session.perf.inspection=None;
                 self.dismiss_media();
                 self.session.anchor_picker = false;
                 self.session.gesture = None;
@@ -940,6 +961,7 @@ impl Studio {
                 }
             }
             Some("nodeUpdated") => {
+                self.session.perf.inspection=None;
                 let background = message["background"] == true;
                 let reconcile = message["reconcile"].as_bool().unwrap_or(false);
                 if background {
@@ -974,12 +996,12 @@ impl Studio {
                 }
                 let mut applied = false;
                 if let Some(updates) = message["updates"].as_array_mut() {
-                    for entry in updates.drain(..) {
+                    for mut entry in updates.drain(..) {
                         let Some(idx) = entry["id"].as_u64().map(|n| n as usize) else {
                             continue;
                         };
                         if let Ok(node) =
-                            serde_json::from_value::<document::Node>(entry["node"].clone())
+                            serde_json::from_value::<document::Node>(entry["node"].take())
                             && idx < self.doc.nodes.len()
                         {
                             if idx == self.doc.id {
@@ -1011,7 +1033,12 @@ impl Studio {
                 {
                     if self.doc.id != index {
                         self.session.folded.clear();
+                        self.session.views.on_selection();
                         self.inspector = gpui::ScrollHandle::new();
+                    }
+                    // History restores the original active object even when
+                    // the changed node was selected as part of another group.
+                    if self.doc.id != index || message["resetSelection"] == true {
                         self.doc.select(index);
                     }
                     if let Some(ids) = message["ids"].as_array().filter(|ids| ids.len() > 1) {
@@ -1050,8 +1077,20 @@ impl Studio {
                 self.history(&message);
             }
             Some("history") => self.history(&message),
+            Some("scenePerformance") => {
+                if self.finish_busy(req_id) && !self.session.playing {
+                    match serde_json::from_value(message) {
+                        Ok(report)=>self.session.perf.inspection=Some(report),
+                        Err(error)=>self.error(format!("无法读取场景体检结果  {error}")),
+                    }
+                }
+            }
             Some("profile") if self.session.profiling && self.session.review.is_none() => {
-                if let Ok(incoming)=serde_json::from_value::<Profile>(message) {
+                if let Ok(mut incoming)=serde_json::from_value::<Profile>(message) {
+                    self.session.perf.last_seen=incoming.timeline.last().map(|f|f.id);
+                    if !self.session.profile.as_ref().is_some_and(|p|p.selected.is_some()) {
+                        self.session.perf.capture(&mut incoming);
+                    }
                     if let Some(p)=self.session.profile.as_mut(){p.merge(incoming)}
                     else {self.session.profile=Some(incoming)}
                 }
@@ -1137,6 +1176,7 @@ impl Studio {
                 }
             }
             Some("mode") => {
+                self.session.perf.inspection=None;
                 self.finish_busy(req_id);
                 self.release_keys();
                 self.cancel_inspector_input();
@@ -1552,6 +1592,7 @@ fn main() {
             editor,
             folder,
             stage: 0,
+            since: std::time::Instant::now(),
             original_count: 0,
             original_path: path.clone(),
             tested_assets: false,

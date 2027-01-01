@@ -65,7 +65,11 @@ impl Profile {
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
     }
+    #[cfg(test)]
     pub fn slow_frame(&self, forward: bool) -> Option<usize> {
+        self.over_budget(forward,25.)
+    }
+    pub fn over_budget(&self, forward:bool, limit:f64) -> Option<usize> {
         let n = self.samples.len().min(self.timeline.len());
         if n == 0 {
             return None;
@@ -79,7 +83,7 @@ impl Profile {
                     (start + n - offset) % n
                 }
             })
-            .find(|&i| self.samples[i] > 25.)
+            .find(|&i| self.samples[i] > limit)
     }
     pub fn freeze(&mut self) {
         if self.selected.is_none() {
@@ -104,11 +108,13 @@ impl Profile {
         let largest = [
             ("加载", f.step.loading),
             ("物理", f.step.physics),
-            ("脚本与导航", f.step.scripts),
+            ("脚本与界面导航", f.step.scripts),
             ("动画", f.step.animation),
             ("组件", f.step.components),
             ("渲染提交", f.submit),
             ("呈现等待", f.present),
+            ("编辑命令", f.extra.commands),
+            ("辅助视口", f.extra.auxiliary),
         ]
         .into_iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))?;

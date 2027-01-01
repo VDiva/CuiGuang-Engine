@@ -44,11 +44,16 @@ internal static class FrameRateChecks
                 var balanced = full with { PerformanceMode=RenderPerformance.Balanced };
                 var fast = performance with { Path=path };
                 var initial=Draw(full);
+                Check(gpu.BloomLevels==5, "quality bloom levels");
                 Check(gpu.Samples==gpu.MaxSamples && gpu.InternalWidth==w,"full size");
                 var bytes = gpu.GetResourceStats().TargetBytes;
                 var medium=Draw(balanced);
+                Check(gpu.BloomLevels==4, "balanced bloom levels");
                 Check(gpu.Samples==1 && gpu.InternalHeight==h && gpu.PassNames.Contains("WaterReflection"),"balanced path");
                 if(gpu.MaxSamples==4) Check(gpu.GetResourceStats().TargetBytes < bytes,"MSAA textures retained");
+                Draw(fast with { RenderScale=1 });
+                Check(gpu.BloomLevels==3 && medium.SequenceEqual(Draw(balanced)) && gpu.BloomLevels==4,
+                    "bloom level switch without resizing");
                 var scaled=Draw(fast);
                 int at = (h/2*w+w/2)*4;
                 Check(gpu.InternalWidth==118 && gpu.InternalHeight==76 && scaled.Length==w*h*4 &&

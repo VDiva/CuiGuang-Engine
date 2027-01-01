@@ -71,7 +71,10 @@ public sealed partial class PlaySession : IDisposable
             LaunchFlow(owner, rule, index);
             return;
         }
-        if (BeforeBlueprint?.Invoke(owner,rule) != true) Act(rule.Action,rule.Target,owner);
+        if (BeforeBlueprint?.Invoke(owner,rule) == true) return;
+        long started = ProfileStep ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        Act(rule.Action,rule.Target,owner);
+        if (started != 0) RecordBlueprintNode(started, owner.Name, -1, rule.Action);
     }
 
     public PlaySession(Scene scene)
@@ -215,9 +218,36 @@ public sealed partial class PlaySession : IDisposable
     public void DispatchTriggerStay(GameObject a, GameObject b) => ContactStay(a, b, trigger: true);
     public void DispatchTriggerExit(GameObject a, GameObject b) => ContactExit(a, b, trigger: true);
 
-    internal readonly record struct StepTimes(double loading, double fixedPhysics, double scripts, double animation, double components);
+    // Detail counters overlap the stages above them (e.g. path searches run inside Update).
+    internal readonly record struct StepTimes(double loading, double fixedPhysics, double scripts, double animation, double components,
+        int navPlans = 0, double navMs = 0, int navExpanded = 0, int layoutPasses = 0, double layoutMs = 0,
+        int blueprintNodes = 0, double blueprintMs = 0, string? blueprintHotNode = null, double blueprintHotMs = 0);
     internal StepTimes LastStepTimes;
     internal bool ProfileStep;
+    internal void RecordPlan(long start, int expanded) => LastStepTimes = LastStepTimes with
+    {
+        navPlans = LastStepTimes.navPlans + 1,
+        navMs = LastStepTimes.navMs + System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds,
+        navExpanded = LastStepTimes.navExpanded + expanded
+    };
+    internal void RecordLayout(long start) => LastStepTimes = LastStepTimes with
+    {
+        layoutPasses = LastStepTimes.layoutPasses + 1,
+        layoutMs = LastStepTimes.layoutMs + System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds
+    };
+    internal void RecordBlueprintNode(long start, string owner, int index, GameAction? action = null)
+    {
+        double elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        bool hottest = LastStepTimes.blueprintNodes == 0 || elapsed > LastStepTimes.blueprintHotMs;
+        LastStepTimes = LastStepTimes with
+        {
+            blueprintNodes = LastStepTimes.blueprintNodes + 1,
+            blueprintMs = LastStepTimes.blueprintMs + elapsed,
+            blueprintHotMs = hottest ? elapsed : LastStepTimes.blueprintHotMs,
+            blueprintHotNode = hottest ? $"{(owner is { Length: > 64 } ? owner[..64] : owner)} · {action?.ToString() ?? $"#{index+1}"}"
+                : LastStepTimes.blueprintHotNode
+        };
+    }
     public void Step(float dt)
     {
         if (!float.IsFinite(dt)) throw new ArgumentOutOfRangeException(nameof(dt));
@@ -225,6 +255,7 @@ public sealed partial class PlaySession : IDisposable
         long Stamp() => trace ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         const double ms=1000;
         double scaleMs=trace ? ms/System.Diagnostics.Stopwatch.Frequency : 0;
+        if (trace) LastStepTimes = default;
         long begin=Stamp();
         Scripts.BeginFrame();
         Resources.Pump(this);
@@ -232,7 +263,7 @@ public sealed partial class PlaySession : IDisposable
         Scenes?.Tick();
         Windows?.Tick(unscaledDt);
         long loaded=Stamp();
-        if (trace) LastStepTimes=new((loaded-begin)*scaleMs,0,0,0,0);
+        if (trace) LastStepTimes=LastStepTimes with { loading=(loaded-begin)*scaleMs };
         // A hidden object can disappear before any view has opened its stream.
         foreach (var request in VideoStreams) request.StopStream(stopping: false);
         Network.Poll();
@@ -287,9 +318,13 @@ public sealed partial class PlaySession : IDisposable
         Scripts.EndFrame();
         Tweens.EndFrame();
         if (trace)
-            LastStepTimes=new((loaded-begin)*scaleMs,(update-fixedBegin)*scaleMs,
-                (components-update+Stamp()-late)*scaleMs,measured.AnimationTicks*scaleMs,
-                Math.Max(0,late-components-measured.AnimationTicks)*scaleMs);
+            LastStepTimes=LastStepTimes with
+            {
+                fixedPhysics=(update-fixedBegin)*scaleMs,
+                scripts=(components-update+Stamp()-late)*scaleMs,
+                animation=measured.AnimationTicks*scaleMs,
+                components=Math.Max(0,late-components-measured.AnimationTicks)*scaleMs
+            };
         Network.Flush(Time.unscaledDeltaTime);
         TimelineComponent.ResolveCamera(this, dt);
         if (Won) CompletionTime ??= Elapsed;

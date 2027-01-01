@@ -3,6 +3,8 @@ use super::*;
 mod browser;
 #[path = "debug_panel.rs"]
 mod debug_panel;
+#[path = "performance_panel.rs"]
+mod performance_panel;
 impl Studio {
     fn select_asset(&mut self, index: Option<usize>) {
         if index.is_some() {
@@ -517,17 +519,23 @@ impl Studio {
                             s.session.close_review();
                             s.viewport.post(json!({"op":"profile","value":true}));
                         } else if let Some(p)=s.session.profile.as_mut(){
+                            s.session.perf.armed=None;
                             if p.selected.is_some() { p.selected=None; } else { p.freeze(); }
                         }
                         cx.notify();
                     })))
                 .child(button("close", "", Action::Profiler, false, cx));
-            let panel = panel.child(bar).child(self.profile_toolbar(width,cx));
+            let panel = panel.child(bar);
+            if self.session.perf.inspection.is_some() {
+                return panel.child(self.inspection_panel(cx));
+            }
+            let panel=panel.child(self.profile_toolbar(width,cx)).child(self.performance_toolbar(cx));
             let Some(p) = &self.session.profile else {
                 return panel.child(label("正在采集帧间隔…", SOFT).p_3());
             };
             let max = p.samples.iter().copied().fold(0.0, f64::max);
-            let slow = p.samples.iter().filter(|&&n| n > 25.).count();
+            let limit=self.session.perf.limit();
+            let slow = p.samples.iter().filter(|&&n| n > limit).count();
             let ecs = p.ecs.as_ref().filter(|_| self.session.playing || reviewing).map(|e| {
                 format!(
                     "ECS 脚本实体 {}（含禁用）    Fixed {}    Update {}    Late {}    运动组件 {}",
@@ -543,22 +551,28 @@ impl Studio {
             let selected = p.selected.and_then(|i| p.timeline.get(i));
             let rendering = selected.or_else(|| p.timeline.last()).and_then(|f| f.render_stats.as_ref()).map(|r| {
                 format!(
-                    "渲染 ECS    实体 {}    同步变换 {}    重算法线矩阵 {}    实例绘制 {} 个对象    绘制 {} 次",
-                    r.entities, r.transform_updates, r.normal_updates, r.instanced_objects, r.draw_calls
+                    "渲染 ECS    实体 {}    同步变换 {}    重算法线矩阵 {}    实例绘制 {} 个对象    绘制 {} 次    姿态上传 {} 次 / {} B    实例上传 {} 次    阴影测试 {}    副相机 {}",
+                    r.entities, r.transform_updates, r.normal_updates, r.instanced_objects, r.draw_calls,
+                    r.detail.pose_uploads,r.detail.pose_upload_bytes,r.detail.instance_uploads,r.detail.local_shadow_tests,r.detail.capture_updates
                 )
             });
+            let overview=p.memory_text();
+            let scene=self.session.review.as_ref().map_or(&self.doc.name,|r|&r.scene);
+            let comparison=self.session.perf.compare.as_ref().map(|base|p.compare_text(scene,base));
+            let breakdown=selected.or_else(||p.timeline.last()).map(FrameSample::breakdown);
             let rows = 3 + u8::from(ecs.is_some()) + u8::from(batch.is_some())
+                + u8::from(overview.is_some()) + u8::from(comparison.is_some()) + u8::from(breakdown.is_some())
                 + u8::from(rendering.is_some()) + u8::from(p.resources.is_some());
             let (line, gap) = if rows >= 7 && self.session.bottom < 206. {
                 (15., 1.)
             } else if rows >= 6 { (16., 2.) } else { (20., 4.) };
             // The tab bar and vertical padding sit outside the chart and text rows.
             let min_body = 16. + (line + gap) * f32::from(rows) + 42.;
-            let body_height = (self.session.bottom - 57.).max(min_body);
+            let body_height = (self.session.bottom - 84.).max(min_body);
             let chart_height = body_height - 16. - (line + gap) * f32::from(rows);
-            let scale = chart_height as f64 / max.max(25.);
+            let scale = chart_height as f64 / max.max(limit);
             let summary = format!(
-                "{:.1} FPS    均值 {:.2} ms    P95 {:.2} ms    峰值 {:.2} ms    慢帧 (>25 ms)  {}/{}",
+                "{:.1} FPS    均值 {:.2} ms    P95 {:.2} ms    峰值 {:.2} ms    超过 {limit:.2} ms  {}/{}",
                 1000. / p.mean.max(0.001),
                 p.mean,
                 p.p95,
@@ -568,7 +582,7 @@ impl Studio {
             );
             let details = if let Some(f)=selected {
                 let allocated = f.step_bytes.map(|n| format!("    模拟线程分配 {n} B")).unwrap_or_default();
-                format!("#{}  {:.2} ms{allocated}    加载 {:.2}    固定步与物理 {:.2}    脚本与导航 {:.2}    动画 {:.2}    组件 {:.2}    渲染提交 {:.2}    呈现等待 {:.2}",
+                format!("#{}  {:.2} ms{allocated}    加载 {:.2}    固定步与物理 {:.2}    脚本与界面导航 {:.2}    动画 {:.2}    组件 {:.2}    渲染提交 {:.2}    呈现等待 {:.2}",
                     f.id,p.samples[p.selected.unwrap()],f.step.loading,f.step.physics,f.step.scripts,f.step.animation,f.step.components,f.submit,f.present)
             } else {format!(
                 "CPU    模拟 {:.2} ms    渲染与呈现等待 {:.2} ms    最近 {} 帧{}",
@@ -589,7 +603,7 @@ impl Studio {
                 scene_setup_and_reflections: Some(setup), geometry: Some(geometry),
                 deferred_lighting: Some(lighting), sky_and_opaque_passes: Some(sky), ..
             }) = timing {
-                format!("{gpu}\n不透明与天空明细（ms）   准备与反射 {setup:.2}    几何 {geometry:.2}    延迟光照 {lighting:.2}    天空与扩展 {sky:.2}")
+                format!("{gpu}\n不透明与天空明细（ms）   准备与反射 {setup:.2}    几何 {geometry:.2}    延迟光照 {lighting:.2}    天空与扩展 {sky:.2}    副相机 {:.2}",timing.and_then(|t|t.captures).unwrap_or_default())
             } else { gpu.clone() };
             let resources = p.resources.as_ref().map(|r| {
                 let mib = |n: u64| n as f64 / 1_048_576.;
@@ -632,13 +646,14 @@ impl Studio {
                                 .tooltip(move |_,cx| cx.new(|_|FieldHint(tip.clone())).into())
                                 .on_click(cx.listener(move |s,_,_,cx|{
                                     if let Some(p)=s.session.profile.as_mut() && i<p.timeline.len() {
+                                        s.session.perf.armed=None;
                                         p.selected=if !reviewing && p.selected==Some(i){None}else{Some(i)};
                                     }
                                     cx.notify();
                                 })).bg(rgb(
-                                    if p.selected==Some(i) { TEXT } else if t > 25. {
+                                    if p.selected==Some(i) { TEXT } else if t > limit {
                                         RED
-                                    } else if t > 16.67 {
+                                    } else if t > limit*0.85 {
                                         GOLD
                                     } else {
                                         ACTIVE
@@ -646,8 +661,11 @@ impl Studio {
                                 ))
                             })),
                     )
+                    .when_some(comparison,|b,s| b.child(performance_panel::info("profile-compare",s,GOLD)))
                     .child(label(details.clone(), SOFT).id("frame-details").truncate().text_size(px(12.))
                         .tooltip(move |_,cx| cx.new(|_|FieldHint(details.clone())).into()))
+                    .when_some(breakdown,|b,s| b.child(performance_panel::info("profile-extra",s,TEXT)))
+                    .when_some(overview,|b,s| b.child(performance_panel::info("profile-memory",s,GREEN)))
                     .when_some(ecs, |b, s| b.child(label(s, SOFT).truncate().text_size(px(12.))))
                     .when_some(batch, |b, s| {
                         let tip = format!("{s}\n可批处理项按挂载的脚本回调计数，不含单句运动组件。回退表示改用原回调，主线程收尾统计批量计算后调用函数的次数。");

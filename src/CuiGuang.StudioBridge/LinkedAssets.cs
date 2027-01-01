@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Security.Cryptography;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 
@@ -44,7 +43,7 @@ internal sealed partial class StudioDocument
 
     // Only updates whose target set can be determined from a stable link are
     // eligible. In particular, never regenerate a world or replace prefab trees.
-    internal int[] RefreshLinkedAssets(IEnumerable<string> paths, bool force=false)
+    HashSet<string> LinkedPaths(IEnumerable<string> paths)
     {
         if (ProjectRoot.Length == 0) return [];
         var incoming = paths.Where(LinkedAssetWatcher.Supports).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -62,7 +61,7 @@ internal sealed partial class StudioDocument
         string[] Dependencies(ProjectAsset model)
         {
             if (modelDependencies.TryGetValue(model.Id,out var known)) return known;
-            Verify(model);
+            VerifyLinked(db, model);
             return modelDependencies[model.Id] = Runtime.RuntimeAssets.GltfReferences(model.Path)
                 .Select(p => ProjectDatabase.Inside(db.AssetRoot,p)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         }
@@ -91,14 +90,50 @@ internal sealed partial class StudioDocument
             }
             incoming.RemoveWhere(LinkedAssetWatcher.IsModelDependency);
         }
+        return incoming;
+    }
+
+    static void VerifyLinked(ProjectDatabase db, ProjectAsset asset)
+    {
+        var path = ProjectDatabase.Inside(db.AssetRoot, asset.Path);
+        if (!File.Exists(path) || ResourceFiles.ReadId(path) != asset.Id)
+            throw new IOException($"资源已移走或标识发生变化，保留场景中的数据 · {asset.Name}");
+    }
+
+    internal int[] RefreshLinkedAssets(IEnumerable<string> paths, bool force=false) =>
+        ApplyLinkedAssets(LinkedPaths(paths), force, null);
+
+    internal int[] ApplyLinkedAssets(HashSet<string> incoming, bool force, PreparedLinks? prepared)
+    {
+        if (incoming.Count == 0) return [];
+        var db = ResourceDatabase();
+        if (prepared != null && !prepared.Current(db))
+            throw new IOException("读取过程中模型或依赖已改变，未更新场景。");
         var checkedModels = new Dictionary<string,GameObject>();
+        var readyStamps = new Dictionary<string,byte[]>();
+        if (prepared != null)
+        {
+            foreach (var (id, model) in prepared.Models)
+            {
+                readyStamps[id] = model.Stamp;
+                if (model.Source.Extension == ".gltf") modelDependencies[id] = model.Dependencies;
+                if (!model.Cooked && model.Item != null) checkedModels[id] = model.Item;
+            }
+        }
         foreach (var source in incoming.Select(db.At).OfType<ProjectAsset>()
             .Where(a => a.Extension is ".fbx" or ".gltf" or ".glb" or ".cgmodel").ToArray())
         {
             if (Modeling.ModelImports.Published(db, source) is not { } runtime || !linkedOwners.ContainsKey(runtime.Id))
                 continue;
             Verify(source);
-            incoming.Add(PublishModel(db, source, checkedModels).Path);
+            var cached = prepared?.Models.GetValueOrDefault(source.Id);
+            var published = PublishModel(db, source, checkedModels, cached);
+            incoming.Add(published.Path);
+            if (cached is { Cooked:true, Item:not null })
+            {
+                checkedModels[published.Id] = cached.Item;
+                readyStamps[published.Id] = cached.RuntimeStamp;
+            }
         }
         var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var stamps = new Dictionary<string,byte[]>(StringComparer.OrdinalIgnoreCase);
@@ -106,19 +141,11 @@ internal sealed partial class StudioDocument
         {
             if (file.IsFolder || (!linkedOwners.ContainsKey(file.Id) && !(file.Extension==".cgmat" && instanceIds.Count>0))) continue;
             Verify(file);
-            using var stream = File.OpenRead(file.Path);
-            var stamp = SHA256.HashData(stream);
-            if (file.Extension == ".gltf")
+            if (!readyStamps.TryGetValue(file.Id, out var stamp))
             {
-                modelDependencies.Remove(file.Id);
-                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                hash.AppendData(stamp);
-                foreach (var path in Dependencies(file))
-                {
-                    using var dependency = File.OpenRead(path);
-                    hash.AppendData(SHA256.HashData(dependency));
-                }
-                stamp = hash.GetHashAndReset();
+                var inputs = LinkedInputs(db.AssetRoot, file);
+                if (file.Extension == ".gltf") modelDependencies[file.Id] = inputs;
+                stamp = LinkedStamp(file, inputs);
             }
             if (!force && syncedFiles.TryGetValue(file.Id, out var last) && last.AsSpan().SequenceEqual(stamp)) continue;
             stamps[file.Id]=stamp;
@@ -126,12 +153,7 @@ internal sealed partial class StudioDocument
         }
         if (changed.Count==0) return [];
 
-        void Verify(ProjectAsset asset)
-        {
-            var path = ProjectDatabase.Inside(db.AssetRoot, asset.Path);
-            if (!File.Exists(path) || ResourceFiles.ReadId(path) != asset.Id)
-                throw new IOException($"资源已移走或标识发生变化，保留场景中的数据 · {asset.Name}");
-        }
+        void Verify(ProjectAsset asset) => VerifyLinked(db, asset);
 
         var jobs = new Dictionary<ProjectAsset,List<int>>();
         bool NeedsMaterial(ProjectAsset asset)
@@ -161,6 +183,7 @@ internal sealed partial class StudioDocument
         // A truncated write or an incompatible animation leaves history untouched.
         // Carry the editor-only identity map across a sync just as undo/redo do.
         var next = Capture(true).Scene;
+        bool rebound = false;
         foreach (var (asset, ids) in jobs)
         {
             Verify(asset);
@@ -168,8 +191,12 @@ internal sealed partial class StudioDocument
             // Applying geometry settings for the first time also moves
             // existing linked instances to the cooked model. Their per-object
             // transforms, colliders and material overrides remain untouched.
+            var cached = prepared?.Models.GetValueOrDefault(asset.Id);
             var runtime = asset.Extension is ".glb" or ".gltf" && Modeling.ModelImports.Read(ProjectRoot, asset.Path).Geometry
-                ? PublishModel(db,asset,checkedModels) : asset;
+                ? PublishModel(db,asset,checkedModels,cached) : asset;
+            if (runtime.Id != asset.Id)
+                stamps[runtime.Id] = cached?.RuntimeStamp ?? FileDigest(runtime.Path);
+            if (runtime != asset && cached is { Cooked:true, Item:not null }) checkedModels[runtime.Id] = cached.Item;
             var model = runtime.IsModel && ids.Any(i => next.Objects[i].AssetId == asset.Id)
                 ? checkedModels.GetValueOrDefault(runtime.Id) ?? ModelLoader.Load(runtime.Path) : null;
             var joints = new Lazy<string?[]>(() => JointTable(ProjectRoot,runtime.Path));
@@ -198,6 +225,7 @@ internal sealed partial class StudioDocument
                     var reference = animator?.MotionLibrary;
                     GuardSlots(target,model,joints);
                     ReimportModel(target, model, shared);
+                    rebound |= target.AssetId != runtime.Id;
                     target.AssetId = runtime.Id;
                     if (reference != null)
                     {
@@ -219,7 +247,10 @@ internal sealed partial class StudioDocument
         }
         Commit(Capture(false));
         Scene = next;
-        indexedScene=new(Scene); indexedRevision=revision;
+        // First-time cooking changes the owner key from the authoring file
+        // to a generated GLB. Rebuild the reverse map before the next event.
+        if (rebound) IndexOwners(db);
+        else { indexedScene=new(Scene); indexedRevision=revision; }
         foreach (var (id,stamp) in stamps) syncedFiles[id]=stamp;
         return jobs.Values.SelectMany(ids => ids).Distinct().ToArray();
     }
@@ -301,6 +332,7 @@ static partial class Program
 
         void WatchLinkedAssets()
         {
+            CancelLinkedRead();
             linkedFiles?.Dispose();
             linkedFiles = null;
             var root = doc.ProjectRoot;
@@ -339,23 +371,29 @@ static partial class Program
             {
                 var paths = request.GetProperty("paths").Deserialize<string[]>() ?? [];
                 bool manualUpdate=request.TryGetProperty("manual",out var flag) && flag.GetBoolean();
-                var ids = doc.RefreshLinkedAssets(paths, manualUpdate);
-                if (ids.Length == 0)
-                {
-                    if (request.TryGetProperty("manual", out var manual) && manual.GetBoolean())
-                        Reply(new { kind = "log", message = "当前场景没有引用这项资源的对象。" });
-                    return;
-                }
-                var selected = multi?.Select(o => scene!.Objects.IndexOf(o)).Where(i => i >= 0).ToArray();
-                Bind(doc.Scene);
-                multi = selected?.Select(i => doc.Scene.Objects[i]).ToArray();
-                Reply(doc.NodeUpdatedMessage(ids, background:true, message:
-                    $"已同步 {ids.Length} 个关联对象    ·    Ctrl+Z 撤销    ·    Ctrl+S 保存场景"));
+                QueueLinkedRead(paths,manualUpdate);
             }
             catch (Exception ex)
             {
                 Reply(new { kind = "syncWarning", message = "资源同步失败，保留当前场景 · " + ex.GetBaseException().Message });
             }
+        }
+
+        void CommitLinkedAssets(HashSet<string> incoming,bool manualUpdate,StudioDocument.PreparedLinks? prepared)
+        {
+            var ids = doc.ApplyLinkedAssets(incoming,manualUpdate,prepared);
+            if (ids.Length == 0)
+            {
+                if (manualUpdate)
+                    Reply(new { kind = "log", message = "当前场景没有引用这项资源的对象。" });
+                return;
+            }
+            var selected = multi?.Select(o => scene!.Objects.IndexOf(o)).Where(i => i >= 0).ToArray();
+            Bind(doc.Scene);
+            dirty = auxDirty = true;
+            multi = selected?.Select(i => doc.Scene.Objects[i]).ToArray();
+            Reply(doc.NodeUpdatedMessage(ids, background:true, message:
+                $"已同步 {ids.Length} 个关联对象    ·    Ctrl+Z 撤销    ·    Ctrl+S 保存场景"));
         }
 
         void ShowReferences(string path)

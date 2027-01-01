@@ -40,6 +40,12 @@ internal static class SpriteChecks
             var sprite = owner.Add(new SpriteRendererComponent { Texture = atlas, AtlasColumns = 2, FrameCount = 2 });
             scene.AddObject(owner);
             Check(scene, false, "First sprite frame");
+            if (gpu.RenderStats.AtlasBytes != 8) throw new InvalidOperationException("Unexpected decoded atlas size");
+            gpu.AtlasCacheBudgetBytes = 0;
+            gpu.Render(new Scene(), frame);
+            if (gpu.RenderStats.AtlasBytes != 0) throw new InvalidOperationException("Unused atlas retained after trim");
+            Check(scene, false, "Synchronous draw after atlas eviction");
+            gpu.AtlasCacheBudgetBytes = 256L * 1024 * 1024;
             var snapshot = new RenderSnapshot();
             snapshot.Capture(scene);
             sprite.Update(owner, .1f);

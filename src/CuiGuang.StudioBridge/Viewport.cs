@@ -25,6 +25,11 @@ static partial class Program
         readonly CameraFlight flight = new();
         readonly Stopwatch time = Stopwatch.StartNew();
         public double Clock => time.Elapsed.TotalSeconds;
+        public bool Profiling => profiling;
+        public void ProfileCommand(string name,double start)
+        {
+            if (profiling) history.Command(name,(Clock-start)*1000);
+        }
         readonly StudioDocument doc = new();
         readonly GameInput input = new();
         bool cursorLocked;
@@ -214,7 +219,7 @@ static partial class Program
         // A skipped Present must not leave an on-demand view waiting forever
         // for a new edit. Wait on the command queue so input stays responsive.
         int VideoTimeout => video?.NeedsTick == true ? 25 : reload != null || animationWatch != null || blueprintServer!=null ? 100 : Timeout.Infinite;
-        public int CommandTimeout => decoding != null && !Continuous ? 20
+        public int CommandTimeout => (decoding != null || linkedRead != null && CanCommitLinked) && !Continuous ? 20
             : scene == null || width == 0 || height == 0 ? VideoTimeout
             : retryPresent ? 80 : Continuous ? 0 : dirty || auxDirty || auxPending ? 25 : VideoTimeout;
         string Device => $"{renderer.DeviceName}      {NativeEngine.Backend}";
@@ -605,6 +610,10 @@ static partial class Program
             switch (op)
             {
                 case "refreshLinks": UpdateLinkedAssets(data); return;
+                case "scenePerformance":
+                    if (session!=null) throw new InvalidOperationException("请停止运行后检查编辑场景。");
+                    Reply(doc.InspectPerformance(),reqId);
+                    return;
                 case "indexModelClip":
                     try { doc.IndexModelClip(data.GetProperty("root").GetString()!, PathArg()); }
                     catch (Exception ex) { Reply(new { kind = "syncWarning", message = ex.Message }); }
@@ -969,6 +978,12 @@ static partial class Program
                     Reply(doc.Message("loaded",Device), reqId);
                     return;
                 case "undo": case "redo": doc.History(op == "redo"); break;
+                case "inspectedLod":
+                    if (session!=null) throw new InvalidOperationException("请停止运行后添加 LOD。");
+                    doc.AddInspectedLod(data,camera);
+                    Bind(doc.Scene);
+                    Reply(doc.NodeUpdatedMessage([doc.Selected],message:"已添加距离 LOD，可在细节中调整或用 Ctrl+Z 撤销。",resetSelection:true),reqId);
+                    return;
                 case "paintTiles":
                     if (game || multi != null || width<=0 || height<=0 || hidden.Contains(doc.Object))
                         throw new InvalidOperationException("请在场景视口选择可见的瓦片地图。");
@@ -988,7 +1003,8 @@ static partial class Program
             if (op == "create") FrameUi(true);
             else if (op == "property" && data.GetProperty("name").GetString() == "RenderMode") FrameUi(false);
             if (doc.TryTakeIncrementalIds(op, data) is { } incremental)
-                Reply(doc.NodeUpdatedMessage(incremental.Updated, selectionIds: incremental.Selection), reqId);
+                Reply(doc.NodeUpdatedMessage(incremental.Updated, selectionIds: incremental.Selection,
+                    resetSelection: op is "undo" or "redo"), reqId);
             else
                 Reply(doc.Message("changed", Device, skySettings: op == "skySettings"), reqId);
         }
@@ -996,6 +1012,7 @@ static partial class Program
         public void Draw()
         {
             CompleteModelRead();
+            CompleteLinkedRead();
             try { DrawFrame(); }
             catch (Exception) when (renderer.DeviceLost && deviceFailures < 2)
             {
@@ -1153,11 +1170,17 @@ static partial class Program
             renderer.EnableGpuProfiling = profiling;
             retryPresent = !chain.Present(viewScene, frame, game ? session : null, previewUi, particles, ui);
             if (retryPresent) { history.Reset(); return; }
+            double auxStart=profiling ? Clock : 0;
             RefreshEditViews(viewScene, now);
             deviceFailures = 0;
-            if (profiling && history.Add(now, simulated, time.Elapsed.TotalSeconds, renderer.FrameNumber,
-                    chain.PresentMilliseconds, stepped?.LastStepTimes ?? default, renderer.RenderStats, lastStepBytes))
-                Reply(history.Report(renderer, session?.Scripts.EcsStats, session?.Scripts.BatchStats));
+            if (profiling)
+            {
+                double end=Clock;
+                if (history.Add(now, simulated, end, renderer.FrameNumber, chain.PresentMilliseconds,
+                    stepped?.LastStepTimes ?? default, renderer.RenderStats, lastStepBytes,(end-auxStart)*1000))
+                    Reply(history.Report(renderer,session?.Scripts.EcsStats,session?.Scripts.BatchStats,audio?.CachedBytes??0,
+                        $"{Device} · {(game ? "游戏" : "场景")} {width}×{height} / {renderer.InternalWidth}×{renderer.InternalHeight} · {frame.Pipeline?.Path} {frame.Pipeline?.PerformanceMode} {renderer.Samples}×"));
+            }
             frames++;
             double elapsed = time.Elapsed.TotalSeconds - sampleStart;
             bool continuous = Continuous;
@@ -1204,6 +1227,7 @@ static partial class Program
             referenceWarmup?.Dispose();
             animationWatch?.Dispose();
             linkedFiles?.Dispose();
+            CancelLinkedRead();
             shutdown.Cancel();
             video?.Dispose();
             preview?.Dispose();

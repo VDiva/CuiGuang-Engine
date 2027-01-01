@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using CuiGuang.Core;
 using Entry = CuiGuang.Runtime.AssetIndex.Entry;
@@ -52,6 +53,10 @@ public static partial class Resources
 
         public long Bytes { get { lock (gate) return bytes; } }
         public int Count { get { lock (gate) return cache.Count; } }
+        public int Backlog { get { lock (gate) return callbacks.Count; } }
+        public int CallbackLimit;
+        public double TimeLimitMs;
+        public double LongestCallbackMs;
         public long Epoch { get { lock (gate) return epoch; } }
         public long Budget
         {
@@ -225,6 +230,12 @@ public static partial class Resources
                 owner = Environment.CurrentManagedThreadId;
                 count = callbacks.Count;
             }
+            int limit=Volatile.Read(ref CallbackLimit);
+            if (limit>0) count=Math.Min(count,limit);
+            LongestCallbackMs=0;
+            if (count==0) return;
+            double ms=Volatile.Read(ref TimeLimitMs);
+            long start=Stopwatch.GetTimestamp(), last=start;
             // Call code outside the cache lock. Callbacks can load more assets,
             // clear the cache, or end the session.
             while (count-- > 0)
@@ -233,6 +244,10 @@ public static partial class Resources
                 lock (gate)
                     if (Current != this || !callbacks.TryDequeue(out callback)) return;
                 callback(true);
+                long now=Stopwatch.GetTimestamp();
+                LongestCallbackMs=Math.Max(LongestCallbackMs,Stopwatch.GetElapsedTime(last,now).TotalMilliseconds);
+                if (ms>0 && Stopwatch.GetElapsedTime(start,now).TotalMilliseconds>=ms) break;
+                last=now;
             }
         }
     }

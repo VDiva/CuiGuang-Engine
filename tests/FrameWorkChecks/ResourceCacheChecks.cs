@@ -95,6 +95,17 @@ static class ResourceCacheChecks
         Require(Resources.Unload("A"), "Unload pending asset.");
         Cancelled(abandoned);
         Resources.CacheBudgetBytes = long.MaxValue;
+        Resources.Load<byte[]>("Three");
+        Resources.SetCallbackBudget(maxCallbacks:1);
+        var completed=new List<int>();
+        var batch=Enumerable.Range(0,3).Select(i=>Resources.LoadAsync<byte[]>("Three", _=>completed.Add(i))).ToArray();
+        Require(SpinWait.SpinUntil(()=>Resources.PendingCallbacks==3,3000),"Callback queue ready");
+        game.Step(.01f);
+        Require(completed.SequenceEqual([0]) && Resources.PendingCallbacks==2,"One callback per step");
+        Resources.SetCallbackBudget();
+        game.Step(.01f);
+        Task.WhenAll(batch).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Require(completed.SequenceEqual([0,1,2]) && Resources.PendingCallbacks==0,"Remaining callbacks in FIFO order");
         var previous = Resources.Load<CacheNode>("A");
         bool called = false;
         var stale = Resources.LoadAsync<CacheNode>("A", _ => called = true);

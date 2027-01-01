@@ -32,7 +32,7 @@ Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGu
 | [![首选项中本机 MCP 访问开关与复制配置按钮](docs/screenshots/mcp.png)](docs/screenshots/mcp.png) | [![月下松林的 2D 关卡视口和右下角主摄像机预览](docs/screenshots/camera-preview.jpg)](docs/screenshots/camera-preview.jpg) |
 | 打开场景，在「编辑 → 首选项 → 外部 AI 与 MCP」复制配置。也可以让 MCP 客户端以 `--mcp` 参数启动同一份 `CuiGuang.exe`。AI 可编辑场景对象和组件、应用资源、运行游戏、截取视口并撤销操作，也能在模型工作台建模、雕刻、绑骨、绘制权重、制作关键帧动画并将 GLB 放进场景。[接入说明与工具清单](docs/mcp.md) | 选中摄像机，在右下角预览它的取景。点「固定」或按 Alt+P，切换对象后仍可查看这台摄像机的画面。切到「游戏」确认最终界面与特效。[关卡与帧分析](docs/level-tools.md) |
 
-[Rust 编辑器操作与构建](src/CuiGuang.StudioRust/README.md) · [原生模块与性能实测](docs/rust-performance.md)
+[Rust 编辑器操作与构建](src/CuiGuang.StudioRust/README.md) · [性能体检、慢帧分析与回归测试](docs/performance-tools.md) · [原生模块与性能实测](docs/rust-performance.md)
 
 ## 关卡与渲染
 

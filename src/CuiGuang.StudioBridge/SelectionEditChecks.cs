@@ -5,8 +5,68 @@ namespace CuiGuang.StudioBridge;
 
 static partial class Program
 {
+    static void CheckLocalHistory()
+    {
+        var d = new StudioDocument();
+        d.Open("", true);
+        var camera = new FlyCamera();
+        void Change(string op, object fields) => d.Change(op, JsonSerializer.SerializeToElement(fields), camera);
+        void Step(bool redo, int? id)
+        {
+            d.History(redo);
+            var delta = d.TryTakeIncrementalIds(redo ? "redo" : "undo", default);
+            if (id == null ? delta != null : delta == null || !delta.Value.Updated.SequenceEqual([id.Value]))
+                throw new InvalidDataException("Unexpected history update scope.");
+            if (delta is { } part)
+            {
+                var reply = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(part.Updated, resetSelection:true));
+                if (reply.GetProperty("id").GetInt32() != d.Selected || !reply.GetProperty("resetSelection").GetBoolean() ||
+                    reply.GetProperty("updates")[0].GetProperty("id").GetInt32() != id ||
+                    d.TryTakeIncrementalIds(redo ? "redo" : "undo", default) != null)
+                    throw new InvalidDataException("Stale or inconsistent history selection.");
+            }
+        }
+        Change("create", new { shape = "cube" });
+        int cube = d.Selected;
+        Change("addComponent", new { type = "Rotate" });
+        Change("property", new { index = 1, name = "DegreesPerSecond", value = "137" });
+        d.Selected = 0;
+        Change("layer", new { id = cube, value = 9 });
+        Change("duplicate", new { });
+        Step(false, null);
+        Step(false, cube);
+        if (d.Selected != 0 || d.Scene.Objects[cube].Layer != 0) throw new InvalidDataException("Layer undo selection");
+        Step(false, cube);
+        if (d.Object.Get<RotateComponent>()?.DegreesPerSecond != 30) throw new InvalidDataException("Scalar undo");
+        Step(true, cube);
+        Step(true, cube);
+        if (d.Selected != cube || d.Object.Layer != 9 || d.Object.Get<RotateComponent>()?.DegreesPerSecond != 137)
+            throw new InvalidDataException("Local redo across a structural edit.");
+        Step(true, null);
+        Step(false, null);
+        d.Edit(JsonSerializer.SerializeToElement(new {id=cube, values=new[]{2,3,4,0,0,0,1,1,1}, enabled=true}),true);
+        if (d.CanRedo) throw new InvalidDataException("Editing after undo did not branch history.");
+        Step(false, cube);
+        Step(true, cube);
+        Change("rename", new {name = "保留其他引用标签"});
+        Step(false, null);
+        Change("layer", new { id = cube, ids = new[]{cube,0}, value=8 });
+        Step(false, null);
+        for (int i = 0; i < 64; i++) Change("layer", new { id = cube, value = i % 32 });
+        for (int i = 63; i >= 0; i--)
+        {
+            if (d.Object.Layer != i % 32) throw new InvalidDataException("Layer history order");
+            Step(false, cube);
+        }
+        if (d.CanUndo || d.Object.Layer != 9) throw new InvalidDataException("Layer history capacity.");
+        for (int i = 0; i < 64; i++) Step(true, cube);
+        if (d.CanRedo || d.Object.Layer != 31) throw new InvalidDataException("Layer history redo.");
+        Console.WriteLine("PASS incremental undo/redo, selection, history limit and structural fallback");
+    }
+
     static int CheckSelectionEdits(string output)
     {
+        CheckLocalHistory();
         var doc = new StudioDocument();
         doc.CreateProject(Path.GetFullPath(Path.Combine(output, "MultipleSelection")));
         var camera = new FlyCamera();

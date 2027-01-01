@@ -141,7 +141,7 @@ public sealed partial class Renderer
             catch { matrices.Dispose(); throw; }
         }
 
-        public unsafe void Update(ID3D11DeviceContext context, SkinPose pose, out Vector3 center, out Vector3 extents)
+        public unsafe void Update(ID3D11DeviceContext context, SkinPose pose)
         {
             var mapped = context.Map(matrices, 0, MapMode.WriteDiscard);
             try
@@ -151,7 +151,10 @@ public sealed partial class Renderer
                 data[^1] = pose.NodeTransform;
             }
             finally { context.Unmap(matrices, 0); }
+        }
 
+        public static void Bounds(SkinPose pose, out Vector3 center, out Vector3 extents)
+        {
             // Positive normalized skin weights form a convex combination of the
             // transformed joint contributions. Their union bounds every animated
             // vertex, including vertices beyond the original bind-space AABB.

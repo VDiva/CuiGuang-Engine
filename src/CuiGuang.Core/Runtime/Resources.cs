@@ -9,6 +9,7 @@ public static partial class Resources
     static Catalog? current;
     static long version;
     static Catalog? Current => Volatile.Read(ref current);
+    internal static AssetIndex? CurrentIndex => Current?.Index;
     public static long IndexVersion => Interlocked.Read(ref version);
 
     internal static void Bind(AssetIndex? index)
@@ -40,6 +41,20 @@ public static partial class Resources
     /// <summary>Raw bytes, UTF-16 string payloads and source size estimates for parsed assets.</summary>
     public static long CachedBytes => Current?.Bytes ?? 0;
     public static int CachedCount => Current?.Count ?? 0;
+    public static int PendingCallbacks => Current?.Backlog ?? 0;
+    public static double LongestCallbackMs => Current?.LongestCallbackMs ?? 0;
+
+    /// <summary>Soft limits per simulation step. Zero leaves that limit disabled.
+    /// Callbacks are never interrupted. Includes deferred data asset initialization.</summary>
+    public static void SetCallbackBudget(int maxCallbacks = 0, double maxMilliseconds = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(maxCallbacks);
+        if (!double.IsFinite(maxMilliseconds) || maxMilliseconds<0)
+            throw new ArgumentOutOfRangeException(nameof(maxMilliseconds));
+        var catalog=Current ?? throw new InvalidOperationException("请先启动 PlaySession。");
+        Volatile.Write(ref catalog.CallbackLimit,maxCallbacks);
+        Volatile.Write(ref catalog.TimeLimitMs,maxMilliseconds);
+    }
 
     public static Stream OpenStream(string path) =>
         (Current ?? throw new InvalidOperationException("请先启动 PlaySession。")).Index.OpenStream(path);

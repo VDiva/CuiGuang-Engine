@@ -52,6 +52,7 @@ impl Studio {
                     .hover(|b| b.bg(rgb(HOVER)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(p) = s.session.profile.as_mut() {
+                            s.session.perf.armed = None;
                             p.adjacent(forward);
                         }
                         cx.notify();
@@ -83,13 +84,13 @@ impl Studio {
         };
         for (nav, caption, tip) in [
             (0u32, "峰值", "定位这一轮采样中帧间隔最长的一帧"),
-            (1, "上一慢帧", "上一帧超过 25 ms 的样本"),
-            (2, "下一慢帧", "下一帧超过 25 ms 的样本"),
+            (1, "上一慢帧", "上一帧超过所选预算的样本"),
+            (2, "下一慢帧", "下一帧超过所选预算的样本"),
         ] {
             if nav == 1 && width < 515. || nav == 2 && width < 455. {
                 continue;
             }
-            let enabled = nav == 0 || p.samples.iter().any(|&ms| ms > 25.);
+            let enabled = nav == 0 || p.samples.iter().any(|&ms| ms > self.session.perf.limit());
             controls = controls.child(
                 label(caption, if enabled { TEXT } else { MUTED })
                     .id(("frame-selection", nav))
@@ -101,10 +102,11 @@ impl Studio {
                             .hover(|b| b.bg(rgb(HOVER)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(p) = s.session.profile.as_mut() {
+                                    s.session.perf.armed = None;
                                     p.selected = if nav == 0 {
                                         p.peak()
                                     } else {
-                                        p.slow_frame(nav == 2)
+                                        p.over_budget(nav == 2,s.session.perf.limit())
                                     };
                                     cx.notify();
                                 }

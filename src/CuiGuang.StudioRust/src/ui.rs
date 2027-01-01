@@ -730,6 +730,7 @@ fn action_id(action: Action) -> usize {
         Action::OpenSource => 43,
         Action::RevealSource => 44,
         Action::Profiler => 45,
+        Action::ScenePerformance => 810,
         Action::KeepTransforms(true) => 46,
         Action::KeepTransforms(false) => 47,
         Action::Hub => 48,

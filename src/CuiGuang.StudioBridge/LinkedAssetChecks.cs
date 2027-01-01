@@ -181,15 +181,21 @@ static partial class Program
         models.Object.MaterialSlots[0]=new MaterialSlot{Roughness=.27f};
         models.Change("duplicate",JsonSerializer.SerializeToElement(new {}),new FlyCamera());
         File.WriteAllText(obj,"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\nf 2 4 3");
-        var modelIds = models.RefreshLinkedAssets([obj]);
+        int[] BackgroundRefresh(string path, bool manual = false)
+        {
+            var task = models.PrepareLinkedAssets([path], manual, default, out var files)
+                ?? throw new InvalidDataException("Expected a background model read.");
+            return models.ApplyLinkedAssets(files, manual, task.GetAwaiter().GetResult());
+        }
+        var modelIds = BackgroundRefresh(obj);
         if(modelIds.Length!=2 || modelIds.Select(i=>models.Scene.Objects[i]).Any(o=>
             o.Position!=new Vector3(2,3,4) || o.Get<BobComponent>()?.Height!=3 || o.Meshes[0].Indices.Length!=6 ||
-            o.MaterialSlots[0].Roughness!=.27f) || models.RefreshLinkedAssets([obj]).Length!=0)
+            o.MaterialSlots[0].Roughness!=.27f) || BackgroundRefresh(obj).Length!=0)
             throw new InvalidDataException("模型重载覆盖实例数据或未更新。");
         models.History(false);
         if(modelIds.Any(i=>models.Scene.Objects[i].Meshes[0].Indices.Length!=3)) throw new InvalidDataException("模型重载撤销失败。");
         File.WriteAllText(obj,"# empty");
-        try { models.RefreshLinkedAssets([obj]); throw new Exception("Accepted an empty OBJ"); }
+        try { BackgroundRefresh(obj); throw new Exception("Accepted an empty OBJ"); }
         catch (InvalidDataException) {}
         if(!models.CanRedo) throw new InvalidDataException("模型重载失败污染历史。");
         Console.WriteLine("PASS model reimport across instances, local overrides, undo, deduplication and failure rollback");
@@ -207,11 +213,35 @@ static partial class Program
         }
         WriteBuffer(1);
         models.Change("import",JsonSerializer.SerializeToElement(new {path=gltf}),new FlyCamera());
-        _ = models.RefreshLinkedAssets([gltf]);
+        _ = BackgroundRefresh(gltf);
+        var stale = models.PrepareLinkedAssets([bin],true,default,out var files)!.GetAwaiter().GetResult();
+        var oldRevision = models.EditRevision;
         WriteBuffer(2);
-        if (models.RefreshLinkedAssets([bin]).Length!=1 || models.Object.Meshes[0].Vertices[1].Position.X!=2 ||
-            models.RefreshLinkedAssets([bin]).Length!=0)
+        File.SetLastWriteTimeUtc(bin,File.GetLastWriteTimeUtc(bin).AddSeconds(3));
+        try { models.ApplyLinkedAssets(files,true,stale); throw new InvalidDataException("Stale glTF dependencies accepted"); }
+        catch (IOException) { }
+        if (models.EditRevision != oldRevision) throw new InvalidDataException("Stale update modified history");
+        if (BackgroundRefresh(bin).Length!=1 || models.Object.Meshes[0].Vertices[1].Position.X!=2 ||
+            BackgroundRefresh(bin).Length!=0)
             throw new InvalidDataException("glTF 外部缓冲变化没有刷新模型。");
         Console.WriteLine("PASS glTF external buffer update and repeated upload suppression");
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        try
+        {
+            _ = models.PrepareLinkedAssets([gltf],true,cancel.Token,out _)!.GetAwaiter().GetResult();
+            throw new InvalidDataException("Cancelled model request was not dropped");
+        }
+        catch (OperationCanceledException) { }
+        Modeling.ModelImports.Save(models.ProjectRoot,gltf,new(normals:true));
+        if (BackgroundRefresh(gltf,true).Length != 1) throw new InvalidDataException("No cooked GLB update");
+        string runtimeId = models.Object.AssetId;
+        WriteBuffer(1);
+        if (BackgroundRefresh(bin).Length != 1 || models.Object.AssetId != runtimeId ||
+            models.Object.Meshes[0].Vertices[1].Position.X != 1)
+            throw new InvalidDataException("Cooked GLB was not refreshed");
+        models.History(false);
+        if (models.Object.Meshes[0].Vertices[1].Position.X != 2) throw new InvalidDataException("Cooked model undo");
+        Console.WriteLine("PASS background decode, cancellation, stale dependency rejection, cooked update and undo");
     }
 }

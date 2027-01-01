@@ -297,6 +297,7 @@ internal sealed partial class StudioDocument
 
     public void History(bool forward)
     {
+        affected = null;
         var (from, to) = forward ? (redo, undo) : (undo, redo);
         if (from.Count == 0) return;
         var entry = from[^1];
@@ -502,6 +503,12 @@ internal sealed partial class StudioDocument
 
     public (int[] Updated, int[]? Selection)? TryTakeIncrementalIds(string op, JsonElement data)
     {
+        if (op is "undo" or "redo")
+        {
+            if (affected is not { Length: 1 } local) return null;
+            affected = null;
+            return (local, null);
+        }
         if (op is "enabled" or "reset" or "layer")
         {
             var batch = affected;
@@ -551,7 +558,7 @@ internal sealed partial class StudioDocument
     }
 
     public object NodeUpdatedMessage(IReadOnlyList<int> updatedIds, bool reconcile = false, string? message = null,
-        int[]? selectionIds = null, bool background = false, PlayInspector? play = null)
+        int[]? selectionIds = null, bool background = false, PlayInspector? play = null, bool resetSelection = false)
     {
         var references = new ReferenceChoices(play?.Session.Scene ?? Scene,play);
         var updates = updatedIds.Distinct().Where(i => (uint)i < (play?.Count ?? Scene.Objects.Count))
@@ -561,6 +568,7 @@ internal sealed partial class StudioDocument
         return new
         {
             kind = "nodeUpdated",
+            resetSelection,
             id = play is { Selected: >= 0 } ? play.Selected : Selected,
             ids = selectionIds is { Length: > 1 } ? selectionIds : null,
             updates,
@@ -847,6 +855,15 @@ internal sealed partial class StudioDocument
             Selected = targetId;
             return;
         }
+        if (!multiple && op == "layer")
+        {
+            var previous = new LayerState(targetId, ViewId(target), target.Layer, Selected, revision);
+            target.Layer = Number("value");
+            Commit(previous);
+            Selected = targetId;
+            return;
+        }
+        if (!multiple && op == "property" && TryEditField(targetId, target, data)) return;
         GameObject? Parent() => data.TryGetProperty("parent", out var p) && p.GetInt32() >= 0 ? Node(p.GetInt32()) : null;
         var before = Capture(true);
         try
@@ -893,7 +910,6 @@ internal sealed partial class StudioDocument
             }
             switch (op)
             {
-                case "layer": target.Layer = Number("value"); break;
                 case "refreshPrefab": target=UpdatePrefab(target,false,true); break;
                 case "revertPrefab": target=UpdatePrefab(target,false); break;
                 case "create":

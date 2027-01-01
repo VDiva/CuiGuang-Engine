@@ -1,79 +1,29 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using CuiGuang.Core;
-using CuiGuang.Runtime;
 
 namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
     readonly ConditionalWeakTable<GameObject, List<GameObject>> graphicStyles = new();
-    readonly Dictionary<string, AtlasEntry> atlases = new(StringComparer.OrdinalIgnoreCase);
-    sealed record AtlasEntry(TextureMap? Map, long Timestamp, long CheckAt);
-    AssetIndex? atlasIndex;
-    string? atlasRoot;
-    long atlasVersion;
     bool _pointSprites;
+    readonly AtlasCache _atlasCache = new();
 
-    TextureMap? Atlas(string? root, string address)
+    /// <summary>Soft limit on decoded atlas pixels. The current view and its capture
+    /// cameras retain their working set. Unused entries are retired least recently used first.</summary>
+    public long AtlasCacheBudgetBytes
     {
-        if (string.IsNullOrWhiteSpace(address)) return null;
-        if (root != atlasRoot || atlasVersion != Resources.IndexVersion)
+        get => _atlasCache.Budget;
+        set
         {
-            atlases.Clear();
-            atlasIndex = null;
-            atlasRoot = root;
-            atlasVersion = Resources.IndexVersion;
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _atlasCache.Budget = value;
+            _atlasCache.Trim();
         }
-        long now = Environment.TickCount64;
-        if (atlases.TryGetValue(address, out var entry) && now < entry.CheckAt) return entry.Map;
-        long stamp = 0;
-        TextureMap? texture = null;
-        try
-        {
-            byte[] bytes;
-            if (string.IsNullOrWhiteSpace(root))
-            {
-                if (entry != null) return entry.Map;
-                bytes = Resources.Load<byte[]>(address) ?? throw new FileNotFoundException("找不到图集。");
-            }
-            else
-            {
-                atlasIndex ??= new AssetIndex(root);
-                var file = atlasIndex.Find(typeof(byte[]), address, true)!;
-                if (!GameFiles.IsPacked(file.FullName)) stamp = File.GetLastWriteTimeUtc(file.FullName).Ticks;
-                if (entry != null && stamp == entry.Timestamp)
-                {
-                    atlases[address] = entry with { CheckAt = now + 1000 };
-                    return entry.Map;
-                }
-                using var stream = atlasIndex.OpenStream(address);
-                if (stream.Length > 32 * 1024 * 1024) throw new InvalidDataException("图集文件超过 32 MiB。");
-                bytes = new byte[checked((int)stream.Length)];
-                stream.ReadExactly(bytes);
-            }
-            // Light cookies and probe panoramas share the asset index, hot reload and archive cache.
-            if (bytes.AsSpan().StartsWith("#?RADIANCE"u8) || bytes.AsSpan().StartsWith("#?RGBE"u8))
-            {
-                using var hdr = new MemoryStream(bytes,writable:false);
-                texture = RadiancePanorama.Read(hdr,address);
-            }
-            else
-            {
-                var data = ImageDecoder.Decode(bytes, out int width, out int height)
-                    ?? throw new InvalidDataException("请选择有效的 PNG、JPEG、BMP 或 HDR 贴图，尺寸不超过 4096。");
-                texture = new TextureMap(address, width, height, data);
-            }
-        }
-        catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException
-            or UnauthorizedAccessException or InvalidDataException)
-        {
-            if (entry == null || entry.Map != null) Debug.Log($"贴图 {address} · {error.Message}");
-            atlasIndex = null;
-        }
-        atlases[address] = new(texture, stamp, now + 1000);
-        return texture;
     }
+
+    TextureMap? Atlas(string? root, string address) => _atlasCache.Get(address);
 
     void QueueGraphic2D(GameObject owner, Graphic2DComponent graphic, ref int index, string? root)
     {

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
 using Vortice.Direct3D11;
@@ -13,6 +14,8 @@ public sealed partial class Renderer
     public int AnimatedMeshCount { get; private set; }
     public int GpuSkinnedMeshCount { get; private set; }
     public int CachedAnimatedMeshCount => _streams.Count;
+    private int _poseUploads, _instanceUploads;
+    private long _poseUploadBytes;
 
     private readonly Dictionary<(GameObject Owner, int Index), GpuMesh> _streams = new();
     private readonly List<(GameObject Owner, int Index)> _expired = new();
@@ -32,7 +35,7 @@ public sealed partial class Renderer
                 old.BaseColorBgra == mesh.BaseColorBgra && old.TextureWidth == mesh.TextureWidth &&
                 old.TextureHeight == mesh.TextureHeight && old.Material == mesh.Material)
             {
-                stream.StreamPose(_context, mesh);
+                stream.StagePose(mesh);
                 return stream;
             }
             stream.Dispose();
@@ -45,7 +48,11 @@ public sealed partial class Renderer
     {
         foreach (var (key, stream) in _streams)
         {
-            if (_frameNumber - stream.LastUsed <= ResourceEvictionFrames) continue;
+            if (_frameNumber - stream.LastUsed <= ResourceEvictionFrames)
+            {
+                stream.RetireInactive();
+                continue;
+            }
             stream.Dispose();
             _expired.Add(key);
         }
@@ -103,7 +110,7 @@ public sealed partial class Renderer
     {
         bool cutout = false;
         ID3D11ShaderResourceView? texture = null, orm = null;
-        void Submit(in DrawCommand command, int count)
+        void Submit(in DrawCommand command, int count, uint first = 0)
         {
             if (!reflective && cutout != (command.Data.RenderFlags.Y > 0 || command.Data.Motion.W > 0))
             {
@@ -112,7 +119,7 @@ public sealed partial class Renderer
             }
             if (texture != command.Albedo) _context.PSSetShaderResource(1, (texture = command.Albedo)!);
             if (orm != command.Orm) _context.PSSetShaderResource(5, (orm = command.Orm)!);
-            Draw(command, count, single);
+            Draw(command, count, single, firstInstance: first);
         }
         var commands = CollectionsMarshal.AsSpan(draws);
         if (!_instancing || commands.Length < 2)
@@ -136,6 +143,8 @@ public sealed partial class Renderer
             while (i >= 0 && commands[i].Mesh == key.Mesh && ShadowKeyFor(commands[i]).Equals(key));
         }
         bool batch = false;
+        int pageEnd = 0;
+        uint offset = 0;
         for (int i = 0; i < commands.Length; i++)
         {
             int count = _links[i].Count;
@@ -145,8 +154,13 @@ public sealed partial class Renderer
                 batch = count > 1;
                 _context.VSSetShader(batch ? instanced : single);
             }
-            if (batch) UploadInstances(commands, i, count);
-            Submit(commands[i], count);
+            if (batch && i >= pageEnd)
+            {
+                pageEnd = UploadPage(commands, i);
+                offset = 0;
+            }
+            Submit(commands[i], count, batch ? offset : 0);
+            if (batch) offset += (uint)count;
             ShadowDrawCalls++;
         }
     }
@@ -194,6 +208,8 @@ public sealed partial class Renderer
             }
         }
         bool batch = false;
+        int pageEnd = 0;
+        uint offset = 0;
         bool? doubleSided = wireframe ? null : false;
         ID3D11ShaderResourceView? albedo = null, normal = null, orm = null;
         for (int i = 0; i < length; i++)
@@ -213,7 +229,11 @@ public sealed partial class Renderer
             }
             if (batch)
             {
-                UploadInstances(commands, i, count, order);
+                if (i >= pageEnd)
+                {
+                    pageEnd = UploadPage(commands, i, order);
+                    offset = 0;
+                }
                 InstancedObjects += count;
             }
             if (albedo != (draw.Albedo ?? _white)) _context.PSSetShaderResource(1, albedo = draw.Albedo ?? _white);
@@ -222,7 +242,8 @@ public sealed partial class Renderer
             // A split at BatchSize can leave one shared instance on its own.
             // The non-instanced shader takes its pose from the object constants.
             if (!batch && !order.IsEmpty && order[i].Item >= 0) DrawSharedSingle(draw, order[i]);
-            else Draw(draw, count);
+            else Draw(draw, count, firstInstance: batch ? offset : 0);
+            if (batch) offset += (uint)count;
             DrawCalls++;
         }
     }
@@ -296,6 +317,7 @@ public sealed partial class Renderer
 
     private unsafe void UploadConsecutiveInstances(ReadOnlySpan<DrawCommand> draws, int start, int count)
     {
+        _instanceUploads++;
         var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
         try
         {
@@ -309,27 +331,39 @@ public sealed partial class Renderer
         finally { _context.Unmap(_instanceBuffer, 0); }
     }
 
-    private unsafe void UploadInstances(ReadOnlySpan<DrawCommand> draws, int index, int count,
+    // Pack complete batches, in draw order, into the existing dynamic buffer.
+    // Singletons read object constants and never consume a page slot.
+    private unsafe int UploadPage(ReadOnlySpan<DrawCommand> draws, int start,
         ReadOnlySpan<OpaqueEntry> order = default)
     {
+        _instanceUploads++;
+        int end = order.IsEmpty ? draws.Length : order.Length;
         var mapped = _context.Map(_instanceBuffer, 0, MapMode.WriteDiscard);
         try
         {
-            var poses = new Span<Pose>(mapped.DataPointer.ToPointer(), count);
-            for (int i = 0; i < count; i++)
+            var poses = new Span<Pose>(mapped.DataPointer.ToPointer(), BatchSize);
+            int used = 0;
+            for (int head = start; head < end; head++)
             {
-                if (!order.IsEmpty && order[index].Item >= 0)
+                int count = _links[head].Count;
+                if (count < 2) continue;
+                if (used + count > poses.Length) return head;
+                for (int index = head; index >= 0; index = _links[index].Next)
                 {
-                    int item = order[index].Item;
-                    poses[i] = new Pose { World = _bounds[item].World, Normal = _items[item].Normal, Tint = order[index].Tint };
+                    if (!order.IsEmpty && order[index].Item >= 0)
+                    {
+                        int item = order[index].Item;
+                        poses[used++] = new Pose { World = _bounds[item].World, Normal = _items[item].Normal, Tint = order[index].Tint };
+                    }
+                    else
+                    {
+                        ref readonly var draw = ref draws[CommandAt(order, index)];
+                        poses[used++] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
+                    }
                 }
-                else
-                {
-                    ref readonly var draw = ref draws[CommandAt(order, index)];
-                    poses[i] = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
-                }
-                index = _links[index].Next;
+                if (used == poses.Length) return head + 1;
             }
+            return end;
         }
         finally { _context.Unmap(_instanceBuffer, 0); }
     }
@@ -344,28 +378,56 @@ public sealed partial class Renderer
     private sealed partial class GpuMesh
     {
         private IndexSet? _medium, _distant;
-        public readonly SkinStream? Skin;
+        public SkinStream? Skin { get; private set; }
+        private bool _pendingPose;
         public Mesh Source { get; private set; }
         public int Revision { get; private set; }
 
-        public unsafe void StreamPose(ID3D11DeviceContext context, Mesh mesh)
+        // CPU bounds participate in every view. Only materialize the latest pose when
+        // geometry is requested, including shadow-only and reflected draws or Prewarm.
+        public void StagePose(Mesh mesh)
         {
-            if (Skin != null)
-            {
-                Skin.Update(context, mesh.Skin!, out Center, out Extents);
-                Source = mesh;
-                Revision++;
-                return;
-            }
-            var mapped = context.Map(Vertices, 0, MapMode.WriteDiscard);
-            try
-            {
-                mesh.FrameVertices.AsSpan().CopyTo(new Span<Vertex>(mapped.DataPointer.ToPointer(), mesh.VertexCount));
-            }
-            finally { context.Unmap(Vertices, 0); }
             Source = mesh;
             Revision++;
-            UpdateBounds(mesh);
+            _pendingPose = true;
+            if (mesh.Skin is { } pose) SkinStream.Bounds(pose, out Center, out Extents);
+            else UpdateBounds(mesh);
+        }
+
+        private unsafe void UploadPose(ID3D11Device device, ID3D11DeviceContext context, Mesh mesh)
+        {
+            if (mesh.Skin is { } pose)
+            {
+                if (Skin == null)
+                {
+                    var binding = _owner.AcquireBinding(pose);
+                    try { Skin = new SkinStream(device, binding); }
+                    catch { _owner.ReleaseBinding(binding); throw; }
+                    Vertices = binding.Vertices;
+                    Indices = binding.Indices;
+                    HasVertexAlpha = binding.HasVertexAlpha;
+                }
+                Skin.Update(context, pose);
+                _owner._poseUploadBytes += (pose.Bones.Length + 1L) * Unsafe.SizeOf<Matrix4x4>();
+            }
+            else
+            {
+                int bytes = checked(mesh.VertexCount * Unsafe.SizeOf<Vertex>());
+                if (Indices == null)
+                {
+                    var vertices = device.CreateBuffer((uint)bytes, BindFlags.VertexBuffer, ResourceUsage.Dynamic, CpuAccessFlags.Write);
+                    try { Indices = device.CreateBuffer(mesh.Indices, BindFlags.IndexBuffer, ResourceUsage.Immutable); }
+                    catch { vertices.Dispose(); throw; }
+                    Vertices = vertices;
+                    HasVertexAlpha = Array.Exists(mesh.FrameVertices, v => v.Color.W < 1f);
+                }
+                var mapped = context.Map(Vertices, 0, MapMode.WriteDiscard);
+                try { mesh.FrameVertices.AsSpan().CopyTo(new Span<Vertex>(mapped.DataPointer.ToPointer(), mesh.VertexCount)); }
+                finally { context.Unmap(Vertices, 0); }
+                _owner._poseUploadBytes += bytes;
+            }
+            _owner._poseUploads++;
+            _pendingPose = false;
         }
 
         public IndexSet Geometry(int level)
@@ -375,7 +437,8 @@ public sealed partial class Renderer
             var mesh = Source;
             var device = _owner._device;
             LastConventionalUse = _owner._frameNumber;
-            if (Indices == null) UploadStatic(device, mesh);
+            if (_pendingPose) UploadPose(device, _owner._context, mesh);
+            else if (Indices == null) UploadStatic(device, mesh);
             if (level == 0 || IndexCount < 300) return new(Indices, IndexCount);
             var binding = Skin?.Binding;
             var cached = level == 1 ? binding?.Medium ?? _medium : binding?.Distant ?? _distant;

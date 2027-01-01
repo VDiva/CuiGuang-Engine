@@ -14,7 +14,7 @@ public partial class Scene
         uiLayoutRequested = iterationDepth != 0;
         if (uiLayoutRequested) return;
         var viewport = PlaySession.Current?.InputView?.LayoutSize ?? new Vector2(800,600);
-        UiLayout.Rebuild(this, viewport.X, viewport.Y);
+        UiLayout.Ensure(this, viewport.X, viewport.Y);
     }
 }
 
@@ -28,7 +28,9 @@ public static partial class UiLayout
 
     /// <summary>Measure from the leaves and distribute space from the root.
     /// Complete the width pass first so wrapping and grid rows use the final width.</summary>
-    public static void Rebuild(Scene scene, float width, float height)
+    public static void Rebuild(Scene scene, float width, float height) => Ensure(scene, width, height, force:true);
+
+    internal static void Ensure(Scene scene, float width, float height, bool force = false)
     {
         if (!(width > 0 && height > 0) || !float.IsFinite(width + height)) return;
         bool playing = PlaySession.Current?.Scene == scene;
@@ -38,8 +40,6 @@ public static partial class UiLayout
             if (owner.Components.Count == 0 || owner.Get<RectTransformComponent>() is not {} rect ||
                 owner.Parent?.Get<RectTransformComponent>() != null || !owner.ActiveInHierarchy) continue;
             var tree = rect.Layout ??= new Node(rect);
-            if (!tree.Collect(owner, playing, 0)) continue;
-            scene.HasDrivenRects = true;
             var size = new Vector2(width, height);
             var canvas = owner.Get<CanvasComponent>();
             if (canvas != null)
@@ -48,11 +48,16 @@ public static partial class UiLayout
                 size = canvas.RenderMode == RenderMode.WorldSpace
                     ? rect.Authored.SizeDelta : size / CanvasScale(canvas, width, height);
             }
-            for (int axis = 0; axis < 2; axis++)
+            if (!force && tree.Matches(owner, playing, size, canvas))
             {
-                tree.Measure(axis);
-                tree.Arrange(axis, size[axis], canvas != null);
+                scene.HasDrivenRects = true;
+                continue;
             }
+            var profile = playing && PlaySession.Current!.ProfileStep ? PlaySession.Current : null;
+            long stamp = profile != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (!tree.Rebuild(owner, playing, size, canvas, force)) continue;
+            scene.HasDrivenRects = true;
+            profile?.RecordLayout(stamp);
         }
     }
 
@@ -71,16 +76,82 @@ public static partial class UiLayout
         public bool Applied, Playing;
         public RectTransformComponent.Rect Placement;
 
-        public bool Collect(GameObject owner, bool playing, int depth)
+        // Controllers and children are mutable public lists. Validate exact
+        // references and input versions instead of trusting a scene change stamp.
+        Vector2 arrangedSize, pivot;
+        CanvasComponent? arrangedCanvas;
+        bool arranged, invalid;
+        long generation;
+        static long nextGeneration;
+        int groupVersion, fitterVersion, elementVersion, scrollVersion;
+
+        sealed class TextMetrics
         {
-            Playing = playing;
-            Applied = managed = false;
-            size = content = default;
-            Placement = rect.Authored;
-            group = fitter = element = scroll = null;
-            text = null;
-            children.Clear();
-            items.Clear();
+            public Func<HudComponent,float,Vector2>? Measure;
+            public string? Display;
+            public UiTextStyle? Style;
+            public HudKind Kind;
+            public float FontSize, Width = -1;
+            public Vector2 Natural, Wrapped;
+            public bool Matches(HudComponent hud) => Measure == MeasureText && Style == hud.TextStyle() &&
+                Kind == hud.Kind && FontSize == hud.FontSize && Display == hud.DisplayText(PlaySession.Current);
+        }
+        TextMetrics? metrics;
+
+        public void Invalidate() { Applied = false; invalid = true; }
+
+        public bool Rebuild(GameObject owner, bool playing, Vector2 viewport, CanvasComponent? canvas, bool force)
+        {
+            arranged = false;
+            if (!Collect(owner, playing, 0, System.Threading.Interlocked.Increment(ref nextGeneration), force)) return false;
+            for (int axis = 0; axis < 2; axis++)
+            {
+                Measure(axis);
+                Arrange(axis, viewport[axis], canvas != null);
+            }
+            arrangedSize = viewport;
+            arrangedCanvas = canvas;
+            arranged = true;
+            return true;
+        }
+
+        public bool Matches(GameObject owner, bool playing, Vector2 viewport, CanvasComponent? canvas) =>
+            arranged && Playing == playing && arrangedSize == viewport && arrangedCanvas == canvas &&
+            Unchanged(owner, generation, 0);
+
+        bool Unchanged(GameObject owner, long pass, int depth)
+        {
+            if (invalid || generation != pass || pivot != rect.Pivot ||
+                groupVersion != (group?.LayoutVersion ?? 0) || fitterVersion != (fitter?.LayoutVersion ?? 0) ||
+                elementVersion != (element?.LayoutVersion ?? 0) || scrollVersion != (scroll?.LayoutVersion ?? 0))
+                return false;
+            var controls = ControlsFor(owner);
+            if (group != controls.Group || fitter != controls.Fitter || element != controls.Element ||
+                scroll != controls.Scroll || text != controls.Text || metrics != null && !metrics.Matches(text!))
+                return false;
+            if (depth < 256)
+            {
+                int index = 0;
+                for (int i = 0; i < owner.Children.Count; i++)
+                {
+                    var child = owner.Children[i];
+                    if (!child.Enabled || child.Get<RectTransformComponent>() is not {} r) continue;
+                    if (index >= children.Count || r.Layout != children[index] ||
+                        !children[index++].Unchanged(child, pass, depth+1)) return false;
+                }
+                if (index != children.Count) return false;
+            }
+            // Offset is a projection input, independent of item sizes.
+            if (scroll != null && fitter != null && (scroll.FittedContent != content ||
+                Playing && scroll.ScrollOffset != ClampedOffset(scroll.ScrollOffset, content - size))) return false;
+            return true;
+        }
+
+        static (UiControllerComponent? Group, UiControllerComponent? Fitter, UiControllerComponent? Element,
+            UiControllerComponent? Scroll, HudComponent? Text) ControlsFor(GameObject owner)
+        {
+            UiControllerComponent? group = null, fitter = null, element = null, scroll = null;
+            HudComponent? text = null;
             foreach (var component in owner.Components)
             {
                 if (!component.Enabled) continue;
@@ -89,14 +160,31 @@ public static partial class UiLayout
                     if (IsGroup(ui.Kind)) group ??= ui;
                     else if (ui.Kind == UiControllerKind.ContentSizeFitter) fitter = ui;
                     else if (ui.Kind == UiControllerKind.LayoutElement) element = ui;
-                    else if (ui.Kind == UiControllerKind.ScrollView)
-                    {
-                        scroll = ui;
-                        scroll.FittedContent = null;
-                    }
+                    else if (ui.Kind == UiControllerKind.ScrollView) scroll = ui;
                 }
                 else if (component is HudComponent h && h.HasCanvasText()) text ??= h;
             }
+            return (group, fitter, element, scroll, text);
+        }
+
+        bool Collect(GameObject owner, bool playing, int depth, long pass, bool force)
+        {
+            generation = pass;
+            Playing = playing;
+            invalid = arranged = Applied = managed = false;
+            size = content = default;
+            pivot = rect.Pivot;
+            Placement = rect.Authored;
+            children.Clear();
+            items.Clear();
+            var previousText = text;
+            (group, fitter, element, scroll, text) = ControlsFor(owner);
+            if (force || previousText != text || metrics != null && !metrics.Matches(text!)) metrics = null;
+            if (scroll != null) scroll.FittedContent = null;
+            groupVersion = group?.LayoutVersion ?? 0;
+            elementVersion = element?.LayoutVersion ?? 0;
+            fitterVersion = fitter?.LayoutVersion ?? 0;
+            scrollVersion = scroll?.LayoutVersion ?? 0;
             bool active = group != null || fitter != null;
             if (depth >= 256) return active;
             for (int i = 0; i < owner.Children.Count; i++)
@@ -104,7 +192,7 @@ public static partial class UiLayout
                 var child = owner.Children[i];
                 if (!child.Enabled || child.Get<RectTransformComponent>() is not {} r) continue;
                 var node = r.Layout ??= new Node(r);
-                active |= node.Collect(child, playing, depth+1);
+                active |= node.Collect(child, playing, depth+1, pass, force);
                 children.Add(node);
                 if (group == null || node.element?.IgnoreLayout == true) continue;
                 node.managed = true;
@@ -146,7 +234,18 @@ public static partial class UiLayout
             {
                 var inset = text.Kind == HudKind.Button ? new Vector2(24,10) : Vector2.Zero;
                 float width = axis == 0 ? float.PositiveInfinity : Math.Max(1,size.X-inset.X);
-                var measured = MeasureText?.Invoke(text,width) ?? EstimateText(text,width);
+                metrics ??= new TextMetrics
+                {
+                    Display = text.DisplayText(PlaySession.Current), Measure = MeasureText, Style = text.TextStyle(),
+                    Kind = text.Kind, FontSize = text.FontSize,
+                    Natural = MeasureText?.Invoke(text,float.PositiveInfinity) ?? EstimateText(text,float.PositiveInfinity)
+                };
+                if (axis == 1 && metrics.Width != width)
+                {
+                    metrics.Wrapped = MeasureText?.Invoke(text,width) ?? EstimateText(text,width);
+                    metrics.Width = width;
+                }
+                var measured = axis == 0 ? metrics.Natural : metrics.Wrapped;
                 demand = new(inset[axis], measured[axis]+inset[axis], 0);
             }
             else demand = new(0, Math.Max(0,rect.Authored.SizeDelta[axis]), 0);

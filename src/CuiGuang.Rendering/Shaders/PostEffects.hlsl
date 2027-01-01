@@ -9,6 +9,7 @@ cbuffer PostSettings : register(b8)
     float4 PostPreviousLook; // lower LUT weight, velocity samples, motion jitter correction.xy
     float4 PostLensFX, PostShadowsTint, PostMidtonesTint, PostHighlightsTint;
     row_major float4x4 PostCameraMotion;
+    float4 PostShutter; // sample pairs, distance between samples as a fraction of shutter
 };
 Texture2D<float> PostExposure : register(t30);
 Texture2D<float4> Source : register(t31);
@@ -179,10 +180,12 @@ float3 motionBlur(float3 center, float2 uv, float z)
     float3 sum = center;
     float total = 1;
     float tolerance = max(.00001,abs(1-z)*.08);
-    [loop] for (int k=-4;k<=4;k++)
+    // Fewer samples on faster profiles, with the same endpoints and depth gate.
+    int pairs = (int)PostShutter.x;
+    [loop] for (int k=-pairs;k<=pairs;k++)
     {
         if (k == 0) continue;
-        float2 tap = uv+delta*(k*.125);
+        float2 tap = uv+delta*(k*PostShutter.y);
         if(any(tap<0) || any(tap>1)) continue;
         float sampleDepth = Depth.Load(int3(min(tap,1-PostScreen.xy*.5)/PostScreen.xy,0));
         float4 color = Source.SampleLevel(ClampSampler,tap,0);

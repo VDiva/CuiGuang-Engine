@@ -25,6 +25,7 @@ internal sealed class GameAudio : ISampleProvider, IDisposable
     readonly Dictionary<string, CachedClip> wavCache = new(StringComparer.OrdinalIgnoreCase);
     readonly List<string> wavCacheOrder = [];
     long cachedTotalSamples;
+    internal long CachedBytes { get { lock (wavCache) return cachedTotalSamples * sizeof(float); } }
     IWavePlayer? device;
     bool closed;
     volatile bool paused;

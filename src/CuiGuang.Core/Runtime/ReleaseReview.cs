@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using CuiGuang.Core;
 using CuiGuang.Networking;
 
@@ -11,6 +12,54 @@ public sealed record ReleaseReview(string Platform, PackageFile[] Files, string[
     string[] Unreferenced, PackageFile[]? Previous)
 {
     public long Total => Files.Sum(file=>file.Size);
+    public sealed record DuplicateGroup(long BytesPerCopy, string[] Paths)
+    {
+        public long ExtraBytes => BytesPerCopy * (Paths.Length-1);
+    }
+    public DuplicateGroup[] Duplicates { get; init; } = [];
+    public long DuplicateBytes => Duplicates.Sum(g=>g.ExtraBytes);
+    public long LinkedBytes { get; init; }
+
+    // Only scan size collisions. Matching payloads can have different import settings,
+    // addresses or sidecar files, so these are suggestions and never a deletion list.
+    static DuplicateGroup[] FindDuplicates(string root,PackageFile[] files,HashSet<string> notes,CancellationToken token)
+    {
+        var result=new List<DuplicateGroup>();
+        var buffer=new byte[64*1024];
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var group in files.Where(f=>f.Size>0).GroupBy(f=>f.Size).Where(g=>g.Count()>1))
+        {
+            var matches=new Dictionary<string,List<string>>();
+            foreach (var file in group)
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    using var input=RuntimeAssets.OpenStream(root,file.Path);
+                    long length=0;
+                    int read;
+                    while ((read=input.Read(buffer))!=0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        length+=read;
+                        hash.AppendData(buffer,0,read);
+                    }
+                    var key=Convert.ToHexString(hash.GetHashAndReset());
+                    if (length!=file.Size) { notes.Add($"检查期间资源发生变化    {file.Path}"); continue; }
+                    if (!matches.TryGetValue(key,out var names)) matches.Add(key,names=[]);
+                    names.Add(file.Path);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+                {
+                    hash.GetHashAndReset();
+                    notes.Add($"重复内容检查跳过    {file.Path}    {e.Message}");
+                }
+            }
+            foreach (var names in matches.Values.Where(list=>list.Count>1))
+                result.Add(new(group.Key,names.ToArray()));
+        }
+        return result.OrderByDescending(g=>g.ExtraBytes).ToArray();
+    }
     public sealed record OutputTotals(long Bytes,long? Previous);
     public static OutputTotals? LastBuild(string root,string target)
     {
@@ -140,8 +189,13 @@ public sealed record ReleaseReview(string Platform, PackageFile[] Files, string[
                     if(text.Contains(key,StringComparison.Ordinal)) notes.Add($"{Path.GetRelativePath(root,script)}    请核对平台调用 {key}（文本匹配）");
             }
         }
+        var duplicates=root==null ? [] : FindDuplicates(root,files,notes,token);
         return new(target,files,notes.ToArray(),files.Where(f=>!linked.Contains(f.Path) &&
-            Path.GetExtension(f.Path).ToLowerInvariant() is not (".cgs" or ".meta")).Select(f=>f.Path).ToArray(),previous);
+            Path.GetExtension(f.Path).ToLowerInvariant() is not (".cgs" or ".meta")).Select(f=>f.Path).ToArray(),previous)
+        {
+            Duplicates=duplicates,
+            LinkedBytes=files.Where(f=>linked.Contains(f.Path)).Sum(f=>f.Size)
+        };
     }
 
     public string Report()
@@ -168,6 +222,14 @@ public sealed record ReleaseReview(string Platform, PackageFile[] Files, string[
             s.AppendLine($"{group.Key}    {group.Count()} 个    {Size(group.Sum(f=>f.Size))}");
         s.AppendLine().AppendLine("体积最大的十个资源");
         foreach(var f in Files.Take(10)) s.AppendLine($"{Size(f.Size)}    {f.Path}");
+        s.AppendLine().AppendLine($"静态引用指向的资源合计    {Size(LinkedBytes)}（按路径去重）");
+        s.AppendLine($"重复内容    {Duplicates.Length} 组    多余副本原始体积 {Size(DuplicateBytes)}");
+        if (Duplicates.Length>0) s.AppendLine("合并前请核对资源标识、脚本路径和导入设置。检查不会修改资源。");
+        foreach (var g in Duplicates)
+        {
+            s.AppendLine($"每份 {Size(g.BytesPerCopy)}    {g.Paths.Length} 份    可核查 {Size(g.ExtraBytes)}");
+            foreach (string path in g.Paths) s.AppendLine("    "+path);
+        }
         s.AppendLine().AppendLine($"未找到静态引用    {Unreferenced.Length} 个（可能由脚本加载或为间接引用，仍会打包）");
         foreach(var path in Unreferenced) s.AppendLine(path);
         s.AppendLine().AppendLine("完整资源清单");

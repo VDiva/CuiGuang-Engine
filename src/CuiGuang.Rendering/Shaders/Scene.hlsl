@@ -59,6 +59,7 @@ cbuffer ObjectData : register(b1)
     float4 SurfaceGlow;   // rim strength, exponent, pulse, independent emission map
     float4 CoatParams, ScatterParams, DetailParams, GlassParams, RimParams, DisplayParams, LayerMaps;
     float4 UvFlags;
+    uint InstanceOffset; // first pose of this draw in the shared write-discard page
 };
 Texture2D<float4> EmissionMap : register(t28);
 // Mirrors ToonMaterialKind. Zero selects the unmodified generic path.
@@ -577,12 +578,12 @@ ShadowVertex VSFarShadow(Vertex v)
 
 ShadowVertex VSShadowBatch(Vertex v, uint id : SV_InstanceID)
 {
-    return shadowVertex(v,Instances[id].World,LightViewProjection);
+    return shadowVertex(v,Instances[InstanceOffset + id].World,LightViewProjection);
 }
 
 ShadowVertex VSFarShadowBatch(Vertex v, uint id : SV_InstanceID)
 {
-    return shadowVertex(v,Instances[id].World,FarLightViewProjection);
+    return shadowVertex(v,Instances[InstanceOffset + id].World,FarLightViewProjection);
 }
 
 // CG_GRAPH_PROGRAM
@@ -639,6 +640,7 @@ Surface vertexSurface(Vertex v, float4x4 world, float4x4 normal, float4 instance
 Surface VSMain(Vertex v, uint vertexId : SV_VertexID) { return vertexSurface(v,World,NormalMatrix,Tint,vertexId); }
 Surface VSBatch(Vertex v, uint id : SV_InstanceID, uint vertexId : SV_VertexID)
 {
+    id += InstanceOffset;
     return vertexSurface(v,Instances[id].World,Instances[id].Normal,Instances[id].Tint,vertexId);
 }
 

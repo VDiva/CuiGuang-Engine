@@ -19,9 +19,10 @@
       <Code Type="Class" Language="cs" Source="$(MSBuildProjectDirectory)/ShaderLibrary.cs" />
     </Task>
   </UsingTask>
-  <Target Name="CompileShaderLibrary" Inputs="@(EmbeddedResource);ShaderLibrary.cs;$(MSBuildProjectFullPath)"
+  <Target Name="CompileShaderLibrary" Inputs="@(EmbeddedResource);ShaderLibrary.cs;$(MSBuildProjectFullPath);$(SystemRoot)\System32\d3dcompiler_47.dll"
           Outputs="$(IntermediateOutputPath)shaders.bin" DependsOnTargets="PrepareForBuild">
-    <CompileCuiGuangShaders DirectoryPath="$(MSBuildProjectDirectory)/Shaders" Destination="$(IntermediateOutputPath)shaders.bin" />
+    <CompileCuiGuangShaders DirectoryPath="$(MSBuildProjectDirectory)/Shaders" Destination="$(IntermediateOutputPath)shaders.bin"
+                           CacheDirectory="$(BaseIntermediateOutputPath)shader-cache" />
   </Target>
   <Target Name="IncludeShaderLibrary" BeforeTargets="AssignTargetPaths"
           Condition="'$(PrecompileShaders)'=='true' and '$(DesignTimeBuild)'!='true'" DependsOnTargets="CompileShaderLibrary">

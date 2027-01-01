@@ -12,6 +12,8 @@ static class CrowdTests
     public static void Run()
     {
         CheckIndex();
+        CheckBatch();
+        CheckNavMeshScratch();
         var reference = Simulate(false);
         Check(reference.SequenceEqual(Simulate(true)), "Crowd changed an agent trajectory");
         Console.WriteLine("PASS  Crowd grid / live transforms / ordered steering / scene edits");
@@ -80,6 +82,72 @@ static class CrowdTests
     sealed class Edit(Action change) : Component
     {
         public override void Update(GameObject owner, float dt) => change();
+    }
+
+    static void CheckBatch()
+    {
+        var scene = new Scene();
+        var wall = new GameObject("wall") { Position = new(0,.5f,4) };
+        var goal = new GameObject("goal") { Position = new(0,0,10) };
+        var other = new GameObject("other") { Position = new(0,0,12) };
+        NavAgentComponent Walker()
+        {
+            var actor = new GameObject("agent");
+            scene.Objects.Add(actor);
+            return actor.Add(new NavAgentComponent { Target = "goal", CrowdAvoidance = false, Speed = 0 });
+        }
+        var direct = Walker();
+        var edit = new GameObject("block");
+        scene.Objects.Add(edit);
+        edit.Add(new Edit(() =>
+        {
+            // Same number of objects, and no structure notifications.
+            wall.Components.Add(new ColliderComponent { Static = true, Size = new(3,1,1) });
+            other.Name = "goal";
+        }));
+        var detour = Walker();
+        var remove = new GameObject("unblock");
+        scene.Objects.Add(remove);
+        remove.Add(new Edit(() => wall.Components.Clear()));
+        var after = Walker();
+        scene.Objects.AddRange([wall, other, goal]);
+        using var game = new PlaySession(scene) { ProfileStep = true };
+        game.Start();
+        game.Step(1f/60);
+        Check(direct.CurrentPath is [var before] && before == goal.Position, "Wrong original target");
+        Check(detour.CurrentPath.Count > 1 && detour.CurrentPath.Any(p => Math.Abs(p.X) > 1.5f), "Missed inserted obstacle");
+        Check(after.CurrentPath is [var end] && end == other.Position, "Failed to clear obstacle or honor duplicate names");
+        Check(game.LastStepTimes is { navPlans: 3, navExpanded: >0 }, "Missing plan counters");
+        var initial = after.CurrentPath;
+        other.Position = new(2,0,13);
+        game.Step(1f/60);
+        Check(after.CurrentPath is [var moved] && moved == other.Position && initial[0] == new Vector3(0,0,12),
+            "Moving target or previously published path changed");
+        game.Step(1f/60);
+        Check(game.LastStepTimes.navPlans == 0, "Stale planning counters");
+    }
+
+    static void CheckNavMeshScratch()
+    {
+        var mesh = new RuntimeNavMesh();
+        mesh.AddNode(Vector3.Zero);
+        mesh.AddNode(new(0,3,0));
+        mesh.AddNode(new(2,3,0));
+        mesh.AddEdge(0,1,NavLinkKind.Lift);
+        mesh.AddEdge(1,2);
+        var expected = mesh.FindPath(mesh.Nodes[0], mesh.Nodes[2]);
+        Check(expected.Length > 0, "Missing lift path");
+        bool Nested(int from, NavEdge edge)
+        {
+            Check(mesh.FindNodePath(2,0).SequenceEqual([2,1,0]), "Nested route failed");
+            return true;
+        }
+        var result = mesh.FindPath(mesh.Nodes[0], mesh.Nodes[2], out int expanded, permit:Nested);
+        Check(expanded == 3 && result.SequenceEqual(expected), "Nested query damaged a live path");
+        mesh.BlockedNodes.Add(1);
+        Check(mesh.FindPath(mesh.Nodes[0], mesh.Nodes[2]).Length == 0, "Reused stale route through blocked node");
+        mesh.BlockedNodes.Clear();
+        Check(mesh.FindPath(mesh.Nodes[0], mesh.Nodes[2]).SequenceEqual(expected), "Failed to restore lift path");
     }
 
     // Outside Scene.Update a direct agent update uses the original ordered, full scan.

@@ -16,18 +16,19 @@ static partial class Program
 {
     static readonly object replyLock = new();
 
-    static void Reply(object data, ulong? reqId = null)
+    static string EncodeReply(object data, ulong? reqId)
     {
-        string line;
         if (reqId is { } id && JsonSerializer.SerializeToNode(data) is JsonObject obj)
         {
             obj["reqId"] = id;
-            line = obj.ToJsonString();
+            return obj.ToJsonString();
         }
-        else
-        {
-            line = JsonSerializer.Serialize(data);
-        }
+        return JsonSerializer.Serialize(data);
+    }
+
+    static void Reply(object data, ulong? reqId = null)
+    {
+        string line = EncodeReply(data,reqId);
         lock (replyLock)
         {
             Console.Out.WriteLine(line);
@@ -59,6 +60,11 @@ static partial class Program
             Modeling.ModelInspection.Check();
             Modeling.ModelInspectorWorker.Check();
             return 0;
+        }
+        if (args is ["--scene-performance", var sceneFile])
+        {
+            try { Reply(StudioDocument.InspectFile(sceneFile)); return 0; }
+            catch (Exception ex) { Reply(new {ok=false,message=ex.GetBaseException().Message}); return 1; }
         }
         if (args is ["--review-game", var projectPath, var targetName])
         {
@@ -120,6 +126,7 @@ static partial class Program
             GpuiShaders.Build(source, output);
             return 0;
         }
+        if (args is ["--edit-bench"]) return BenchmarkEditReplies();
         if (args is ["--check-document", var folder]) return CheckDocument(folder);
         if (args is ["--check-selection", var selectionFolder]) return CheckSelectionEdits(selectionFolder);
         if (args is ["--check-workspaces", var scenes]) return CheckWorkspaces(scenes);
@@ -151,9 +158,11 @@ static partial class Program
                     int batch = 0;
                     do
                     {
+                        double begin=studio.Profiling ? studio.Clock : -1;
                         if (line.Mcp is { } request)
                         {
                             request.Execute(studio.Mcp, line.Received);
+                            if (begin>=0) studio.ProfileCommand("MCP",begin);
                             continue;
                         }
                         ulong? reqId = null;
@@ -163,6 +172,7 @@ static partial class Program
                             if (message.RootElement.TryGetProperty("reqId", out var idNode) && idNode.TryGetUInt64(out var parsedId))
                                 reqId = parsedId;
                             studio.Handle(message.RootElement, line.Received, reqId);
+                            if (begin>=0) studio.ProfileCommand(message.RootElement.GetProperty("op").GetString()??"?",begin);
                             if (message.RootElement.GetProperty("op").ValueEquals("dialog")) mcp.Refresh();
                         }
                         catch (Exception e) { Reply(new { kind = "error", message = e.GetBaseException().Message }, reqId); }

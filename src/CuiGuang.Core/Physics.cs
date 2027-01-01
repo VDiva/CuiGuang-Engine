@@ -653,7 +653,7 @@ public sealed partial class Physics : IDisposable
 /// Runtime navigation agent supporting multi-level 3D <see cref="RuntimeNavMesh"/> pathing
 /// and upgraded 8-way diagonal A* with string-pulling path smoothing and crowd separation.
 /// </summary>
-public sealed class NavAgentComponent : GameComponent
+public sealed partial class NavAgentComponent : GameComponent
 {
     public string Target { get; set; } = "玩家";
     public float Speed { get; set; } = 2;
@@ -717,7 +717,7 @@ public sealed class NavAgentComponent : GameComponent
     {
         if (PlaySession.Current is not { } game) return;
         if (owner.Get<LogicAssetsComponent>()?.Agent?.ControlsMotion == true) return;
-        if (game.Find(Target) is not { ActiveInHierarchy: true } target) return;
+        if (game.Scene.AgentTarget(game, Target) is not { ActiveInHierarchy: true } target) return;
         AdvanceTo(game, owner, target, target.WorldPosition, dt, Speed);
     }
 
@@ -745,12 +745,25 @@ public sealed class NavAgentComponent : GameComponent
         }
         if (route == null || needsPlan)
         {
-            route = use3DNav
-                ? PlanOnNavMesh(owner.WorldPosition, goal)
-                : Plan(game.Scene, owner, target, goal);
-            pathView = route.ToArray();
+            long stamp = game.ProfileStep ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            int expanded = 0;
+            route ??= new();
+            route.Clear();
+            if (use3DNav)
+            {
+                pathView = NavMesh!.FindPath(owner.WorldPosition, goal, out expanded);
+                foreach (var point in pathView) route.Enqueue(point);
+            }
+            else
+            {
+                var candidates = game.Scene.NavigationCandidates();
+                if (candidates.Count == 0) route.Enqueue(goal);
+                else expanded = (game.Scene.NavigationSearch ??= new()).Plan(this, candidates, owner, target, goal, route);
+                pathView = route.ToArray();
+            }
             plannedGoal = goal;
             wait = route.Count == 0 ? .45f : 1.25f;
+            if (stamp != 0) game.RecordPlan(stamp, expanded);
         }
 
         float budget = Math.Max(0, speed) * dt;
@@ -785,160 +798,4 @@ public sealed class NavAgentComponent : GameComponent
         }
     }
 
-    Queue<Vector3> PlanOnNavMesh(Vector3 start, Vector3 goal)
-    {
-        var pts = NavMesh!.FindPath(start, goal);
-        return pts.Length == 0 ? new Queue<Vector3>() : new Queue<Vector3>(pts);
-    }
-
-    readonly record struct Block(float Left, float Right, float Back, float Front)
-    {
-        public bool Cuts(Vector3 a, Vector3 b)
-        {
-            if (Math.Max(a.X, b.X) <= Left || Math.Min(a.X, b.X) >= Right ||
-                Math.Max(a.Z, b.Z) <= Back || Math.Min(a.Z, b.Z) >= Front) return false;
-            if (a.X == b.X || a.Z == b.Z) return true;
-            float x0 = (Left - a.X) / (b.X - a.X), x1 = (Right - a.X) / (b.X - a.X);
-            float z0 = (Back - a.Z) / (b.Z - a.Z), z1 = (Front - a.Z) / (b.Z - a.Z);
-            return Math.Max(Math.Min(x0, x1), Math.Min(z0, z1)) < Math.Min(Math.Max(x0, x1), Math.Max(z0, z1));
-        }
-    }
-
-    Queue<Vector3> Plan(Scene scene, GameObject agent, GameObject? target, Vector3 goal)
-    {
-        var start = agent.WorldPosition;
-        float cell = Math.Clamp(CellSize, .15f, 5);
-        float radius = Math.Max(0, Radius);
-        float feet = start.Y, head = start.Y + Math.Max(.2f, radius * 2);
-        if (agent.Get<ColliderComponent>() is { } agentCollider)
-        {
-            var body = Physics.Bounds.From(agent, agentCollider);
-            feet = body.Center.Y - body.Half.Y; head = body.Center.Y + body.Half.Y;
-        }
-        var obstacles = new List<Block>();
-        const float eps = 1e-4f;
-        foreach (var obj in scene.Objects)
-        {
-            if (obj == agent || obj == target || obj.Components.Count == 0 || !obj.ActiveInHierarchy ||
-                obj.Get<ColliderComponent>() is not { Trigger: false } collider ||
-                (!collider.Static && obj.Get<RigidBodyComponent>() != null)) continue;
-            var b = Physics.Bounds.From(obj, collider);
-            float top = b.Center.Y + b.Half.Y;
-            if (top <= feet + .05f || b.Center.Y - b.Half.Y >= head) continue;
-            if (top <= start.Y + .05f && Math.Abs(start.X - b.Center.X) < b.Half.X &&
-                Math.Abs(start.Z - b.Center.Z) < b.Half.Z) continue;
-            var half = b.Half + new Vector3(radius + eps);
-            obstacles.Add(new(b.Center.X - half.X, b.Center.X + half.X, b.Center.Z - half.Z, b.Center.Z + half.Z));
-        }
-
-        if (!obstacles.Any(block => block.Cuts(start, goal))) return new Queue<Vector3>([goal]);
-
-        Dictionary<int, List<Block>>? bands = null;
-        var wide = new List<Block>();
-        int Band(float z) => (int)Math.Clamp(MathF.Floor((z - start.Z) / (cell * 4)), -100000, 100000);
-        if (obstacles.Count > 64)
-        {
-            bands = new();
-            foreach (var block in obstacles)
-            {
-                int low = Band(block.Back), high = Band(block.Front);
-                if (high - low > 16) { wide.Add(block); continue; }
-                for (int row = low; row <= high; row++)
-                {
-                    if (!bands.TryGetValue(row, out var rowBlocks)) bands[row] = rowBlocks = [];
-                    rowBlocks.Add(block);
-                }
-            }
-        }
-
-        bool Clear(Vector3 a, Vector3 b)
-        {
-            foreach (var block in bands == null ? obstacles : wide)
-                if (block.Cuts(a, b)) return false;
-            if (bands != null)
-            {
-                int first = Band(a.Z), last = Band(b.Z);
-                for (int i = Math.Min(first, last); i <= Math.Max(first, last); i++)
-                    if (bands.TryGetValue(i, out var row))
-                        foreach (var block in row)
-                            if (block.Cuts(a, b)) return false;
-            }
-            return true;
-        }
-
-        // 8-way diagonal A* with octile heuristic and corner-cutting prevention.
-        var open = new PriorityQueue<(int x, int z), float>();
-        var cost = new Dictionary<(int, int), float> { [default] = 0f };
-        var from = new Dictionary<(int, int), (int, int)>();
-        var closed = new HashSet<(int, int)>();
-        Vector3 Pos((int x, int z) p) => start + new Vector3(p.x * cell, 0, p.z * cell);
-        open.Enqueue(default, 0f);
-
-        const float DiagCost = 1.41421356f;
-        ReadOnlySpan<(int dx, int dz, float stepCost)> offsets =
-        [
-            (1, 0, 1f), (-1, 0, 1f), (0, 1, 1f), (0, -1, 1f),
-            (1, 1, DiagCost), (1, -1, DiagCost), (-1, 1, DiagCost), (-1, -1, DiagCost)
-        ];
-
-        while (open.TryDequeue(out var p, out _) && cost.Count < 4096)
-        {
-            if (!closed.Add(p)) continue;
-            var here = Pos(p);
-            float remaining = Vector3.Distance(here, goal);
-            if (remaining <= StopDistance || (remaining < .9f * cell && Clear(here, goal)))
-            {
-                var raw = new List<Vector3>();
-                for (var cur = p; cur != default; cur = from[cur]) raw.Add(Pos(cur));
-                raw.Reverse();
-                if (remaining > StopDistance) raw.Add(goal);
-                if (SmoothPath && raw.Count > 1) raw = SmoothGridPath(start, raw, Clear);
-                return new Queue<Vector3>(raw);
-            }
-
-            float curCost = cost[p];
-            foreach (var (dx, dz, stepCost) in offsets)
-            {
-                var next = (p.x + dx, p.z + dz);
-                float tentative = curCost + stepCost;
-                if (cost.TryGetValue(next, out float known) && known <= tentative) continue;
-                var point = Pos(next);
-                if (!Clear(here, point)) continue;
-                // Prevent diagonal corner cutting around tight obstacles.
-                if (dx != 0 && dz != 0)
-                {
-                    var cornerX = Pos((p.x + dx, p.z));
-                    var cornerZ = Pos((p.x, p.z + dz));
-                    if (!Clear(here, cornerX) || !Clear(here, cornerZ)) continue;
-                }
-                cost[next] = tentative;
-                from[next] = p;
-                open.Enqueue(next, tentative + Vector3.Distance(point, goal) / cell);
-            }
-        }
-        return new();
-    }
-
-    static List<Vector3> SmoothGridPath(Vector3 start, List<Vector3> raw, Func<Vector3, Vector3, bool> clear)
-    {
-        var smoothed = new List<Vector3>(raw.Count);
-        var anchor = start;
-        int i = 0;
-        while (i < raw.Count)
-        {
-            int farthest = i;
-            for (int j = raw.Count - 1; j > i; j--)
-            {
-                if (clear(anchor, raw[j]))
-                {
-                    farthest = j;
-                    break;
-                }
-            }
-            smoothed.Add(raw[farthest]);
-            anchor = raw[farthest];
-            i = farthest + 1;
-        }
-        return smoothed;
-    }
 }

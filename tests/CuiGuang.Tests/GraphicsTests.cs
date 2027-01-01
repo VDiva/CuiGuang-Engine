@@ -228,7 +228,7 @@ internal static class GraphicsTests
         Require(scene.Reparent(child, parent, false), "Parent mesh for render world");
         var frame = View(new(0, 0, 4));
         var first = renderer.Render(scene, frame).ToArray();
-        Require(renderer.RenderStats == new RenderEcsStats(2, 2, 2, 2, 1), "Initial render component columns");
+        Require(renderer.RenderStats is (2, 2, 2, 2, 1) { InstanceUploads: 1 }, "Initial render component columns");
         Require(renderer.Render(scene, frame).SequenceEqual(first) &&
             renderer.RenderStats is { TransformUpdates: 0, NormalUpdates: 0 }, "Reuse stationary transforms");
         parent.Position = new(-.75f, 0, 0);

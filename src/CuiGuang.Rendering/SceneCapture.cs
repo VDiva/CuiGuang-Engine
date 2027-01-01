@@ -15,6 +15,7 @@ public sealed partial class Renderer
     private Renderer(Renderer owner)
     {
         _captureOnly = true;
+        _atlasCache = owner._atlasCache;
         _device = owner._device;
         _context = owner._context;
         DeviceName = owner.DeviceName;
@@ -188,6 +189,11 @@ public sealed partial class Renderer
             {
                 _context.ClearState();
                 BindViewState();
+                if (_recording is { } q)
+                {
+                    _context.End(q.CaptureEnd);
+                    q.Captured = true;
+                }
             }
         }
     }
@@ -220,6 +226,7 @@ public sealed partial class Renderer
         if (!resized && _frameNumber-t.Last<Math.Clamp(settings.UpdateInterval,1,600) &&
             frame.Time!=0 && (frame.Time>t.LastTime || frame.Time==t.LastTime && t.LastView==viewMatrix) &&
             t.LastMask==mask && t.LastShadows==shadows && t.LastProjection==projection && t.LastPipeline==asset) return;
+        if (!switched && _recording is { } q) _context.End(q.CaptureStart);
         switched=true;
         _context.ClearState();
         var renderer=t.Camera ??= new Renderer(this);

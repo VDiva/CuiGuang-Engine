@@ -70,6 +70,7 @@ fn load(path: &Path) -> Result<Capture, String> {
         || capture.selected.is_some_and(|i| i >= n)
         || capture.scene.len() > 4096
         || capture.scene.contains(char::is_control)
+        || p.configuration.as_ref().is_some_and(|s| s.len() > 4096)
         || p.timeline
             .windows(2)
             .any(|frames| frames[0].id >= frames[1].id)
@@ -87,9 +88,20 @@ fn load(path: &Path) -> Result<Capture, String> {
                 f.step.physics,
                 f.step.animation,
                 f.step.components,
+                f.step.detail.nav_ms,
+                f.step.detail.layout_ms,
+                f.step.detail.blueprint_ms,
+                f.step.detail.blueprint_hot_ms,
+                f.extra.commands,
+                f.extra.longest,
+                f.extra.auxiliary,
+                f.extra.untracked,
+                f.extra.callback_ms,
             ]
             .into_iter()
             .all(valid)
+                || f.extra.command.as_ref().is_some_and(|s| s.len() > 256)
+                || f.step.detail.blueprint_hot_node.as_ref().is_some_and(|s| s.len() > 4096)
         })
     {
         return Err("帧快照的版本、帧号或耗时无效。".into());
@@ -181,11 +193,15 @@ impl Studio {
     }
 
     pub fn open_profile(&mut self, cx: &mut Context<Self>) {
+        self.pick_profile(false,cx);
+    }
+
+    pub fn pick_profile(&mut self, compare:bool,cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开帧快照 (.cgprofile)".into()),
+            prompt: Some(if compare {"选择对比基线 (.cgprofile)"} else {"打开帧快照 (.cgprofile)"}.into()),
         });
         let document = self.doc.path.clone();
         cx.spawn(async move |this, cx| {
@@ -210,7 +226,12 @@ impl Studio {
                     return;
                 }
                 match result {
+                    Ok(capture) if compare => {
+                        s.session.perf.compare=Some(performance::Baseline{scene:capture.scene,data:capture.data});
+                    }
                     Ok(capture) => {
+                        s.session.perf.armed=None;
+                        s.session.perf.inspection=None;
                         s.viewport.post(json!({"op":"profile","value":false}));
                         s.log(format!(
                             "正在回看 {}  ·  共 {} 帧",
@@ -266,6 +287,17 @@ mod tests {
         session.close_review();
         let mut previous = session.profile.take().unwrap();
         assert_eq!(previous.selected, Some(1));
+        let baseline = performance::Baseline {
+            scene: "小岛".to_owned(),
+            data: load(&path).unwrap().data,
+        };
+        previous.p95 = 38.;
+        assert!(previous.compare_text("小岛", &baseline).contains("P95 -3.00 ms"));
+        assert!(previous.compare_text("小镇", &baseline).contains("场景或配置不同"));
+        previous.timeline[0].extra.commands = -1.;
+        std::fs::write(&path, encode(&previous, "x").unwrap()).unwrap();
+        assert!(load(&path).is_err());
+        previous.timeline[0].extra.commands = 0.;
         previous.selected = Some(5);
         std::fs::write(&path, encode(&previous, "x").unwrap()).unwrap();
         assert!(load(&path).is_err());

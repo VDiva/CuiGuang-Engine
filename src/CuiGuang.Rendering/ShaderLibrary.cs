@@ -8,6 +8,8 @@ using System.Collections.Concurrent;
 using Vortice.D3DCompiler;
 #else
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Build.Framework;
 #endif
@@ -92,6 +94,9 @@ namespace CuiGuang.Rendering
     {
         [Required] public string DirectoryPath {get;set;}
         [Required] public string Destination {get;set;}
+        public string CacheDirectory {get;set;}
+        const uint OptimizationLevel3 = 1u << 15;
+        int reused;
 
         [DllImport("d3dcompiler_47.dll",ExactSpelling=true,CharSet=CharSet.Ansi)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -113,10 +118,9 @@ namespace CuiGuang.Rendering
 
         static byte[] Compile(string asset,string entry,byte[] source)
         {
-            const uint optimizationLevel3 = 1u << 15;
             IntPtr code,errors;
             int hr = D3DCompile(source,(UIntPtr)source.Length,ShaderLibrary.Resource(asset),IntPtr.Zero,IntPtr.Zero,
-                entry,ShaderLibrary.Target(entry),optimizationLevel3,0,out code,out errors);
+                entry,ShaderLibrary.Target(entry),OptimizationLevel3,0,out code,out errors);
             try
             {
                 if (hr < 0) throw new InvalidDataException(asset + "." + entry + ": " +
@@ -130,19 +134,91 @@ namespace CuiGuang.Rendering
             }
         }
 
+        // Keep just the newest result for each variant. Never trust a partial or stale
+        // cache record, and never make the cache a prerequisite for a successful build.
+        byte[] GetOrCompile(string key,string asset,string entry,byte[] source,string fingerprint)
+        {
+            if (CacheDirectory == null) return Compile(asset,entry,source);
+            string path = Path.Combine(CacheDirectory,key+".bin");
+            using (var hash = SHA256.Create())
+            {
+                var input = hash.ComputeHash(Encoding.UTF8.GetBytes(
+                    fingerprint+"|"+ShaderLibrary.Resource(asset)+"|"+entry+"|"+ShaderLibrary.Target(entry)));
+                try
+                {
+                    var file = new FileInfo(path);
+                    if (file.Exists && file.Length > 64 && file.Length <= 32*1024*1024)
+                    using (var reader = new BinaryReader(File.OpenRead(path)))
+                    {
+                        if (input.SequenceEqual(reader.ReadBytes(32)))
+                        {
+                            byte[] digest = reader.ReadBytes(32);
+                            byte[] bytes = reader.ReadBytes((int)reader.BaseStream.Length-64);
+                            if (bytes.Length>0 && digest.SequenceEqual(hash.ComputeHash(bytes)))
+                            {
+                                Interlocked.Increment(ref reused);
+                                return bytes;
+                            }
+                        }
+                    }
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException) {}
+                var code = Compile(asset,entry,source);
+                string tmp = path+"."+Guid.NewGuid().ToString("N")+".tmp";
+                try
+                {
+                    using (var writer = new BinaryWriter(File.Create(tmp)))
+                    {
+                        writer.Write(input);
+                        writer.Write(hash.ComputeHash(code));
+                        writer.Write(code);
+                    }
+                    if (File.Exists(path)) File.Replace(tmp,path,null);
+                    else File.Move(tmp,path);
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                    try { File.Delete(tmp); }
+                    catch (Exception ignored) when (ignored is IOException || ignored is UnauthorizedAccessException) {}
+                }
+                return code;
+            }
+        }
+
         public override bool Execute()
         {
             // The large scene permutations can take longer than another edit.
             // Never give older bytecode a timestamp newer than its inputs.
             var started = DateTime.UtcNow;
+            string compiler = "";
+            if (!String.IsNullOrEmpty(CacheDirectory))
+            {
+                try
+                {
+                    Directory.CreateDirectory(CacheDirectory);
+                    using (var stream=File.OpenRead(Path.Combine(Environment.SystemDirectory,"d3dcompiler_47.dll")))
+                    using (var hash=SHA256.Create())
+                        compiler=BitConverter.ToString(hash.ComputeHash(stream))+"|"+OptimizationLevel3;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                    CacheDirectory=null;
+                }
+            }
+            else CacheDirectory=null;
             var jobs = new SortedDictionary<string,Func<byte[]>>(StringComparer.Ordinal);
             Func<string,string> read = name => File.ReadAllText(Path.Combine(DirectoryPath,name+".hlsl"));
             Action<string,string,uint,string> add = (asset,mode,samples,entries) =>
             {
                 byte[] source = Encoding.UTF8.GetBytes(ShaderLibrary.Source(asset,mode,samples,read));
+                string fingerprint;
+                using (var hash = SHA256.Create()) fingerprint=compiler+"|"+BitConverter.ToString(hash.ComputeHash(source));
                 foreach (string entry in entries.Split(' '))
                     if (ShaderLibrary.SampleVariant(asset,samples,entry)==samples)
-                        jobs.Add(ShaderLibrary.Key(asset,mode,samples,entry),()=>Compile(asset,entry,source));
+                    {
+                        string key=ShaderLibrary.Key(asset,mode,samples,entry);
+                        jobs.Add(key,()=>GetOrCompile(key,asset,entry,source,fingerprint));
+                    }
             };
             foreach (string mode in new[]{"Standard","GoldenHour","Moonlight","Studio"})
             foreach (uint samples in new[]{1u,4u})
@@ -188,6 +264,8 @@ namespace CuiGuang.Rendering
                 output.Write(bytes);
             }
             File.SetLastWriteTimeUtc(Destination,started);
+            Log.LogMessage(MessageImportance.High,"Shader library: {0} reused, {1} compiled in {2:F2}s",
+                reused,keys.Length-reused,(DateTime.UtcNow-started).TotalSeconds);
             return true;
         }
     }

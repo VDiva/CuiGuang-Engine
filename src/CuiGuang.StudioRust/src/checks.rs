@@ -24,7 +24,6 @@ pub fn asset_target_probe(
 #[cfg(not(any(debug_assertions, feature = "test-probes")))]
 pub use asset_target_probe as asset_clear_probe;
 
-#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn slider_probe(
     studio: &Studio,
     component: &str,
@@ -37,18 +36,6 @@ pub fn slider_probe(
         .then(|| cx.weak_entity())
 }
 
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn slider_probe(
-    _studio: &Studio,
-    _component: &str,
-    _property: &str,
-    _cx: &Context<Studio>,
-) -> Option<gpui::WeakEntity<Studio>> {
-    None
-}
-
-#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn picker_probe(studio: &Studio, cx: &Context<Studio>) -> Option<gpui::WeakEntity<Studio>> {
     studio
         .check
@@ -57,13 +44,6 @@ pub fn picker_probe(studio: &Studio, cx: &Context<Studio>) -> Option<gpui::WeakE
         .then(|| cx.weak_entity())
 }
 
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn picker_probe(_studio: &Studio, _cx: &Context<Studio>) -> Option<gpui::WeakEntity<Studio>> {
-    None
-}
-
-#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn anchor_probe(
     studio: &Studio,
     x: usize,
@@ -74,21 +54,8 @@ pub fn anchor_probe(
         .then(|| cx.weak_entity())
 }
 
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn anchor_probe(
-    _studio: &Studio,
-    _x: usize,
-    _y: usize,
-    _cx: &Context<Studio>,
-) -> Option<gpui::WeakEntity<Studio>> {
-    None
-}
-
 // Exercise normal GPUI hit testing, input dispatch and the document command
-// after the control's measured geometry is available. Confined to debug or
-// `test-probes` builds running --check-editor.
-#[cfg(any(debug_assertions, feature = "test-probes"))]
+// after the control's measured geometry is available. Only --check-editor can enter these stages.
 pub fn drag_slider(entity: gpui::WeakEntity<Studio>, bounds: Bounds<Pixels>, window: &mut Window) {
     use gpui::{MouseDownEvent, MouseUpEvent, PlatformInput};
     window.on_next_frame(move |window, cx| {
@@ -138,7 +105,6 @@ pub fn drag_slider(entity: gpui::WeakEntity<Studio>, bounds: Bounds<Pixels>, win
 }
 
 // Exercise the popup's actual hitboxes before continuing the script attachment check.
-#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn check_picker(entity: gpui::WeakEntity<Studio>, search: Bounds<Pixels>, window: &mut Window) {
     use gpui::{MouseDownEvent, MouseUpEvent, PlatformInput};
     window.on_next_frame(move |window, cx| {
@@ -187,7 +153,6 @@ pub fn check_picker(entity: gpui::WeakEntity<Studio>, search: Bounds<Pixels>, wi
 }
 
 // Run against the actual anchor button after it has been laid out.
-#[cfg(any(debug_assertions, feature = "test-probes"))]
 pub fn align_top_right(
     entity: gpui::WeakEntity<Studio>,
     cell: Bounds<Pixels>,
@@ -234,31 +199,10 @@ pub fn align_top_right(
     });
 }
 
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn drag_slider(_entity: gpui::WeakEntity<Studio>, _bounds: Bounds<Pixels>, _window: &mut Window) {}
-
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn check_picker(
-    _entity: gpui::WeakEntity<Studio>,
-    _search: Bounds<Pixels>,
-    _window: &mut Window,
-) {
-}
-
-#[cfg(not(any(debug_assertions, feature = "test-probes")))]
-#[inline(always)]
-pub fn align_top_right(
-    _entity: gpui::WeakEntity<Studio>,
-    _cell: Bounds<Pixels>,
-    _window: &mut Window,
-) {
-}
-
 pub struct Check {
     pub folder: PathBuf,
     pub stage: usize,
+    pub since: std::time::Instant,
     pub expected: Option<Transform>,
     pub peak_rows: usize,
     pub editor: bool,
@@ -322,12 +266,12 @@ impl Studio {
                 assert!(self.doc.undo && self.doc.dirty);
                 self.request(json!({"op":"undo"}));
             }
-            (2, "changed") => {
+            (2, "nodeUpdated") if !self.session.busy => {
                 assert_eq!(Some(self.doc.nodes[id].state), test.expected);
                 assert!(self.doc.redo);
                 self.request(json!({"op":"redo"}));
             }
-            (3, "changed") => {
+            (3, "nodeUpdated") if !self.session.busy => {
                 test.expected.as_mut().unwrap().values[0] += 0.75;
                 assert_eq!(Some(self.doc.nodes[id].state), test.expected);
                 self.save_copy(file, false);
@@ -1135,6 +1079,15 @@ impl Studio {
             }
             (29, "loaded") => {
                 assert_eq!(count, test.original_count);
+                self.request(json!({"op":"scenePerformance"}));
+                stage = 270;
+            }
+            (270, "scenePerformance") => {
+                let inspection = self.session.perf.inspection.take().unwrap();
+                assert!(!inspection.summary.is_empty());
+                for item in inspection.findings {
+                    assert_eq!(self.doc.nodes[item.id].view_key, item.key);
+                }
                 self.live = true;
                 self.viewport.post(json!({"op":"live","value":true}));
                 if test.editor {
@@ -1190,6 +1143,13 @@ impl Studio {
                     let profile = self.session.profile.as_ref().unwrap();
                     assert_eq!(profile.samples.len(), profile.timeline.len());
                     assert!(profile.timeline.windows(2).all(|p| p[0].id < p[1].id));
+                    assert!(profile.memory.is_some() && profile.configuration.is_some());
+                    let detailed = profile.write_frames(true).unwrap();
+                    let capture = std::fs::read_to_string(&detailed).unwrap();
+                    assert_eq!(capture.lines().count(), profile.timeline.len() + 1);
+                    assert!(capture.lines().all(|l| l.split(',').count() == 47));
+                    std::fs::write(test.folder.join("details.csv"), capture).unwrap();
+                    std::fs::remove_file(detailed).unwrap();
                     let csv = profile.save_frames().unwrap();
                     let capture = std::fs::read_to_string(&csv).unwrap();
                     assert_eq!(capture.lines().count(), profile.timeline.len() + 1);
@@ -1197,6 +1157,7 @@ impl Studio {
                     std::fs::write(test.folder.join("frames.csv"), capture).unwrap();
                     std::fs::remove_file(csv).unwrap();
                     report.push_str("\nFrame numbers, CPU breakdown and per-frame CSV export passed.");
+                    report.push_str("\nScene performance inspection, memory snapshot and 47-column CSV passed.");
                     report.push_str("\nPlay-mode input release, component edit, visibility, paused transform, activation and stop restore passed.");
                     report.push_str("\nPersistent scene grouping, runtime inspector and document restoration passed.");
                     report.push_str("\nViewport toolbar, split outliner, full-width drawer and default layout restore passed.");
@@ -1225,6 +1186,19 @@ impl Studio {
                 return;
             }
             _ => stage = test.stage,
+        }
+        if stage != test.stage {
+            use std::io::Write;
+            let elapsed = test.since.elapsed().as_secs_f64() * 1000.;
+            if let Ok(mut log) = std::fs::OpenOptions::new()
+                .append(true).create(true).open(test.folder.join("stages.csv"))
+            {
+                if test.stage == 0 {
+                    let _ = writeln!(log, "stage,message,elapsed_ms,next_stage");
+                }
+                let _ = writeln!(log, "{},{kind},{elapsed:.3},{stage}", test.stage);
+            }
+            test.since = std::time::Instant::now();
         }
         test.stage = stage;
         self.check = Some(test);

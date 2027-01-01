@@ -30,6 +30,12 @@ pub struct TreeRow {
 pub struct Tree {
     pub rows: Vec<TreeRow>,
     expanded: HashSet<PathBuf>,
+    // Navigation can change the set of rows without changing any files.
+    // Directory snapshots and disclosure hints live until a watcher batch,
+    // manual refresh or column mode change invalidates them.
+    directories: HashMap<PathBuf, std::rc::Rc<[Entry]>>,
+    branches: HashMap<PathBuf, bool>,
+    cached_one_column: bool,
     // Positions in the unfiltered directory / index, or in rows for the single tree.
     pub expanded_models: HashMap<PathBuf, usize>,
     pub reveal: std::cell::Cell<Option<usize>>,
@@ -59,6 +65,9 @@ impl Default for Tree {
         Self {
             rows: Vec::new(),
             expanded: HashSet::new(),
+            directories: HashMap::new(),
+            branches: HashMap::new(),
+            cached_one_column: false,
             expanded_models: HashMap::new(),
             reveal: Default::default(),
             scroll: UniformListScrollHandle::new(),
@@ -99,24 +108,25 @@ impl Tree {
 
     fn push_folder(&mut self, path: PathBuf, depth: usize, files: &mut Vec<Entry>) {
         let open = self.expanded.contains(&path);
-        let children = if open {
-            Browser::read_entries(&path, !self.one_column)
-        } else {
-            Vec::new()
-        };
+        let children = open.then(|| {
+            self.directories
+                .entry(path.clone())
+                .or_insert_with(|| Browser::read_entries(&path, !self.one_column).into())
+                .clone()
+        });
         // Only probe for the first visible child of a closed folder. Never
         // walk its descendants just to display a disclosure triangle.
-        let branch = if open {
+        let branch = if let Some(children) = self.directories.get(&path) {
             !children.is_empty()
         } else {
-            fs::read_dir(&path)
+            *self.branches.entry(path.clone()).or_insert_with(|| fs::read_dir(&path)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .any(|item| {
                     (self.one_column || item.file_type().is_ok_and(|t| t.is_dir()))
                         && visible(&item, &item.file_name().to_string_lossy())
-                })
+                }))
         };
         self.rows.push(TreeRow {
             path,
@@ -125,9 +135,9 @@ impl Tree {
             expanded: open && branch,
             file: None,
         });
-        for child in children {
+        for child in children.as_deref().unwrap_or_default() {
             if child.icon == "folder" {
-                self.push_folder(child.path, depth + 1, files);
+                self.push_folder(child.path.clone(), depth + 1, files);
             } else {
                 self.rows.push(TreeRow {
                     path: child.path.clone(),
@@ -136,7 +146,7 @@ impl Tree {
                     expanded: false,
                     file: Some(files.len()),
                 });
-                files.push(child);
+                files.push(child.clone());
             }
         }
     }
@@ -254,6 +264,11 @@ impl Browser {
     }
 
     pub fn go(&mut self, path: PathBuf) {
+        self.clear_cache();
+        self.navigate(path);
+    }
+
+    pub fn navigate(&mut self, path: PathBuf) {
         self.shortcuts.folder_selected = false;
         self.tree.expanded_models.clear();
         self.scroll = UniformListScrollHandle::new();
@@ -270,28 +285,48 @@ impl Browser {
         {
             self.tree.expanded.insert(dir.to_path_buf());
         }
-        self.refresh();
+        self.rebuild_tree(true);
         self.reveal_path(&self.folder);
     }
 
     pub fn refresh(&mut self) {
+        self.clear_cache();
+        self.rebuild_tree(true);
+    }
+
+    fn clear_cache(&mut self) {
+        self.tree.directories.clear();
+        self.tree.branches.clear();
         *self.tree.hits.get_mut() = None;
         self.tree.restore_selection = None;
         self.tree.indexing = None;
         self.tree.index = None;
         self.tree.delta = None;
+    }
+
+    pub fn rebuild_tree(&mut self, mut read_folder: bool) {
+        if self.tree.one_column != self.tree.cached_one_column {
+            self.tree.directories.clear();
+            self.tree.branches.clear();
+            self.tree.cached_one_column = self.tree.one_column;
+            read_folder = true;
+        }
         while self.folder != self.root
             && self.folder.starts_with(&self.root)
             && !self.folder.is_dir()
         {
             self.folder.pop();
             self.shortcuts.folder_selected = false;
+            read_folder = true;
         }
-        self.files = if self.tree.one_column {
-            Vec::new()
-        } else {
-            Self::read_entries(&self.folder, false)
-        };
+        if self.tree.one_column {
+            self.files.clear();
+        } else if read_folder {
+            self.files = Self::read_entries(&self.folder, false);
+        }
+        if self.filter.is_empty() && (self.tree.one_column || read_folder) {
+            *self.tree.hits.get_mut() = None;
+        }
         self.tree.rows.clear();
         self.tree.reveal.set(None);
         self.tree.push_folder(self.root.clone(), 0, &mut self.files);
@@ -342,15 +377,35 @@ impl Browser {
     }
 
     pub fn refresh_changed(&mut self, paths: &[PathBuf]) {
-        // Use an incremental scan for ordinary file changes. A watcher
-        // overflow, a bulk import or overlapping scans get a fresh snapshot.
-        let delta = if !self.filter.is_empty() && paths.len() <= 64 && !paths.contains(&self.root) {
-            self.tree.index.take().map(|index| (index, paths.to_vec()))
-        } else {
-            None
+        if paths.is_empty() || paths.contains(&self.root) {
+            self.refresh(); // FileSystemWatcher overflow
+            return;
+        }
+        let changed: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+        let parents: HashSet<_> = changed.iter().filter_map(|p| p.parent()).collect();
+        let dirty = |dir: &Path| {
+            parents.contains(dir) || dir.ancestors().any(|p| changed.contains(p))
         };
-        self.refresh();
-        self.tree.delta = delta;
+        self.tree.directories.retain(|p, _| !dirty(p));
+        self.tree.branches.retain(|p, _| !dirty(p));
+        // Searching may be closed when files arrive. Coalesce batches until
+        // the next search instead of discarding an already-built index.
+        self.tree.indexing = None;
+        self.tree.restore_selection = None;
+        if let Some(index) = self.tree.index.take() {
+            self.tree.delta = Some((index, paths.to_vec()));
+        } else if let Some((_, pending)) = &mut self.tree.delta {
+            pending.extend_from_slice(paths);
+            if pending.len() > 65_536 {
+                // A long inactive session should not retain an unbounded
+                // event log. Fall back to a fresh background snapshot.
+                self.tree.delta = None;
+            }
+        }
+        if !self.filter.is_empty() {
+            *self.tree.hits.get_mut() = None;
+        }
+        self.rebuild_tree(dirty(&self.folder));
     }
 
     fn build_index(root: PathBuf, delta: Option<(Vec<Entry>, Vec<PathBuf>)>) -> Vec<Entry> {
@@ -382,9 +437,10 @@ impl Browser {
                 .collect();
             // Most updates touch a single file. Avoid walking and hashing
             // every ancestor of every entry unless a directory was moved.
-            let removed_folders = changed.intersection(&folders).collect::<Vec<_>>();
+            let removed_folders = changed.intersection(&folders).map(PathBuf::as_path).collect::<HashSet<_>>();
             prior.retain(|e| {
-                !changed.contains(&e.path) && !removed_folders.iter().any(|p| e.path.starts_with(p))
+                !changed.contains(&e.path) && (removed_folders.is_empty() ||
+                    !e.path.ancestors().any(|p| removed_folders.contains(p)))
             });
             result = prior;
             for parent in parents {

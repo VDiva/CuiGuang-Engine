@@ -702,6 +702,7 @@ public partial class Scene
         finally
         {
             iterationDepth--;
+            EndNavigationBatch();
             if (iterationDepth == 0)
             {
                 updatingCrowd = false;
@@ -718,6 +719,12 @@ public partial class Scene
         // User components can also edit the public object and component lists
         // directly, bypassing structural notifications. Never cache across them.
         updatingCrowd = component is NavAgentComponent or LogicAssetsComponent;
+        if (component is NavAgentComponent && iterationDepth == 1) shareNavigation = true;
+        // ScriptComponent is only the record here. ScriptRuntime dispatches
+        // actual script updates before and after Scene.Update.
+        else if (shareNavigation && component is not (ColliderComponent or MeshRendererComponent or
+                 RigidBodyComponent or ScriptComponent or LodGroupComponent))
+            EndNavigationBatch();
         if (!updatingCrowd && crowd is { Ready: true } &&
             (component is VisualLogicComponent || component.GetType().Assembly != typeof(Scene).Assembly))
             crowd.Clear();

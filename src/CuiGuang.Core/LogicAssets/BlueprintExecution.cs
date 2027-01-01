@@ -182,6 +182,7 @@ internal sealed class BlueprintExecution
         (Last,LastEdge)=stack.Pop();
         calculated.Clear();
         Detail="";
+        long started = Play.ProfileStep ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try
         {
             if (--budget<0) throw new InvalidDataException("事件执行次数超过 4096 次。");
@@ -254,6 +255,7 @@ internal sealed class BlueprintExecution
                 (parent.Results??=[])[scope.Caller]=scope.Return;
                 scope=parent;
             }
+            if (started != 0) Play.RecordBlueprintNode(started, Owner.Name, Last);
             if (!failed && stack.Count==0 && Wait<=0) completed?.Invoke(scope.Return);
         }
     }

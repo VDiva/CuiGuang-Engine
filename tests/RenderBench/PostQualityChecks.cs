@@ -88,6 +88,10 @@ internal static class PostQualityChecks
                 var clear = Draw(frame);
                 local.Bloom = 1;
                 Check(!Draw(frame).SequenceEqual(clear),"Bloom pyramid failed");
+                float scatter = local.BloomScatter;
+                local.BloomScatter = 0;
+                Check(!Draw(frame).SequenceEqual(clear) && gpu.BloomLevels == 1,"Zero-scatter extraction");
+                local.BloomScatter = scatter;
                 local.AutoExposure = true;
                 local.MinExposure = local.MaxExposure = -3;
                 local.Fxaa = true;
@@ -134,6 +138,17 @@ internal static class PostQualityChecks
                 Check(!blur.SequenceEqual(still),"Motion blur failed during a camera pan");
                 local.MotionBlur = 0;
                 Check(Draw(pan).SequenceEqual(still),"Motion blur was retained after stopping");
+                foreach (var mode in new[] { RenderPerformance.Balanced, RenderPerformance.Performance })
+                {
+                    local.MotionBlur = 1;
+                    var pipe = new RenderPipelineAsset { PerformanceMode = mode };
+                    Draw(frame with { Pipeline = pipe });
+                    var moving = Draw(pan with { Pipeline = pipe });
+                    var settled = Draw(pan with { Pipeline = pipe });
+                    local.MotionBlur = 0;
+                    Check(!moving.SequenceEqual(settled) && settled.SequenceEqual(Draw(pan with { Pipeline = pipe })),
+                        $"{mode} motion blur during and after a camera pan");
+                }
                 cube.MaterialSlots.Remove(0);
                 CheckRigidMotion(gpu,stripes);
                 Console.WriteLine($"PASS camera motion blur, film grain, chromatic aberration and tonal ranges, {gpu.DeviceName}");

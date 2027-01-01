@@ -11,7 +11,8 @@ public sealed partial class Renderer
     public readonly record struct GpuTiming(int Frame, double Shadows, double Opaque, double Transparent,
         double Post, double Overlay)
     {
-        public double Total => Shadows + Opaque + Transparent + Post + Overlay;
+        public double Total => Captures + Shadows + Opaque + Transparent + Post + Overlay;
+        public double Captures { get; init; }
         // Breakdown of Opaque. Preserve the original totals and deconstruction.
         public double SceneSetupAndReflections { get; init; }
         public double Geometry { get; init; }
@@ -50,12 +51,16 @@ public sealed partial class Renderer
     {
         public readonly ID3D11Query Frequency;
         public readonly ID3D11Query ParticleStart,ParticleEnd;
+        public readonly ID3D11Query CaptureStart, CaptureEnd;
+        public bool Captured;
         public bool Particles;
         public readonly ID3D11Query[] Marks = new ID3D11Query[9];
         public int Frame;
         public TimestampSet(Renderer owner)
         {
             Frequency = owner.Own(owner._device.CreateQuery(QueryType.TimestampDisjoint, QueryFlags.None));
+            CaptureStart = owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
+            CaptureEnd = owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
             ParticleStart=owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
             ParticleEnd=owner.Own(owner._device.CreateQuery(QueryType.Timestamp, QueryFlags.None));
             for (int i = 0; i < Marks.Length; i++)
@@ -93,6 +98,13 @@ public sealed partial class Renderer
                     if (i > 0 && ticks[i] < ticks[i - 1]) ordered = false;
                 }
                 double scale = 1000d / clock.Frequency;
+                double captures = 0;
+                if (q.Captured)
+                {
+                    if (!TryReadQuery(q.CaptureStart, out ulong first) || !TryReadQuery(q.CaptureEnd, out ulong last)) return;
+                    if (first > last || last > ticks[0]) ordered = false;
+                    else captures = (last - first) * scale;
+                }
                 LastParticleGpuMs=q.Particles && TryReadQuery(q.ParticleStart,out ulong start) &&
                     TryReadQuery(q.ParticleEnd,out ulong end) && end>=start ? (end-start)*scale : null;
                 if (ordered && q.Frame > 0)
@@ -101,6 +113,7 @@ public sealed partial class Renderer
                         (ticks[5] - ticks[1]) * scale, (ticks[6] - ticks[5]) * scale,
                         (ticks[7] - ticks[6]) * scale, (ticks[8] - ticks[7]) * scale)
                     {
+                        Captures = captures,
                         SceneSetupAndReflections = (ticks[2] - ticks[1]) * scale,
                         Geometry = (ticks[3] - ticks[2]) * scale,
                         DeferredLighting = (ticks[4] - ticks[3]) * scale,
@@ -139,10 +152,11 @@ public sealed partial class Renderer
             _gpuUnavailable = true;
             return;
         }
-        _recording.Frame = _frameNumber;
+        // Secondary views are drawn before the main PrepareDraws increments the ID.
+        _recording.Frame = _frameNumber + 1;
+        _recording.Captured = false;
         _recording.Particles=false;
         _context.Begin(_recording.Frequency);
-        MarkGpu(0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

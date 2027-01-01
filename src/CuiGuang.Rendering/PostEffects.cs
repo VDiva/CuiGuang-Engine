@@ -19,6 +19,8 @@ public sealed partial class Renderer
         public Vector4 PreviousLook;
         public Vector4 LensFX, ShadowsTint, MidtonesTint, HighlightsTint;
         public Matrix4x4 CameraMotion;
+        // Optional suffix consumed only by the standalone post shader.
+        public Vector4 Shutter;
     }
 
     sealed record PostTarget(int Width, int Height, ID3D11RenderTargetView Target, ID3D11ShaderResourceView Input);
@@ -31,6 +33,7 @@ public sealed partial class Renderer
     PostSettings _post;
     bool _finishPost, _canUsePost, _temporal, _wasTemporal, _wasMetering;
     bool _fallbackFxaa;
+    public int BloomLevels { get; private set; }
     float _previousTime, _frameDelta;
     object? _viewKey;
     long _cameraIdentity;
@@ -64,6 +67,7 @@ public sealed partial class Renderer
     Matrix4x4 PreparePostVolumes(Scene scene, RenderFrame frame, RenderPipelineAsset asset, Matrix4x4 vp)
     {
         _volumes.Clear();
+        BloomLevels = 0;
         _canUsePost = asset.PostProcessing && frame.ViewMode == SceneViewMode.Lit && frame.Time >= -5 && !frame.Wireframe &&
             Array.Exists(_graph!.Steps, static step => step.Op == RenderGraph.Operation.PostProcess);
         float temporal = 0;
@@ -99,12 +103,19 @@ public sealed partial class Renderer
         _previousDirection = direction;
         _viewKey = scene.ViewHistoryKey;
         _cameraIdentity = identity;
+        int pairs = asset.PerformanceMode switch
+        {
+            RenderPerformance.Performance => 2,
+            RenderPerformance.Balanced => 3,
+            _ => 4
+        };
         _post = new()
         {
             Meter = new(-4,4,2,0), Filter = new(1,1,1,0), Glow = new(1,1,1,1),
             Controls = new(.6f,0,0,0), Screen = new(1f/_width,1f/_height,1,0),
             ShadowsTint = Vector4.One, MidtonesTint = Vector4.One, HighlightsTint = Vector4.One,
-            LensFX = new(0,0,0,MathF.Floor(frame.Time*60) % 4096), CameraMotion = Matrix4x4.Identity
+            LensFX = new(0,0,0,MathF.Floor(frame.Time*60) % 4096), CameraMotion = Matrix4x4.Identity,
+            Shutter = new(pairs, .5f / pairs, 0, 0)
         };
         // Track camera motion before applying TAA jitter. A static camera may
         // still require shutter blur once moving instances are collected.
@@ -231,23 +242,31 @@ public sealed partial class Renderer
 
     ID3D11ShaderResourceView BloomPyramid(ID3D11ShaderResourceView source)
     {
-        if (_downsample.Count == 0)
+        // Keep the first 2x2 extraction and threshold identical in every mode.
+        // Trim only the widest halo levels. A mode change can reuse the same
+        // viewport size, so grow the targets lazily and run just the active prefix.
+        int limit = _graph!.Asset.PerformanceMode switch
         {
-            int w = _width, h = _height;
-            for (int i=0; i<5; i++)
-            {
-                w = (w+1)/2;
-                h = (h+1)/2;
-                _downsample.Add(NewPostTarget(w,h));
-                if (w <= 2 || h <= 2 || i == 4) break;
-                _upsample.Add(NewPostTarget(w,h));
-            }
+            RenderPerformance.Performance => 3,
+            RenderPerformance.Balanced => 4,
+            _ => 5
+        };
+        if (_post.Controls.X == 0) limit = 1;
+        int w = _width, h = _height;
+        for (int i=0; i<limit; i++)
+        {
+            w = (w+1)/2;
+            h = (h+1)/2;
+            if (_downsample.Count <= i) _downsample.Add(NewPostTarget(w,h));
+            BloomLevels = i+1;
+            if (w <= 2 || h <= 2 || BloomLevels == limit) break;
+            if (_upsample.Count <= i) _upsample.Add(NewPostTarget(w,h));
         }
         RunPost(_downsample[0],_bloomShader ??= PostShader("PSBloom"),source);
-        for (int i=1; i<_downsample.Count; i++)
+        for (int i=1; i<BloomLevels; i++)
             RunPost(_downsample[i],_reduceShader ??= PostShader("PSReduce"),_downsample[i-1].Input);
-        var result = _downsample[^1].Input;
-        for (int i=_upsample.Count-1; i>=0; i--)
+        var result = _downsample[BloomLevels-1].Input;
+        for (int i=BloomLevels-2; i>=0; i--)
         {
             RunPost(_upsample[i],_upsampleShader ??= PostShader("PSUpsample"),_downsample[i].Input,result);
             result = _upsample[i].Input;

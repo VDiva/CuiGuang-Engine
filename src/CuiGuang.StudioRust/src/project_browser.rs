@@ -95,7 +95,7 @@ impl Studio {
         self.select_asset(None);
         let a = &mut self.session.assets;
         a.embedded = false;
-        a.go(path);
+        a.navigate(path);
     }
 
     fn fold_directory(&mut self, path: &Path) {
@@ -103,7 +103,11 @@ impl Studio {
         a.tree.toggle(path);
         // Rebuilding a single-column tree can shift every subsequent file
         // index. Keep selection by path, including when the file disappears.
-        self.refresh_assets();
+        let selected = self.selected_file().map(|e| e.path.clone());
+        let a = &mut self.session.assets;
+        a.rebuild_tree(false);
+        self.session.selected_asset =
+            selected.and_then(|p| a.entries().iter().position(|e| e.path == p));
     }
 
     fn asset_matches(&self) -> std::rc::Rc<[usize]> {
@@ -253,7 +257,7 @@ impl Studio {
         if a.folder != a.root { a.shortcuts.visit(a.folder.clone()); }
         if toggle {
             a.tree.toggle(&a.folder);
-            a.refresh();
+            a.rebuild_tree(true);
         } else if !a.tree.one_column {
             a.read_current_directory();
         }

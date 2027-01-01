@@ -85,6 +85,7 @@ internal sealed class AssetIndex
     readonly Lazy<Dictionary<string,List<Candidate>>> aliases;
     readonly Entry[] entries;
     readonly string? root;
+    internal string? Root => root;
 
     internal AssetIndex(string? projectRoot,bool scriptsOnly = false)
     {

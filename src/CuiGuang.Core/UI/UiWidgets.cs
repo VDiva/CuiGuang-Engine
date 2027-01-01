@@ -124,44 +124,54 @@ public sealed partial class HudComponent
 
 public sealed class UiControllerComponent : GameComponent
 {
-    public UiControllerKind Kind { get; set; }
+    // Scrolling changes the projection only. Content/fit and child constraints
+    // affect the measured geometry and must invalidate the cached layout.
+    internal int LayoutVersion { get; private set; }
+    void SetLayout<T>(ref T storage, T value) where T : struct
+    {
+        if (EqualityComparer<T>.Default.Equals(storage, value)) return;
+        storage = value;
+        LayoutVersion++;
+    }
+
+    public UiControllerKind Kind { get; set => SetLayout(ref field, value); }
     public string? FirstSelected { get; set; }
     public bool Navigation { get; set; } = true;
     public bool IgnoreReversedGraphics { get; set; } = true;
     public int DragThreshold { get; set; } = 10;
     public float RepeatDelay { get; set; } = .5f;
     public float ActionsPerSecond { get; set; } = 10;
-    public Vector2 Spacing { get; set; }
-    public Vector2 CellSize { get; set; } = new(100,100);
-    public Vector4 Padding { get; set; }
-    public int Columns { get; set; }
-    public bool ChildForceExpandWidth { get; set; } = true;
-    public bool ChildForceExpandHeight { get; set; } = true;
+    public Vector2 Spacing { get; set => SetLayout(ref field, value); }
+    public Vector2 CellSize { get; set => SetLayout(ref field, value); } = new(100,100);
+    public Vector4 Padding { get; set => SetLayout(ref field, value); }
+    public int Columns { get; set => SetLayout(ref field, value); }
+    public bool ChildForceExpandWidth { get; set => SetLayout(ref field, value); } = true;
+    public bool ChildForceExpandHeight { get; set => SetLayout(ref field, value); } = true;
     public bool BlocksRaycasts { get; set; } = true;
     public bool Interactable { get; set; } = true;
     public float Alpha { get; set; } = 1;
     // ScrollView measures its content from the top left, in canvas units.
-    public bool Horizontal { get; set; }
-    public bool Vertical { get; set; } = true;
-    public Vector2 ContentSize { get; set; } = new(0,400);
+    public bool Horizontal { get; set => SetLayout(ref field, value); }
+    public bool Vertical { get; set => SetLayout(ref field, value); } = true;
+    public Vector2 ContentSize { get; set => SetLayout(ref field, value); } = new(0,400);
     public Vector2 ScrollOffset { get; set; }
     public float ScrollSensitivity { get; set; } = 40;
-    public UiTextAlignment ChildAlignment { get; set; } = UiTextAlignment.TopLeft;
-    public bool ReverseArrangement { get; set; }
-    public bool ChildControlWidth { get; set; } = true;
-    public bool ChildControlHeight { get; set; } = true;
-    public int Rows { get; set; }
-    public UiGridAxis StartAxis { get; set; }
-    public UiGridCorner StartCorner { get; set; }
-    public UiFitMode HorizontalFit { get; set; } = UiFitMode.PreferredSize;
-    public UiFitMode VerticalFit { get; set; } = UiFitMode.PreferredSize;
-    public bool IgnoreLayout { get; set; }
-    public float MinWidth { get; set; } = -1;
-    public float MinHeight { get; set; } = -1;
-    public float PreferredWidth { get; set; } = -1;
-    public float PreferredHeight { get; set; } = -1;
-    public float FlexibleWidth { get; set; } = -1;
-    public float FlexibleHeight { get; set; } = -1;
+    public UiTextAlignment ChildAlignment { get; set => SetLayout(ref field, value); } = UiTextAlignment.TopLeft;
+    public bool ReverseArrangement { get; set => SetLayout(ref field, value); }
+    public bool ChildControlWidth { get; set => SetLayout(ref field, value); } = true;
+    public bool ChildControlHeight { get; set => SetLayout(ref field, value); } = true;
+    public int Rows { get; set => SetLayout(ref field, value); }
+    public UiGridAxis StartAxis { get; set => SetLayout(ref field, value); }
+    public UiGridCorner StartCorner { get; set => SetLayout(ref field, value); }
+    public UiFitMode HorizontalFit { get; set => SetLayout(ref field, value); } = UiFitMode.PreferredSize;
+    public UiFitMode VerticalFit { get; set => SetLayout(ref field, value); } = UiFitMode.PreferredSize;
+    public bool IgnoreLayout { get; set => SetLayout(ref field, value); }
+    public float MinWidth { get; set => SetLayout(ref field, value); } = -1;
+    public float MinHeight { get; set => SetLayout(ref field, value); } = -1;
+    public float PreferredWidth { get; set => SetLayout(ref field, value); } = -1;
+    public float PreferredHeight { get; set => SetLayout(ref field, value); } = -1;
+    public float FlexibleWidth { get; set => SetLayout(ref field, value); } = -1;
+    public float FlexibleHeight { get; set => SetLayout(ref field, value); } = -1;
 
     internal Vector2? FittedContent;
     public override void ResetRuntimeState() => FittedContent = null;

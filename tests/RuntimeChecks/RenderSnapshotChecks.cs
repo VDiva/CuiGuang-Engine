@@ -31,11 +31,14 @@ static class RenderSnapshotChecks
         }
         owner.Components = [new RotateComponent(), .. visible];
         var original = new TextureMap("orm", 1, 1, [10, 20, 30, 255]);
+        var finish = new MaterialFinish(ClearCoat:.7f, CoatRoughness:.25f, Sheen:.4f, Anisotropy:-.3f,
+            Subsurface:.2f, HeightScale:.02f, Wetness:.3f, Snow:.1f, Height:original with { Name = "height" })
+            { FiberScatter = .6f };
         var graph = new SurfaceGraph { Nodes = [new() { Id = 1 }], TintOutput = true, Output = 1, MetallicInput = 1 };
         var material = owner.MaterialSlots[0] = graph.BuildSlot(new()
         {
             Surface = new() { Model = SurfaceModel.Stone }, AlphaMode = MaterialAlphaMode.Mask, AlphaCutoff = .2f,
-            Toon = new(ToonMaterialKind.Metal, Step: .7f),
+            Toon = new(ToonMaterialKind.Metal, Step: .7f), Finish = finish,
             DoubleSided = false, Tiling = new(2), Offset = new(.1f), NormalStrength = .6f, Orm = original,
             Albedo = original with { Name = "color" }, Normal = original with { Name = "normal" }
         });
@@ -54,12 +57,14 @@ static class RenderSnapshotChecks
 
         collider.Bounce = .1f;
         material.Tint = null;
-        check(((ColliderComponent)components[1]).Bounce == .7f && slot.Tint != null, "snapshot isolates live edits");
+        material.Finish = null;
+        check(((ColliderComponent)components[1]).Bounce == .7f && slot.Tint != null &&
+            slot.Finish == finish && ReferenceEquals(slot.Finish.Height, finish.Height), "snapshot isolates live edits");
         slot.Roughness = .99f;
         owner.Components = [lod, collider, new ColliderComponent { Bounce = .3f }];
         shot.Capture(scene);
         check(copy.Components is [LodGroupComponent, ColliderComponent { Bounce: .1f }, ColliderComponent { Bounce: .3f }]
-            && slot.Tint == null && slot.Roughness == material.Roughness && slot.Roughness != .99f,
+            && slot.Tint == null && slot.Finish == null && slot.Roughness == material.Roughness && slot.Roughness != .99f,
             "same-length component replacement, duplicate types and mutable slot refresh");
         owner.Components = [renderer];
         owner.MaterialSlots = new() { [2] = material };
@@ -123,19 +128,23 @@ static class RenderSnapshotChecks
         var a = new GameObject("Parent A");
         var b = new GameObject("Parent B");
         scene.Objects.AddRange([a,b]);
-        owner.Parent = a;
+        check(scene.Reparent(owner,a,keepWorld:false), "attach source parent");
         var mesh = World.Primitive("立方体").Meshes[0];
         owner.Meshes.Add(mesh);
         shot.Capture(scene);
         var ca = shot.Scene.Objects[1];
         var cb = shot.Scene.Objects[2];
-        check(copy.Parent == ca && copy.Meshes.Single() == mesh, "snapshot maps parents and meshes");
-        owner.Parent = b;
+        check(copy.Parent == ca && ca.Children.Single() == copy && copy.Meshes.Single() == mesh, "snapshot maps parents and meshes");
+        check(scene.Reparent(owner,b,keepWorld:false), "change source parent");
         shot.Capture(scene);
-        check(copy.Parent == cb && ca.Children.Count == 0, "snapshot notices reparenting with unchanged object order");
-        copy.Parent = ca;
+        check(copy.Parent == cb && cb.Children.Single() == copy && ca.Children.Count == 0,
+            "snapshot notices reparenting with unchanged object order");
+        check(shot.Scene.Reparent(copy,ca,keepWorld:false), "edit copied hierarchy");
+        check(owner.Parent == b && b.Children.Single() == owner && a.Children.Count == 0,
+            "editing the snapshot hierarchy keeps source child lists isolated");
         shot.Capture(scene);
-        check(copy.Parent == cb && ca.Children.Count == 0, "snapshot restores edited copy parent links");
+        check(copy.Parent == cb && cb.Children.Single() == copy && ca.Children.Count == 0,
+            "snapshot restores edited copy parent links");
         var other = World.Primitive("立方体").Meshes[0];
         owner.Meshes[0] = other;
         a.Position = Vector3.UnitZ;
@@ -147,7 +156,8 @@ static class RenderSnapshotChecks
         shot.Scene.Objects.Clear();
         shot.Capture(scene);
         check(shot.Scene.Objects.SequenceEqual([copy,cb,ca]), "snapshot restores an independently changed output list");
-        scene.Objects[0] = new GameObject("Replacement") { Parent=a };
+        scene.Objects[0] = new GameObject("Replacement");
+        check(scene.Reparent(scene.Objects[0],a,keepWorld:false), "attach replacement parent");
         shot.Capture(scene);
         check(copy.Parent == null && cb.Children.Count == 0 && shot.Scene.Objects[0] != copy &&
             shot.Scene.Objects[0].Parent == ca, "same-size owner replacement detaches retired snapshot children");

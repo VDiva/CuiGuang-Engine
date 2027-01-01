@@ -9,7 +9,8 @@ namespace CuiGuang.StudioBridge;
 // stay on the viewport thread, including a release before the first hover.
 internal sealed record PreparedModel(ProjectAsset Asset, ModelPart? Part, GameObject Item, ModelImportReport Report)
 {
-    static readonly SemaphoreSlim Decoders = new(2);
+    // Drag/drop and watcher refreshes share the same memory/concurrency budget.
+    internal static readonly SemaphoreSlim Decoders = new(2);
 
     internal static bool NeedsWorker(ProjectAsset source) => source.Extension is ".fbx" or ".gltf" or ".cgmodel" ||
         source.IsModel && source.Size >= 2L * 1024 * 1024;

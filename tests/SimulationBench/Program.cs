@@ -10,6 +10,7 @@ if (args.Contains("--require-native") && !NativeEngine.Enabled)
 PhysicsTests.Run();
 CrowdTests.Run();
 AnimationTests.Run();
+FrameBudgetBench.Check();
 Console.WriteLine("PASS simulation correctness");
 if (args.Contains("--check")) return;
 
@@ -27,6 +28,18 @@ static void Measure(string name, Action action, int frames, int warmup = 100)
     allocated = (GC.GetAllocatedBytesForCurrentThread() - allocated) / frames;
     Array.Sort(times);
     Console.WriteLine($"{name} n={frames} median={times[frames / 2]:F3}ms p95={times[(int)(frames * .95)]:F3}ms alloc={allocated}B/step");
+}
+
+if (args.Contains("--crowd-long"))
+{
+    FrameBudgetBench.Crowd();
+    return;
+}
+
+if (args.Contains("--ui-list"))
+{
+    FrameBudgetBench.LongList();
+    return;
 }
 
 if (args.Contains("--crowd"))

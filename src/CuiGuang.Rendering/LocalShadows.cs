@@ -20,6 +20,9 @@ public sealed partial class Renderer
     private static readonly Vector3[] CubeAxes =
         [Vector3.UnitX, -Vector3.UnitX, Vector3.UnitY, -Vector3.UnitY, Vector3.UnitZ, -Vector3.UnitZ];
     private readonly Frustum[] _localFrusta = new Frustum[MaxLocalShadowFaces];
+    private int _localShadowTests;
+    // Only the first face of each point light starts a cube.
+    private readonly Vector4[] _cubeBounds = new Vector4[MaxLocalShadowFaces];
     private readonly ShadowCascade[] _localFaces = new ShadowCascade[MaxLocalShadowFaces];
     private ID3D11ShaderResourceView? _localShadowView;
 
@@ -60,6 +63,7 @@ public sealed partial class Renderer
             var up = Math.Abs(direction.Y) > .99f ? Vector3.UnitZ : Vector3.UnitY;
             var matrix = Matrix4x4.CreateLookAt(origin, origin + direction, up) * projection;
             frame.LocalShadows[i] = matrix;
+            _cubeBounds[i] = !spot && f == 0 ? pos : default;
             _localFrusta[i] = new(matrix);
             _localFaces[i].Begin();
         }
@@ -76,8 +80,33 @@ public sealed partial class Renderer
             ref readonly var item = ref _items[i];
             IndexSet geometry = default;
             ShadowMask mask = default;
+            Vector3 center = default, extents = default;
+            bool haveBounds = false;
             for (int j = 0; j < LocalShadowFaces; j++)
             {
+                if (_cubeBounds[j] is { W: > 0 } cube)
+                {
+                    // All six 90° views are contained in the light's world-space cube.
+                    // A sphere would incorrectly clip the corners. Include a border
+                    // for round-off and arbitrary rotations/negative scales.
+                    if (!haveBounds)
+                    {
+                        ref readonly var m = ref b.World;
+                        center = Vector3.Transform(b.Center, m);
+                        extents = Vector3.Abs(new Vector3(m.M11,m.M12,m.M13)) * b.Extents.X +
+                            Vector3.Abs(new Vector3(m.M21,m.M22,m.M23)) * b.Extents.Y +
+                            Vector3.Abs(new Vector3(m.M31,m.M32,m.M33)) * b.Extents.Z;
+                        haveBounds = true;
+                    }
+                    var separation = Vector3.Abs(center - new Vector3(cube.X,cube.Y,cube.Z)) - extents;
+                    float limit = cube.W * 1.0001f + .001f;
+                    if (separation.X > limit || separation.Y > limit || separation.Z > limit)
+                    {
+                        j += 5;
+                        continue;
+                    }
+                }
+                _localShadowTests++;
                 if (!_localFrusta[j].Intersects(b.Center, b.Extents, b.World)) continue;
                 if (item.Clusters != null)
                 {

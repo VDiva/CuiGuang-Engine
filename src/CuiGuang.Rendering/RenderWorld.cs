@@ -7,7 +7,15 @@ namespace CuiGuang.Rendering;
 
 /// <summary>Latest view. Transform and normal counts are per mesh owner, not per submesh.</summary>
 public readonly record struct RenderEcsStats(int Entities, int TransformUpdates, int NormalUpdates,
-    int InstancedObjects, int DrawCalls);
+    int InstancedObjects, int DrawCalls)
+{
+    public int PoseUploads { get; init; }
+    public long PoseUploadBytes { get; init; }
+    public int LocalShadowTests { get; init; }
+    public int InstanceUploads { get; init; }
+    public long AtlasBytes { get; init; }
+    public int CaptureUpdates { get; init; }
+}
 
 public sealed partial class Renderer
 {
@@ -15,7 +23,11 @@ public sealed partial class Renderer
     // Never transfer references from a live scene to a snapshot or pin a closed scene.
     readonly ConditionalWeakTable<Scene, RenderWorld> renderWorlds = new();
     int entityCount, transformUpdates, normalUpdates;
-    public RenderEcsStats RenderStats => new(entityCount, transformUpdates, normalUpdates, InstancedObjects, DrawCalls);
+    public RenderEcsStats RenderStats => new(entityCount, transformUpdates, normalUpdates, InstancedObjects, DrawCalls)
+    {
+        PoseUploads = _poseUploads, PoseUploadBytes = _poseUploadBytes, LocalShadowTests = _localShadowTests,
+        InstanceUploads = _instanceUploads, AtlasBytes = _atlasCache.Bytes, CaptureUpdates = LastCaptureUpdates
+    };
 
     // The stable identity is the GameObject, shared with its script attachments. Row
     // indices are private to this view. Never keep GPU resources in an entity column.
@@ -70,7 +82,7 @@ public sealed partial class Renderer
             if (size > array.Length) Array.Resize(ref array, Math.Max(size, Math.Max(32, array.Length * 2)));
         }
 
-        public ReadOnlySpan<Entity> Sync(Scene scene, out int updated, out int normals)
+        public ReadOnlySpan<Entity> Sync(Scene scene, AtlasCache cache, int mask, out int updated, out int normals)
         {
             updated = normals = 0;
             int componentIndex = 0, extra = 0, index = 0;
@@ -83,7 +95,8 @@ public sealed partial class Renderer
                 foreach (var component in components)
                 {
                     ref var source = ref sources[componentIndex++];
-                    if (!ReferenceEquals(source.Value, component))
+                    bool changed = !ReferenceEquals(source.Value, component);
+                    if (changed)
                     {
                         source.Value = component;
                         source.Role = Identify(component);
@@ -103,6 +116,7 @@ public sealed partial class Renderer
                         case Role.Extra:
                             if (!component.Enabled || component is LightComponent { Kind: LightKind.Directional } ||
                                 component is RopeComponent rope && (!rope.Attached || !(rope.RopeRadius > 0))) break;
+                            if (changed && (mask & (1 << owner.Layer)) != 0) cache.Prefetch(component);
                             Grow(ref extras, extra + 1);
                             extras[extra++] = component;
                             break;

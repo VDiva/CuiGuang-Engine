@@ -292,7 +292,7 @@ internal static partial class ModelImports
     }
 
     internal static ProjectAsset Publish(ProjectDatabase db, ProjectAsset source,
-        Action<ProjectAsset,string>? beforeReplace = null)
+        Action<ProjectAsset,string>? beforeReplace = null, StudioDocument.PreparedLink? ready = null)
     {
         string receipt = Key(db.Root, source.Path, ".runtime.json");
         var options = Read(db.Root, source.Path);
@@ -306,9 +306,12 @@ internal static partial class ModelImports
         if (existing == null && (File.Exists(path) || Path.Exists(path + ".meta")))
             throw new IOException("导入副本已存在，无法覆盖。");
         var inputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string candidate = Runtime(db.Root,source.Path,options,inputs,standalone:true);
+        if (ready != null && (!ready.Cooked || ready.Source.Id != source.Id || ready.Options != options))
+            throw new IOException("模型导入设置已更改，请重新同步。");
+        if (ready != null) inputs.UnionWith(ready.CookedInputs);
+        string candidate = ready?.RuntimePath ?? Runtime(db.Root,source.Path,options,inputs,standalone:true);
         string[] dependencies = inputs.Select(p => Path.GetRelativePath(db.AssetRoot,p)).ToArray();
-        var hash = ProjectFbx.Digest(candidate);
+        var hash = ready == null ? ProjectFbx.Digest(candidate) : Convert.ToHexString(ready.RuntimeStamp);
         if (previous != null && hash == existing!.Digest)
         {
             if (!(existing.Dependencies ?? []).SequenceEqual(dependencies))

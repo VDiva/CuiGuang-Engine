@@ -48,13 +48,13 @@ internal sealed partial class StudioDocument
     // A generated model can be referenced by multiple scene instances. Test
     // the new contents against all of them before replacing the runtime file.
     ProjectAsset PublishModel(ProjectDatabase db, ProjectAsset source,
-        IDictionary<string,GameObject>? checkedModels = null) =>
+        IDictionary<string,GameObject>? checkedModels = null, PreparedLink? ready = null) =>
         ModelImports.Publish(db, source, (previous, candidate) =>
         {
             var owners = Scene.Objects.Where(o => o.AssetId == previous.Id &&
                 o.ImportedModel is { } baseline && o.Meshes.SequenceEqual(baseline.Meshes)).ToArray();
             if (owners.Length == 0) return;
-            var replacement = ModelLoader.Load(candidate);
+            var replacement = ready?.Item ?? ModelLoader.Load(candidate);
             bool shared = MotionLink.ForModel(ProjectRoot,source.Path) != null;
             var sockets = new Lazy<string?[]>(() => JointTable(null,candidate));
             foreach (var owner in owners)
@@ -63,7 +63,7 @@ internal sealed partial class StudioDocument
                 ReimportModel(owner.Clone(),replacement,shared);
             }
             if (checkedModels != null) checkedModels[previous.Id] = replacement;
-        });
+        }, ready);
 
     static string?[] JointTable(string? root, string path)
     {

@@ -60,7 +60,61 @@ internal static class InstanceChecks
             middle.Components.Clear();
             view = view with { Selected = near };
             Compare(2);
+            view = view with { Selected = null };
+            middle.Roughness = .12f;
+            var upper = middle.Clone();
+            upper.Position = new(0, 1.2f, 0);
+            upper.Tint = new(1,.8f,.1f,1);
+            scene.Objects.Add(upper);
+            Compare(2);
+            if (gpu.RenderStats.InstanceUploads != 1 || gpu.InstancedObjects != 4)
+                throw new InvalidOperationException("Distinct materials should share one instance upload.");
+            CheckPoseAndShadowCulling(gpu, view);
             Console.WriteLine($"PASS opaque instance order, overrides and batch split, {gpu.DeviceName}");
         }
+    }
+
+    static void CheckPoseAndShadowCulling(Renderer gpu, RenderFrame view)
+    {
+        var scene = new Scene();
+        var template = World.Primitive("立方体");
+        var mesh = template.Meshes[0];
+        for (int i = 0; i < 100; ++i)
+        {
+            var actor = template.Clone();
+            actor.Add(new AnimatorComponent { Data = [1] });
+            actor.Position = new(i < 10 ? (i - 5) * .4f : 1000 + i, 0, 0);
+            scene.Objects.Add(actor);
+        }
+        gpu.Render(scene, view);
+        if (gpu.AnimatedMeshCount != 100 || gpu.RenderStats.PoseUploads != 10)
+            throw new InvalidOperationException("Culled animation stream uploaded on first draw.");
+        var shifted = mesh.Vertices.Select(v => v with { Position = v.Position + Vector3.UnitY }).ToArray();
+        foreach (var actor in scene.Objects)
+            actor.Meshes[0] = new Mesh(shifted, mesh.Indices, mesh.Material);
+        var ten = gpu.Render(scene, view).ToArray();
+        if (gpu.RenderStats.PoseUploads != 10 || gpu.RenderStats.PoseUploadBytes != 10 * shifted.Length * 48)
+            throw new InvalidOperationException("A revised hidden pose reached the device.");
+        scene.Objects[10].Position = new(0, -2, 0);
+        if (gpu.Render(scene, view).SequenceEqual(ten) || gpu.RenderStats.PoseUploads != 1)
+            throw new InvalidOperationException("Latest hidden pose missing on re-entry.");
+        for (int i = 0; i < 2; ++i)
+        {
+            var light = new GameObject("Point") { Position = new(i, 2, 1) };
+            light.Add(new PointLightComponent { Range = 8, CastShadows = true });
+            scene.Objects.Add(light);
+        }
+        view = view with { Shadows = true };
+        gpu.Render(scene, view);
+        if (gpu.LocalShadowFaces != 12 || gpu.RenderStats.LocalShadowTests != 11 * 12)
+            throw new InvalidOperationException("Point shadow volume did not reject distant casters.");
+        gpu.Render(scene, view);
+        if (gpu.LocalShadowUpdates != 0 || gpu.RenderStats.PoseUploads != 0)
+            throw new InvalidOperationException("Static shadow or pose cache invalidated.");
+        scene.Objects[100].Position = scene.Objects[99].Position + Vector3.UnitZ * 2;
+        gpu.Render(scene, view);
+        if (gpu.LocalShadowUpdates == 0 || gpu.RenderStats.PoseUploads == 0)
+            throw new InvalidOperationException("Shadow-only animation did not upload after light moved.");
+        Console.WriteLine("PASS changed poses 10/100 uploaded, 132/1200 local shadow face tests and shadow-only wakeup");
     }
 }

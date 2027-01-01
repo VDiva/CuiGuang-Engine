@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 
 namespace CuiGuang.Core.Navigation;
@@ -400,20 +401,37 @@ public sealed class RuntimeNavMesh
 
     /// <summary>Find optimal sequence of node indices using A* (or Dijkstra when shortcut portals exist).</summary>
     public int[] FindNodePath(int from, int to, Func<int, NavEdge, bool>? permit = null) =>
-        FindNodePath(from, to, permit, null);
+        FindNodePath(from, to, permit, null, out _);
 
-    int[] FindNodePath(int from, int to, Func<int, NavEdge, bool>? permit, int[]? incoming)
+    int[] FindNodePath(int from, int to, Func<int, NavEdge, bool>? permit, int[]? incoming, out int expanded)
     {
+        expanded = 0;
         if ((uint)from >= (uint)nodes.Count || (uint)to >= (uint)nodes.Count || BlockedNodes.Contains(to))
             return [];
         if (from == to) return [from];
 
         int count = nodes.Count;
-        var parent = new int[count];
-        var gScore = new float[count];
-        Array.Fill(parent, -1);
-        Array.Fill(gScore, float.PositiveInfinity);
+        // A permission callback can perform a nested query. Borrow scratch per
+        // query and keep only the final path in the returned, caller-owned array.
+        var parent = ArrayPool<int>.Shared.Rent(count);
+        var gScore = ArrayPool<float>.Shared.Rent(count);
+        try
+        {
+            Array.Fill(parent, -1, 0, count);
+            Array.Fill(gScore, float.PositiveInfinity, 0, count);
+            return SearchNodes(from, to, permit, incoming, parent, gScore, out expanded);
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(parent);
+            ArrayPool<float>.Shared.Return(gScore);
+        }
+    }
 
+    int[] SearchNodes(int from, int to, Func<int, NavEdge, bool>? permit, int[]? incoming,
+        int[] parent, float[] gScore, out int expanded)
+    {
+        expanded = 0;
         var open = new PriorityQueue<int, float>();
         var goalPos = nodes[to];
         bool useHeuristic = !hasShortcutLink && !NodeCostMultipliers.Values.Any(cost => cost < 1f);
@@ -424,6 +442,7 @@ public sealed class RuntimeNavMesh
         {
             if (current == to)
             {
+                expanded++;
                 var path = new List<int>();
                 for (int n = current; n >= 0; n = parent[n]) path.Add(n);
                 path.Reverse();
@@ -433,6 +452,7 @@ public sealed class RuntimeNavMesh
             float curG = gScore[current];
             float expectedF = useHeuristic ? curG + Vector3.Distance(nodes[current], goalPos) : curG;
             if (priority > expectedF + 1e-4f) continue;
+            expanded++;
 
             var edges = adjacency[current];
             for (int i = 0; i < edges.Count; i++)
@@ -454,8 +474,12 @@ public sealed class RuntimeNavMesh
 
     /// <summary>Compute a smoothed 3D waypoint path across floors and off-mesh links using funnel string-pulling.</summary>
     public Vector3[] FindPath(Vector3 start, Vector3 goal, float maxSnapDistance = 5f,
+        Func<int, NavEdge, bool>? permit = null) => FindPath(start, goal, out _, maxSnapDistance, permit);
+
+    internal Vector3[] FindPath(Vector3 start, Vector3 goal, out int expanded, float maxSnapDistance = 5f,
         Func<int, NavEdge, bool>? permit = null)
     {
+        expanded = 0;
         if (!SamplePosition(start, out var startSnap, out int from, maxSnapDistance) ||
             !SamplePosition(goal, out var goalSnap, out int to, maxSnapDistance))
             return [];
@@ -463,8 +487,17 @@ public sealed class RuntimeNavMesh
         if (from == to) return [goalSnap];
 
         // Parallel edges may enter a different lift or require different permissions.
-        var incoming = new int[nodes.Count];
-        var nodePath = FindNodePath(from, to, permit, incoming);
+        var incoming = ArrayPool<int>.Shared.Rent(nodes.Count);
+        try
+        {
+            var nodePath = FindNodePath(from, to, permit, incoming, out expanded);
+            return Waypoints(nodePath, incoming, startSnap, goalSnap);
+        }
+        finally { ArrayPool<int>.Shared.Return(incoming); }
+    }
+
+    Vector3[] Waypoints(int[] nodePath, int[] incoming, Vector3 startSnap, Vector3 goalSnap)
+    {
         if (nodePath.Length == 0) return [];
 
         var waypoints = new List<Vector3>();

@@ -7,7 +7,8 @@ using System.Threading.Tasks;
 
 // IncludeAllContentForSelfExtract makes BaseDirectory the extracted bundle directory.
 var mcp = args is ["--mcp"];
-var bridge = mcp || args is ["--model-studio", ..] or ["--check-model-studio", ..]
+var report = args is ["--scene-performance", ..] or ["--edit-bench"] or ["--review-game", ..];
+var bridge = mcp || report || args is ["--model-studio", ..] or ["--check-model-studio", ..]
     or ["--model-rig", ..] or ["--check-model-rig", ..];
 var root = Path.Combine(AppContext.BaseDirectory, "Studio");
 var start = new ProcessStartInfo(bridge
@@ -17,7 +18,7 @@ var start = new ProcessStartInfo(bridge
     UseShellExecute = false,
     CreateNoWindow = bridge,
     RedirectStandardInput = mcp,
-    RedirectStandardOutput = mcp
+    RedirectStandardOutput = mcp || report
 };
 if (Environment.ProcessPath is { } launcher)
     start.Environment["CUIGUANG_LAUNCHER_PATH"] = launcher;
@@ -38,6 +39,9 @@ try
             catch (IOException) { }
             finally { input.Dispose(); }
         });
+    }
+    if (mcp || report)
+    {
         try { await studio.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput()); }
         catch (IOException) { if (!studio.HasExited) studio.Kill(); }
     }
@@ -46,7 +50,7 @@ try
 }
 catch (Win32Exception error)
 {
-    if (mcp) Console.Error.WriteLine(error.Message);
+    if (mcp || report) Console.Error.WriteLine(error.Message);
     else MessageBoxW(IntPtr.Zero, $"无法启动淬光 Studio。\n{error.Message}\n{start.FileName}", "淬光 Studio", 0x10);
     return 1;
 }

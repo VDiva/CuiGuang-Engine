@@ -152,6 +152,7 @@ pub enum Action {
     SkySettings,
     Diagnose,
     Profiler,
+    ScenePerformance,
     ApplyPrefab,
     KeepTransforms(bool),
     RefreshPrefab,
@@ -408,6 +409,7 @@ impl Studio {
                     item("内容浏览器\tCtrl+Space", ToggleDrawer(false)),
                     item("输出日志", Bottom(true)),
                     item("帧分析\tF8", Profiler),
+                    item("场景性能体检", ScenePerformance),
                     item("动画控制器", AnimationController),
                     item("天空与环境", SkySettings),
                     Separator,
@@ -845,6 +847,8 @@ impl Studio {
         self.session.drawer_closed = false;
         if self.session.profiling {
             if let Some(p) = self.session.profile.as_mut() { p.freeze(); }
+            self.session.perf.armed = None;
+            self.session.perf.inspection = None;
             self.session.profiling = false;
             self.viewport.post(json!({"op":"profile","value":false}));
         }
@@ -1323,6 +1327,7 @@ impl Studio {
                 self.log("正在检查 Assets 下的 C# 脚本…");
                 self.request(json!({"op":"diagnose"}));
             }
+            ScenePerformance=>self.inspect_performance(),
             Profiler=>{
                 self.wide=false;
                 self.session.drawer_closed=false;

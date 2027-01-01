@@ -112,12 +112,51 @@ fn filesystem_changes_update_search_without_old_hits() {
 }
 
 #[test]
+fn folds_reuse_the_search_index_and_invalidate_only_changed_directories() {
+    let assets = Assets::new(&["Art/Props/Stone.cgmat", "Textures/Stone.png"]);
+    let mut browser = assets.browse();
+    let art = assets.0.join("Art");
+    let other = assets.0.join("Textures");
+    browser.tree.index = Some(Browser::build_index(assets.0.clone(), None));
+    let index = browser.tree.index.as_ref().unwrap().as_ptr();
+    browser.tree.toggle(&art);
+    browser.tree.toggle(&other);
+    browser.rebuild_tree(false);
+    let warm = browser.tree.directories[&art].clone();
+    let unrelated = browser.tree.directories[&other].clone();
+    browser.tree.toggle(&art);
+    browser.rebuild_tree(false);
+    browser.tree.toggle(&art);
+    browser.rebuild_tree(false);
+    assert!(std::rc::Rc::ptr_eq(&browser.tree.directories[&art], &warm));
+    assert_eq!(index, browser.tree.index.as_ref().unwrap().as_ptr());
+    let incoming = art.join("Incoming");
+    fs::create_dir(&incoming).unwrap();
+    let files = (0..90).map(|i| incoming.join(format!("New{i}.cgmat"))).collect::<Vec<_>>();
+    for file in &files {
+        fs::write(file, []).unwrap();
+    }
+    // Consecutive watcher packets arrive before the user starts a search.
+    browser.refresh_changed(std::slice::from_ref(&incoming));
+    browser.refresh_changed(&files);
+    assert!(browser.tree.rows.iter().any(|r| r.path == incoming));
+    assert!(std::rc::Rc::ptr_eq(&browser.tree.directories[&other], &unrelated));
+    assert!(!std::rc::Rc::ptr_eq(&browser.tree.directories[&art], &warm));
+    browser.filter = "new t:material".to_owned();
+    assert!(browser.tree.delta.is_some());
+    browser.tree.index = Some(Browser::build_index(assets.0.clone(), browser.tree.delta.take()));
+    assert_eq!(browser.matches().len(), files.len());
+    browser.refresh_changed(std::slice::from_ref(&assets.0));
+    assert!(browser.tree.index.is_none() && browser.tree.delta.is_none());
+}
+
+#[test]
 fn large_index_cache_and_external_insert() {
     use std::time::Instant;
     let assets = Assets::new(&["Incoming/.keep"]);
     let mut browser = assets.browse();
     let mut index = Browser::build_index(assets.0.clone(), None);
-    for i in 0..20_000 {
+    for i in 0..50_000 {
         let title = format!("Stone_{i:05}.cgmat");
         index.push(Entry {
             path: assets.0.join("Materials").join(&title),
@@ -150,7 +189,7 @@ fn large_index_cache_and_external_insert() {
     assert_eq!(found.len(), 1001);
     assert!(found.iter().any(|i| browser.entries()[*i].path == added));
     println!(
-        "20,000 virtual assets, first query {first:?}, 10,000 cache hits {cached:?}, insert + update + query {:?} (1000 -> 1001)",
+        "50,000 virtual assets, first query {first:?}, 10,000 cache hits {cached:?}, insert + update + query {:?} (1000 -> 1001)",
         start.elapsed()
     );
 }

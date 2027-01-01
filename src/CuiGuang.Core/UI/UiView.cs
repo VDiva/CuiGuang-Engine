@@ -161,7 +161,7 @@ public readonly struct UiView
         layout = layoutWidth > 0 && layoutHeight > 0 ? new(layoutWidth,layoutHeight) : viewport;
         viewProjection = view * projection;
         this.sceneView = sceneView;
-        UiLayout.Rebuild(scene, layout.X, layout.Y);
+        UiLayout.Ensure(scene, layout.X, layout.Y);
         if (!sceneView && PlaySession.Current is {} game && game.Scene == scene && width > 0 && height > 0)
             game.InputView = this;
     }

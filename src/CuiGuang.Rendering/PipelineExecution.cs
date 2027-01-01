@@ -27,7 +27,7 @@ public sealed partial class Renderer
     public IReadOnlyList<string> PassNames => _graph?.Names ?? [];
 
     private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false, bool overlay = false,
-        SceneParticles? particles = null, bool gameView = false)
+        SceneParticles? particles = null, bool gameView = false, bool backgroundReload = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_drawing) throw new InvalidOperationException("渲染阶段不能递归提交帧。");
@@ -35,9 +35,13 @@ public sealed partial class Renderer
         try
         {
             var asset = frame.Pipeline ?? Pipeline.Asset;
+            if (!_captureOnly) _atlasCache.Begin(frame.AssetRoot, backgroundReload);
             _frameCamera = frame.CameraOverride ?? World.FindMainCamera(scene);
+            var scaled = PrepareScale(frame,asset,gameView);
+            BeginGpuFrame();
             // One frozen simulation instant, including any secondary cameras.
             if (!_captureOnly && _stillSample <= 1) UpdateCaptures(scene, frame, asset, particles);
+            frame = scaled;
             if (_frameCamera?.Get<CameraComponent>() is { CullingMask: not -1 } cam)
                 frame = frame with { CullingMask = frame.CullingMask & cam.CullingMask };
             _particleLayerMask = frame.CullingMask;
@@ -47,7 +51,6 @@ public sealed partial class Renderer
                 if (asset.Path == RenderPath.Forward) ReleaseDeferred();
             }
             FrameData constants = default;
-            frame = PrepareScale(frame,asset,gameView);
             ID3D11DepthStencilView? waves = null;
             bool capturedDepth = false;
             foreach (var step in _graph.Steps)
@@ -119,6 +122,7 @@ public sealed partial class Renderer
         {
             // Local mist samples cloud transmittance during the post pass.
             if (_cloudSunEnabled) _context.PSSetShaderResource(76, null!);
+            if (!_captureOnly) _atlasCache.Trim();
             _frameCamera = null;
             _drawing = false;
         }
