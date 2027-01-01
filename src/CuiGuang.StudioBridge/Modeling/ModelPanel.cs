@@ -67,7 +67,7 @@ internal sealed partial class ModelStudio
             saveAs=Wrap("另存 GLB",()=>_=Save(NativeProject?"glb":null,choose:true)),
             Wrap("另存工程",()=>_=SaveProject(true)),Wrap("恢复",RecoverProject),Line(),
             Wrap("导出 ▾",()=>Pop(("导出 GLB",()=>_=Save("glb")),("导出 FBX",()=>_=Save("fbx")),("导出 OBJ",()=>_=Save("obj")))),
-            Wrap("示例 ▾",()=>Pop(("毛绒狐狸",OpenFox),("机器人",OpenRobot),("节点弯桥",()=>
+            Wrap("示例 ▾",()=>Pop(("毛绒狐狸",()=>OpenFox()),("狐狸基础网格",()=>OpenFox(false)),("机器人",OpenRobot),("节点弯桥",()=>
             {
                 if(!MayDiscard())return;
                 smooth=false;Replace(GeoNode.Generate(GeoNode.Preset("桥梁",bend:2)),"节点弯桥");Page(6);

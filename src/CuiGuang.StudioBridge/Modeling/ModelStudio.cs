@@ -291,6 +291,7 @@ internal sealed partial class ModelStudio : Window
             view.Points.UnionWith(saved.Points);view.Edges.UnionWith(saved.Edges);
             view.Faces.UnionWith(saved.Faces);view.Hidden.UnionWith(saved.Hidden);
         }
+        else if(stage==Stage.Material) view.Faces.UnionWith(saved.Faces);
         lockedBones.RemoveWhere(i=>i>=model.Bones.Count);
         version=saved.Version;
         view.PartMode=stage==Stage.Shape || saved.PartMode;

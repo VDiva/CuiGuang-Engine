@@ -23,6 +23,7 @@ public sealed partial class Renderer
     {
         relief = normals = null;
         Vector4 coat=default, scatter=default, detail=default, glass=default, highlight=default, display=default;
+        float fiberScatter=0;
         if (obj.Get<LayeredMaterialComponent>() is { } m && (m.Slot < 0 || m.Slot == index))
         {
             coat = new(Unit(m.ClearCoat),Math.Clamp(m.CoatRoughness,.06f,1),Unit(m.Sheen),Math.Clamp(m.Anisotropy,-.95f,.95f));
@@ -43,6 +44,7 @@ public sealed partial class Renderer
         }
         else if(slot?.Finish is {} finish)
         {
+            fiberScatter=Unit(finish.FiberScatter);
             coat=new(Unit(finish.ClearCoat),Math.Clamp(finish.CoatRoughness,.06f,1),Unit(finish.Sheen),Math.Clamp(finish.Anisotropy,-.95f,.95f));
             scatter=new(1,.34f,.12f,Unit(finish.Subsurface));
             detail=new(4,0,Unit(finish.Snow),Unit(finish.Wetness));
@@ -68,7 +70,7 @@ public sealed partial class Renderer
                 }
         }
         display.W = obj.Get<MeshRendererComponent>() is { ReceiveShadows:false } ? 1 : 0;
-        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,0,0));
+        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,fiberScatter,0));
     }
 
     [StructLayout(LayoutKind.Sequential)]

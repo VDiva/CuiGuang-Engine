@@ -35,7 +35,14 @@ internal sealed partial class FoxModel
             new(86,242,66),new(85,273,51),new(89,293,4)];
         Patch(80,60,(u,v)=>
         {
-            float angle=(u-.5f)*Tau;
+            // Keep the two colour boundaries on longitudinal edge loops.
+            // Narrow the panel near the ear tip without stepping across rows.
+            float a=(u-.5f)*Tau;
+            const float panel=Tau*9/80;
+            float edgeWidth=.07f+.68f*float.Clamp((v-.31f)*5.6f,0,1)*float.Clamp((.83f-v)*5.6f,0,1);
+            float angle=Abs(a)<panel ? a*edgeWidth/panel :
+                CopySign(edgeWidth+(PI-edgeWidth)*(Abs(a)-panel)/(PI-panel),a);
+            angle-=.076f*(1-Abs(a)/PI);
             var (s,c)=SinCos(angle);
             float edge=.083f*s+.012f*Sin(23*angle)+.009f*Cos(12*angle);
             var f=Drape(profile,v+edge*Exp(-Pow((v-.47f)/.16f,2))*Sin(PI*v));
@@ -48,9 +55,7 @@ internal sealed partial class FoxModel
                 -19+z*Cos(tilt)-f.Z*s*Sin(tilt)-7*v);
         },Fur,side<0,(u,v)=>
         {
-            float a=(u-.5f)*Tau;
-            float edge=.74f*Min(1,Max(0,(v-.31f)*6))*Min(1,Max(0,(.8f-v)*6));
-            if(Abs(a+.076f)<edge && v<.75f) return Cream;
+            if(Abs(u-.5f)<9f/80 && v>.316f && v<.75f) return Cream;
             return v<.47f?Cocoa:Fur;
         },repeats:3);
     }

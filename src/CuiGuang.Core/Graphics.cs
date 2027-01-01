@@ -120,9 +120,13 @@ public sealed record MaterialFinish(float ClearCoat=0, float CoatRoughness=.17f,
     float Anisotropy=0,float Subsurface=0,float HeightScale=0,float Wetness=0,float Snow=0,
     TextureMap? Height=null)
 {
+    /// <summary>Coverage of raised, dyed yarn. Independent of the legacy sheen highlight.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public float FiberScatter { get; init; }
+
     public void Validate()
     {
-        if(ClearCoat is not (>=0 and <=1) || CoatRoughness is not (>=.06f and <=1) ||
+        if(FiberScatter is not (>=0 and <=1) || ClearCoat is not (>=0 and <=1) || CoatRoughness is not (>=.06f and <=1) ||
             Sheen is not (>=0 and <=1) || Anisotropy is not (>=-.95f and <=.95f) ||
             Subsurface is not (>=0 and <=1) || HeightScale is not (>=0 and <=.1f) ||
             Snow is not (>=0 and <=1) || Wetness is not (>=0 and <=1) || Height?.Valid==false)

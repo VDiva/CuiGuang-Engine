@@ -116,6 +116,28 @@ internal sealed partial record ModelMaterial
 
     internal ModelMaterial AsEngine() => Engine != null ? this : this with { Engine = ToAsset() };
 
+    internal float FiberScatter => Engine?.Slots[0].Finish?.FiberScatter ?? 0;
+
+    // Keep the graph and the evaluated slot in sync, without mutating a shared
+    // history snapshot. A legacy material needs no engine payload at zero.
+    internal ModelMaterial WithFiberScatter(float value)
+    {
+        if (value==FiberScatter) return this;
+        var source=ToAsset();
+        var slot=source.Slots[0].Clone();
+        var finish=(slot.Finish??new MaterialFinish()) with { FiberScatter=value };
+        finish.Validate();
+        slot.Finish=finish;
+        var asset=source with { Slots=new() { [0]=slot } };
+        if (source.Graphs.TryGetValue(0,out var original))
+        {
+            var graph=original.Copy();
+            graph.Finish=finish;
+            asset=asset with { Graphs=new() { [0]=graph } };
+        }
+        return this with { Engine=asset };
+    }
+
     // Brush, bake, toon and MCP edits override only the touched channels. Never
     // mutate shared slots, disconnect unrelated graph outputs or rebake on rename.
     internal ModelMaterial ApplyEdits(ModelMaterial next)

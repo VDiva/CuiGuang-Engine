@@ -283,6 +283,7 @@ sealed partial class GraphPanel
         Property(coatings,"漆面粗糙",Number(finish.CoatRoughness,v=>Change(finish with {CoatRoughness=v}),.06f,1));
         Property(coatings,"各向异性",Number(finish.Anisotropy,v=>Change(finish with {Anisotropy=v}),-.95f,.95f));
         Property(coatings,"织物光泽",Number(finish.Sheen,v=>Change(finish with {Sheen=v}),0,1));
+        Property(coatings,"纤维散射",Number(finish.FiberScatter,v=>Change(finish with {FiberScatter=v}),0,1));
         Property(coatings,"次表面",Number(finish.Subsurface,v=>Change(finish with {Subsurface=v}),0,1));
         Property(coatings,"积雪",Number(finish.Snow,v=>Change(finish with {Snow=v}),0,1));
         Property(coatings,"湿润",Number(finish.Wetness,v=>Change(finish with {Wetness=v}),0,1));

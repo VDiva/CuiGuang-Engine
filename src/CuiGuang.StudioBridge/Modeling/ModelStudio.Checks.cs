@@ -21,6 +21,7 @@ internal sealed partial class ModelStudio
         ModelGeometryChecks.Run();
         ModelWardrobeChecks.Run();
         ModelShapesChecks.Run();
+        CheckFiberGeometry();
         ModelModifiersChecks.Run();
         ModelMeshExchange.CheckBuiltIn();
         ModelMeshBoolean.CheckBuiltIn();
@@ -211,6 +212,28 @@ internal sealed partial class ModelStudio
             w.ChangeMaterial(ModelTextile.Apply(gold,TextileKind.Plush));
             w.History(false);
             Require(w.CurrentMaterial==gold,"textile preset undoes in one step");
+            var knit=ModelTextile.Apply(gold,TextileKind.Knit);
+            w.ChangeMaterial(knit);
+            var lit=w.CenterPixel();
+            w.PreviewMaterial(knit.WithFiberScatter(0));
+            Require(lit!=w.CenterPixel() && w.CurrentMaterial.FiberScatter>0,"fiber scatter changes engine lighting without mutating the slot");
+            w.fiberSelection=true;
+            w.BakeRelief(TextileKind.Knit,.01f,2);
+            int clothFaces=w.model.FaceCount;
+            Require(clothFaces>12 && w.FiberFaces(true).Length==clothFaces-10 &&
+                w.FiberFaces(true).All(f=>w.model.FaceMaterials[f]==1),"subdivided textile keeps selected face patch");
+            w.BakeFuzz(60,.03f,.004f,77);
+            Require(w.model.FaceCount==clothFaces+480 && w.model.FaceMaterials.Count(m=>m==0)==10 &&
+                w.FiberFaces(true).Length==w.model.FaceCount-10,"fuzz applies to the full patch only");
+            w.History(false);
+            Require(w.model.FaceCount==clothFaces && w.FiberFaces(true).Length==clothFaces-10,"fuzz undo restores patch");
+            w.History(true);
+            Require(w.model.FaceCount==clothFaces+480,"redo fiber geometry");
+            w.History(false);w.History(false);
+            w.fiberSelection=false;
+            Require(w.model.FaceCount==12 && w.FiberFaces(true).Length==2 && w.CurrentMaterial==knit,"undo geometry preserves the knit material");
+            w.History(false);
+            Require(w.CurrentMaterial==gold,"fiber finish and maps undo together");
             string projectSurface=Path.Combine(folder,"项目材质.cgmat");
             Core.MaterialAsset.Create().Save(projectSurface);
             ModelMaterial.FromAsset(projectSurface,scene.ProjectRoot).Validate();
@@ -408,7 +431,14 @@ internal sealed partial class ModelStudio
                 && loaded.Indices.SequenceEqual(w.model.Indices) && report.MissingImages==0
                 && runtime.Meshes.Any(m=>m.Material.Emission>1) && runtime.Meshes.Any(m=>m.BaseColorBgra!=null),
                 $"robot GLB, {loaded.Vertices.Count} vertices, {loaded.FaceCount} triangles, {loaded.Materials.Count} materials");
+            w.OpenFox(false);
+            int baseVertices=w.model.Vertices.Count;
+            var baseFox=Path.Combine(folder,"狐狸基础网格.cgmodel");
+            w.ProjectSnapshot().Write(baseFox,File.GetLastWriteTimeUtc(baseFox));
             w.OpenFox();
+            Require(w.model.Vertices.Count>baseVertices && ModelFiberFuzz.Capacity(w.model)>0 &&
+                Enumerable.Range(0,w.model.FaceCount).All(f=>w.model.FaceNormal(f)!=Vector3.Zero),
+                $"fiber fox {baseVertices} to {w.model.Vertices.Count} vertices, {w.model.FaceCount} triangles, no degenerate faces");
             Image("fox-front");
             Require(view.EngineBitmap!=null && view.RenderError==null && w.smooth,"plush fox engine preview");
             var beforeViews=view.Project(Vector3.UnitX);
@@ -423,18 +453,35 @@ internal sealed partial class ModelStudio
             string fox=Path.Combine(folder,"橡果小游侠.glb");
             WriteChecked(w.model,fox,File.GetLastWriteTimeUtc(fox));
             var plush=ModelFiles.Load(fox);
-            _=Core.ModelLoader.Load(fox,out var foxReport);
+            var foxRuntime=Core.ModelLoader.Load(fox,out var foxReport);
             Require(foxReport.MissingImages==0 && plush.Indices.SequenceEqual(w.model.Indices) &&
                 plush.FaceMaterials.SequenceEqual(w.model.FaceMaterials) &&
+                foxRuntime.MaterialSlots.Values.Any(m=>m.Finish?.FiberScatter>0) &&
+                plush.Materials.Select(m=>m.FiberScatter).SequenceEqual(w.model.Materials.Select(m=>m.FiberScatter)) &&
                 plush.Materials.Count(m=>m.Normal!=null && m.Albedo!=null)>=3 &&
                 plush.UV.SequenceEqual(w.model.UV),"textile maps, repeating UVs and material assignments in fox GLB");
             var project=Path.Combine(folder,"橡果小游侠.cgmodel");
             w.ProjectSnapshot().Write(project,File.GetLastWriteTimeUtc(project));
             var reopened=ModelProject.Read(project).Mesh;
-            Require(reopened.Objects.SequenceEqual(w.model.Objects) && reopened.Objects.Any(o=>o.Parent!=0),
+            Require(reopened.Objects.SequenceEqual(w.model.Objects) && reopened.Objects.Any(o=>o.Parent!=0) &&
+                reopened.Materials[0].FiberScatter==w.model.Materials[0].FiberScatter,
                 "fox part hierarchy in editable project");
             w.Look(MathF.PI/2,0);Image("fox-side");
             w.Look(MathF.PI,0);Image("fox-back");
+            Complete(w.OpenPath(project));
+            w.fiberToolsOpen=true;
+            w.RefreshPanel();Layout();
+            w.leftScroll.ScrollToVerticalOffset(570);
+            view.Center=new(0,1.20f,0);view.Span=1.47f;
+            w.Look(.25f,.035f);
+            Image("fox-fibers");
+            Require(view.EngineBitmap!=null && view.RenderError==null && !w.Modified &&
+                w.stage==Stage.Material && w.CurrentMaterial.FiberScatter>0,
+                "reopen editable fiber project in engine and inspect the material");
+            var closeup=new PngBitmapEncoder();
+            closeup.Frames.Add(BitmapFrame.Create(view.EngineBitmap!));
+            using(var output=File.Create(Path.Combine(folder,"fox-detail.png"))) closeup.Save(output);
+            w.fiberToolsOpen=false;
             w.OpenRobot();
             w.CheckPhysics(folder);
             w.CheckTimeline(folder);

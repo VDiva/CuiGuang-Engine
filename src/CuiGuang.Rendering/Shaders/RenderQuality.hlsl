@@ -161,6 +161,22 @@ float2 reliefUV(Surface s,float3 view)
     return uv;
 }
 
+// Charlie distribution for soft cloth fibres, with Neubelt visibility.
+// Tint the broad grazing lobe by the yarn dye. Use the already lit surface
+// for the grazing response to indirect light so the pile stays dark in shadow.
+float3 fiberLighting(float3 color,float3 base,float nv,float nl,float nh,float3 sunlight,float coverage)
+{
+    float sin2=saturate(1-nh*nh);
+    const float invRoughness=2.6;
+    float distribution=(2+invRoughness)*pow(sin2,.5*invRoughness)/(2*3.141593);
+    float visibility=.25/max(.05,nl+nv-nl*nv);
+    float3 dye=lerp(base,sqrt(saturate(base)),.72);
+    float edge=(1-nv)*(1-nv);
+    float3 scattered=dye*sunlight*(nl*distribution*visibility);
+    float3 bounce=sqrt(max(0,color))*dye*(.48*edge);
+    return color*(1-coverage*(.055+.12*edge))+coverage*(scattered+bounce);
+}
+
 float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis,
                      out float4 refraction)
 {
@@ -168,11 +184,13 @@ float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2
     if(DisplayParams.x>0) return CaptureImage.Sample(PostSampler,uv).rgb*DisplayParams.y;
     float nv=saturate(dot(n,v));
     float3 l=SunIntensity.xyz;
-    float3 h=normalize(l+v);
+    float3 h=(l+v)*rsqrt(max(1e-8,dot(l+v,l+v)));
     float nl=saturate(dot(n,l));
     float3 sunlight=SunColor.rgb*SunIntensity.w*vis;
     if(CoatParams.y>0)
     {
+        [branch] if(LayerMaps.z>0)
+            color=fiberLighting(color,base,nv,nl,saturate(dot(n,h)),sunlight,LayerMaps.z);
         float f=.04+.96*pow(1-nv,5);
         float3 t=normalize(cross(abs(n.y)<.96 ? float3(0,1,0) : float3(0,0,1),n));
         float r=max(.025,CoatParams.y*CoatParams.y);

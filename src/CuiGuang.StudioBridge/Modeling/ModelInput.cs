@@ -217,6 +217,7 @@ internal sealed partial class ModelStudio
                     return;
                 }
                 view.Vertex=pointMode?pick?.Vertex??-1:-1;
+                if(stage==Stage.Material) view.Faces.Clear();
                 view.SelectFace(pointMode?-1:pick?.Face??-1);
                 if(stage==Stage.Material && view.Face>=0) activeSlot=model.FaceMaterials[view.Face];
                 RefreshPanel();
@@ -355,6 +356,7 @@ internal sealed partial class ModelStudio
             void Assign(ModelMaterial material) => Edit(() =>
             {
                 activeSlot = model.AddMaterial(material);
+                view.Faces.Clear();
                 view.SelectFace(hit.Face);
                 model.AssignMaterial(activeSlot, hit.Face, view.PartMode);
             }, "已把材质分配给命中面或部件。");

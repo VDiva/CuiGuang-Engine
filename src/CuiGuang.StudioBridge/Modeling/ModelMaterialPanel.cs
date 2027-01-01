@@ -92,14 +92,19 @@ internal sealed partial class ModelStudio
         Edit(() =>
         {
             activeSlot = model.AddMaterial(material.AsEngine());
-            if (assign) model.AssignMaterial(activeSlot, view.Face, view.PartMode);
+            if (assign) AssignSelection();
         }, assign ? "已新建材质并分配给当前选区。" : "已新建材质。可分配给整模，或先点选网格再选此槽。");
+    }
+
+    void AssignSelection()
+    {
+        foreach(int f in FaceSelection()) model.FaceMaterials[f]=activeSlot;
     }
 
     void ApplySlot(bool whole)
     {
         if (model.FaceCount == 0 || !whole && view.Face < 0) throw new InvalidOperationException("请先选择面或部件。");
-        Edit(() => model.AssignMaterial(activeSlot, whole ? -1 : view.Face, view.PartMode),
+        Edit(() => { if(whole) model.AssignMaterial(activeSlot); else AssignSelection(); },
             whole ? "已应用到全部网格。" : "已更新选区材质。");
     }
 
@@ -278,22 +283,27 @@ internal sealed partial class ModelStudio
         actions.Children.Add(new Expander { Header = "快速换色与磨损", Content = quick, Foreground = B(Soft), Margin = new(4,8,4,0) });
 
         Section(actions, "织物与皮革");
-        var fabrics = new UniformGrid { Columns = 3 };
+        var fabrics = new UniformGrid { Columns = 2 };
         void Fabric(string label, TextileKind kind)
         {
             fabrics.Children.Add(Wrap(label, () =>
             {
+                if(FiberPatterns.Contains(kind)) heightPattern=kind;
                 if (m.Paint is { Resolution: > 1024 })
                     _ = BlockUi("正在合成织物贴图…", async () =>
                         ChangeMaterial(await Task.Run(() => ModelTextile.Apply(m, kind))));
                 else ChangeMaterial(ModelTextile.Apply(m, kind));
             }));
         }
+        Fabric("毛线", TextileKind.Yarn);
+        Fabric("针织", TextileKind.Knit);
+        Fabric("毛圈绒", TextileKind.Terry);
         Fabric("短绒", TextileKind.Plush);
         Fabric("织布", TextileKind.Weave);
         Fabric("皮革", TextileKind.Leather);
         actions.Children.Add(fabrics);
-        actions.Children.Add(Note("替换底图、法线和金属粗糙通道，保留颜色和绘制图层。可在 UV 编辑中调整纹理大小。"));
+        actions.Children.Add(Note("保留底色和绘制图层，替换底图、法线、金属粗糙度及纤维散射。"));
+        FiberTools();
     }
 
     void SlotPanel(ModelMaterial m)
@@ -348,6 +358,7 @@ internal sealed partial class ModelStudio
         if (m.Alpha != AlphaMode.OPAQUE)
             MaterialSlider("不透明度",m.BaseColor.W,v=>m with {BaseColor=m.BaseColor with { W=v }});
         if (view.Pipeline.Preset == Core.RenderPipelinePreset.Toon) ToonPanel(m);
+        MaterialSlider("纤维散射",m.FiberScatter,m.WithFiberScatter);
         Section(inspector,"贴图");
         if (graph != null) inspector.Children.Add(Note("替换贴图会断开对应的材质图输出。可在材质编辑器内编辑贴图节点。"));
         TextureField("基础色",m.Albedo,t=>m with {Albedo=t},"RGB 底色，A 不透明度");

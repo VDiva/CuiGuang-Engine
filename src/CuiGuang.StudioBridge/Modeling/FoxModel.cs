@@ -14,23 +14,23 @@ internal sealed partial class FoxModel
     static Vector3 World(Vector3 p) => new(p.X*Scale,(834-p.Y)*Scale,p.Z*Scale);
     static ModelMaterial Finish(string name,string color,float rough=.65f,float metal=0) =>
         new(name,ModelMaterial.ParseColor(color),metal,rough);
-    static ModelMaterial Fabric(string name,string color,TextileKind kind=TextileKind.Plush) =>
-        ModelTextile.Apply(Finish(name,color),kind);
+    static ModelMaterial Fabric(string name,string color,TextileKind kind=TextileKind.Terry,bool twoSided=false) =>
+        ModelTextile.Apply(Finish(name,color) with {DoubleSided=twoSided},kind);
 
     readonly ModelDocument doc=new() { Materials=[
-        Fabric("赤狐 · 短绒","#FF862F"), Fabric("奶油白 · 短绒","#FFF1D6"), Fabric("可可 · 短绒","#57332B"),
-        Fabric("苔绿 · 披风","#486036") with {DoubleSided=true},
-        Fabric("叶绿 · 滚边","#78944E",TextileKind.Weave), Fabric("亚麻 · 外衣","#E6C398",TextileKind.Weave),
+        Fabric("赤狐 · 毛圈绒","#FF7823"), Fabric("奶油白 · 毛圈绒","#FFF0D7"), Fabric("可可 · 毛圈绒","#61352B"),
+        Fabric("苔绿 · 针织披风","#526D38",TextileKind.Knit,twoSided:true),
+        Fabric("叶绿 · 毛线滚边","#78944E",TextileKind.Yarn), Fabric("亚麻 · 外衣","#E6C398",TextileKind.Weave),
         Fabric("栗棕 · 靴子","#603A33",TextileKind.Leather), Fabric("鞍棕 · 皮带","#8B4D35",TextileKind.Leather),
         Fabric("蜂蜜 · 挎包","#E9A95E",TextileKind.Leather), Finish("鎏金","#FFC55C",.3f,.72f),
         Finish("古铜","#B16B35",.4f,.6f), Finish("金色绣线","#FFD464"), Finish("本色绣线","#F9D6A6"),
         Finish("深棕包边","#3B211C"), Finish("瓷白 · 眼睛","#FFF4E7",.36f), Finish("琥珀 · 虹膜","#994719",.26f),
         Finish("墨晶 · 瞳孔","#1C1010",.22f), Finish("眼神光","#FFFFFF",.2f) with {Emission=.45f},
-        Finish("口腔","#561C18",.9f), Finish("舌尖","#D9595E",.72f), Finish("鼻尖","#59302A",.43f)
+        Finish("口腔","#561C18",.9f), Fabric("舌尖","#E05A5B",TextileKind.Weave), Fabric("鼻尖","#59302A",TextileKind.Leather)
     ] };
     readonly List<(int First,string Name)> groups=[];
 
-    public static ModelDocument Build()
+    public static ModelDocument Build(bool fibers=true)
     {
         var fox=new FoxModel();
         fox.Head();
@@ -38,8 +38,27 @@ internal sealed partial class FoxModel
         fox.Limbs();
         fox.Outfit();
         fox.GroupParts();
+        if(fibers) fox.Fibers();
         fox.doc.Validate();
         return fox.doc;
+    }
+
+    void Fibers()
+    {
+        // Displace the cloth before adding the pile. Keep the tight facial
+        // details, exposed mouth, stitching and buckles clear of flyaways.
+        int[] Faces(Func<int,bool> include) => Enumerable.Range(0,doc.FaceCount)
+            .Where(f=>include(doc.FaceMaterials[f])).ToArray();
+        ModelTextileRelief.Apply(doc,Faces(m=>m==Moss),TextileKind.Knit,.0045f,1);
+        ModelTextileRelief.Apply(doc,Faces(m=>m is Fur or Cream or Cocoa),TextileKind.Terry,.005f,1);
+        bool Clear(Vector3 p)
+        {
+            float x=Abs(p.X/Scale), y=834-p.Y/Scale, z=p.Z/Scale;
+            return z<55 || x>100 || y<194 || y>407;
+        }
+        var surface=Faces(m=>m is Fur or Cream or Cocoa)
+            .Where(f=>Clear(doc.Vertices[doc.Indices[3*f]])).ToArray();
+        ModelFiberFuzz.Add(doc,surface,12800,.014f,.00175f);
     }
 
     void Part(string name,Action draw)
@@ -184,15 +203,17 @@ internal sealed partial class FoxModel
 
 internal sealed partial class ModelStudio
 {
-    void OpenFox()
+    void OpenFox(bool fibers=true)
     {
         if(!MayDiscard()) return;
-        var fox=FoxModel.Build();
+        var fox=FoxModel.Build(fibers);
         smooth=true;
-        Replace(fox,"橡果小游侠");
+        Replace(fox,fibers?"橡果小游侠":"橡果小游侠 · 基础网格");
+        fiberSelection=false;
         Look(0,0);
         view.Fit();
         SetStage(Stage.Material);
-        Tell("已打开毛绒狐狸。用「视角」查看侧面和背面，切换到「建模」可按部件调整造型。");
+        Tell(fibers?"毛绒狐狸已包含织物起伏和绒毛。要调整生成参数，可打开「示例 → 狐狸基础网格」。"
+            :"已载入织物材质。请在「纤维造型」中先生成表面起伏，再生成绒毛。");
     }
 }

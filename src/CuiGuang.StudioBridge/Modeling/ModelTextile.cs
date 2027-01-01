@@ -2,26 +2,31 @@ using System.Numerics;
 
 namespace CuiGuang.StudioBridge.Modeling;
 
-internal enum TextileKind { Plush, Weave, Leather }
+internal enum TextileKind { Plush, Weave, Leather, Yarn, Knit, Terry }
 
-internal static class ModelTextile
+internal static partial class ModelTextile
 {
-    // Cache only the portable PNGs. Colour variants can share the same two
-    // images in a GLB, while each slot keeps its own tint and paint layers.
-    sealed record Finish(ModelTexture Color, ModelTexture Normal, float Roughness);
+    // Colour variants share the same two portable maps. The optional height
+    // field is local to the editor, used by the fibre geometry sampler.
+    sealed record Finish(ModelTexture Color, ModelTexture Normal, float Roughness, float[]? Heights = null);
     static readonly Lazy<Finish> Plush = new(() => Bake(TextileKind.Plush, "短绒", .92f, 1.85f));
     static readonly Lazy<Finish> Weave = new(() => Bake(TextileKind.Weave, "织布", .86f, 1.6f));
     static readonly Lazy<Finish> Leather = new(() => Bake(TextileKind.Leather, "皮革", .62f, 1.2f));
 
+    static Finish Get(TextileKind kind) => kind switch
+    {
+        TextileKind.Plush => Plush.Value,
+        TextileKind.Weave => Weave.Value,
+        TextileKind.Leather => Leather.Value,
+        TextileKind.Yarn => Yarn.Value,
+        TextileKind.Knit => Knit.Value,
+        TextileKind.Terry => Terry.Value,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
     public static ModelMaterial Apply(ModelMaterial material, TextileKind kind)
     {
-        var finish = kind switch
-        {
-            TextileKind.Plush => Plush.Value,
-            TextileKind.Weave => Weave.Value,
-            TextileKind.Leather => Leather.Value,
-            _ => throw new ArgumentOutOfRangeException(nameof(kind))
-        };
+        var finish = Get(kind);
         var next = material with
         {
             Albedo = finish.Color, Normal = finish.Normal,
@@ -36,7 +41,13 @@ internal static class ModelTextile
             };
             next = layers.Render(next);
         }
-        return material.ApplyEdits(next);
+        return material.ApplyEdits(next).WithFiberScatter(kind switch
+        {
+            TextileKind.Terry => .83f,
+            TextileKind.Knit => .7f,
+            TextileKind.Yarn => .58f,
+            _ => 0
+        });
     }
 
     const int Size = 256;
