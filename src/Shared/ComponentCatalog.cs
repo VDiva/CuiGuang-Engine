@@ -15,6 +15,8 @@ internal sealed class ComponentCatalog
     (string path,string id,long stamp,long size)[]? version;
     GameCompiler.ScriptOptions? compiledOptions;
     public MenuItem[] Menu { get; private set; } = [];
+    // Opt in only in the UI designer. The semantic pass never loads game assemblies.
+    internal Action<string, INamedTypeSymbol>? InspectBehaviour { get; init; }
 
     public void Refresh(IEnumerable<ProjectAsset> assets, ProjectSettings? settings = null)
     {
@@ -64,6 +66,7 @@ internal sealed class ComponentCatalog
                         }
                     }
                     if (!valid) continue;
+                    InspectBehaviour?.Invoke(key, type);
                     var source=type.DeclaringSyntaxReferences.Select(r=>byPath[r.SyntaxTree.FilePath])
                         .FirstOrDefault(f=>Path.GetFileNameWithoutExtension(f.Path)==type.Name) ?? byPath[tree.FilePath];
                     bool concrete=!type.IsAbstract && type.InstanceConstructors.Any(c=>c.Parameters.Length==0 && c.DeclaredAccessibility==Microsoft.CodeAnalysis.Accessibility.Public);

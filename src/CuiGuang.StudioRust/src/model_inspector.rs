@@ -81,7 +81,9 @@ impl Details {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
         {
-            return Err("OBJ 不包含骨架或动画。请选择带骨架或节点层级的 CGMODEL、FBX、GLB 或 glTF。");
+            return Err(
+                "OBJ 不包含骨架或动画。请选择带骨架或节点层级的 CGMODEL、FBX、GLB 或 glTF。",
+            );
         }
         // A static skinned character is a valid destination. Rigid animation
         // can also use a hierarchy of ordinary nodes without a glTF skin.
@@ -257,8 +259,14 @@ pub(crate) enum Input {
     End,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Track {
+    Progress,
+    Trim,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) enum Handle {
+enum Handle {
     Start,
     End,
     Cursor,
@@ -366,15 +374,20 @@ impl Edit {
         self.cursor = self.seconds(frame);
     }
 
-    pub fn toggle(&mut self) {
-        if self.playback.take().is_some() {
-            return;
-        }
-        if let Some((a, b)) = self.range() {
-            if self.cursor < self.seconds(a) || self.cursor >= self.seconds(b) {
+    pub fn play(&mut self, restart: bool) {
+        if self.preview_error.is_none()
+            && let Some((a, b)) = self.range()
+        {
+            if restart || self.cursor < self.seconds(a) || self.cursor >= self.seconds(b) {
                 self.cursor = self.seconds(a);
             }
             self.playback = Some(Instant::now());
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        if self.playback.take().is_none() {
+            self.play(false);
         }
     }
 
@@ -398,6 +411,7 @@ pub(crate) struct State {
     pending_clip: Option<usize>,
     pub tab: Tab,
     pub list: gpui::ScrollHandle,
+    pub animation_scroll: gpui::ScrollHandle,
     pub edit: Option<Edit>,
     drag: Option<Drag>,
     queue: Option<mpsc::Sender<Job>>,
@@ -461,10 +475,36 @@ impl State {
         self.pause();
         self.part = None;
         self.tab = tab;
-        if tab != Tab::Animation {
+        if tab == Tab::Animation {
+            self.animation_scroll.set_offset(Default::default());
+            if let Some(edit) = &self.edit {
+                self.list.scroll_to_item(edit.clip);
+            }
+            self.autoplay();
+        } else {
             self.explicit_clip = false;
             self.pending_clip = None;
         }
+    }
+
+    fn autoplay(&mut self) {
+        if let Some(info) = self.active.as_ref().and_then(|path| self.info(path))
+            && !info.details.meshes.is_empty()
+            && let Some(edit) = &mut self.edit
+        {
+            edit.play(false);
+            // Opening Animation or choosing a clip is an explicit playback request.
+            // Merely selecting a large model still leaves its preview unloaded.
+            self.load_large |= edit.playback.is_some();
+        }
+    }
+
+    fn select_clip(&mut self, clip: usize) {
+        if self.edit.as_ref().map(|e| e.clip) != Some(clip) {
+            self.reset_edit(clip);
+        }
+        self.set_tab(Tab::Animation);
+        self.explicit_clip = true;
     }
 
     pub fn pause(&mut self) {
@@ -494,7 +534,7 @@ impl State {
         }
     }
 
-    pub fn start_drag(&mut self, bounds: Bounds<Pixels>, x: Pixels) {
+    pub fn start_drag(&mut self, bounds: Bounds<Pixels>, x: Pixels, track: Track) {
         let Some(edit) = self.edit.as_ref() else {
             return;
         };
@@ -507,7 +547,7 @@ impl State {
                 .abs()
         };
         let (left, right) = (distance(a), distance(b));
-        let handle = if left.min(right) > 8. {
+        let handle = if track == Track::Progress || left.min(right) > 8. {
             Handle::Cursor
         } else if left <= right {
             Handle::Start
@@ -561,6 +601,7 @@ impl State {
 
     pub(crate) fn show_animation(&mut self, path: PathBuf, first_added: usize) {
         self.activate(Some(path));
+        self.edit = None;
         self.set_tab(Tab::Animation);
         self.pending_clip = Some(first_added);
     }
@@ -572,16 +613,17 @@ impl State {
             return;
         }
         let Some(info) = self.info(path) else { return };
-        if let Some(index) = self.pending_clip {
-            if index >= info.details.clips.len() {
-                self.select_parent();
-                return;
-            }
-            self.list.scroll_to_item(index);
-            self.reset_edit(index);
-        } else {
-            self.reset_edit(0);
+        if info.details.clips.is_empty() && self.pending_clip.is_none() {
+            return;
         }
+        let index = self.pending_clip.unwrap_or(0);
+        if index >= info.details.clips.len() {
+            self.select_parent();
+            return;
+        }
+        self.list.scroll_to_item(index);
+        self.reset_edit(index);
+        self.autoplay();
     }
 
     pub fn reset_edit(&mut self, clip: usize) {
@@ -593,14 +635,18 @@ impl State {
         });
     }
 
+    // Static models and clips with no duration still have a viewable mesh.
+    fn preview_clip(&self) -> i32 {
+        match &self.edit {
+            Some(edit) if self.tab == Tab::Animation && edit.duration > 0. => edit.clip as i32,
+            _ => -1,
+        }
+    }
+
     pub fn image(&self) -> Option<Arc<gpui::RenderImage>> {
         let (pose, image) = self.preview.as_ref()?;
         (pose.generation == self.entries.get(self.active.as_ref()?)?.generation
-            && (if self.tab == Tab::Model {
-                pose.clip == -1
-            } else {
-                pose.clip == self.edit.as_ref()?.clip as i32
-            }))
+            && pose.clip == self.preview_clip())
         .then(|| image.clone())
     }
 }
@@ -765,13 +811,7 @@ impl Studio {
         };
         let m = &mut self.session.models;
         m.activate(Some(path));
-        m.tab = Tab::Animation;
-        m.part = None;
-        m.explicit_clip = true;
-        m.list.scroll_to_item(clip);
-        if m.edit.as_ref().map(|e| e.clip) != Some(clip) {
-            m.reset_edit(clip);
-        }
+        m.select_clip(clip);
     }
 
     fn model_job(&mut self, path: &Path, kind: Kind, mut data: Value, cx: &mut Context<Self>) {
@@ -814,12 +854,19 @@ impl Studio {
                 m.drawing = false;
                 if current.is_some()
                     && m.active.as_ref() == Some(&job.source)
-                    && (pose.clip == -1 && m.tab == Tab::Model
-                        || m.tab == Tab::Animation
-                            && m.edit.as_ref().is_some_and(|e| e.clip as i32 == pose.clip))
+                    && matches!(m.tab, Tab::Model | Tab::Animation)
+                    && pose.clip == m.preview_clip()
                 {
                     match result {
                         Ok(Reply::Image(image, sample)) => {
+                            // First-time model conversion can take longer than a whole clip.
+                            if m.preview.is_none()
+                                && pose.clip >= 0
+                                && let Some(edit) = &mut m.edit
+                                && edit.playback.is_some()
+                            {
+                                edit.playback = Some(Instant::now());
+                            }
                             m.sample = sample;
                             if let Some((_, old)) = m.preview.replace((pose, image)) {
                                 cx.drop_image(old, None);
@@ -951,55 +998,52 @@ impl Studio {
             );
             self.model_job(&path, kind, json!({"op":"inspect"}), cx);
         }
+        let hidden = self.wide
+            || self.loading
+            || self.session.world.mode.is_some()
+            || self.session.pinned_inspector.is_some()
+            || self.editing(Field::Component);
         let m = &mut self.session.models;
+        if !hidden
+            && m.tab == Tab::Animation
+            && let Some(path) = &active
+        {
+            m.prepare_edit(path);
+        }
         if m.preview.is_some()
             && m.image().is_none()
             && let Some((_, old)) = m.preview.take()
         {
             cx.drop_image(old, None);
         }
-        if !matches!(m.tab, Tab::Model | Tab::Animation)
-            || self.wide
-            || self.loading
-            || self.session.world.mode.is_some()
-        {
+        if hidden || !matches!(m.tab, Tab::Model | Tab::Animation) {
             m.pause();
             return;
         }
         let Some(path) = active else { return };
-        let (clip, frame, normalized) = if m.tab == Tab::Animation {
-            m.prepare_edit(&path);
+        if m.drawing
+            || m.info(&path)
+                .is_none_or(|i| i.details.meshes.is_empty() || i.large() && !m.load_large)
+        {
+            return;
+        }
+        let clip = m.preview_clip();
+        let (frame, normalized) = if clip >= 0 {
             let Some(edit) = &mut m.edit else { return };
-            if edit.preview_error.is_some() || edit.duration <= 0. {
+            if edit.preview_error.is_some() {
                 return;
             }
-            if edit.playback.is_some() {
-                m.load_large = true;
+            if edit.playback.is_some() && m.preview.is_some() {
                 edit.tick(Instant::now());
                 w.request_animation_frame();
             }
-            if !m.load_large
-                && m.entries[&path]
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .is_some_and(Info::large)
-            {
-                return;
-            }
-            (
-                edit.clip as i32,
-                edit.frame(),
-                edit.seconds(edit.frame()) / edit.duration,
-            )
+            let frame = edit.frame();
+            (frame, edit.seconds(frame) / edit.duration)
         } else {
-            if m.still_error.is_some()
-                || m.info(&path)
-                    .is_none_or(|i| i.details.meshes.is_empty() || i.large() && !m.load_large)
-            {
+            if m.still_error.is_some() {
                 return;
             }
-            (-1, 0, 0.)
+            (0, 0.)
         };
         let pose = Pose {
             generation: m.entries[&path].generation,
@@ -1007,11 +1051,10 @@ impl Studio {
             frame,
             view: m.view,
         };
-        if !m.drawing
-            && !m
-                .preview
-                .as_ref()
-                .is_some_and(|(previous, _)| *previous == pose)
+        if !m
+            .preview
+            .as_ref()
+            .is_some_and(|(previous, _)| *previous == pose)
         {
             m.drawing = true;
             self.model_job(
@@ -1271,6 +1314,105 @@ mod tests {
         state.prepare_edit(&file);
         assert!(state.edit.is_none());
         assert_eq!(state.tab, Tab::Model);
+    }
+
+    fn preview_state(large: bool, mesh: bool) -> (State, PathBuf) {
+        let file = PathBuf::from("Assets/Actor.glb");
+        let info = serde_json::from_value(json!({
+            "details": {
+                "meshes": if mesh { vec!["Body"] } else { vec![] },
+                "vertices": 100, "triangles": 50, "nodes": 3, "skins": 1,
+                "bones": ["Root"], "materials": [], "textures": 0, "fps": 30,
+                "clips": [
+                    {"name": "Walk", "duration": 1., "channels": 1},
+                    {"name": "Run", "duration": 0.5, "channels": 1},
+                    {"name": "Still", "duration": 0., "channels": 0}
+                ]
+            },
+            "size": if large { 16 << 20 } else { 1234 }, "stamp": "test"
+        }))
+        .unwrap();
+        let mut state = State::default();
+        state.activate(Some(file.clone()));
+        state.entries.insert(
+            file.clone(),
+            Entry {
+                generation: 1,
+                _alive: Arc::new(()),
+                result: Some(Ok(info)),
+            },
+        );
+        (state, file)
+    }
+
+    #[test]
+    fn animation_tab_autoplays_selection_and_respects_pause_on_redraw() {
+        let (mut state, file) = preview_state(false, true);
+        state.set_tab(Tab::Animation);
+        state.prepare_edit(&file);
+        assert_eq!(state.preview_clip(), 0);
+        assert!(state.edit.as_ref().unwrap().playback.is_some());
+        state.edit.as_mut().unwrap().toggle();
+        state.prepare_edit(&file);
+        assert!(state.edit.as_ref().unwrap().playback.is_none());
+
+        state.select_clip(1);
+        assert_eq!(state.preview_clip(), 1);
+        let edit = state.edit.as_ref().unwrap();
+        assert!(edit.playback.is_some());
+        assert_eq!((edit.frame(), edit.last), (0, 15));
+        state.set_tab(Tab::Model);
+        assert!(state.edit.as_ref().unwrap().playback.is_none());
+        assert_eq!(state.preview_clip(), -1);
+        state.set_tab(Tab::Animation);
+        assert_eq!(state.preview_clip(), 1);
+        assert!(state.edit.as_ref().unwrap().playback.is_some());
+        state.select_clip(2);
+        assert!(state.edit.as_ref().unwrap().playback.is_none());
+        assert_eq!(state.preview_clip(), -1);
+    }
+
+    #[test]
+    fn large_model_loads_on_animation_request_and_source_only_stays_idle() {
+        let (mut state, file) = preview_state(true, true);
+        assert!(!state.load_large);
+        state.set_tab(Tab::Animation);
+        state.prepare_edit(&file);
+        assert!(state.load_large && state.edit.as_ref().unwrap().playback.is_some());
+        let (mut state, _) = preview_state(true, true);
+        state.select_clip(0);
+        assert!(state.load_large && state.edit.as_ref().unwrap().playback.is_some());
+        let (mut state, _) = preview_state(false, false);
+        state.select_clip(1);
+        assert!(state.edit.as_ref().unwrap().playback.is_none());
+    }
+
+    #[test]
+    fn scrubbing_progress_pauses_without_moving_trim_handles_and_replays_the_range() {
+        let (mut state, _) = preview_state(false, true);
+        state.select_clip(0);
+        let bounds = Bounds::new(gpui::point(px(10.), px(0.)), size(px(300.), px(5.)));
+        state.start_drag(bounds, px(10.), Track::Trim);
+        state.move_handle(px(70.), false);
+        state.start_drag(bounds, px(310.), Track::Trim);
+        state.move_handle(px(250.), false);
+        state.edit.as_mut().unwrap().toggle();
+
+        state.start_drag(bounds, px(70.), Track::Progress);
+        state.move_handle(px(350.), false);
+        let edit = state.edit.as_mut().unwrap();
+        assert_eq!(edit.frame(), 30);
+        assert_eq!(edit.range(), Some((6, 24)));
+        assert!(edit.playback.is_none());
+        state.start_drag(bounds, px(250.), Track::Progress);
+        state.move_handle(px(160.), false);
+        let edit = state.edit.as_mut().unwrap();
+        assert_eq!(edit.range(), Some((6, 24)));
+        edit.toggle();
+        assert_eq!(edit.frame(), 15);
+        edit.play(true);
+        assert_eq!(edit.frame(), 6);
+        assert!(edit.playback.is_some());
     }
 
     #[test]

@@ -57,7 +57,7 @@ internal static class UiPrefabScripts
         return scene;
     }
 
-    public static void Create(string projectRoot, string absolutePrefabPath)
+    public static void Create(string projectRoot, string absolutePrefabPath, PrefabAsset? source = null)
     {
         string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectRoot));
         string path = ProjectDatabase.Inside(Path.Combine(root, "Assets"), absolutePrefabPath);
@@ -77,7 +77,19 @@ internal static class UiPrefabScripts
                 Runtime.RuntimeAssets.GameScripts(root).Any(file => Declares(file, name, parse)))
                 throw new IOException($"项目已有同名脚本或类型 · {name}");
 
-            var scene = Template(name, out var window);
+            Scene scene;
+            GameObject window;
+            if (source == null) scene = Template(name, out window);
+            else
+            {
+                // Save As must generate a distinct window class and leave the source's
+                // business partial and resource binding untouched.
+                var copy = source.Clone();
+                scene = copy.Tree;
+                window = copy.Root;
+                if (window.Name == window.UiClass) window.Name = name;
+                window.UiClass = name;
+            }
             string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {

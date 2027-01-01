@@ -79,6 +79,8 @@ impl ViewportClip {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 struct Placement {
     rect: [i32; 4],
+    render: [i32; 2],
+    safe: bool,
     visible: bool,
 }
 
@@ -86,12 +88,14 @@ impl Placement {
     fn new(rect: [i32; 4], ready: bool) -> Self {
         Self {
             rect,
+            render: [rect[2], rect[3]],
+            safe: false,
             visible: ready && rect[2] > 0 && rect[3] > 0,
         }
     }
 
     fn accepts(self, width: i64, height: i64) -> bool {
-        let [_, _, w, h] = self.rect;
+        let [w, h] = self.render;
         w > 0 && h > 0 && width == i64::from(w.min(16384)) && height == i64::from(h.min(16384))
     }
 }
@@ -251,8 +255,9 @@ impl Viewport {
                     SWP_NOACTIVATE | SWP_HIDEWINDOW,
                 );
             }
-            self.placement.set(Placement::new(previous.rect, false));
-            self.post(json!({"op":"size", "width":w, "height":h}));
+            self.placement.set(Placement { visible: false, ..previous });
+            let [width,height] = previous.render;
+            self.post(json!({"op":"size","width":width,"height":height,"gameSafe":previous.safe}));
         }
         Ok(messages)
     }
@@ -334,6 +339,7 @@ impl Viewport {
         scale: f32,
         ready: bool,
         controls: [Bounds<Pixels>; 2],
+        device: Option<([i32; 2], bool)>,
     ) {
         self.bounds.set(bounds);
         let [x, y, w, h] = physical_rect(bounds, scale);
@@ -341,7 +347,11 @@ impl Viewport {
         // Allocate the real swap-chain size immediately, but keep the child
         // hidden until it owns a complete frame. WS_CLIPCHILDREN would otherwise
         // punch an unpainted hole through the editor during renderer startup.
-        let next = Placement::new([x, y, w, h], ready);
+        let mut next = Placement::new([x, y, w, h], ready);
+        if let Some((target, safe)) = device {
+            if target[0] > 0 && w > 0 && h > 0 { next.render = target; }
+            next.safe = safe;
+        }
         let old = self.placement.replace(next);
         if old != next {
             let visibility = if next.visible {
@@ -363,8 +373,9 @@ impl Viewport {
                     SWP_NOACTIVATE | SWP_NOZORDER | visibility,
                 );
             }
-            if old.rect[2..] != next.rect[2..] {
-                self.post(json!({"op":"size", "width":w, "height":h}));
+            if old.render != next.render || old.safe != next.safe {
+                let [width,height] = next.render;
+                self.post(json!({"op":"size","width":width,"height":height,"gameSafe":next.safe}));
             }
         }
     }

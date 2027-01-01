@@ -28,7 +28,7 @@ public sealed partial class Renderer
         struct HudData
         {
             public Vector4 Rect, Ink, Style, UV, Params;
-            public Vector4 TopLeft, TopRight, BottomLeft, BottomRight, DepthScale;
+            public Vector4 TopLeft, TopRight, BottomLeft, BottomRight, DepthScale, ButtonTint;
         }
 
         static bool IsVisible(PlaySession? game, GameObject obj, HudComponent spec) =>
@@ -218,6 +218,14 @@ public sealed partial class Renderer
                             spec.Kind == HudKind.Button ? Math.Max(0,(width-label.Width)/2) : plain ? -15 : 0,
                             (height-label.Height)/2)
                     };
+                    if (spec.Kind == HudKind.Button && spec.ButtonStyle is { } style)
+                    {
+                        var mouse = Input.MousePosition;
+                        bool hover = session != null && Hit(label, mouse.X, mouse.Y, out _);
+                        var state = UiInput.ButtonState(session, label.Owner, spec, hover, Input.GetMouseButton(0));
+                        data.ButtonTint = UiRichText.SceneColor(style.Background(state));
+                        data.DepthScale.Z = 1;
+                    }
                     if (label.BoxWidth > 0)
                     {
                         data.TopLeft = label.Quad.TopLeft;

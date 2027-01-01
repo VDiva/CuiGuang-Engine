@@ -10,6 +10,7 @@ internal sealed class FrameHistory
     const int Capacity = 120;
     readonly int[] frames=new int[Capacity];
     readonly double[] waits=new double[Capacity];
+    readonly long?[] allocated=new long?[Capacity];
     readonly PlaySession.StepTimes[] steps=new PlaySession.StepTimes[Capacity];
     readonly RenderEcsStats?[] renderStats=new RenderEcsStats?[Capacity];
     readonly double[] times=new double[Capacity], simulation=new double[Capacity], render=new double[Capacity];
@@ -19,7 +20,7 @@ internal sealed class FrameHistory
     public void Reset() { count=next=0; previous=-1; }
 
     public bool Add(double start, double simulated, double end, int frame=0, double present=0,
-        PlaySession.StepTimes step=default, RenderEcsStats? rendering=null)
+        PlaySession.StepTimes step=default, RenderEcsStats? rendering=null, long? stepBytes=null)
     {
         if (previous<0) { previous=published=end; return false; }
         times[next]=(end-previous)*1000;
@@ -27,6 +28,7 @@ internal sealed class FrameHistory
         render[next]=(end-simulated)*1000;
         frames[next]=frame;
         waits[next]=present;
+        allocated[next]=stepBytes;
         steps[next]=step;
         renderStats[next]=rendering;
         previous=end;
@@ -43,7 +45,7 @@ internal sealed class FrameHistory
         var timeline=Enumerable.Range(0,count).Select(k=>{
             int i=(next-count+k+Capacity)%Capacity;
             return new { id=frames[i], simulation=simulation[i], submit=Math.Max(0,render[i]-waits[i]),
-                present=waits[i], step=steps[i], renderStats=renderStats[i], gpu=renderer?.TimingFor(frames[i]) };
+                present=waits[i], step=steps[i], stepBytes=allocated[i], renderStats=renderStats[i], gpu=renderer?.TimingFor(frames[i]) };
         }).ToArray();
         return new { kind="profile", samples, timeline, mean=samples.Average(),
             p95=samples.Order().ElementAt((int)Math.Ceiling(.95*count)-1),

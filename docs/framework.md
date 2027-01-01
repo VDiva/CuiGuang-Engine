@@ -16,8 +16,8 @@
 ## 从预制体生成 UI 窗口
 
 1. 打开 `.cgproject`，在项目面板右键目标文件夹，选择「UI 预制体」，输入窗口类名，例如 `InventoryPanel`。支持中文，类名在项目内应当唯一。
-2. Studio 会在该目录创建 `InventoryPanel.prefab`，带有画布、背景 `Bg`、内容区 `View`、标题 `Title` 和关闭按钮 `Close`。双击创建实例，编辑子节点后选中实例根节点，点击检查器里的「应用」。只保存场景会保留实例修改，预制体仍沿用上次应用的内容。经典编辑器也可以直接打开预制体并保存。
-3. 在游戏脚本中调用 `_ = UiManager.OpenUi<InventoryPanel>(["背包"]);`。如果场景里的实例仅用于编辑，应用修改后可以把它从场景移除，避免运行时显示两份窗口。
+2. Studio 会在该目录创建 `InventoryPanel.prefab`，带有画布、背景 `Bg`、内容区 `View`、标题 `Title` 和关闭按钮 `Close`。双击打开[界面设计器](ui-prefab-designer.md)，编辑后按 Ctrl+S 保存预制体并同步控件绑定。
+3. 在游戏脚本中调用 `_ = UiManager.OpenUi<InventoryPanel>(["背包"]);`。如需直接放置实例，可拖入场景或右键选择「实例化到场景」。通过脚本打开同一窗口时，请留意重复显示。
 
 | 文件 | 维护方式 |
 | --- | --- |

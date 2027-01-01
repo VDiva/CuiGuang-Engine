@@ -1,6 +1,8 @@
 use super::*;
 #[path = "project_browser.rs"]
 mod browser;
+#[path = "debug_panel.rs"]
+mod debug_panel;
 impl Studio {
     fn select_asset(&mut self, index: Option<usize>) {
         if index.is_some() {
@@ -239,13 +241,20 @@ impl Studio {
             .child(div().flex_1());
         let mut left = row().gap(px(4.)).occlude();
         let mut right = row().gap(px(4.)).occlude();
+        let device = s.game.then_some(s.layout);
         if s.game {
-            left = left.child(icon("camera", SOFT, 14.)).child(label("主摄像机", TEXT));
-            if s.playing && !s.paused && width >= 470. {
+            left = left.child(icon("camera", SOFT, 14.))
+                .when(width > 730., |b| b.child(label("主摄像机", TEXT)))
+                .child(group().child(toolbar::menu(layout::DEVICES[s.layout.device].0, Menu::Device, false, cx)))
+                .when(s.layout.device > 0, |b| b.child(group().child(
+                    toolbar::menu(layout::ZOOMS[s.layout.zoom].0, Menu::Zoom, false, cx))));
+            if s.playing && !s.paused && width >= 720. {
                 let tip = if s.game_released { "单击游戏画面恢复控制" } else { "Shift+F1 释放鼠标" };
                 left = left.child(label(tip, SOFT).ml_2());
             }
-            right = right.child(group().child(control("eye", "实时", Action::Live, self.live, true, cx)));
+            right = right.child(group()
+                .child(control("focus", "安全区", Action::SafeArea, s.layout.safe_area, true, cx))
+                .child(control("eye", "实时", Action::Live, self.live, true, cx)));
         } else if let Some(mode) = s.world.mode {
             let (_,title,icon_name) = s.world.brush(mode);
             tabs = tabs
@@ -367,7 +376,9 @@ impl Studio {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        surface.arrange(bounds, window.scale_factor(), ready, cutouts.get());
+                        let bounds = device.map_or(bounds, |layout| layout.game_bounds(bounds));
+                        surface.arrange(bounds, window.scale_factor(), ready, cutouts.get(),
+                            device.map(|d| (layout::DEVICES[d.device].1, d.safe_area)));
                         if !quad { surface.single_view(bounds,window.scale_factor(),ready && pip); }
                         if let Some((focus, view)) = game_input {
                             window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, view), cx);
@@ -488,6 +499,7 @@ impl Studio {
             .overflow_hidden()
             .bg(rgb(PANEL));
         if profiling {
+            let reviewing = self.session.review.is_some();
             bar = bar
                 .child(div().flex_1())
                 .child(label("导出 CSV", BLUE).id("frames-csv").px(px(8.)).cursor_pointer()
@@ -499,25 +511,30 @@ impl Studio {
                             }
                         }
                     })))
-                .child(label(if self.session.profile.as_ref().is_some_and(|p|p.selected.is_some()) {"已锁定  ·  恢复实时"} else {"实时采样  ·  单击柱形锁定帧"}, GREEN)
-                    .id("frames-live").px(px(8.)).cursor_pointer().on_click(cx.listener(|s,_,_,cx|{
-                        if let Some(p)=s.session.profile.as_mut(){p.selected=None;}
+                .child(label(if reviewing {"返回现场"} else if self.session.profile.as_ref().is_some_and(|p|p.selected.is_some()) {"恢复实时"} else {"锁定当前"}, GREEN)
+                    .id("frames-live").px(px(6.)).cursor_pointer().on_click(cx.listener(|s,_,_,cx|{
+                        if s.session.review.is_some() {
+                            s.session.close_review();
+                            s.viewport.post(json!({"op":"profile","value":true}));
+                        } else if let Some(p)=s.session.profile.as_mut(){
+                            if p.selected.is_some() { p.selected=None; } else { p.freeze(); }
+                        }
                         cx.notify();
                     })))
                 .child(button("close", "", Action::Profiler, false, cx));
-            let panel = panel.child(bar);
+            let panel = panel.child(bar).child(self.profile_toolbar(width,cx));
             let Some(p) = &self.session.profile else {
                 return panel.child(label("正在采集帧间隔…", SOFT).p_3());
             };
             let max = p.samples.iter().copied().fold(0.0, f64::max);
             let slow = p.samples.iter().filter(|&&n| n > 25.).count();
-            let ecs = p.ecs.as_ref().filter(|_| self.session.playing).map(|e| {
+            let ecs = p.ecs.as_ref().filter(|_| self.session.playing || reviewing).map(|e| {
                 format!(
                     "ECS 脚本实体 {}（含禁用）    Fixed {}    Update {}    Late {}    运动组件 {}",
                     e.entities, e.fixed_update, e.update, e.late_update, e.motion_components
                 )
             });
-            let batch = p.batch.as_ref().filter(|_| self.session.playing).map(|b| {
+            let batch = p.batch.as_ref().filter(|_| self.session.playing || reviewing).map(|b| {
                 format!(
                     "可批处理 {} 项    上帧计算 {} 行（并行 {}）    回退 {} 行    主线程收尾 {} 次",
                     b.kernels, b.evaluated, b.parallel_rows, b.replayed, b.main_thread_calls
@@ -536,10 +553,12 @@ impl Studio {
                 (15., 1.)
             } else if rows >= 6 { (16., 2.) } else { (20., 4.) };
             // The tab bar and vertical padding sit outside the chart and text rows.
-            let chart_height = self.session.bottom - 30. - 16. - (line + gap) * f32::from(rows);
-            let scale = chart_height.max(12.) as f64 / max.max(25.);
+            let min_body = 16. + (line + gap) * f32::from(rows) + 42.;
+            let body_height = (self.session.bottom - 57.).max(min_body);
+            let chart_height = body_height - 16. - (line + gap) * f32::from(rows);
+            let scale = chart_height as f64 / max.max(25.);
             let summary = format!(
-                "{:.1} FPS     均值 {:.2} ms     P95 {:.2} ms     峰值 {:.2} ms     超过 25 ms   {}/{}",
+                "{:.1} FPS    均值 {:.2} ms    P95 {:.2} ms    峰值 {:.2} ms    慢帧 (>25 ms)  {}/{}",
                 1000. / p.mean.max(0.001),
                 p.mean,
                 p.p95,
@@ -548,21 +567,30 @@ impl Studio {
                 p.samples.len()
             );
             let details = if let Some(f)=selected {
-                format!("#{}  {:.2} ms    加载 {:.2}    固定步与物理 {:.2}    脚本与导航 {:.2}    动画 {:.2}    组件 {:.2}    渲染提交 {:.2}    呈现等待 {:.2}",
+                let allocated = f.step_bytes.map(|n| format!("    模拟线程分配 {n} B")).unwrap_or_default();
+                format!("#{}  {:.2} ms{allocated}    加载 {:.2}    固定步与物理 {:.2}    脚本与导航 {:.2}    动画 {:.2}    组件 {:.2}    渲染提交 {:.2}    呈现等待 {:.2}",
                     f.id,p.samples[p.selected.unwrap()],f.step.loading,f.step.physics,f.step.scripts,f.step.animation,f.step.components,f.submit,f.present)
             } else {format!(
-                "CPU    模拟 {:.2} ms    渲染与呈现等待 {:.2} ms    最近 {} 帧",
+                "CPU    模拟 {:.2} ms    渲染与呈现等待 {:.2} ms    最近 {} 帧{}",
                 p.simulation,
                 p.render,
-                p.samples.len()
+                p.samples.len(), p.timeline.iter().filter_map(|f|f.step_bytes).max()
+                    .map(|n|format!("    模拟线程分配峰值 {n} B")).unwrap_or_default()
             )};
-            let gpu = match selected.map_or(p.gpu.as_ref(), |f| f.gpu.as_ref()) {
+            let timing = selected.map_or(p.gpu.as_ref(), |f| f.gpu.as_ref());
+            let gpu = match timing {
                 Some(t) => format!(
                     "GPU    {} {:.2} ms    阴影 {:.2}    不透明与天空 {:.2}    透明 {:.2}    后处理 {:.2}    界面与粒子 {:.2}",
                     if selected.is_some() {"所选帧"} else {"最近一帧"}, t.total, t.shadows, t.opaque, t.transparent, t.post, t.overlay
                 ),
                 None => "GPU    查询尚未返回或未采集到该帧的时间戳".to_string(),
             };
+            let gpu_tip = if let Some(GpuTiming {
+                scene_setup_and_reflections: Some(setup), geometry: Some(geometry),
+                deferred_lighting: Some(lighting), sky_and_opaque_passes: Some(sky), ..
+            }) = timing {
+                format!("{gpu}\n不透明与天空明细（ms）   准备与反射 {setup:.2}    几何 {geometry:.2}    延迟光照 {lighting:.2}    天空与扩展 {sky:.2}")
+            } else { gpu.clone() };
             let resources = p.resources.as_ref().map(|r| {
                 let mib = |n: u64| n as f64 / 1_048_576.;
                 let usage = match (r.local_usage, r.local_budget) {
@@ -578,14 +606,18 @@ impl Studio {
                     p.tile_mean.unwrap_or_default(), p.omitted.unwrap_or_default()
                 )
             });
-            return panel.child(
+            return panel.child(div().id("profile-data").flex_1().min_h_0().overflow_y_scroll().child(
                 column()
-                    .flex_1()
-                    .overflow_hidden()
+                    .h(px(body_height))
                     .gap(px(gap))
                     .line_height(px(line))
                     .p(px(8.))
-                    .child(label(summary, TEXT).truncate())
+                    .child(row().gap_3().child(label(summary.clone(), TEXT).id("frame-averages").truncate()
+                        .tooltip(move |_, cx| cx.new(|_| FieldHint(summary.clone())).into()))
+                        .when_some(p.selected_summary(), |b, summary| b.child(
+                            label(summary.clone(), GOLD).id("selected-frame-summary").truncate()
+                                .tooltip(move |_, cx| cx.new(|_| FieldHint(summary.clone())).into())
+                        )))
                     .child(
                         row()
                             .bg(rgb(BLACK))
@@ -594,12 +626,13 @@ impl Studio {
                             .gap(px(1.))
                             .overflow_hidden()
                             .children(p.samples.iter().enumerate().map(|(i,&t)| {
-                                let tip=format!("{}    {:.2} ms    单击锁定或释放",p.timeline.get(i).map(|f|format!("#{}",f.id)).unwrap_or_default(),t);
+                                let hint=if reviewing {"单击回看此帧"} else {"单击锁定或释放"};
+                                let tip=format!("{}    {:.2} ms    {hint}",p.timeline.get(i).map(|f|format!("#{}",f.id)).unwrap_or_default(),t);
                                 div().id(("frame-bar",i)).cursor_pointer().flex_1().h(px((t * scale).max(4.) as f32))
                                 .tooltip(move |_,cx| cx.new(|_|FieldHint(tip.clone())).into())
                                 .on_click(cx.listener(move |s,_,_,cx|{
                                     if let Some(p)=s.session.profile.as_mut() && i<p.timeline.len() {
-                                        p.selected=if p.selected==Some(i){None}else{Some(i)};
+                                        p.selected=if !reviewing && p.selected==Some(i){None}else{Some(i)};
                                     }
                                     cx.notify();
                                 })).bg(rgb(
@@ -626,9 +659,11 @@ impl Studio {
                         b.child(label(s, SOFT).id("render-ecs-stats").truncate().text_size(px(12.))
                             .tooltip(move |_, cx| cx.new(|_| FieldHint(tip.clone())).into()))
                     })
-                    .child(label(gpu, BLUE).truncate().text_size(px(12.)))
-                    .when_some(resources, |b, s| b.child(label(s, SOFT).truncate().text_size(px(12.)))),
-            );
+                    .child(label(gpu, BLUE).id("gpu-stage-details").truncate().text_size(px(12.))
+                        .tooltip(move |_, cx| cx.new(|_| FieldHint(gpu_tip.clone())).into()))
+                    .when_some(resources, |b, s| b.child(label(s.clone(), SOFT).id("resource-details").truncate().text_size(px(12.))
+                        .tooltip(move |_, cx| cx.new(|_| FieldHint(s.clone())).into()))),
+            ));
         }
         if console {
             if let Some(source) = &self.session.source {
@@ -683,14 +718,17 @@ impl Studio {
             }
             bar = bar
                 .child(div().flex_1())
-                .when(logs.iter().any(|l| l.location.is_some()), |b| {
+                .when(width > 780. && logs.iter().any(|l| l.location.is_some()), |b| {
                     b.child(label("双击诊断定位源码", MUTED).mr_2())
                 })
-                .child(button("script", "检查脚本 F6", Action::Diagnose, false, cx))
+                .when(!self.session.playing, |b| b.child(button("script", "检查脚本 F6", Action::Diagnose, false, cx)))
                 .child(button("trash", "清空", Action::Clear, false, cx))
                 .child(button("collapse", "", Action::ToggleDrawer(true), false, cx));
-            let mut messages = column();
-            for entry in logs.iter().rev() {
+            let visible = self.session.log_view.visible(logs);
+            let filters = self.console_filters(width, visible.len(), cx);
+            let mut messages = column().when(visible.is_empty(), |b|
+                b.child(label(if logs.is_empty() { "暂无日志" } else { "没有匹配的日志，请调整筛选条件。" }, MUTED).p_3()));
+            for (i, (entry, count)) in visible.into_iter().enumerate() {
                 let line = &entry.text;
                 let location = entry.location.clone();
                 let color = if entry.failed { RED } else { SOFT };
@@ -712,7 +750,27 @@ impl Studio {
                             color,
                             15.,
                         ))
-                        .child(div().flex_1().text_color(rgb(color)).child(line.clone()))
+                        .child(div().flex_1().min_w_0().text_color(rgb(color)).child(line.clone()))
+                        .when(count > 1, |b| b.child(label(format!("×{count}"), GOLD).flex_none()))
+                        .when_some(entry.location.clone(), |b,(path, line)| b.child(
+                            label("预览", BLUE).id(("log-open",i)).px_1().flex_none()
+                                .on_mouse_down(MouseButton::Left,cx.listener(move |s,_,_,cx|{
+                                    cx.stop_propagation();
+                                    s.show_source(path.clone(),line);
+                                    cx.notify();
+                                }))))
+                        .child(label("复制", MUTED).id(("log-copy",i)).px_1().flex_none()
+                            .hover(|b| b.text_color(rgb(BLUE)))
+                            .on_mouse_down(MouseButton::Left,cx.listener({
+                                let text = message.clone();
+                                move |s,_,_,cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                                    s.status="已复制日志。".into();
+                                    s.failed=false;
+                                    cx.notify();
+                                }
+                            })))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, e: &MouseDownEvent, _, cx| {
@@ -731,7 +789,7 @@ impl Studio {
                         ),
                 );
             }
-            panel.child(bar).child(
+            panel.child(bar).child(filters).child(
                 div()
                     .id("logs")
                     .flex_1()
@@ -800,7 +858,7 @@ impl Render for Studio {
         });
         let media = self
             .selected_media()
-            .filter(|_| !self.loading && !self.wide && self.session.world.mode.is_none());
+            .filter(|_| !self.loading && !self.wide && self.session.world.mode.is_none() && self.session.pinned_inspector.is_none());
         if media.is_none() {
             self.viewport.hide_preview();
         }

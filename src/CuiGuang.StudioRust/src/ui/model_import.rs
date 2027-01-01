@@ -304,22 +304,43 @@ impl Studio {
             ))
     }
 
-    pub(super) fn model_preview(&self, error: Option<&str>, cx: &mut Context<Self>) -> Div {
+    pub(super) fn model_preview(
+        &self,
+        error: Option<&str>,
+        clip: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let models = &self.session.models;
-        let image = models.image();
+        let image = models.image().filter(|_| error.is_none());
         let disabled = image.is_none();
         let light = ["正光", "侧光", "逆光"];
+        // Leave space for the view controls, progress bar and playback buttons
+        // when the inspector shares a short column with the hierarchy.
+        let height = if clip.is_some() {
+            let available = f32::from(models.animation_scroll.bounds().size.height);
+            let native = ((self.session.right - 16.) * 9. / 16.).clamp(100., 180.);
+            if available > 0. {
+                (available - 76.).clamp(100., native)
+            } else {
+                native
+            }
+        } else {
+            142.
+        };
         let preview = row()
             .id("model-preview")
             .flex_none()
-            .min_h(px(142.))
+            .when(clip.is_some(), |b| {
+                b.mx_2().rounded(px(3.)).overflow_hidden()
+            })
+            .min_h(px(height))
             .justify_center()
             .bg(rgb(0x383d42))
             .when_some(image, |b, image| {
                 b.child(
                     img(image)
                         .w_full()
-                        .h(px(142.))
+                        .h(px(height))
                         .object_fit(gpui::ObjectFit::Contain),
                 )
             })
@@ -349,18 +370,32 @@ impl Studio {
                         cx.stop_propagation();
                     }))
             });
+        let guidance = "拖动旋转 · 滚轮缩放";
+        let caption = if let Some(name) = clip {
+            let tip = format!("{name}\n{guidance}");
+            row()
+                .id("preview-motion")
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(icon("animation", BLUE, 14.))
+                .child(label(name, TEXT).truncate().flex_1())
+                .tooltip(move |_, cx| cx.new(|_| FieldHint(tip.clone())).into())
+                .into_any_element()
+        } else {
+            label(guidance, MUTED)
+                .text_size(px(11.))
+                .flex_1()
+                .truncate()
+                .into_any_element()
+        };
         column().flex_none().child(preview).child(
             row()
                 .px_2()
                 .gap_1()
                 .h(px(28.))
                 .flex_none()
-                .child(
-                    label("拖动旋转 · 滚轮缩放", MUTED)
-                        .text_size(px(11.))
-                        .flex_1()
-                        .truncate(),
-                )
+                .child(caption)
                 .child(control(
                     "preview-light",
                     light[models.view.light],

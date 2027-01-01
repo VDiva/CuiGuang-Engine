@@ -35,6 +35,7 @@ internal sealed class GameSurface : Grid, IDisposable
     float wheel;
     PlaySession? game;
     public Func<int,bool>? ClickFilter { get; set; }
+    public Func<HudComponent, UiVisualState?>? PreviewButtonState { get; set; }
     public void ActivateButton(int index)
     {
         if ((uint)index >= hud.Count || game == null) throw new InvalidDataException("回放按钮不存在");
@@ -139,8 +140,11 @@ internal sealed class GameSurface : Grid, IDisposable
                 {
                     text.TextAlignment = TextAlignment.Center;
                     frame.Cursor = Cursors.Hand; frame.Background = BrushFor("#F52E4A60");
-                    frame.MouseEnter += (_, _) => frame.Background = BrushFor("#FF42647B");
-                    frame.MouseLeave += (_, _) => frame.Background = BrushFor("#F52E4A60");
+                    if (spec.ButtonStyle == null)
+                    {
+                        frame.MouseEnter += (_, _) => frame.Background = BrushFor("#FF42647B");
+                        frame.MouseLeave += (_, _) => frame.Background = BrushFor("#F52E4A60");
+                    }
                     frame.MouseLeftButtonDown += (_, e) =>
                     {
                         e.Handled = true;
@@ -346,6 +350,13 @@ internal sealed class GameSurface : Grid, IDisposable
             control.Opacity=UiLayout.Opacity(owner);
             control.IsHitTestVisible = UiInput.Clickable(spec) && spec.Widget?.RaycastTarget != false;
             if(spec.Widget is {} widget)SyncControl(control,owner,spec,widget);
+            if (spec.Kind == HudKind.Button && control is Border button && spec.ButtonStyle is { } style)
+            {
+                var visual = PreviewButtonState?.Invoke(spec) ?? UiInput.ButtonState(game, owner, spec,
+                    button.IsMouseOver, Mouse.LeftButton == MouseButtonState.Pressed);
+                var color = style.Background(visual);
+                if (!Equals(button.Tag, color)) { button.Tag = color; button.Background = BrushFor(color); }
+            }
             item.SyncColor();
             label.FontSize = anchored ? Math.Clamp(spec.FontSize * box.Scale, 1, 256) :
                 Math.Clamp(spec.FontSize * Math.Min(1, ActualWidth / 1050), 10, 140);

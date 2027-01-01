@@ -121,6 +121,7 @@ static partial class Program
             return 0;
         }
         if (args is ["--check-document", var folder]) return CheckDocument(folder);
+        if (args is ["--check-selection", var selectionFolder]) return CheckSelectionEdits(selectionFolder);
         if (args is ["--check-workspaces", var scenes]) return CheckWorkspaces(scenes);
         if (args is ["--check-blueprints"]) return CheckBlueprintDebug();
         if (args is ["--check-mcp-tools"]) return CheckMcpTools();

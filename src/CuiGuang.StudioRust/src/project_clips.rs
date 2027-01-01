@@ -179,7 +179,7 @@ impl Studio {
         let (name, details, tip, accent, symbol) = if let Some(clip) = clip {
             let time = format!("{:.2} 秒", clip.duration);
             let tip = format!(
-                "{}  /  {}\n动画片段 · {time} · 单击裁剪，拖到同模型实例切换，拖到空地创建带动作的模型",
+                "{}  /  {}\n动画片段 · {time} · 单击预览与裁剪，拖到同模型实例切换，拖到空地创建带动作的模型",
                 entry.display_name(),
                 clip.name
             );

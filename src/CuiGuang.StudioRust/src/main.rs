@@ -4,6 +4,7 @@ mod asset_menu;
 mod checks;
 mod classic;
 mod commands;
+mod debug_tools;
 mod document;
 mod flight;
 mod handles;
@@ -19,10 +20,12 @@ mod native_menu;
 mod object_menu;
 mod play_input;
 mod preferences;
+mod profile_capture;
 mod project;
 mod recovery;
 mod slider;
 mod source;
+mod team;
 mod thumbnails;
 mod tiles;
 mod ui;
@@ -55,7 +58,7 @@ struct Scrub {
     changed: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Profile {
     #[serde(default)]
     timeline: Vec<FrameSample>,
@@ -77,13 +80,15 @@ struct Profile {
     omitted: Option<u32>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct FrameSample {
     id: i32, simulation: f64, submit: f64, present: f64, step: StepTimes, gpu: Option<GpuTiming>,
+    #[serde(rename = "stepBytes")]
+    step_bytes: Option<u64>,
     #[serde(rename = "renderStats")]
     render_stats: Option<RenderEcsStats>,
 }
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct StepTimes {
     loading: f64, #[serde(rename="fixedPhysics")] physics: f64, scripts: f64, animation: f64, components: f64,
 }
@@ -112,7 +117,7 @@ impl Profile {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct BehaviourEcsStats {
     entities: u32,
@@ -122,7 +127,7 @@ struct BehaviourEcsStats {
     motion_components: u32,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct BehaviourBatchStats {
     kernels: u32,
@@ -132,7 +137,7 @@ struct BehaviourBatchStats {
     main_thread_calls: u32,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct RenderEcsStats {
     entities: u32,
@@ -142,18 +147,22 @@ struct RenderEcsStats {
     draw_calls: u32,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct GpuTiming {
     total: f64,
     shadows: f64,
     opaque: f64,
+    scene_setup_and_reflections: Option<f64>,
+    geometry: Option<f64>,
+    deferred_lighting: Option<f64>,
+    sky_and_opaque_passes: Option<f64>,
     transparent: f64,
     post: f64,
     overlay: f64,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct RenderResources {
     meshes: u32,
@@ -172,6 +181,7 @@ struct Source {
 
 struct LogEntry {
     failed: bool,
+    diagnostic: bool,
     text: String,
     location: Option<(PathBuf, usize)>,
 }
@@ -328,9 +338,12 @@ struct Session {
     docking: Option<layout::Drag>,
     console: bool,
     logs: Vec<LogEntry>,
+    log_view: debug_tools::Console,
+    skipped_edits: std::collections::HashSet<u64>,
     source: Option<Source>,
     profiling: bool,
     profile: Option<Profile>,
+    review: Option<profile_capture::Review>,
     assets: project::Browser,
     thumbnails: thumbnails::Cache,
     models: model_inspector::State,
@@ -351,7 +364,11 @@ struct Session {
     cursor: play_input::PlayCursor,
     composing: bool,
     selected_asset: Option<usize>,
-    copied: Option<Vec<usize>>,
+    copied: bool,
+    component_copied: bool,
+    pinned_inspector: Option<u64>,
+    favorite_fields: std::collections::BTreeSet<String>,
+    only_favorites: bool,
     hierarchy_collapsed: bool,
     hierarchy_drag: Option<(usize, Point<Pixels>)>,
 }
@@ -472,6 +489,7 @@ impl Studio {
         path: String,
         check: Option<Check>,
         benchmark: Option<motion::Motion>,
+        initial_scene: Option<PathBuf>,
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -513,11 +531,13 @@ impl Studio {
         })
         .detach();
         let initial_req = 1;
-        viewport.post(json!({"op":"load", "path": path, "reqId": initial_req}));
+        viewport.post(json!({"op":"load", "path": path, "initialScene":initial_scene, "reqId": initial_req}));
         let (outliner, right, bottom) = Session::DEFAULT_LAYOUT;
         let mut session = Session { outliner, right, bottom, ..Default::default() };
         if check.is_none() && benchmark.is_none() {
+            session.layout = layout::Layout::level();
             session.restore_layout();
+            session.load_field_favorites();
         }
         Self {
             opening: Self::scene_label(std::path::Path::new(&path)),
@@ -573,10 +593,16 @@ impl Studio {
                 self.displayed_fps = 0;
                 self.fps = 0;
                 self.session.profiling = false;
+                self.session.profile = None;
+                self.session.review = None;
+                self.session.skipped_edits.clear();
                 self.session.playing = false;
                 self.session.paused = false;
                 self.session.game = false;
                 self.session.busy = false;
+                self.session.copied = false;
+                self.session.component_copied = false;
+                self.session.pinned_inspector = None;
                 self.saving = false;
                 self.open_after_save = false;
                 self.close_after_save = false;
@@ -593,7 +619,9 @@ impl Studio {
                 };
                 self.opening = Self::scene_label(std::path::Path::new(&reload_path));
                 self.status = "正在重启渲染进程并重新加载场景…".into();
-                self.load_request(json!({"op":"load","path":reload_path}));
+                let scene = (self.doc.project_explicit && self.doc.path.starts_with(self.doc.project_root.join("Assets")))
+                    .then_some(&self.doc.path);
+                self.load_request(json!({"op":"load","path":reload_path,"initialScene":scene}));
             }
             Err(err) => {
                 self.disconnected = true;
@@ -633,10 +661,14 @@ impl Studio {
         self.status = text.into();
         self.failed = false;
         if self.session.logs.len() >= 300 {
-            self.session.logs.remove(0);
+            // Keep the last compilation's diagnostics until the next diagnostic run.
+            if let Some(old) = self.session.logs.iter().position(|entry| !entry.diagnostic) {
+                self.session.logs.remove(old);
+            }
         }
         self.session.logs.push(LogEntry {
             failed: false,
+            diagnostic: false,
             text: self.status.clone(),
             location: None,
         });
@@ -706,6 +738,16 @@ impl Studio {
                         self.displayed_fps = 0;
                         self.session.handles.clear();
                         self.session.ui_rect = None;
+                        self.session.profile = None;
+                        if self.session.review.take().is_some() && self.session.profiling {
+                            self.viewport.post(json!({"op":"profile","value":true}));
+                        }
+                        if self.doc.project_root != doc.project_root {
+                            self.session.logs.retain(|entry| !entry.diagnostic);
+                            self.session.log_view = Default::default();
+                            self.session.copied = false;
+                            self.session.component_copied = false;
+                        }
                         self.doc = doc;
                         self.prepare_workbenches(cx);
                         if self.doc.project_explicit
@@ -724,7 +766,7 @@ impl Studio {
                         self.scrub = None;
                         self.session.gesture = None;
                         self.session.text = None;
-                        self.session.copied = None;
+                        self.session.pinned_inspector = None;
                         self.session.selected_asset = None;
                         self.session.source = None;
                         self.session.game = false;
@@ -804,6 +846,12 @@ impl Studio {
                     self.begin_asset(project::NewAsset::Config);
                 }
             }
+            Some("clipboard") => {
+                self.finish_busy(req_id);
+                if message["objects"] == true { self.session.copied = true; }
+                else { self.session.component_copied = true; }
+                self.log(message["message"].as_str().unwrap_or("已复制"));
+            }
             Some("componentMenu") => {
                 self.finish_busy(req_id);
                 // The user can dismiss the popup while scripts are being scanned.
@@ -825,7 +873,6 @@ impl Studio {
                 self.session.slider = None;
                 self.finish_busy(req_id);
                 self.session.text = None;
-                self.session.copied = None;
                 self.scrub = None;
                 self.entry = None;
                 self.history(&message);
@@ -847,6 +894,9 @@ impl Studio {
                         self.doc.references = serde_json::from_value(message["references"].take())
                             .unwrap_or_default();
                         self.doc.replace_nodes(nodes, index);
+                        if self.session.pinned_inspector.is_some_and(|key| !self.doc.nodes.iter().any(|n| n.view_key == key)) {
+                            self.session.pinned_inspector = None;
+                        }
                         if let Some(ids) = message["ids"].as_array().filter(|ids| ids.len() > 1) {
                             self.doc.group = ids
                                 .iter()
@@ -999,24 +1049,30 @@ impl Studio {
                 self.history(&message);
             }
             Some("history") => self.history(&message),
-            Some("profile") if self.session.profiling => {
+            Some("profile") if self.session.profiling && self.session.review.is_none() => {
                 if let Ok(incoming)=serde_json::from_value::<Profile>(message) {
                     if let Some(p)=self.session.profile.as_mut(){p.merge(incoming)}
                     else {self.session.profile=Some(incoming)}
                 }
             }
             Some("scriptEditor") => self.script_editor_result(&message),
+            Some("diagnosticsClean") => {
+                self.session.logs.retain(|entry| !entry.diagnostic);
+                self.session.log_view.total_errors = 0;
+            }
             Some("diagnostics") => {
                 self.display_bottom(true);
+                if self.editing(Field::LogSearch) { self.session.text = None; }
+                self.session.logs.retain(|entry| !entry.diagnostic);
+                self.session.log_view.query.clear();
+                self.session.log_view.filter = debug_tools::Filter::All;
                 let issues = message["issues"].as_array().map_or(&[][..], Vec::as_slice);
+                let total = message["total"].as_u64().unwrap_or(issues.len() as u64) as usize;
+                self.session.log_view.total_errors = total;
                 if let Some(ms) = message["ms"].as_f64() {
                     self.finish_busy(req_id);
-                    self.log(format!(
-                        "已检查 {} 个脚本    ·    {} 条错误    ·    {:.0} ms",
-                        message["count"],
-                        issues.len(),
-                        ms
-                    ));
+                    self.log(debug_tools::diagnostic_summary(
+                        message["count"].as_u64().unwrap_or_default(), total, issues.len(), ms));
                 }
                 for issue in issues.iter().rev() {
                     let path = PathBuf::from(issue["file"].as_str().unwrap_or_default());
@@ -1028,8 +1084,10 @@ impl Studio {
                         line,
                         issue["message"].as_str().unwrap_or_default()
                     ));
+                    let entry = self.session.logs.last_mut().unwrap();
+                    entry.diagnostic = true;
                     if path.is_absolute() {
-                        self.session.logs.last_mut().unwrap().location = Some((path, line));
+                        entry.location = Some((path, line));
                     }
                 }
             }
@@ -1084,6 +1142,8 @@ impl Studio {
                 let state = &mut self.session;
                 state.game_released = false;
                 state.playing = message["playing"].as_bool().unwrap_or(false);
+                if !state.playing { state.skipped_edits.clear(); }
+                if state.playing { state.pinned_inspector = None; }
                 state.paused = message["paused"].as_bool().unwrap_or(false);
                 state.blueprint_banner = message["blueprintBanner"].as_str().map(str::to_owned);
                 state.game = message["game"].as_bool().unwrap_or(false);
@@ -1366,6 +1426,7 @@ impl Studio {
         self.dismiss_media();
         if self.preferences.clear_on_play {
             self.session.logs.clear();
+            self.session.log_view.total_errors = 0;
         }
         self.request(json!({"op":"play"}));
     }
@@ -1378,13 +1439,24 @@ impl Studio {
     }
 
     fn request(&mut self, mut data: Value) {
-        if data["op"] == "property" && !self.doc.group.is_empty() && data.get("ids").is_none() {
+        if (matches!(data["op"].as_str(), Some("property" | "attachScript")) ||
+            (data["op"] == "createAsset" && data["type"] == "scriptAttach"))
+            && !self.doc.group.is_empty() && data.get("ids").is_none() {
             data["ids"] = json!(self.doc.ids());
+        }
+        // Validate persistent view identities as well as selection indices.
+        if !self.session.playing && matches!(data["op"].as_str(),
+            Some("copyObjects" | "copyComponent" | "attachScript" | "pasteComponentValues" | "resetProperty"
+                | "resetComponent" | "removeComponent" | "applyComponentPreset"))
+            && let Some(ids) = data["ids"].as_array() {
+            let keys: Vec<_> = ids.iter().map(|id| id.as_u64()
+                .and_then(|i| self.doc.nodes.get(i as usize)).map_or(0,|n|n.view_key)).collect();
+            data["viewKeys"] = json!(keys);
         }
         // A late inspector request must never fall through to the saved scene
         // if the simulation has already exited on the bridge.
         if self.session.playing && matches!(data["op"].as_str(),
-            Some("property" | "enabled" | "persistent" | "layer" | "anchorPreset" | "keepTransforms"))
+            Some("property" | "enabled" | "persistent" | "layer" | "anchorPreset" | "keepTransforms" | "keepPlayEdits"))
         {
             data["play"] = json!(true);
             if let Some(revision) = self.doc.play_revision() {
@@ -1524,6 +1596,16 @@ fn open_editor(
     check: Option<Check>,
     benchmark: Option<motion::Motion>,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<Studio>>> {
+    open_scene_window(cx, path, check, benchmark, None)
+}
+
+fn open_scene_window(
+    cx: &mut App,
+    path: String,
+    check: Option<Check>,
+    benchmark: Option<motion::Motion>,
+    scene: Option<PathBuf>,
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<Studio>>> {
     let mut bounds = Bounds::centered(None, size(px(1540.), px(942.)), cx);
     if benchmark.is_some() {
         // Include the menu, main toolbar, viewport tabs/tools and footer. Avoid clamping
@@ -1542,7 +1624,7 @@ fn open_editor(
             focus: check.is_none() && benchmark.is_none(),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| Studio::new(window, cx, path, check, benchmark)),
+        move |window, cx| cx.new(|cx| Studio::new(window, cx, path, check, benchmark, scene)),
     )
 }
 

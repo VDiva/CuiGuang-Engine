@@ -14,6 +14,7 @@ static partial class Program
             Console.WriteLine("PASS " + label);
         }
         Directory.CreateDirectory(output);
+        CheckSelectionEdits(output);
         SkyboxFacesChecks.Run();
         CheckSkySettings(output);
         CheckPlacement(output);
@@ -372,12 +373,16 @@ static partial class Program
         if(d.Scene.Objects.Count!=count-4) throw new InvalidDataException("Batch deletion failed.");
         d.History(false);
         var history=new FrameHistory();
-        for(int n=0;n<130;n++) history.Add(n*.016,n*.016+.003,n*.016+.014,n,1,new(1,2,3,4,5),new(256,n,1,200,3));
+        for(int n=0;n<130;n++) history.Add(n*.016,n*.016+.003,n*.016+.014,n,1,new(1,2,3,4,5),new(256,n,1,200,3),n==10 ? null : 1024L*n);
         var stats=JsonSerializer.SerializeToElement(history.Report());
         if(stats.GetProperty("samples").GetArrayLength()!=120 || Math.Abs(stats.GetProperty("p95").GetDouble()-16)>.00001)
             throw new InvalidDataException("Profiler ring failed.");
         Console.WriteLine("PASS batch toggle, undo, duplicate, delete, rolling CPU profile");
         var frames=stats.GetProperty("timeline");
+        if(frames[0].GetProperty("stepBytes").ValueKind!=JsonValueKind.Null ||
+            frames[119].GetProperty("stepBytes").GetInt64()!=129*1024)
+            throw new InvalidDataException("Simulated frame allocation counter lost its sample.");
+        Console.WriteLine("PASS per-frame allocations follow ring wrap and distinguish missing data");
         if(frames[0].GetProperty("renderStats").GetProperty("TransformUpdates").GetInt32()!=10 ||
             frames[119].GetProperty("renderStats").GetProperty("TransformUpdates").GetInt32()!=129 ||
             frames[119].GetProperty("renderStats").GetProperty("DrawCalls").GetInt32()!=3)

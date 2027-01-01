@@ -231,8 +231,8 @@ function renderer(){
                     const [left,top,right,bottom]=vec(4);
                     ctx.save();ctx.beginPath();ctx.rect(left,top,right-left,bottom-top);ctx.clip();
                 }
-                const color=text(),label=text();
-                if(button){ctx.fillStyle="#142736dd";ctx.fillRect(a,b,w,h);}
+                const tint=flags&8?text():"#DD142736",color=text(),label=text();
+                if(button){ctx.fillStyle=tint.length===9?"#"+tint.slice(3)+tint.slice(1,3):tint;ctx.fillRect(a,b,w,h);}
                 if(flags&4){
                     ctx.fillStyle=color.length===9?"#"+color.slice(3)+color.slice(1,3):color;
                     ctx.fillRect(a,b,w,h);

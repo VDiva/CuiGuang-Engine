@@ -470,6 +470,8 @@ impl Studio {
                 object.name
             ),
             NewAsset::Script => "脚本名即类名。双击脚本可编辑，右键可挂载到选中对象。".into(),
+            NewAsset::ScriptAttach if !self.doc.group.is_empty() =>
+                format!("创建脚本并挂载到所选 {} 个对象。",self.doc.group.len()),
             NewAsset::ScriptAttach => format!(
                 "创建仅含 Start 和 Update 的脚本，自动挂载到「{}」。",
                 object.name
@@ -578,6 +580,8 @@ impl Studio {
             Some(NewAsset::Config) => {
                 format!("已创建 {name}，可在匹配的脚本字段中选择。")
             }
+            Some(NewAsset::ScriptAttach) if !self.doc.group.is_empty() =>
+                format!("已创建 {name} 并挂载到所选 {} 个对象。撤销挂载会保留脚本文件。",self.doc.group.len()),
             Some(NewAsset::ScriptAttach | NewAsset::Bindings) => format!(
                 "已创建 {name} 并挂载到「{}」。双击可编辑，撤销挂载会保留脚本文件。",
                 self.doc.nodes[self.doc.id].name

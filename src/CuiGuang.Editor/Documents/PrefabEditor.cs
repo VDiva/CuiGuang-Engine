@@ -13,6 +13,8 @@ partial class Studio
     EditorPage EditPrefab(ProjectAsset item)
     {
         var prefab = PrefabAsset.Load(item);
+        if (prefab.Root.UiClass != null || prefab.Root.Components.Any(c => c is RectTransformComponent or CanvasComponent))
+            return new UiPrefabDesigner(prefab, project, () => scripts).Page();
         var current = prefab.Root;
         var tree = new StackPanel { Width = 225 };
         var fields = new StackPanel { Width = 265 };

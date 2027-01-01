@@ -23,6 +23,17 @@ partial class Studio
     void OpenHudDesigner()
     {
         var owner = lockedObject ?? selected;
+        if (owner.Components.Any(c => c is RectTransformComponent))
+        {
+            for (var node = owner; node != null; node = node.Parent)
+                if (project?.Find(node.PrefabId) is { Extension: ".prefab" } template)
+                {
+                    UseResource(template);
+                    return;
+                }
+            Log("该控件由画布锚点定位。请在场景中编辑，或保存为预制体后打开界面设计器。");
+            return;
+        }
         ShowInlinePage(".cgui", owner, "游戏界面", () => new HudPanel(scene, owner, renderer).Page(ApplyDraft));
     }
 

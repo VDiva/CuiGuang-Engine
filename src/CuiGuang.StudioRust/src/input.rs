@@ -12,6 +12,7 @@ pub enum Field {
     Component,
     Search,
     Details,
+    LogSearch,
     Rename,
     RenameInTree,
     Asset,
@@ -168,6 +169,8 @@ impl Studio {
                 self.tree = UniformListScrollHandle::new();
             } else if text.field == Field::Details {
                 self.set_detail_filter(text.value.clone());
+            } else if text.field == Field::LogSearch {
+                self.session.log_view.query.clone_from(&text.value);
             } else if text.field == Field::Asset {
                 self.set_asset_search(text.value.clone());
             }
@@ -259,6 +262,7 @@ impl Studio {
                     Field::Search => self.doc.set_filter(String::new()),
                     Field::Asset => self.set_asset_search(String::new()),
                     Field::Details => self.set_detail_filter(String::new()),
+                    Field::LogSearch => self.session.log_view.query.clear(),
                     _ => {}
                 }
                 self.session.text = None;

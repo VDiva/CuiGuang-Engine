@@ -372,9 +372,17 @@ public static partial class WebPlayer
             }
             if(button && h.Widget?.RaycastTarget!=false) buttons.Add((o,h,bounds,clip));
             bool background=h.Widget?.Kind==UiKind.Image && UiLayout.IsScrollView(o);
+            var style = h.Kind == HudKind.Button ? h.ButtonStyle : null;
             output.Write(4); Put(bounds); output.Write(size);
-            output.Write((button?1:0)|(clip.HasValue?2:0)|(background?4:0));
+            output.Write((button?1:0)|(clip.HasValue?2:0)|(background?4:0)|(style != null ? 8 : 0));
             if(clip is {} mask) Put(mask);
+            if (style != null)
+            {
+                var p = Input.MousePosition;
+                bool over = p.X >= bounds.X && p.Y >= bounds.Y && p.X < bounds.X+bounds.Z && p.Y < bounds.Y+bounds.W &&
+                    (clip is not {} c || p.X >= c.X && p.Y >= c.Y && p.X < c.Z && p.Y < c.W);
+                Text(style.Background(UiInput.ButtonState(game, o, h, over, Input.GetMouseButton(0))));
+            }
             Text(h.Color); Text(label);
         }
         SendAudio();

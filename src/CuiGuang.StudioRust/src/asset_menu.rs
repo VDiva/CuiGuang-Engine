@@ -80,7 +80,7 @@ pub fn items(target: Option<&Path>) -> Vec<Item> {
     let mut items = Vec::new();
     if let Some(path) = target {
         let open = match project::resource_extension(path) {
-            Some(".prefab") => "实例化到场景",
+            Some(".prefab") => "编辑预制体",
             Some(".cgmat" | ".cgmi") => "编辑材质",
             Some(".cgfx") => "编辑特效",
             _ if model_studio::supported(path) && !path.is_dir() => "在模型工作台中打开",
@@ -93,6 +93,9 @@ pub fn items(target: Option<&Path>) -> Vec<Item> {
             _ => "打开",
         };
         items.push(command(open, OpenAsset));
+        if apply_op(path) == Some("instantiate") {
+            items.push(command("实例化到场景", ApplyAsset));
+        }
         if apply_op(path) == Some("import") && !path.is_dir() {
             items.push(command("添加到场景", ApplyAsset));
         }
@@ -221,6 +224,13 @@ mod tests {
             assert_eq!(apply_op(path), op);
             assert_eq!(apply_label(path), None);
         }
+    }
+
+    #[test]
+    fn prefab_edit_and_placement_are_separate() {
+        let menu = items(Some(Path::new("设置窗口.prefab")));
+        assert!(matches!(menu[0], Item::Command(_, Action::OpenAsset)));
+        assert!(matches!(menu[1], Item::Command(_, Action::ApplyAsset)));
     }
 
     #[test]

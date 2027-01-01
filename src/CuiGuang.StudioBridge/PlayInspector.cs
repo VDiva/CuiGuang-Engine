@@ -19,6 +19,7 @@ internal sealed partial class PlayInspector
         Initial = session.Scene.Objects.ToArray();
         ids = Initial.Select((node,i) => (node,i)).ToDictionary(x => x.node,x => x.i);
         slots = Initial.ToDictionary(node => node, node => node.Components.ToArray());
+        originalSlots = Initial.Select(node => slots[node]).ToArray();
         Selected = selected;
     }
 
@@ -69,6 +70,15 @@ internal sealed partial class StudioDocument
             InspectorColors.SetMesh(group,name,value);
             return;
         }
+        var matches = MatchingComponents(target,group,slot);
+        foreach (var (obj,component) in matches)
+            properties.Set(component,name,value,ProjectRoot,Asset,play?.Session.Scene ?? Scene,obj,play);
+        if (play != null)
+            foreach (var (obj,component) in matches) TrackPlayEdit(play,obj,component,name);
+    }
+
+    static (GameObject obj, Component component)[] MatchingComponents(GameObject target, IReadOnlyList<GameObject> group, int slot)
+    {
         if ((uint)slot >= target.Components.Count) throw new InvalidOperationException("组件已不存在。");
         var source = target.Components[slot];
         // Match repeated components by their occurrence, even when other
@@ -77,11 +87,9 @@ internal sealed partial class StudioDocument
             component.GetType() == source.GetType() && ComponentName(owner,component) == ComponentName(target,source) &&
             (source is not ScriptComponent script || component is ScriptComponent other && other.ClassName == script.ClassName);
         int ordinal = target.Components.Take(slot).Count(c => Same(target,c));
-        var matches = group.Select(obj => (obj, component: obj == target ? source :
+        return group.Select(obj => (obj, component: obj == target ? source :
             obj.Components.Where(c => Same(obj,c)).ElementAtOrDefault(ordinal)
                 ?? throw new InvalidOperationException("所选对象没有共同的组件。"))).ToArray();
-        foreach (var (obj,component) in matches)
-            properties.Set(component,name,value,ProjectRoot,Asset,play?.Session.Scene ?? Scene,obj,play);
     }
 
     public int[] ChangeDuringPlay(PlayInspector play, string op, JsonElement data)

@@ -28,6 +28,8 @@ public sealed class RectTransformComponent : GameComponent
 [RequireComponent(typeof(RectTransformComponent))]
 public sealed class CanvasComponent : GameComponent
 {
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public UiWindowMotion? WindowMotion { get; set; }
     public RenderMode RenderMode { get; set; }
     public string? CameraId { get; set; }
     public float PlaneDistance { get; set; } = 100;

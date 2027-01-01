@@ -34,6 +34,7 @@ internal sealed partial class StudioDocument
     public void ReloadSettings()
     {
         Settings = ProjectRendering.LoadSettings(ProjectRoot);
+        inspectorSchema = InspectorSchema.Read(ProjectRoot);
         properties.SetParseOptions(GameCompiler.ScriptOptions.From(Settings).Parse);
     }
     public string[] LayerLabels() => Settings?.PhysicsLayers is { } layers
@@ -132,7 +133,7 @@ internal sealed partial class StudioDocument
         Open(ProjectStarter.Create(folder,template,preset));
     }
 
-    public void Open(string path, bool empty = false)
+    public void Open(string path, bool empty = false, string? initialScene = null)
     {
         if (path.Length > 0) path = Path.GetFullPath(path);
         string root = "";
@@ -151,7 +152,14 @@ internal sealed partial class StudioDocument
                 if (UiPrefabScripts.Sync(root) > 0) database.Refresh();
             }
             catch (Exception ex) { CuiGuang.Debug.Log("UI 绑定未更新 · " + ex.GetBaseException().Message); }
-            path = database.LastScene()?.Path ?? database.Items.Where(f => f.Extension == ".cgs")
+            if (!string.IsNullOrWhiteSpace(initialScene))
+            {
+                var scenePath = Path.GetFullPath(initialScene);
+                path = database.Items.FirstOrDefault(f => f.Extension == ".cgs" &&
+                    string.Equals(f.Path, scenePath, StringComparison.OrdinalIgnoreCase))?.Path
+                    ?? throw new InvalidDataException("场景不在当前项目的资源索引中，请刷新场景列表。");
+            }
+            else path = database.LastScene()?.Path ?? database.Items.Where(f => f.Extension == ".cgs")
                 .OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).FirstOrDefault()?.Path ?? "";
             empty = path == "";
         }
@@ -453,13 +461,14 @@ internal sealed partial class StudioDocument
         object Description(Component c) => new
         {
             name = c is ScriptComponent script ? script.ClassName : ComponentName(node, c),
-            fields = properties.Describe(c, ProjectRoot, Asset, references, node.Get<RectTransformComponent>() != null, node, runtime).ToArray()
+            fields = inspectorSchema.Apply(c is ScriptComponent sc ? sc.ClassName : ComponentName(node,c),
+                c is ScriptComponent, properties.Describe(c, ProjectRoot, Asset, references, node.Get<RectTransformComponent>() != null, node, runtime))
         };
         var owner = node.Parent;
         int parent = owner == null ? -1 : play?.Id(owner) ?? indices?[owner] ?? Scene.Objects.IndexOf(owner);
         return new
         {
-            name = node.Name, parent, layer = node.Layer, prefab = PrefabPath(node),
+            name = node.Name, viewKey = InspectorKey(node), parent, layer = node.Layer, prefab = PrefabPath(node),
             modelSource = play == null ? SceneModelSource(node) : null,
             controller = node.AssetLinks.TryGetValue(".cgstate", out var linked) &&
                 projectDb?.Find(linked) is { Extension: ".cgstate" } file ? file.Path : null,
@@ -468,6 +477,7 @@ internal sealed partial class StudioDocument
             canEditAnchors = UiLayout.CanEditAnchors(node),
             source = node.Source, enabled = node.Enabled, meshes = node.Meshes.Count,
             meshTints = InspectorColors.MeshFields(node).ToArray(),
+            playEdits = play?.PendingFields(play.Id(node)) ?? [],
             triangles = node.Meshes.Sum(mesh => (long)mesh.Indices.Length / 3),
             components = node.Components.Select(c => ComponentName(node, c)),
             properties = node.Components.Select(Description).ToArray(),
@@ -476,7 +486,7 @@ internal sealed partial class StudioDocument
         };
     }
 
-    public object Message(string kind, string device, bool skySettings = false)
+    public object Message(string kind, string device, bool skySettings = false, string? message = null)
     {
         var ids=affected;
         affected=null;
@@ -484,7 +494,7 @@ internal sealed partial class StudioDocument
         var indices = Scene.Objects.Select((node,i) => (node,i)).ToDictionary(x => x.node, x => x.i);
         var nodes = Scene.Objects.Select(node => DescribeNode(node, indices, references)).ToArray();
         return new { kind, name = Scene.Name, nodes, references=references.Options, id = Selected, path = FilePath, projectRoot = ProjectRoot, projectFile = ProjectFile, projectExplicit = ExplicitProject, device,
-            preferences = kind == "loaded" ? EditorPreferences.Message() : (JsonElement?)null,
+            message, preferences = kind == "loaded" ? EditorPreferences.Message() : (JsonElement?)null,
             layerLabels = kind == "loaded" ? LayerLabels() : null,
             template = projectDb?.Template ?? "3d", ortho = IsOrthographic,
             ids, skySettings, assetPath = TakeCreatedAsset(), canUndo = CanUndo, canRedo = CanRedo, dirty = Dirty };
@@ -757,6 +767,17 @@ internal sealed partial class StudioDocument
         }
         int targetId = data.TryGetProperty("id", out var id) ? id.GetInt32() : Selected;
         var target = Node(targetId);
+        if (op == "reloadInspector")
+        {
+            inspectorSchema = InspectorSchema.Read(ProjectRoot,true);
+            if (data.TryGetProperty("ids",out var keep)) affected = keep.EnumerateArray().Select(i=>Scene.Objects.IndexOf(Node(i.GetInt32()))).ToArray();
+            return;
+        }
+        if (op is "copyObjects" or "copyComponent" or "pasteObjects" or "pasteComponentValues" or "resetComponent" or "resetProperty" or "removeComponent" or "attachScript" or "applyComponentPreset")
+        {
+            EditSelection(op, target, data);
+            return;
+        }
         if (op == "panorama")
         {
             SetPanorama(data, target);
@@ -784,6 +805,10 @@ internal sealed partial class StudioDocument
                 return;
             }
             var templates=new AssetTemplates();
+            int[] attachIds = type == "scriptAttach" && data.TryGetProperty("ids",out var selection)
+                ? selection.EnumerateArray().Select(x=>x.GetInt32()).Distinct().ToArray() : [targetId];
+            if (!attachIds.Contains(targetId)) throw new InvalidOperationException("所选对象已改变。");
+            var attachTargets = attachIds.Select(Node).ToArray();
             var created = CreateAsset(type,Text("directory"),Text("name"),target,templates,type=="config"?Text("config"):"");
             if (created.Extension == ".cs")
             {
@@ -803,7 +828,8 @@ internal sealed partial class StudioDocument
                 {
                     var attached=new ScriptComponent { ClassName=Path.GetFileNameWithoutExtension(created.Path), AssetPath=created.Id };
                     templates.Bind(attached);
-                    target.Add(attached);
+                    foreach (var owner in attachTargets) owner.Add((ScriptComponent)attached.Clone());
+                    if (attachIds.Length > 1) affected = attachIds;
                 }
                 Selected = Scene.Objects.IndexOf(target);
                 Commit(previous);
@@ -964,19 +990,6 @@ internal sealed partial class StudioDocument
                     var (materialId,surface)=ResourceFiles.LoadSurface(ResourceDatabase(),material);
                     Modeling.ModelPart.ApplySurface(target, surface, materialId, preview?.MaterialMesh);
                     break;
-                case "attachScript":
-                    var source=Asset(Text("path"));
-                    if (source.Id=="" && source.Extension==".cs" && ExplicitProject)
-                        source=ProjectDatabase.Open(ProjectFile).At(source.Path) ?? source;
-                    if (source.Extension!=".cs" || source.Id=="") throw new InvalidDataException("请打开工程，将脚本放入 Assets 后刷新资源索引。");
-                    if (!Runtime.RuntimeAssets.IsGameScript(ProjectRoot,source.Path))
-                        throw new InvalidDataException("编辑器专用脚本不能挂到运行时对象上。");
-                    properties.Remember(source);
-                    var registry=ScriptCatalog();
-                    var selected=data.TryGetProperty("className",out var className) ? className.GetString() : null;
-                    var requested=registry.FromFile(source.Path,selected);
-                    target.Components.AddRange(registry.Plan(target,requested));
-                    break;
                 case "duplicate": target = Scene.DuplicateTree(target); break;
                 case "delete":
                     var fallback = target.Parent;
@@ -996,13 +1009,6 @@ internal sealed partial class StudioDocument
                 case "addComponent": Add(target, Text("type")); break;
                 case "anchorPreset":
                     if (!SetAnchorPreset(target,data)) return;
-                    break;
-                case "removeComponent":
-                    int index=Number("index");
-                    if (target.Components.Any(c=>c is ScriptComponent) || target.Components[index] is RectTransformComponent or CanvasComponent or UiControllerComponent)
-                        ScriptCatalog().CheckRemoval(target,target.Components[index]);
-                    SceneAssetApplication.Detach(target,target.Components[index]);
-                    target.Components.RemoveAt(index);
                     break;
                 case "property":
                     SetProperty(target,[target],data);

@@ -37,6 +37,14 @@ internal sealed class LevelTransform
         Handle = pivot;
     }
 
+    public void AlignVertex(Vector3? offset)
+    {
+        Reset();
+        if (offset is not { } delta || delta == Vector3.Zero) return;
+        foreach (var p in poses) p.Node.WorldPosition = p.World + delta;
+        Handle += delta;
+    }
+
     public void Apply(FlyCamera camera, int height, string tool, int axis, float x, float y, float step)
     {
         if (axis is < -1 or > 2 || !float.IsFinite(x + y + step) || height <= 0) throw new InvalidDataException("无效的变换。");
@@ -122,6 +130,7 @@ static partial class Program
     sealed partial class Viewport
     {
         LevelTransform? transforming;
+        VertexSnap? vertexSnap;
         Vector3? cachedCenter;
         Vector3 HandleCenter()
         {
@@ -134,6 +143,7 @@ static partial class Program
         {
             if (transforming == null) return;
             if (cancel) transforming.Reset();
+            vertexSnap = null;
             bool changed = transforming.Changed;
             transforming = null;
             var ids = doc.EndTransform(changed);
@@ -162,13 +172,31 @@ static partial class Program
                 if (targets.Length == 0 || hidden.Contains(doc.Object)) return;
                 var drag = new LevelTransform(targets, doc.Object,
                     centerPivot ? HandleCenter() : doc.Object.WorldPosition, centerPivot, localAxes);
+                if (data.TryGetProperty("vertex", out var flag) && flag.GetBoolean())
+                {
+                    if (width <= 0 || height <= 0 || tool != "move") return;
+                    var start = new Vector2(data.GetProperty("sx").GetSingle(), data.GetProperty("sy").GetSingle());
+                    var snap = new VertexSnap(VisibleScene, targets, camera.View * camera.Projection((float)width/height),
+                        width, height, viewportDpi, start);
+                    if (!snap.Source.HasValue)
+                    {
+                        Reply(new {kind="log", message="吸附未开始，请按住 V 从选中网格的可见顶点拖动。"});
+                        return;
+                    }
+                    vertexSnap = snap;
+                }
                 doc.BeginTransform(targets);
                 transforming = drag;
             }
             if (transforming == null) return;
             try
             {
-                transforming.Apply(camera, height, tool, data.GetProperty("axis").GetInt32(),
+                if (vertexSnap != null)
+                {
+                    var snapTarget = new Vector2(data.GetProperty("tx").GetSingle(), data.GetProperty("ty").GetSingle());
+                    transforming.AlignVertex(vertexSnap.Offset(snapTarget));
+                }
+                else transforming.Apply(camera, height, tool, data.GetProperty("axis").GetInt32(),
                     data.GetProperty("dx").GetSingle(), data.GetProperty("dy").GetSingle(),
                     data.GetProperty("step").GetSingle());
                 handlesDirty = viewDirty = true;

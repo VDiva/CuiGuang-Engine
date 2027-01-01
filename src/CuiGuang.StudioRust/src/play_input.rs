@@ -146,7 +146,7 @@ impl Studio {
         };
         // The first wheel event after changing views can precede any mouse move.
         let bounds = self.viewport.bounds.get();
-        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+        if bounds.contains(&event.position) && bounds.size.width > px(0.) && bounds.size.height > px(0.) {
             let p = event.position - bounds.origin;
             self.viewport.post(json!({"op":"scroll","x":x,"y":y,
                 "pointerX":p.x / bounds.size.width, "pointerY":p.y / bounds.size.height}));

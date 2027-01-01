@@ -14,6 +14,7 @@ pub enum Tool {
 }
 
 pub struct Gesture {
+    pub vertex: bool,
     pub start: Point<Pixels>,
     pub dpi: f32,
     pub changed: bool,
@@ -34,6 +35,8 @@ pub enum Menu {
     Projects,
     Window,
     Layout,
+    Device,
+    Zoom,
     CameraSpeed,
     ViewOptions,
     ViewCamera,
@@ -77,6 +80,12 @@ pub enum Action {
     CloseWindow,
     ResetLayout,
     SaveLayout,
+    Preset(usize),
+    SavePreset(usize),
+    Desk(team::Panel),
+    Device(usize),
+    Zoom(usize),
+    SafeArea,
     SplitPanels(bool),
     FullDrawer,
     DockTools,
@@ -188,6 +197,7 @@ impl Action {
                 | About
                 | ResetLayout
                 | SaveLayout
+                | Preset(_) | SavePreset(_) | Device(_) | Zoom(_) | SafeArea | Desk(_)
                 | SplitPanels(_)
                 | FullDrawer
                 | DockTools
@@ -250,7 +260,7 @@ impl Studio {
                 && match action {
                     Undo => self.doc.undo || s.world.draft(),
                     Redo => self.doc.redo,
-                    Paste => s.copied.is_some(),
+                    Paste => s.copied,
                     Backup | RestoreBackup => self.doc.project_explicit,
                     Classic => self.classic.is_some(),
                     Pause | Step => s.playing,
@@ -274,6 +284,10 @@ impl Studio {
                 Isolate => s.isolated,
                 AutoSync => !s.links.paused,
                 CameraSpeed(i) => s.layout.speed_index == i,
+                Preset(i) => s.layout.preset == i,
+                Device(i) => s.layout.device == i,
+                Zoom(i) => s.layout.zoom == i,
+                SafeArea => s.layout.safe_area,
                 FullDrawer => s.layout.full_drawer,
                 DockTools => s.layout.toolbar_docked,
                 SplitPanels(split) => s.layout.split() == split && !s.layout.details_left,
@@ -376,10 +390,19 @@ impl Studio {
                 item("项目设置…", Dialog(DialogPage::Project)),
                 item("首选项…", Dialog(DialogPage::Preferences)),
             ],
+            super::Menu::Device => layout::DEVICES.iter().enumerate()
+                .map(|(i,(label,_))| item(label, Device(i))).collect(),
+            super::Menu::Zoom => layout::ZOOMS.iter().enumerate()
+                .map(|(i,(label,_))| item(label, Zoom(i))).collect(),
             super::Menu::CameraSpeed => layout::SPEEDS.iter().enumerate()
                 .map(|(i,(label,_))| item(label, CameraSpeed(i))).collect(),
             super::Menu::Window | super::Menu::Layout => {
                 let mut entries = vec![
+                    Group("切换工作区", layout::PRESETS.iter().enumerate()
+                        .map(|(i,label)| item(label, Preset(i))).collect()),
+                    Group("将当前布局保存到", layout::PRESETS.iter().enumerate()
+                        .map(|(i,label)| item(label, SavePreset(i))).collect()),
+                    Separator,
                     item("关卡视口", View(false)),
                     item("游戏", View(true)),
                     item("内容浏览器\tCtrl+Space", ToggleDrawer(false)),
@@ -387,6 +410,11 @@ impl Studio {
                     item("帧分析\tF8", Profiler),
                     item("动画控制器", AnimationController),
                     item("天空与环境", SkySettings),
+                    Separator,
+                    item("属性对照窗口", Desk(team::Panel::Compare)),
+                    item("浮动日志与帧详情", Desk(team::Panel::Trace)),
+                    item("项目场景 · 多窗口编辑", Desk(team::Panel::Scenes)),
+                    item("版本控制 · Git 更改", Desk(team::Panel::Changes)),
                     Separator,
                 ];
                 if matches!(kind, super::Menu::Window) {
@@ -643,9 +671,7 @@ impl Studio {
             self.session.assets.go(entry.path);
         } else if entry.media {
             self.wide = false;
-        } else if project::resource_extension(&entry.path) == Some(".prefab") {
-            self.apply_asset(&entry.path);
-        } else if entry.openable {
+        } else if entry.openable || project::resource_extension(&entry.path) == Some(".prefab") {
             self.open_asset(&entry.path, w, cx);
         } else {
             cx.reveal_path(&entry.path);
@@ -700,7 +726,7 @@ impl Studio {
             self.open_script(path, 1);
         } else if self.session.playing {
             self.error("请先停止运行。");
-        } else if matches!(ext.as_str(), "cgs" | "cgproject" | "prefab") {
+        } else if matches!(ext.as_str(), "cgs" | "cgproject") {
             if !self.doc.dirty() || confirm_discard(w) {
                 self.stop_flight();
                 self.recovery_prompt = None;
@@ -818,6 +844,7 @@ impl Studio {
     pub fn display_bottom(&mut self, console: bool) {
         self.session.drawer_closed = false;
         if self.session.profiling {
+            if let Some(p) = self.session.profile.as_mut() { p.freeze(); }
             self.session.profiling = false;
             self.viewport.post(json!({"op":"profile","value":false}));
         }
@@ -980,10 +1007,26 @@ impl Studio {
                 // SAFETY: both UTF-16 strings are terminated and live through this modal call.
                 unsafe { MessageBoxW(viewport::native_id(w), body.as_ptr(), windows_sys::w!("淬光 Studio"), MB_OK | MB_ICONINFORMATION) };
             }
+            Desk(kind) => self.float_panel(kind, cx),
+            Device(i) if i < layout::DEVICES.len() => self.session.layout.device = i,
+            Zoom(i) if i < layout::ZOOMS.len() => self.session.layout.zoom = i,
+            SafeArea => self.session.layout.safe_area = !self.session.layout.safe_area,
+            Preset(i) if i < layout::PRESETS.len() => {
+                self.wide = false;
+                self.display_bottom(i == 2);
+                self.session.load_workspace(i);
+                self.log(format!("工作区已切换到「{}」", layout::PRESETS[i]));
+            }
+            SavePreset(i) if i < layout::PRESETS.len() => {
+                match self.session.save_workspace(i) {
+                    Ok(()) => self.log(format!("已保存「{}」布局", layout::PRESETS[i])),
+                    Err(e) => self.error(format!("布局保存失败，{e}")),
+                }
+            }
             ResetLayout => {
                 self.wide = false;
                 self.display_bottom(false);
-                self.session.layout = layout::Layout::default();
+                self.session.layout = layout::Layout::level();
                 (self.session.outliner, self.session.right, self.session.bottom) = Session::DEFAULT_LAYOUT;
                 self.session.assets.tree = project::Tree::default();
                 self.browse_folder(self.session.assets.root.clone());
@@ -1223,13 +1266,11 @@ impl Studio {
                 self.request(json!({"op":"keepTransforms","ids":self.doc.ids(),"positionOnly":position}));
             }
             Copy => {
-                self.session.copied = Some(self.doc.ids());
-                self.log(format!("已复制 {} 个对象",self.doc.group.len().max(1)));
+                self.request(json!({"op":"copyObjects","id":id,"ids":self.doc.ids()}));
             }
             Paste => {
-                if let Some(source) = &self.session.copied {
-                    self.request(json!({"op":"duplicate","id":source[0],"ids":source}));
-                }
+                if self.session.copied { self.request(json!({"op":"pasteObjects"})); }
+                else { self.log("请先复制场景对象。"); }
             }
             Unparent => self.request(json!({"op":"reparent","id":id,"ids":self.doc.ids(),"parent":-1})),
             Rename => {
@@ -1244,7 +1285,7 @@ impl Studio {
                 self.wide = false;
                 self.begin_text(Field::Search, self.doc.filter.clone());
             }
-            Remove(index) => self.request(json!({"op":"removeComponent","id":id,"index":index})),
+            Remove(index) => self.request(json!({"op":"removeComponent","id":id,"ids":self.doc.ids(),"index":index})),
             Play if !self.session.playing => {
                 if self.doc.project_explicit {
                     self.status = "正在编译脚本并启动游戏…".into();
@@ -1277,7 +1318,8 @@ impl Studio {
             Diagnose=>{
                 self.wide=false;
                 self.display_bottom(true);
-                self.session.logs.retain(|l|l.location.is_none());
+                self.session.logs.retain(|l| !l.diagnostic);
+                self.session.log_view.total_errors = 0;
                 self.log("正在检查 Assets 下的 C# 脚本…");
                 self.request(json!({"op":"diagnose"}));
             }
@@ -1287,8 +1329,9 @@ impl Studio {
                 if self.session.profiling{self.display_bottom(self.session.console);}
                 else{
                     self.session.profiling=true;
-                    self.session.profile=None;
-                    self.viewport.post(json!({"op":"profile","value":true}));
+                    if self.session.review.is_none() {
+                        self.viewport.post(json!({"op":"profile","value":true}));
+                    }
                 }
             }
             CodeProject=>self.request(json!({"op":"openCodeProject"})),
@@ -1307,7 +1350,10 @@ impl Studio {
                     self.viewport.post(json!({"op":"refreshTables"}));
                 }
             }
-            Clear => self.session.logs.clear(),
+            Clear => {
+                self.session.logs.clear();
+                self.session.log_view.total_errors = 0;
+            }
             _ => {}
         }
         cx.notify();
@@ -1582,6 +1628,11 @@ impl Studio {
         self.entry = None;
         if self.viewport.over_preview(event.position) { return; }
         if self.session.game {
+            if !self.viewport.bounds.get().contains(&event.position) {
+                self.release_game_input();
+                cx.notify();
+                return;
+            }
             self.session.game_released = false;
             if self.accepts_game_input() {
                 self.session.cursor.capture(&self.viewport);
@@ -1645,9 +1696,15 @@ impl Studio {
                 x,
                 y,
             );
+            // Sample V on mouse-down so releasing the key cannot change an active drag.
+            let vertex = self.session.tool == Tool::Move && !event.modifiers.control
+                && !self.session.playing && self.session.ui_rect.is_none()
+                && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(b'V' as i32) } < 0;
+            if vertex { self.status = "顶点吸附  ·  拖至另一物体顶点，绿色方框表示命中，Esc 取消".into(); }
             self.session.gesture = Some(Gesture {
+                vertex,
                 dpi,
-                handle: hit,
+                handle: if vertex { handles::Hit::Center } else { hit },
                 ui: self
                     .session
                     .ui_rect
@@ -1711,6 +1768,7 @@ impl Studio {
             self.session.hierarchy_drag = None;
             self.session.resize = None;
             if let Some(drag) = self.session.gesture.take() {
+                if drag.vertex { self.status = "顶点吸附结束".into(); }
                 if drag.changed && drag.ui.is_none() {
                     if drag.handle == handles::Hit::Miss {
                         self.box_select(drag.start, e.position, true, e.modifiers);
@@ -1842,6 +1900,17 @@ impl Studio {
             // canvas drags are still edit-scene operations.
             if self.session.playing {
                 self.session.gesture = None;
+                return;
+            }
+            if g.vertex {
+                let first = !g.changed;
+                g.changed = true;
+                let b = self.viewport.bounds.get();
+                let start = g.start - b.origin;
+                let end = event.position - b.origin;
+                self.viewport.post(json!({"op":"transformDrag","first":first,"vertex":true,
+                    "sx":f32::from(start.x)*g.dpi,"sy":f32::from(start.y)*g.dpi,
+                    "tx":f32::from(end.x)*g.dpi,"ty":f32::from(end.y)*g.dpi}));
                 return;
             }
             if let Some(drag) = g.ui {

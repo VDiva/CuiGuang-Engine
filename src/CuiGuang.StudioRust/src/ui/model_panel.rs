@@ -1,5 +1,5 @@
 use super::*;
-use model_inspector::{Details, Edit, Input, RigRole, Tab};
+use model_inspector::{Details, Edit, Input, RigRole, Tab, Track};
 
 pub(super) fn section(title: impl Into<String>) -> Div {
     row()
@@ -258,31 +258,7 @@ impl Studio {
                     b.child(self.model_variant_row(&file.path, cx))
                 })
                 .when(!d.meshes.is_empty(), |b| {
-                    if info.large() && !models.load_large {
-                        b.child(
-                            row()
-                                .px_2()
-                                .h(px(33.))
-                                .gap_1()
-                                .child(
-                                    label(format!("{} 个三角面", d.triangles), SOFT)
-                                        .flex_1()
-                                        .truncate(),
-                                )
-                                .child(control(
-                                    "load-large-model",
-                                    "加载预览",
-                                    true,
-                                    false,
-                                    cx,
-                                    |s, _| {
-                                        s.session.models.load_large = true;
-                                    },
-                                )),
-                        )
-                    } else {
-                        b.child(self.model_preview(models.still_error.as_deref(), cx))
-                    }
+                    b.child(self.preview_panel(info, None, cx))
                 })
                 .when(!d.clips.is_empty(), |b| {
                     b.child(self.clip_list(d, true, cx))
@@ -374,11 +350,15 @@ impl Studio {
                 }),
             Tab::Animation => column()
                 .flex_none()
-                .child(self.rig_tools(file, d, true, cx))
+                .when(!d.meshes.is_empty(), |b| {
+                    let edit = models.edit.as_ref().filter(|e| e.duration > 0.);
+                    b.child(self.preview_panel(info, edit, cx))
+                })
                 .child(self.clip_list(d, false, cx))
                 .when(d.clips.is_empty(), |b| {
                     b.child(label("此模型没有内嵌动画片段。", MUTED).p_3())
                 })
+                .child(self.rig_tools(file, d, true, cx))
                 .when_some(models.edit.as_ref(), |b, e| {
                     b.child(self.clip_editor(d, e, cx))
                 }),
@@ -389,6 +369,9 @@ impl Studio {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .when(models.tab == Tab::Animation, |b| {
+                    b.track_scroll(&models.animation_scroll)
+                })
                 .child(content.pb_3()),
         )
     }
@@ -451,7 +434,7 @@ impl Studio {
                     .child(details.motion_source.clone()),
             );
         }
-        if !compact || details.clips.is_empty() || blocked.is_some() {
+        if !compact || source_only || details.clips.is_empty() || blocked.is_some() {
             let tip = blocked.unwrap_or(if source_only && details.clips.is_empty() {
                 "此文件没有网格或动画，仅可配置骨架。"
             } else if source_only {
@@ -523,7 +506,7 @@ impl Studio {
                     .child(
                         label(
                             if summary {
-                                "单击裁剪".to_owned()
+                                "单击预览与裁剪".to_owned()
                             } else if let Some(edit) = &models.edit {
                                 format!("编辑帧率   {} fps", edit.fps)
                             } else {
@@ -573,11 +556,101 @@ impl Studio {
             }))
     }
 
+    fn preview_panel(
+        &self,
+        info: &model_inspector::Info,
+        edit: Option<&Edit>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let models = &self.session.models;
+        if info.large() && !models.load_large {
+            return row()
+                .px_2()
+                .h(px(33.))
+                .gap_1()
+                .child(
+                    label(format!("{} 个三角面", info.details.triangles), SOFT)
+                        .flex_1()
+                        .truncate(),
+                )
+                .child(control(
+                    "load-large-model",
+                    "加载预览",
+                    true,
+                    false,
+                    cx,
+                    |s, _| s.session.models.load_large = true,
+                ));
+        }
+        let Some(e) = edit else {
+            return self.model_preview(models.still_error.as_deref(), None, cx);
+        };
+        let clip = &info.details.clips[e.clip];
+        let range = e.range();
+        let playable = range.is_some() && e.preview_error.is_none();
+        let play_label = if e.playback.is_some() {
+            "暂停"
+        } else if range.is_some_and(|bounds| bounds != (0, e.last)) {
+            "播放选段"
+        } else {
+            "播放"
+        };
+        let current = e.frame();
+        self.model_preview(e.preview_error.as_deref(), Some(&clip.name), cx)
+            .child(progress(e, cx))
+            .child(
+                row()
+                    .px_2()
+                    .gap_1()
+                    .h(px(30.))
+                    .flex_none()
+                    .child(control(
+                        "preview-clip",
+                        play_label,
+                        playable,
+                        true,
+                        cx,
+                        |s, _| {
+                            if let Some(e) = &mut s.session.models.edit {
+                                e.toggle();
+                            }
+                        },
+                    ))
+                    .child(control(
+                        "replay-clip",
+                        "重播",
+                        playable,
+                        false,
+                        cx,
+                        |s, _| {
+                            if let Some(e) = &mut s.session.models.edit {
+                                e.play(true);
+                            }
+                        },
+                    ))
+                    .child(
+                        label(format!("{current} / {} 帧", e.last), SOFT)
+                            .text_size(px(11.))
+                            .ml_1()
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .child(
+                        label(
+                            format!("{:.2} / {:.2} s", e.seconds(current), e.duration),
+                            TEXT,
+                        )
+                        .text_size(px(11.))
+                        .flex_none(),
+                    ),
+            )
+    }
+
     fn clip_editor(&self, d: &Details, e: &Edit, cx: &mut Context<Self>) -> Div {
         let models = &self.session.models;
         let clip = &d.clips[e.clip];
         let mut editor = column().flex_none().child(
-            section(&clip.name)
+            section(format!("裁剪   {}", clip.name))
                 .child(div().flex_1())
                 .child(label(format!("{} 轨道", clip.channels), SOFT).flex_none()),
         );
@@ -588,62 +661,9 @@ impl Studio {
         let valid = range.is_some();
         let busy = models.saving;
         let can_save = !busy && valid && !e.name.trim().is_empty() && !self.session.playing;
-        let current = e.frame();
         let (a, b) = range.unwrap_or((0, e.last));
         let length = e.seconds(b) - e.seconds(a);
-        let playing = e.playback.is_some();
         editor = editor
-            .child(
-                if !models.load_large
-                    && self
-                        .selected_file()
-                        .and_then(|f| models.info(&f.path))
-                        .is_some_and(model_inspector::Info::large)
-                {
-                    row()
-                        .px_2()
-                        .h(px(33.))
-                        .gap_1()
-                        .child(label("大型模型按需加载", SOFT).flex_1().truncate())
-                        .child(control(
-                            "load-large-clip",
-                            "加载预览",
-                            true,
-                            false,
-                            cx,
-                            |s, _| {
-                                s.session.models.load_large = true;
-                            },
-                        ))
-                } else {
-                    self.model_preview(e.preview_error.as_deref(), cx)
-                },
-            )
-            .child(
-                row()
-                    .px_2()
-                    .gap_2()
-                    .h(px(29.))
-                    .flex_none()
-                    .child(control(
-                        "preview-clip",
-                        if playing { "暂停" } else { "播放选段" },
-                        valid && e.preview_error.is_none(),
-                        playing,
-                        cx,
-                        |s, _| {
-                            if let Some(e) = &mut s.session.models.edit {
-                                e.toggle();
-                            }
-                        },
-                    ))
-                    .child(
-                        label(format!("{current} / {} 帧", e.last), SOFT)
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(label(format!("{:.3} s", e.seconds(current)), TEXT).text_size(px(11.))),
-            )
             .child(timeline(e, a, b, cx))
             .child(
                 row()
@@ -772,9 +792,29 @@ impl Studio {
     }
 }
 
+fn progress(e: &Edit, cx: &mut Context<Studio>) -> Div {
+    let position = gpui::relative(e.frame() as f32 / e.last as f32);
+    let track = div()
+        .relative()
+        .flex_1()
+        .h(px(5.))
+        .rounded(px(3.))
+        .bg(rgb(BLACK))
+        .child(div().h_full().w(position).rounded(px(3.)).bg(rgb(ACTIVE)))
+        .child(
+            div()
+                .absolute()
+                .left(position)
+                .ml(px(-5.))
+                .top(px(-2.5))
+                .size(px(10.))
+                .rounded_full()
+                .bg(rgb(BLUE)),
+        );
+    draggable_track(track, Track::Progress, cx)
+}
+
 fn timeline(e: &Edit, a: u32, b: u32, cx: &mut Context<Studio>) -> Div {
-    let geometry = std::rc::Rc::new(std::cell::Cell::new(None));
-    let measure = geometry.clone();
     let fraction = |frame| gpui::relative(frame as f32 / e.last as f32);
     let mut track = div().relative().flex_1().h(px(14.)).bg(rgb(BLACK)).child(
         div()
@@ -807,29 +847,34 @@ fn timeline(e: &Edit, a: u32, b: u32, cx: &mut Context<Studio>) -> Div {
                 .bg(rgb(BLUE)),
         );
     }
-    track = track
-        .child(
-            div()
-                .absolute()
-                .left(fraction(e.frame()))
-                .ml(px(-1.))
-                .top(px(-3.))
-                .w(px(2.))
-                .h(px(20.))
-                .bg(rgb(GOLD)),
-        )
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| measure.set(Some(bounds)),
-            )
+    track = track.child(
+        div()
             .absolute()
-            .inset_0(),
-        );
+            .left(fraction(e.frame()))
+            .ml(px(-1.))
+            .top(px(-3.))
+            .w(px(2.))
+            .h(px(20.))
+            .bg(rgb(GOLD)),
+    );
+    draggable_track(track, Track::Trim, cx)
+}
+
+fn draggable_track(track: Div, kind: Track, cx: &mut Context<Studio>) -> Div {
+    let geometry = std::rc::Rc::new(std::cell::Cell::new(None));
+    let measure = geometry.clone();
+    let track = track.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, _, _| measure.set(Some(bounds)),
+        )
+        .absolute()
+        .inset_0(),
+    );
     row()
         .mx_2()
         .px_1()
-        .h(px(24.))
+        .h(px(if kind == Track::Trim { 24. } else { 18. }))
         .flex_none()
         .cursor(CursorStyle::ResizeLeftRight)
         .child(track)
@@ -839,7 +884,7 @@ fn timeline(e: &Edit, a: u32, b: u32, cx: &mut Context<Studio>) -> Div {
                 cx.stop_propagation();
                 s.finish_clip_input();
                 if let Some(bounds) = geometry.get() {
-                    s.session.models.start_drag(bounds, event.position.x);
+                    s.session.models.start_drag(bounds, event.position.x, kind);
                 }
                 cx.notify();
             }),

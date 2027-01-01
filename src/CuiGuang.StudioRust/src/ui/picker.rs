@@ -303,7 +303,7 @@ impl Studio {
                 return;
             }
             Command::Script(path, class_name) => {
-                json!({"op":"attachScript","id":id,"path":path,"className":class_name})
+                json!({"op":"attachScript","id":id,"ids":self.doc.ids(),"path":path,"className":class_name})
             }
             Command::BuiltIn(kind) => {
                 json!({"op":"addComponent","id":id,"ids":self.doc.ids(),"type":kind})
@@ -332,7 +332,8 @@ impl Studio {
         let count = picker.shown.len();
         let searching = picker.searching;
         let at_root = !searching && picker.folder.is_empty();
-        let name = &self.doc.nodes[self.doc.id].name;
+        let name = if self.doc.group.is_empty() { self.doc.nodes[self.doc.id].name.clone() }
+            else { format!("所选 {} 个对象", self.doc.group.len()) };
         let probe = checks::picker_probe(self, cx);
         let popup = column()
             .w(px(width))

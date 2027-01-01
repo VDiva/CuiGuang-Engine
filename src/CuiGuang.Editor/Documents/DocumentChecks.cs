@@ -76,6 +76,20 @@ partial class Studio
         Request(sheet);
         if (activePage?.Asset?.Path != sheet || documents.Count != 3 || loadedScene != null || sceneRenderer != null)
             throw new InvalidOperationException("工作台应在同一窗口打开新资源并延迟加载场景。");
+        var window = Path.Combine(db.AssetRoot, "PanelCheck.prefab");
+        UiPrefabScripts.Create(db.Root,window);
+        Request(window);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (activePage?.Page.Content.Tag is not UiPrefabDesigner designer || loadedScene != null)
+            throw new InvalidOperationException("UI 预制体应在独立画布打开。");
+        designer.Exercise();
+        UpdateLayout();
+        var snapshot = new System.Windows.Media.Imaging.RenderTargetBitmap((int)ActualWidth, (int)ActualHeight, 96, 96, PixelFormats.Pbgra32);
+        snapshot.Render(this);
+        WritePng(snapshot,Path.GetFullPath("work/check/ui-designer.png"));
+        if (!SaveDocument(activePage) || !File.ReadAllText(UiPrefabScripts.Output(db.Root,"PanelCheck").Code).Contains("DemoToggle"))
+            throw new InvalidOperationException("界面设计器保存或自动绑定失败。");
+        UiPrefabDesigner.VerifySaved(PrefabAsset.Load(project!.At(window)!));
         assetHostProject = null;
     }
 

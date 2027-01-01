@@ -4,6 +4,15 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io};
 
+pub const PRESETS: [&str; 4] = ["关卡搭建", "UI 制作", "脚本调试", "动画与资源"];
+pub const DEVICES: [(&str, [i32; 2]); 9] = [
+    ("自由尺寸", [0, 0]), ("1280 × 720", [1280, 720]), ("1920 × 1080", [1920, 1080]),
+    ("2560 × 1440", [2560, 1440]), ("1080 × 1920", [1080, 1920]),
+    ("1080 × 2400", [1080, 2400]), ("2400 × 1080", [2400, 1080]),
+    ("1024 × 768", [1024, 768]), ("768 × 1024", [768, 1024]),
+];
+pub const ZOOMS: [(&str, f32); 4] = [("适应", 1.), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)];
+
 pub const SPEEDS: [(&str, f32); 7] = [
     ("0.125×", 0.125),
     ("0.25×", 0.25),
@@ -85,6 +94,11 @@ impl Drag {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
+    pub preset: usize,
+    pub device: usize,
+    pub zoom: usize,
+    pub safe_area: bool,
+    pub logs: bool,
     pub tree_left: bool,
     pub details_left: bool,
     pub details_first: bool,
@@ -97,6 +111,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
+            preset: 0, device: 0, zoom: 0, safe_area: false, logs: false,
             tree_left: false,
             details_left: false,
             details_first: false,
@@ -109,6 +124,26 @@ impl Default for Layout {
 }
 
 impl Layout {
+    pub fn level() -> Self {
+        Self { tree_left: true, tree_width: 222., ..Self::default() }
+    }
+
+    fn validate(&mut self) {
+        if self.preset >= PRESETS.len() { self.preset = 0; }
+        if self.device >= DEVICES.len() { self.device = 0; }
+        if self.zoom >= ZOOMS.len() { self.zoom = 0; }
+        if self.speed_index >= SPEEDS.len() { self.speed_index = 3; }
+    }
+
+    // Scale the HWND, never the target framebuffer. Input uses these same bounds.
+    pub fn game_bounds(self, area: Bounds<Pixels>) -> Bounds<Pixels> {
+        let [w, h] = DEVICES[self.device].1;
+        if w == 0 { return area; }
+        let ratio = (f32::from(area.size.width) / w as f32)
+            .min(f32::from(area.size.height) / h as f32) * ZOOMS[self.zoom].1;
+        Bounds::centered_at(area.center(), size(px(w as f32 * ratio), px(h as f32 * ratio)))
+    }
+
     pub fn split(self) -> bool {
         self.tree_left != self.details_left
     }
@@ -142,7 +177,7 @@ struct SavedLayout {
     drawer_closed: bool,
 }
 
-fn location() -> Option<PathBuf> {
+pub(crate) fn location() -> Option<PathBuf> {
     std::env::var_os("CUIGUANG_HUB_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -165,9 +200,8 @@ impl Session {
 
     fn restore(&mut self, saved: SavedLayout) {
         self.layout = saved.layout;
-        if self.layout.speed_index >= SPEEDS.len() {
-            self.layout.speed_index = 3;
-        }
+        self.layout.validate();
+        self.console = self.layout.logs;
         self.outliner = saved.outliner;
         self.right = saved.right;
         self.bottom = saved.bottom;
@@ -184,11 +218,61 @@ impl Session {
     }
 
     pub fn save_layout(&self) -> io::Result<()> {
+        self.write_layout(None)
+    }
+
+    pub fn save_workspace(&mut self, index: usize) -> io::Result<()> {
+        self.write_layout(Some(index))?;
+        self.layout.preset = index;
+        Ok(())
+    }
+
+    pub fn load_workspace(&mut self, index: usize) {
+        if let Some(path) = location()
+            && let Ok(bytes) = fs::read(path.with_file_name(format!("workspace-{index}.json")))
+            && let Ok(saved) = serde_json::from_slice(&bytes)
+        {
+            self.restore(saved);
+            self.layout.preset = index;
+            return;
+        }
+        let mut layout = Layout { preset: index, ..Layout::level() };
+        (self.outliner, self.right, self.bottom) = Self::DEFAULT_LAYOUT;
+        match index {
+            1 => {
+                layout.device = 2;
+                layout.safe_area = true;
+                layout.toolbar_docked = true;
+                self.right = 400.;
+                self.bottom = 210.;
+            }
+            2 => {
+                layout.tree_left = false;
+                layout.full_drawer = true;
+                layout.logs = true;
+                self.outliner = 206.;
+                self.bottom = 326.;
+            }
+            3 => {
+                layout.full_drawer = true;
+                self.bottom = 350.;
+                layout.tree_width = 250.;
+            }
+            _ => {}
+        }
+        self.layout = layout;
+        self.console = layout.logs;
+        self.drawer_closed = false;
+    }
+
+    fn write_layout(&self, slot: Option<usize>) -> io::Result<()> {
         let path = location().ok_or_else(|| io::Error::other("找不到用户设置目录"))?;
+        let path = slot.map_or(path.clone(), |i| path.with_file_name(format!("workspace-{i}.json")));
         fs::create_dir_all(path.parent().unwrap())?;
         let scratch = path.with_extension(format!("{}.tmp", std::process::id()));
         let saved = SavedLayout {
-            layout: self.layout,
+            layout: Layout { logs: self.console && !self.profiling,
+                preset: slot.unwrap_or(self.layout.preset), ..self.layout },
             outliner: self.outliner,
             right: self.right,
             bottom: self.bottom,
@@ -223,6 +307,24 @@ mod tests {
         assert!(!l.split() && l.details_first && !l.tree_left);
         d.update(point(px(-1.), px(70.)), bounds);
         assert!(d.target.is_none());
+    }
+
+    #[test]
+    fn preview_respects_orientation_zoom_and_old_layouts() {
+        let area = Bounds::new(point(px(200.), px(100.)), size(px(960.), px(540.)));
+        let mut l: Layout = serde_json::from_str(r#"{"tree_left":false}"#).unwrap();
+        assert_eq!(l.game_bounds(area), area);
+        l.device = 4;
+        let phone = l.game_bounds(area);
+        assert_eq!(phone.center(), area.center());
+        assert_eq!(phone.size.height, px(540.));
+        assert!(phone.size.width < px(304.));
+        l.zoom = 2;
+        assert_eq!(l.game_bounds(area).size.height, px(270.));
+        l.device = usize::MAX;
+        l.preset = 55;
+        l.validate();
+        assert_eq!((l.device, l.preset), (0, 0));
     }
 
     #[test]

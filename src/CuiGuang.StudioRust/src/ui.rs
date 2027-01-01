@@ -1,10 +1,14 @@
 use super::*;
 mod color;
+mod desk;
+mod inspector_tools;
+mod component_preset;
 mod model_panel;
 mod model_import;
 mod model_source;
 mod model_performance;
 pub mod picker;
+mod play_edits;
 mod rect_transform;
 mod sky;
 mod toolbar;
@@ -475,7 +479,9 @@ impl Studio {
         {
             return;
         }
-        self.select(target);
+        if asset_menu::apply_op(&drag.0) != Some("attachScript") || !self.doc.group.contains(&target) {
+            self.select(target);
+        }
         if let Some(part) = &drag.1 {
             self.request(json!({"op":"modelPart","path":drag.0,"part":part,"id":target}));
         } else {
@@ -607,7 +613,7 @@ fn hint(action: Action, default: &'static str, active: bool) -> &'static str {
         Action::Step => "前进一帧    Ctrl+Alt+P",
         Action::Reload => "重新运行",
         Action::Tool(Tool::Pan) => "平移视口    Q",
-        Action::Tool(Tool::Move) => "移动    W",
+        Action::Tool(Tool::Move) => "移动  W    按住 V 从选中物体的顶点拖到另一顶点",
         Action::Tool(Tool::Rotate) => "旋转    E",
         Action::Tool(Tool::Scale) => "缩放    R",
         Action::Axis(_) => "沿指定轴拖动，再次点击解除锁定",
@@ -819,7 +825,17 @@ impl Studio {
             .child(group()
                 .child(control("plus", "添加", Action::Menu(Menu::Create), false, edit, cx))
                 .child(control("import", "导入", Action::Import, false, edit, cx)))
-            .child(group().child(control("animation", "动画控制器", Action::AnimationController, false, edit, cx)));
+            .child(group().child(match self.selected_file().and_then(|file| project::resource_extension(&file.path)) {
+                Some(".prefab") => control("open", "编辑预制体", Action::OpenAsset, false, edit, cx),
+                Some(".cgmat" | ".cgmi") => control("open", "编辑材质", Action::OpenAsset, false, edit, cx),
+                Some(".cgfx") => control("open", "编辑特效", Action::OpenAsset, false, edit, cx),
+                Some(".cgstate" | ".cganim" | ".cgclip") => control("animation", "编辑动画", Action::OpenAsset, false, edit, cx),
+                _ if s.layout.preset == 1 => control("plus", "UI 预制体", Action::CreateAsset(project::NewAsset::UiPrefab), false, edit && self.doc.project_explicit, cx),
+                _ if s.layout.preset == 2 => control("console", "调试窗口", Action::Desk(team::Panel::Trace), false, true, cx),
+                _ if s.layout.preset == 3 || self.doc.nodes.get(self.doc.id).is_some_and(|n| n.controller.is_some()) =>
+                    control("animation", "动画控制器", Action::AnimationController, false, edit, cx),
+                _ => control("scene", "项目场景", Action::Desk(team::Panel::Scenes), false, self.doc.project_explicit, cx),
+            }));
         let play = group()
             .child(control(
                 if s.playing { "stop" } else { "play" },
@@ -850,7 +866,7 @@ impl Studio {
                     cx,
                 )))
             })
-            .child(group().child(toolbar::menu("布局", Menu::Layout, false, cx)));
+            .child(group().child(toolbar::menu(layout::PRESETS[s.layout.preset], Menu::Layout, false, cx)));
         column().flex_none().child(menu).child(
             row()
                 .id("editor-toolbar")
@@ -1327,13 +1343,26 @@ impl Studio {
         } else {
             "折叠"
         };
+        let count = self.doc.group.len();
+        let suffix = if count > 1 { format!("（{count} 个对象）") } else { String::new() };
+        let remove = format!("移除组件{suffix}");
+        let reset = format!("重置组件{suffix}");
+        let paste = format!("粘贴组件值{suffix}");
+        let apply_preset = format!("应用数值预设…{suffix}");
         let mut options = vec![fold, "全部展开", "全部折叠"];
         if !self.session.playing && slot != 1 {
             options.push(if slot == 0 {
                 "重置变换"
             } else {
-                "移除组件"
+                remove.as_str()
             });
+            if slot >= 2 {
+                options.push(if count > 1 { "复制当前对象的组件值" } else { "复制组件值" });
+                options.push(&reset);
+                options.push(if count > 1 { "保存当前对象的数值预设…" } else { "保存数值预设…" });
+                options.push(&apply_preset);
+                if self.session.component_copied { options.push(&paste); }
+            }
         }
         match commands::choose(options.into_iter(), w) {
             Some(0) => self.toggle_section(slot),
@@ -1341,6 +1370,12 @@ impl Studio {
             Some(2) => self.fold_all_sections(true),
             Some(3) if slot == 0 => self.act(Action::Reset, w, cx),
             Some(3) if slot >= 2 => self.act(Action::Remove(slot - 2), w, cx),
+            Some(6) if slot >= 2 && self.inspector_ready() => self.save_component_preset(slot-2,cx),
+            Some(7) if slot >= 2 && self.inspector_ready() => self.load_component_preset(slot-2,cx),
+            Some(choice @ (4 | 5 | 8)) if slot >= 2 && self.inspector_ready() => {
+                let op = match choice { 4 => "copyComponent", 5 => "resetComponent", _ => "pasteComponentValues" };
+                self.request(json!({"op":op, "id":self.doc.id, "ids":self.doc.ids(), "index":slot-2}));
+            }
             _ => return,
         }
         cx.notify();
@@ -1661,7 +1696,7 @@ impl Studio {
                 .on_click(cx.listener(move |s, _, w, cx| s.act(command, w, cx)))
         };
         let open = match ext {
-            Some(".prefab") => "实例化",
+            Some(".prefab") => "编辑预制体",
             Some(".cgstate") => "编辑控制器",
             _ if file.icon == "cube" => "编辑模型",
             _ if file.icon == "wire" => "打开工程",
@@ -1692,7 +1727,7 @@ impl Studio {
                             )
                             .child(label(kind, SOFT)),
                     )
-                    .when(file.openable, |b| b.child(action(open, Action::OpenAsset))),
+                    .when(file.openable || ext == Some(".prefab"), |b| b.child(action(open, Action::OpenAsset))),
             )
             .child(
                 row()
@@ -1721,6 +1756,7 @@ impl Studio {
                     .flex_none()
                     .child(action("复制路径", Action::CopyAssetPath))
                     .child(action("定位", Action::RevealAsset))
+                    .when(ext == Some(".prefab") && !self.session.playing, |b| b.child(action("实例化", Action::ApplyAsset)))
                     .when(!self.session.playing, |bar| {
                         bar.when_some(asset_menu::apply_label(&file.path), |bar, text| {
                             bar.child(action(text, Action::ApplyAsset))
@@ -1762,10 +1798,20 @@ impl Studio {
             .child(if active {
                 self.editor_field(cx)
             } else if value.is_empty() {
-                label("搜索属性或组件", MUTED).flex_1().truncate()
+                label(if self.session.only_favorites { "搜索收藏的属性" } else { "搜索属性或组件" }, MUTED).flex_1().truncate()
             } else {
                 label(value, TEXT).flex_1().truncate()
             })
+            .child(row().id("favorite-fields").size(px(19.)).justify_center().cursor_pointer()
+                .child(icon("star", if self.session.only_favorites { GOLD } else { MUTED }, 14.))
+                .tooltip(|_,cx| cx.new(|_| Hint("切换收藏的属性 · 右键字段名可收藏或重置")).into())
+                .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|{
+                    cx.stop_propagation();
+                    s.session.only_favorites = !s.session.only_favorites;
+                    s.session.text = None;
+                    s.inspector = gpui::ScrollHandle::new();
+                    cx.notify();
+                })))
             .when(!value.is_empty(), |b| {
                 b.child(
                     row()
@@ -1801,8 +1847,12 @@ impl Studio {
         if let Some(mode) = self.session.world.mode {
             return self.world_tools(mode, cx);
         }
+        let pinned = self.session.pinned_inspector.and_then(|key| self.doc.nodes.iter().position(|n| n.view_key == key));
+        if let Some(index) = pinned && (index != self.doc.id || !self.doc.group.is_empty()) {
+            return self.pinned_details(index, cx);
+        }
         let file = self.selected_file().filter(|entry| {
-            !entry.media
+            pinned.is_none() && !entry.media
                 && entry.icon != "folder"
                 && !self.loading
                 && !self.editing(Field::Component)
@@ -1822,6 +1872,10 @@ impl Studio {
                         b.child(label(format!("   已选 {} 项", self.doc.group.len()), SOFT))
                     })
                     .child(div().flex_1())
+                    .when(inspecting_object && !self.session.playing && self.doc.group.is_empty()
+                        && self.doc.nodes.get(self.doc.id).is_some_and(|n| n.view_key != 0), |b| {
+                        b.child(self.pin_inspector_button(cx))
+                    })
                     .when(inspecting_object && self.session.playing, |b| {
                         b.child(label(if self.session.paused { "已暂停" } else { "运行中" }, BLUE))
                     })
@@ -1836,11 +1890,16 @@ impl Studio {
                                 .child(icon("dots", SOFT, 14.))
                                 .tooltip(|_, cx| cx.new(|_| Hint("细节面板选项")).into())
                                 .on_click(cx.listener(|s, _, w, cx| {
-                                    let choices = ["在大纲中定位", "全部展开", "全部折叠"];
+                                    let mut choices = vec!["在大纲中定位", "全部展开", "全部折叠"];
+                                    if !s.session.playing && !s.doc.project_root.as_os_str().is_empty() {
+                                        choices.push("重新加载检查器配置");
+                                    }
                                     match commands::choose(choices.into_iter(), w) {
                                         Some(0) => s.reveal(),
                                         Some(1) => s.fold_all_sections(false),
                                         Some(2) => s.fold_all_sections(true),
+                                        Some(3) if s.inspector_ready() =>
+                                            s.request(json!({"op":"reloadInspector","id":s.doc.id,"ids":s.doc.ids()})),
                                         _ => return,
                                     }
                                     cx.notify();
@@ -1910,11 +1969,13 @@ impl Studio {
             ("旋转", "Rotation X Y Z"),
             ("缩放", "Scale X Y Z"),
         ];
-        let show_transform = (!ui || root_mode == Some("WorldSpace"))
+        let favorites = self.session.only_favorites;
+        let field_selection = (!self.doc.group.is_empty()).then(|| Arc::new(self.doc.ids()));
+        let show_transform = !favorites && (!ui || root_mode == Some("WorldSpace"))
             && transforms.iter().any(|(label, aliases)| transform.matches(&[label, aliases]));
         let hide_transform = self.inspector_folded(0);
         let mut found = show_transform
-            || query.matches(&["名称 Name 父级 Parent 层 Layer 启用 Enabled"]);
+            || !favorites && query.matches(&["名称 Name 父级 Parent 层 Layer 启用 Enabled"]);
         let mut content = column()
             .flex_none()
             .line_height(px(16.))
@@ -1945,7 +2006,10 @@ impl Studio {
                             false,
                             cx,
                         )),
-                )
+                ).when(!node.play_edits.is_empty(), |b| {
+                    if self.doc.group.is_empty() { b.child(self.play_edits(node, cx)) }
+                    else { b.child(label("单选对象可检查和保留其手调参数", SOFT).px_3().pb_1()) }
+                })
             })
             .when(!self.doc.group.is_empty() && !self.session.playing, |b| {
                 b.child(
@@ -2070,7 +2134,7 @@ impl Studio {
             content = content.child(values);
         }
 
-        if node.meshes > 0 && query.matches(&["网格 Mesh 三角形 Triangles 材质 颜色 叠加 Material Tint Color"]) {
+        if !favorites && node.meshes > 0 && query.matches(&["网格 Mesh 三角形 Triangles 材质 颜色 叠加 Material Tint Color"]) {
             found = true;
             let folded = self.inspector_folded(1);
             content = content
@@ -2176,6 +2240,13 @@ impl Studio {
                 "SortingGroup2DComponent" => "排序组",
                 "AnimatorComponent" => "动画控制器  Animator",
                 "AudioSourceComponent" => "音频源  Audio Source",
+                "VisualLogicComponent" => "事件与动作  Visual Logic",
+                "CharacterComponent" => "角色移动  Character",
+                "CameraFollowComponent" => "镜头跟随  Camera Follow",
+                "PickupComponent" => "拾取物  Pickup",
+                "ParticlesComponent" => "粒子  Particles",
+                "PointLightComponent" => "点光源  Point Light",
+                "SpotLightComponent" => "聚光灯  Spot Light",
                 "VideoPlayerComponent" => "视频播放器  Video Player",
                 "RigidBodyComponent" => "刚体  Rigidbody",
                 "CameraComponent" => "摄像机  Camera",
@@ -2212,14 +2283,18 @@ impl Studio {
             let filter = query.component(component, heading, name);
             let info = node.properties.get(i);
             let rect = component == "RectTransformComponent" && self.doc.group.is_empty();
-            let visible_info = info.filter(|_| !folded || filter.active());
+            let visible_info = info.filter(|_| !folded || filter.active() || favorites);
             let rect_layout = visible_info
                 .filter(|_| rect)
                 .and_then(|info| self.rect_transform(i, info, ui, root_mode, &filter, cx));
-            let fields = visible_info
+            let mut fields = visible_info
                 .filter(|_| !rect)
                 .map(|info| detail_rows(component, &info.fields, &filter))
                 .unwrap_or_default();
+            if favorites {
+                fields.retain(|field| self.session.favorite_fields.contains(&self.favorite_key(i, field.index)));
+                if fields.is_empty() { continue; }
+            }
             let nested_canvas = component == "CanvasComponent" && root_mode.is_none()
                 && filter.matches(&["渲染模式 RenderMode"]);
             let animator = component == "AnimatorComponent" && !self.session.playing
@@ -2274,6 +2349,8 @@ impl Studio {
                     && info.fields.iter().any(|p| p.kind == "panorama" && p.value == "");
                 for DetailRow { index: j, header, vector } in fields {
                     let prop = &info.fields[j];
+                    if self.doc.group.is_empty() && !query.active() && !favorites
+                        && !inspector_tools::relevant(component, &info.fields, &prop.name) { continue; }
                     let Some(mixed) = self.doc.mixed(i, prop) else { continue; };
                     // Only the panorama shader samples the rotation angle.
                     if procedural_sky && prop.name == "SkyRotation" && self.doc.group.is_empty() {
@@ -2307,10 +2384,7 @@ impl Studio {
                         if axes.iter().enumerate().any(|(offset,_)|
                             self.doc.mixed(i,&info.fields[j + offset]).is_none()) { continue; }
                         let mut line = row().h(px(22.)).gap_1().pl(px(18.)).pr(px(7.)).child(
-                            label(inspector_field(component, name), TEXT)
-                                .w(px(self.axis_label_width()))
-                                .truncate()
-                                .flex_none(),
+                            self.field_caption(i,j,axes.len(),inspector_field(component,name),self.axis_label_width(),field_selection.clone(),cx),
                         );
                         for (offset, axis) in axes.iter().enumerate() {
                             line = line.child(self.property_axis(i, j + offset, axis, cx));
@@ -2396,7 +2470,7 @@ impl Studio {
                     let object_field = reference || prop.kind.starts_with("asset:");
                     content=content.child(row().id(("field",(i<<32)|j)).pl(px(18.)).pr(px(7.)).gap_1().h(px(if multiline {74.} else {22.})).flex_none()
                         .when(!details.is_empty() && drag.is_none() && !editable, |b|b.tooltip(move|_,cx|cx.new(|_|FieldHint(details.clone())).into()))
-                        .child(label(caption,TEXT).w(px(label_width)).flex_none().truncate())
+                        .child(self.field_caption(i,j,1,caption,label_width,field_selection.clone(),cx))
                         .when_some(limits,|b,range|b.child(slider_track(i,j,range.fraction(&text),drag.is_some(),
                             checks::slider_probe(self, &info.name, &prop.name, cx),cx)))
                         .child(row().min_w_0().h_full().when(multiline,|b|b.overflow_hidden())
@@ -2464,7 +2538,7 @@ impl Studio {
                     .h(px(44.))
                     .gap(px(6.))
                     .child(icon("search", MUTED, 16.))
-                    .child(label("没有匹配的属性或组件", SOFT)),
+                    .child(label(if favorites { "未找到收藏项，右键字段名可收藏" } else { "没有匹配的属性或组件" }, SOFT)),
             );
         }
         let anchor = self.session.component_button.clone();
@@ -2619,7 +2693,7 @@ fn detail_rows<'a>(
 }
 
 fn property_caption<'a>(component: &str, prop: &'a document::Property) -> &'a str {
-    if component == "CanvasComponent" {
+    if component == "CanvasComponent" && prop.caption.is_none() {
         canvas_field(&prop.name)
     } else {
         prop.caption.as_deref().unwrap_or_else(|| inspector_field(component, &prop.name))
@@ -2662,6 +2736,38 @@ fn inspector_field<'a>(component: &str, name: &'a str) -> &'a str {
         ("RigidBodyComponent", "Gravity") => "使用重力",
         ("RigidBodyComponent", "Drag") => "阻力",
         ("RigidBodyComponent", "Velocity") => "速度",
+        ("CharacterComponent","Speed") => "移动速度",
+        ("CharacterComponent","JumpSpeed") => "跳跃速度",
+        ("CharacterComponent","FaceMovement") => "朝向移动方向",
+        ("CameraFollowComponent","Target") => "跟随对象",
+        ("CameraFollowComponent","Offset") => "跟随偏移",
+        ("CameraFollowComponent","Smoothing") => "平滑系数",
+        ("PickupComponent","Points") => "分值",
+        ("PickupComponent","Collector") => "拾取者",
+        ("VisualLogicComponent","Event") => "触发事件",
+        ("VisualLogicComponent","Key") => "触发按键",
+        ("VisualLogicComponent","Interval") => "间隔 (秒)",
+        ("VisualLogicComponent","Action") => "执行动作",
+        ("VisualLogicComponent","Target") => "目标对象",
+        ("AudioSourceComponent","Bus") => "混音分组",
+        ("AudioSourceComponent","Volume") => "音量",
+        ("AudioSourceComponent","Spatial") => "空间音效",
+        ("AudioSourceComponent","MinDistance") => "最小距离",
+        ("AudioSourceComponent","MaxDistance") => "最大距离",
+        ("AudioSourceComponent" | "VideoPlayerComponent","File") => "文件",
+        ("AudioSourceComponent" | "VideoPlayerComponent","PlayOnStart") => "启动时播放",
+        ("AudioSourceComponent" | "VideoPlayerComponent" | "ParticlesComponent","Loop") => "循环播放",
+        ("ParticlesComponent","Rate") => "每秒发射量",
+        ("ParticlesComponent","Lifetime") => "寿命 (秒)",
+        ("ParticlesComponent","Speed") => "初始速度",
+        ("ParticlesComponent","Size") => "粒子大小",
+        ("PointLightComponent" | "SpotLightComponent","Intensity") => "强度",
+        ("PointLightComponent" | "SpotLightComponent","Range") => "范围",
+        ("PointLightComponent" | "SpotLightComponent","Color") => "颜色",
+        ("SpotLightComponent","InnerAngle") => "内角",
+        ("SpotLightComponent","OuterAngle") => "外角",
+        ("ScriptComponent",_) => name,
+        (_,"Enabled") => "启用",
         _ => name,
     }
 }

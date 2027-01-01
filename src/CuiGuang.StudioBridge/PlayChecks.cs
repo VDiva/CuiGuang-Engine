@@ -61,6 +61,27 @@ static partial class Program
             play.Initial[id+1].Get<RotateComponent>()?.DegreesPerSecond != 72) throw new InvalidDataException("Live component or axis edit failed.");
         Apply("enabled",new {ids=new[]{id},value=false});
         if (Read("Disabled") != "1" || play.Initial[id+1].ActiveInHierarchy) throw new InvalidDataException("Disable subtree");
+        var edits = play.Fields(id);
+        if (edits.Length != 3 || !edits.Any(e => e.Name == "Factor" && e.Before == "1" && e.After == "10") ||
+            edits.Any(e => e.Name == "Target" || e.Name == "Disabled"))
+            throw new InvalidDataException("Pending changes should only include manual, transferable values.");
+        var oldTicket = edits.Single(e => e.Name == "Factor").Ticket;
+        Set("Factor","7");
+        try { doc.KeepPlayEdits(play,id,[oldTicket]); throw new Exception("A stale value was accepted."); }
+        catch (InvalidOperationException) { }
+        // Simulate a script changing the same value after the designer finished tweaking.
+        actor.Get<RotateComponent>()!.DegreesPerSecond=99;
+        long[] tickets = play.Fields(id).Where(e => e.Name != "Offset.Y").Select(e=>e.Ticket).ToArray();
+        if (doc.KeepPlayEdits(play,id,tickets)!=2 || source.Get<RotateComponent>()?.DegreesPerSecond!=72 ||
+            source.Get<ScriptComponent>()!.Fields["Factor"]!="7" || source.Get<ScriptComponent>()!.Fields.Count!=1 ||
+            source.Position!=default || play.Fields(id).Single().Name!="Offset.Y")
+            throw new InvalidDataException("Play changes were not restricted to manually selected fields.");
+        doc.History(false);
+        source=doc.Scene.Objects[id];
+        if (doc.Dirty || doc.CanUndo || source.Get<ScriptComponent>()!.Fields.Count!=0 ||
+            source.Get<RotateComponent>()?.DegreesPerSecond!=30)
+            throw new InvalidDataException("Keeping fields must be one undoable operation.");
+        Console.WriteLine("PASS manual play changes, stale ticket rejection, simulation isolation and undo");
         Apply("enabled",new {ids=new[]{id},value=true});
         if (!play.Initial[id+1].ActiveInHierarchy) throw new InvalidDataException("Enable subtree");
         try { Apply("layer",new { id,ids=new[]{id,id-1},value=2 }); throw new Exception("Destroyed actor accepted."); }
@@ -73,6 +94,12 @@ static partial class Program
             doc.Dirty || doc.CanUndo) throw new InvalidDataException("Play edits affected another object or the edit document.");
         Console.WriteLine("PASS live inspector fields, axis edit, references, activation, stale IDs and history isolation");
         CheckPlayHierarchy(doc,session,play);
+        string bad=Path.Combine(output,"ManyErrors.cs");
+        File.WriteAllText(bad,"class ManyErrors {\n"+string.Join("\n",Enumerable.Range(0,64).Select(i=>$"#error Issue{i}"))+"\n}");
+        var diagnosticBatch=GameCompiler.Compile([bad]);
+        if (diagnosticBatch.TotalErrors!=64 || diagnosticBatch.Issues.Length!=50)
+            throw new InvalidDataException("Diagnostic limit hid the full error count.");
+        Console.WriteLine("PASS 64 compile errors with a bounded 50-entry payload");
     }
 
     static void CheckPlayHierarchy(StudioDocument doc, PlaySession session, PlayInspector play)

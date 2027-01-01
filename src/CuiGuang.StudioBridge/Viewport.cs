@@ -55,10 +55,11 @@ static partial class Program
         WorkbookWatcher? workbooks;
         readonly FrameHistory history = new();
         bool profiling;
+        long? lastStepBytes;
 
-        static object Diagnostics(GameCompiler.Issue[] issues, int count, double? ms=null, ulong? reqId=null)
+        static object Diagnostics(GameCompiler.Issue[] issues, int count, double? ms=null, ulong? reqId=null, int? total=null)
         {
-            var result = new { kind="diagnostics", count, ms,
+            var result = new { kind="diagnostics", count, ms, total=total ?? issues.Length,
                 issues=issues.Select(x=>new {file=x.File, line=x.Line, message=x.Message}).ToArray() };
             Reply(result, reqId);
             return result;
@@ -76,7 +77,7 @@ static partial class Program
             var sources = Runtime.RuntimeAssets.GameScripts(doc.ProjectRoot);
             // Emit to memory only. Never load the assembly or invoke user code during F6.
             var result = GameCompiler.Compile(sources, projectRoot:doc.ProjectRoot);
-            return Diagnostics(result.Issues,sources.Length,clock.Elapsed.TotalMilliseconds, reqId);
+            return Diagnostics(result.Issues,sources.Length,clock.Elapsed.TotalMilliseconds, reqId, result.TotalErrors);
         }
 
         static string[] ExportSources(string? project,bool includeScripts)
@@ -130,6 +131,7 @@ static partial class Program
         readonly GameObject fallbackSun = new("预览平行光") { Enabled = false };
         GameObject sun = null!, mainCamera = null!;
         int width, height, frames, score;
+        bool gameSafeArea;
         bool grid, wire, live, dirty, game, manualPause;
         bool paused => manualPause || blueprints.Paused;
         bool framePending, handlesDirty, viewDirty, retryPresent;
@@ -296,7 +298,7 @@ static partial class Program
         void PollScripts()
         {
             if (session == null || reload?.Poll() is not { } build) return;
-            if (build.Result.Issues.Length != 0) Diagnostics(build.Result.Issues, build.Count);
+            if (build.Result.Issues.Length != 0) Diagnostics(build.Result.Issues, build.Count,total:build.Result.TotalErrors);
             try
             {
                 ScriptReload.Install(session, build, ref scripts);
@@ -308,6 +310,7 @@ static partial class Program
             }
             dirty = true;
             SyncCursor();
+            Reply(new { kind="diagnosticsClean" });
             CuiGuang.Debug.Log($"已热重载 {build.Count} 个脚本文件。");
             var ids = doc.Scene.Objects.Select((owner, id) => (owner,id))
                 .Where(pair => pair.owner.Components.Any(c => c is ScriptComponent)).Select(pair => pair.id).ToArray();
@@ -330,11 +333,12 @@ static partial class Program
                     if (sources.Length != 0)
                     {
                         var result = GameCompiler.Compile(sources, projectRoot:root);
-                        if (result.Issues.Length!=0) Diagnostics(result.Issues,sources.Length);
+                        if (result.Issues.Length!=0) Diagnostics(result.Issues,sources.Length,total:result.TotalErrors);
                         if (result.Assembly == null) throw new InvalidDataException("脚本编译失败，请检查控制台。");
                         scripts = new ScriptLibrary(result.Assembly);
                         CuiGuang.Debug.Log($"已编译 {sources.Length} 个脚本文件。");
                     }
+                    Reply(new { kind="diagnosticsClean" });
                 }
                 else if (doc.Scene.Objects.Any(o => o.Components.Any(c => c is ScriptComponent)))
                     CuiGuang.Debug.Log("单独打开场景仅运行内置组件。请打开可信的 .cgproject 项目以运行 C# 脚本。");
@@ -399,7 +403,9 @@ static partial class Program
             if (session == null) return;
             input.Sample(width, height, cursorLocked);
             session.ProfileStep=profiling;
+            long allocated = profiling ? GC.GetAllocatedBytesForCurrentThread() : 0;
             session.Step(dt);
+            lastStepBytes = profiling ? GC.GetAllocatedBytesForCurrentThread()-allocated : null;
             if(blueprintBanner!=blueprints.Banner) Mode();
             animationWatch?.Pump(session);
             SyncCursor();
@@ -522,6 +528,7 @@ static partial class Program
                 viewportDpi = Math.Max(1, GetDpiForWindow(hwnd) / 96f);
                 width = Math.Clamp(Int("width"), 0, 16384);
                 height = Math.Clamp(Int("height"), 0, 16384);
+                gameSafeArea = Bool("gameSafe");
                 if (width==0 || height==0) { flight.Reset(); CancelPlacement(); }
                 framePending = true;
                 handlesDirty = true;
@@ -534,7 +541,8 @@ static partial class Program
                 if (op == "newProject") doc.CreateProject(PathArg(),
                     data.TryGetProperty("template",out var template) ? template.GetString() ?? "3d" : "3d",
                     data.TryGetProperty("pipeline",out var pipeline) ? ProjectStarter.ParsePipeline(pipeline.GetString()) : RenderPipelinePreset.BuiltIn);
-                else doc.Open(op == "new" ? "" : PathArg(), op == "new");
+                else doc.Open(op == "new" ? "" : PathArg(), op == "new",
+                    data.TryGetProperty("initialScene", out var initialScene) ? initialScene.GetString() : null);
                 editVisibility.Ids.Clear();
                 editVisibility.BeforeIsolate = null;
                 Bind(doc.Scene);
@@ -625,6 +633,12 @@ static partial class Program
                     {
                         Reply(new { kind="scriptEditor", ok=false, path=script, line, message=error.GetBaseException().Message }, reqId);
                     }
+                    return;
+                case "keepPlayEdits":
+                    if (session==null || play==null) throw new InvalidOperationException("请先开始运行。");
+                    int ownerId=Int("id");
+                    int applied=doc.KeepPlayEdits(play,ownerId,data.GetProperty("tickets").Deserialize<long[]>() ?? []);
+                    Reply(doc.NodeUpdatedMessage([ownerId],message:$"已保留 {applied} 项手调参数，停止后可撤销。",play:play),reqId);
                     return;
                 case "keepTransforms":
                     if(session==null) throw new InvalidOperationException("请先开始运行。");
@@ -860,6 +874,12 @@ static partial class Program
                 return;
             }
             if (session != null) throw new InvalidOperationException("请先停止游戏再修改或保存场景。");
+            if (op is "copyObjects" or "copyComponent")
+            {
+                doc.Change(op, data, camera);
+                Reply(new { kind = "clipboard", objects = op == "copyObjects", message = doc.ClipboardText }, reqId);
+                return;
+            }
             switch (op)
             {
                 case "workspace":
@@ -867,7 +887,9 @@ static partial class Program
                     if (tools.OpenWorkspace(data, doc, camera, renderer.IsSoftware))
                     {
                         Bind(doc.Scene);
-                        Reply(doc.Message("changed", Device), reqId);
+                        Reply(doc.Message("changed", Device, message: doc.Dirty
+                            ? $"已应用到「{doc.Scene.Name}」 · Ctrl+S 保存场景到磁盘，Ctrl+Z 撤销应用"
+                            : "已返回场景，当前没有待保存的修改"), reqId);
                     }
                     else
                     {
@@ -1032,6 +1054,7 @@ static partial class Program
             double now = time.Elapsed.TotalSeconds;
             flight.Frame(camera,now);
             var stepped= session != null && !paused ? session : null;
+            lastStepBytes=null;
             if (session != null && !paused)
             {
                 if (!game) handlesDirty = true;
@@ -1076,7 +1099,14 @@ static partial class Program
             else handles!.Prepare(handleFrame, activeTool, axis, ui, canvasScene);
             if (!game && session == null && brush == null)
                 handles.CompositionGuides(width, height, viewportDpi, guideGrid, guideSafe, guideAspect);
+            if (game && gameSafeArea)
+                handles.CompositionGuides(width, height, viewportDpi, 0, true, 0);
             if (marquee is {} box && !game && session == null) handles.Marquee(box, width, height, viewportDpi);
+            if (vertexSnap?.Marker is {} at && !game && session == null)
+            {
+                float r = 5 * viewportDpi;
+                handles.Marquee(new((at.X+r)/width,(at.Y-r)/height,(at.X-r)/width,(at.Y+r)/height),width,height,viewportDpi);
+            }
             var viewScene = placement?.View ?? VisibleScene;
             if (tileMap != null)
                 handles.TileOverlay(frame,viewportDpi,doc.Object.World,tileMap,tileCursor,tileStart,tileTool);
@@ -1113,7 +1143,7 @@ static partial class Program
             RefreshEditViews(viewScene, now);
             deviceFailures = 0;
             if (profiling && history.Add(now, simulated, time.Elapsed.TotalSeconds, renderer.FrameNumber,
-                    chain.PresentMilliseconds, stepped?.LastStepTimes ?? default, renderer.RenderStats))
+                    chain.PresentMilliseconds, stepped?.LastStepTimes ?? default, renderer.RenderStats, lastStepBytes))
                 Reply(history.Report(renderer, session?.Scripts.EcsStats, session?.Scripts.BatchStats));
             frames++;
             double elapsed = time.Elapsed.TotalSeconds - sampleStart;

@@ -64,6 +64,9 @@ pub(super) fn menu(
                             .child(icon("down", SOFT, 9.))
                             .tooltip(move |_, cx| cx.new(|_| Hint(tip)).into())
                     }
+                    Menu::Device | Menu::Zoom => b.px(px(7.)).gap(px(5.))
+                        .bg(rgb(BUTTON)).hover(|b| b.bg(rgb(HOVER)))
+                        .child(label(caption, TEXT)).child(icon("down", SOFT, 10.)),
                     Menu::CameraSpeed => b.px(px(7.)).gap(px(4.))
                         .child(icon("speed", SOFT, 16.))
                         .child(label(caption, TEXT))

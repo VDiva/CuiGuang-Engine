@@ -40,6 +40,8 @@ sealed class HudPanel : CreativePanel
         if (file == null)
         {
             foreach (var obj in scene.Objects)
+            // RectTransform controls use canvas anchors. Writing X/Y would silently do nothing.
+            if (!obj.Components.Any(c => c is RectTransformComponent))
             foreach (var spec in obj.Components.OfType<HudComponent>())
             {
                 if (!owners.Contains(obj)) owners.Add(obj);
@@ -49,7 +51,7 @@ sealed class HudPanel : CreativePanel
         }
         else foreach (var spec in file.Elements) items.Add(new(owner, (HudComponent)spec.Clone()));
         current = items.FirstOrDefault(i => i.Owner == owner) ?? items.FirstOrDefault();
-        Document.Text = file == null ? "新增元素将挂载到   " + owner.Name : "游戏界面    /    场景预览";
+        Document.Text = file == null ? "百分比 HUD    /    " + owner.Name + "    ·    画布控件请在预制体或场景中编辑" : "百分比 HUD    /    场景预览";
         Tools.Children.Add(Choice(["16∶9   标准", "4∶3   平板", "9∶16   竖屏", "1600 × 900"], 0, SetSize, 112));
         Tools.Children.Add(Line());
         for (int i = 0; i < Kinds.Length; i++)

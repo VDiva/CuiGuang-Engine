@@ -83,7 +83,7 @@ internal sealed partial class SettingsHost
             Resources.MergedDictionaries.Add(new ResourceDictionary {
                 Source = new Uri("/CuiGuang.StudioBridge;component/Styles.xaml", UriKind.Relative)
             });
-            var accept = Btn("应用到场景","Ctrl+S",Apply);
+            var accept = Btn("应用到场景","Ctrl+S 应用草稿。返回主窗口再按 Ctrl+S 写入磁盘。",Apply);
             accept.Background = B(FocusBlue);
             var bar = Box(Docked(Row(Tool("undo","撤销",()=>page?.Undo?.Invoke()),Tool("redo","重做",()=>page?.Redo?.Invoke())),
                 Row(Btn("取消","关闭草稿",Close), accept), info.Margin(14)).Margin(10),Bg,42);
@@ -124,7 +124,7 @@ internal sealed partial class SettingsHost
         internal bool Edit(string mode, EditorPage draft)
         {
             Title = "淬光引擎   /   " + (mode switch { "prefab" => "预制体同步与覆写", "regions"=>"分区地图与图层","changes"=>"场景差异与合并","matrix" => "属性矩阵", "sequence" => "多轨时间轴与运镜", _ => "世界搭建" });
-            info.Text = "应用后可在主编辑器撤销整次修改";
+            info.Text = "草稿  /  Ctrl+S 应用，返回主窗口后 Ctrl+S 保存到磁盘";
             info.Foreground = B(Muted);
             info.ToolTip = null;
             applied = false;

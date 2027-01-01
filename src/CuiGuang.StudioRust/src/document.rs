@@ -20,6 +20,10 @@ pub struct ComponentInfo {
 #[derive(Deserialize)]
 pub struct Property {
     pub name: String,
+    #[serde(default,rename="showIf")]
+    pub show_if: Option<String>,
+    #[serde(default,rename="showValue")]
+    pub show_value: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
     #[serde(default, rename = "optionLabels")]
@@ -43,7 +47,17 @@ pub struct Property {
     pub drive_sun: bool,
 }
 #[derive(Deserialize)]
+pub struct PlayEdit {
+    pub ticket: u64,
+    pub name: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Deserialize)]
 pub struct Node {
+    #[serde(default, rename = "viewKey")]
+    pub view_key: u64,
     pub name: String,
     #[serde(default)]
     pub layer: u8,
@@ -63,6 +77,8 @@ pub struct Node {
     pub meshes: usize,
     #[serde(default, rename = "meshTints")]
     pub mesh_tints: Vec<Property>,
+    #[serde(default, rename = "playEdits")]
+    pub play_edits: Vec<PlayEdit>,
     pub components: Vec<String>,
     #[serde(default)]
     pub properties: Vec<ComponentInfo>,
@@ -460,6 +476,7 @@ mod tests {
         let mut doc = Document::default();
         for parent in [2, -1, 1] {
             doc.nodes.push(Node {
+                view_key: 0,
                 name: String::new(),
                 layer: 0,
                 prefab: None,
@@ -473,6 +490,7 @@ mod tests {
                 properties: vec![],
                 meshes: 0,
                 mesh_tints: vec![],
+                play_edits: vec![],
                 triangles: 0,
                 state: Transform {
                     values: [0.; 9],
@@ -548,6 +566,7 @@ mod tests {
 
     fn named_node(name: &str, parent: i32) -> Node {
         Node {
+            view_key: 0,
             name: name.to_string(),
             layer: 0,
             prefab: None,
@@ -561,6 +580,7 @@ mod tests {
             properties: vec![],
             meshes: 0,
             mesh_tints: vec![],
+            play_edits: vec![],
             triangles: 0,
             state: Transform {
                 values: [0.; 9],

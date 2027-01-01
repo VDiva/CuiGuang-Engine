@@ -8,7 +8,8 @@ cbuffer Hud : register(b3)
     float4 Region;
     float4 Params;
     float4 Corners[4]; // TL, TR, BL, BR
-    float4 DepthScale; // xy: output pixel to internal scene pixel
+    float4 DepthScale; // xy: output pixel to internal scene pixel, z: custom button
+    float4 ButtonTint;
 };
 Texture2D Glyph : register(t2);
 Texture2D<float> SceneDepth : register(t3);
@@ -85,6 +86,7 @@ float4 PSHud(HudVertex v) : SV_Target
     float2 corner = abs(p - 0.5 * size) - (0.5 * size - 5);
     float coverage = saturate(5.5 - length(max(corner, 0)));
     float4 tint = Style.x > 0.5 ? float4(46,74,96,245)/255.0 : float4(16,28,43,206)/255.0;
+    if (DepthScale.z > 0) tint = ButtonTint;
     if (p.x < 3) text = 1;
     if (Style.y >= 0 && p.y > size.y - 9 && p.y < size.y - 5 && p.x >= 15 && p.x < size.x - 12)
         text = p.x - 15 < (size.x - 27) * Style.y ? 1 : 0.2;

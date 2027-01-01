@@ -20,6 +20,7 @@ static class GameCompiler
     public record Issue(string Message, string? File, int Line);
     public record Result(byte[]? Assembly, Issue[] Issues)
     {
+        public int TotalErrors { get; init; } = Issues.Length;
         public byte[]? Symbols { get; init; }
         internal IReadOnlyDictionary<string,string>? SymbolMap { get; init; }
         internal ScriptOptions? Options { get; init; }
@@ -231,7 +232,7 @@ static class GameCompiler
         }
         var networkIssues = new List<Issue>();
         compilation = NetworkMethods.Rewrite(compilation, networkIssues);
-        if (networkIssues.Count != 0) return new(null, networkIssues.Take(50).ToArray());
+        if (networkIssues.Count != 0) return new(null, networkIssues.Take(50).ToArray()) { TotalErrors = networkIssues.Count };
         compilation = MotionMethods.Mark(compilation);
 
         using var peStream = new MemoryStream();
@@ -246,7 +247,8 @@ static class GameCompiler
             var loc = d.Location.GetLineSpan();
             return new Issue(d.Id + "  " + d.GetMessage(), loc.Path, loc.StartLinePosition.Line + 1);
         }).ToArray();
-        if (!result.Success) return new(null, errors);
+        if (!result.Success) return new(null, errors)
+            { TotalErrors = result.Diagnostics.Count(d => d.Severity == DiagnosticSeverity.Error) };
         var assemblyBytes = peStream.ToArray();
         byte[]? symbols = emitDebug ? ExtractEmbeddedPdb(assemblyBytes) : null;
         return new(assemblyBytes, errors) { Symbols = symbols, Options = options, SymbolMap = map };

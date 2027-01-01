@@ -106,7 +106,7 @@ partial class Studio
         var page = editor.Content;
         // Keep the graph and preview in view. Only the details and node list scroll.
         bool graph = extension is ".cgstate" or ".cgbp";
-        if (page is MaterialWorkspace || graph) page = new PlayViewport { Child = page };
+        if (page is MaterialWorkspace || graph || page.Tag is UiPrefabDesigner) page = new PlayViewport { Child = page };
         page.MinWidth = Math.Max(page.MinWidth, extension switch
         {
             ".cgmat" or ".cgmi" or ".cgfx" => 630,
