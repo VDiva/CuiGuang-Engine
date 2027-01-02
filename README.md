@@ -4,7 +4,7 @@
 
 Windows x64 上的 Rust 与 C# 游戏引擎预览版。双击单文件版 `CuiGuang.exe`、源码根目录的 `启动.cmd` 或发行包中的 `cuiguang-studio.exe` 进入项目中心。
 
-[![淬光 Studio 在银湾实时预览海浪，右侧显示水流参数](docs/water-bay-editor.jpg)](docs/water-bay-editor.jpg)
+[![淬光 Studio 正在运行「云桥钟镇 · 霁雨」，游戏视口两侧显示世界大纲和湿栈桥的属性](docs/clockwater-editor.png)](docs/clockwater-editor.png)
 
 [项目与场景](#项目与场景) · [关卡与渲染](#关卡与渲染) · [模型与资源](#模型与资源) · [动画与蓝图](#动画与蓝图) · [界面与交互](#界面与交互) · [脚本与数据](#脚本与数据) · [项目设置](#项目设置) · [构建与发布](#构建与发布) · [资源标签页](#项目资源与标签页) · [扩展与联机](#扩展工具与示例)
 

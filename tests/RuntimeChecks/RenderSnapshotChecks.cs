@@ -16,7 +16,8 @@ static class RenderSnapshotChecks
         var components = copy.Components.ToArray();
         var slot = copy.MaterialSlots[0];
 
-        var renderer = new MeshRendererComponent { CastShadows = false, ReceiveShadows = false };
+        var renderer = new MeshRendererComponent { CastShadows = false, ReceiveShadows = false,
+            LightingChannels = 5, BakeMode = LightBakeMode.Movable };
         var collider = new ColliderComponent { Shape = CollisionShape.Sphere, Size = new(2), Center = Vector3.UnitZ,
             Static = true, Trigger = true, Bounce = .7f };
         var lod = new LodGroupComponent { VirtualGeometry = true, PixelError = 2, MediumDistance = 12,
@@ -72,20 +73,39 @@ static class RenderSnapshotChecks
         check(copy.Components is [MeshRendererComponent] && copy.MaterialSlots.Count == 1 &&
             copy.MaterialSlots[2] != material, "removed components and replaced slot keys leave no stale entries");
 
-        owner.Components = [new CameraComponent(), new LightComponent(), new PointLightComponent(), new SpotLightComponent()];
+        owner.Components = [new CameraComponent(), new LightComponent(), new PointLightComponent(), new SpotLightComponent(),
+            new RectLightComponent()];
         shot.Capture(scene);
         var lightCopies = copy.Components.ToArray();
         owner.Components = [
             new CameraComponent { CullingMask=7, FieldOfView=35, NearPlane=.1f, FarPlane=500,
                 Orthographic=true, OrthographicSize=10, Depth=2, ClearColor=Vector4.One, SolidBackground=true, IsMain=false },
             new LightComponent { Kind=LightKind.Spot, Color=Vector3.UnitX, Range=6, Intensity=3,
-                InnerAngle=12, OuterAngle=33, CastShadows=false, CookiePath="cookie", Cookie=original },
+                InnerAngle=12, OuterAngle=33, CastShadows=false, CookiePath="cookie", Cookie=original,
+                LightingChannels=2, AffectTranslucent=false, VolumetricScattering=.3f,
+                CastVolumetricShadow=false, CookieRotationSpeed=15, CookieScale=2 },
             new PointLightComponent { Color=Vector3.UnitY, Range=7, Intensity=3, CastShadows=true },
             new SpotLightComponent { Color=Vector3.UnitZ, Range=6, Intensity=5, InnerAngle=18, OuterAngle=32,
-                CastShadows=true, CookiePath="spot", Cookie=original }
+                CastShadows=true, CookiePath="spot", Cookie=original, CookieRotationSpeed=-20, CookieScale=.5f },
+            new RectLightComponent { Color=Vector3.One, Range=14, Intensity=6, CastShadows=true,
+                Width=3, Height=2, BarnDoorAngle=35, BarnDoorLength=.4f }
         ];
         foreach (var component in owner.Components)
         {
+            if (component is LocalLightComponent light)
+            {
+                light.LightingChannels = 6;
+                light.AffectTranslucent = false;
+                light.VolumetricScattering = .5f;
+                light.CastVolumetricShadow = false;
+                light.TemperatureKelvin = 4800;
+                light.IntensityUnit = LightIntensityUnit.Lumen;
+                light.SourceRadius = .2f;
+                light.ShadowPriority = 3;
+                light.BakeMode = LightBakeMode.Stationary;
+                light.IesPath = "profile.ies";
+                light.LightGroup = "stage";
+            }
             component.Enabled = false;
             typeof(Component).GetProperty(nameof(Component.ScriptId))!.SetValue(component, "id");
             typeof(Component).GetProperty(nameof(Component.CollaborationId))!.SetValue(component, Guid.NewGuid());
@@ -96,10 +116,13 @@ static class RenderSnapshotChecks
             owner.Components.Zip(lightCopies).All(pair => Refreshed(pair.First,pair.Second)),
             "snapshot reuses lights and cameras while refreshing all properties");
         ((CameraComponent)owner.Components[0]).SolidBackground = false;
+        ((RectLightComponent)owner.Components[4]).Width = 4;
+        check(((RectLightComponent)lightCopies[4]).Width == 3, "rectangular light snapshot isolates edits");
         (owner.Components[2],owner.Components[3]) = (owner.Components[3],owner.Components[2]);
         shot.Capture(scene);
         check(copy.Components is [CameraComponent { SolidBackground:false }, LightComponent, SpotLightComponent,
-            PointLightComponent], "snapshot respects camera clear overrides and light type changes");
+            PointLightComponent, RectLightComponent { Width: 4 }] && copy.Components[4] == lightCopies[4],
+            "snapshot respects camera clear overrides and light type changes");
 
         owner.Components = [new SpriteRendererComponent()];
         shot.Capture(scene);

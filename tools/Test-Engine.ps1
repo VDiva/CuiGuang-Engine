@@ -6,13 +6,17 @@ Build the solution and run its non-benchmark checks and the Studio document chec
 .\tools\Test-Engine.ps1
 .EXAMPLE
 .\tools\Test-Engine.ps1 -Rust -Player .\build\Player-template\CuiGuang.Player.exe
+.EXAMPLE
+.\tools\Test-Engine.ps1 -Rust -ReleaseStudioTests
 #>
 [CmdletBinding()]
 param(
     [ValidateNotNullOrEmpty()][string]$Player,
-    [switch]$Rust
+    [switch]$Rust,
+    [switch]$ReleaseStudioTests
 )
 $ErrorActionPreference = 'Stop'
+if ($ReleaseStudioTests -and !$Rust) { throw '-ReleaseStudioTests requires -Rust.' }
 
 function Invoke-EngineCheck {
     param([string]$Program, [string[]]$Arguments)
@@ -65,7 +69,7 @@ try {
         Write-Host "`n> CuiGuang.StudioRust\Build.ps1 -Test"
         # Use the same restore setting for the bridge build inside Build.ps1.
         $env:NuGetAudit = 'false'
-        & '.\src\CuiGuang.StudioRust\Build.ps1' -Test
+        & '.\src\CuiGuang.StudioRust\Build.ps1' -Test -ReleaseStudioTests:$ReleaseStudioTests
         if ($LASTEXITCODE -ne 0) { throw "Studio Rust tests exited with $LASTEXITCODE" }
     }
 

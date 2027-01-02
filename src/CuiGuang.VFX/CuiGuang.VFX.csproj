@@ -11,4 +11,5 @@
   <ItemGroup>
     <ProjectReference Include="../CuiGuang.Editor/CuiGuang.Editor.csproj" />
   </ItemGroup>
+  <Import Project="../Shared/Portrait/Portrait.targets" />
 </Project>

@@ -76,18 +76,22 @@ dotnet run --project src/CuiGuang.StudioBridge -c Release -- --scene-performance
 
 默认阈值为基准值乘 1.2，时间另加 0.25 毫秒，托管分配与回复体积另加 256 字节。投影行数、重建次数、图集字节与实例写入等计数不加余量。可改 `-RegressionPercent` 和 `-SlackMs`。只有指定 `-FailOnRegression` 才因超阈值返回失败。脚本会拒绝设备、后端或测试项目不一致的基准。不同工作树可用 `-ArtifactsPath` 各自隔离构建。已有 Release 输出时用 `-NoBuild` 跳过构建。性能测试与 `tools/Test-Engine.ps1 -Rust` 功能检查分开。
 
+## 复用 Studio 的发布构建
+
+刚构建过 Rust Studio，或需要在小容量磁盘上验证发布版时，可以运行 `./tools/Test-Engine.ps1 -Rust -ReleaseStudioTests`。它使用 Cargo 的 release 配置编译 Studio 测试程序，复用正式版依赖。直接调用 `src/CuiGuang.StudioRust/Build.ps1` 时需同时传入 `-Test -ReleaseStudioTests`。检查项目与测试筛选不变。release 配置通常关闭调试断言与整数溢出检查，日常调试仍建议使用默认的 `-Rust`。
+
 ## 着色器迭代
 
 构建先检查整库输入。需要重建时，按展开后的源码、入口、目标、编译参数和编译器内容复用中间目录 `shader-cache` 中的变体。损坏的记录只重编相关变体。首次构建仍须预编译，发布包继续携带完整着色器库。
 
 场景着色器先由系统的 D3D 预处理器展开宏。入口依赖包含全局声明、函数签名、直接和间接引用的函数体，同名重载一起失效。每个画质与采样组合保留一个按完整源码验证的入口。无法可靠识别的写法保留在公共部分或退回完整源码校验。编译器仍使用原始源码。旧缓存的整份输入与字节码校验都通过后可以直接迁移。完整命中时也会有预处理开销，输入没有变动时 MSBuild 仍可跳过整个任务。
 
-不同构建目录可显式指定同一个本机缓存目录。每个变体只保留最近一次的结果。并行构建不同分支可能降低命中率。下例还会验证跨目录命中、单入口修改、间接调用、还原与损坏修复。
+同一份源码的普通构建和 `--artifacts-path` 构建默认共用 `src/CuiGuang.Rendering/obj/shader-cache` 下的变体和编译名额，各输出目录仍各自生成 `shaders.bin`。每个变体保留当前和上一次结果。不同工作树可用 `-p:ShaderCacheDirectory` 显式指定同一个本机缓存目录。若需要完全隔离或源码目录只读，可用相同参数指定各自可写的私有目录。下例在临时副本上验证并发修复、撤销和重做。
 
 ~~~powershell
 $cache = [IO.Path]::GetFullPath("src/CuiGuang.Rendering/obj/shader-cache")
 dotnet build src/CuiGuang.Rendering -c Release "-p:ShaderCacheDirectory=$cache"
-.\tools\Test-ShaderCache.ps1 -SeedCache .\src\CuiGuang.Rendering\obj\shader-cache -ExpectedLibrary .\src\CuiGuang.Rendering\obj\Release\net10.0\shaders.bin
+.\tools\Test-ShaderCache.ps1 -CacheDirectory $cache -CheckHistory
 ~~~
 
 另见[编辑器实测](editor-optimization.md)、[寻路和界面](runtime-optimization.md)、[渲染与缓存](render-optimization.md)及[帧快照工作流](debug-workflow.md)。

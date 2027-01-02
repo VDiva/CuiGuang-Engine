@@ -1,5 +1,6 @@
-param([switch]$Publish, [switch]$Test, [string]$Distribution)
+param([switch]$Publish, [switch]$Test, [string]$Distribution, [switch]$ReleaseStudioTests)
 $ErrorActionPreference = 'Stop'
+if ($ReleaseStudioTests -and !$Test) { throw '-ReleaseStudioTests requires -Test.' }
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $bridge = Join-Path $root 'src\CuiGuang.StudioBridge'
 if (!$Distribution) { $Distribution = Join-Path $root 'build\CuiGuang-Studio-win-x64' }
@@ -55,12 +56,18 @@ try {
     cargo rustc --locked --release --target-dir target -- @link
     Assert-CommandResult
     if ($Test) {
-        $json = cargo rustc --locked --profile test --tests --target-dir target --message-format=json -- @link
+        # Release tests reuse the dependency graph just built for Studio. Keep Cargo's
+        # normal test profile by default for debug assertions and overflow checks.
+        $profileName = if ($ReleaseStudioTests) { 'release' } else { 'test' }
+        Write-Host "Studio test profile = $profileName"
+        $json = cargo rustc --locked --profile $profileName --tests --target-dir target --message-format=json -- @link
         Assert-CommandResult
         $tests = $json | ConvertFrom-Json | Where-Object executable
         if (!$tests) { throw 'Missing test executable.' }
         foreach ($testProgram in $tests) {
-            & $testProgram.executable
+            # The release binary uses the Windows GUI subsystem. A downstream
+            # pipeline makes PowerShell wait for it and capture its exit code.
+            & $testProgram.executable | ForEach-Object { $_ }
             Assert-CommandResult
         }
     }

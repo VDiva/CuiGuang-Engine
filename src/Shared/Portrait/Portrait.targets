@@ -1,0 +1,16 @@
+<Project>
+  <!-- The portrait editor is Windows-only. RID-less WPF builds otherwise copy
+       ONNX binaries for six other targets into each tool, including projects
+       that reference the editor. Trim before the copy list and .deps.json are
+       computed. Keep both Windows architectures and let explicit RIDs and publish use the SDK. -->
+  <Target Name="FilterPortraitNativeAssets" AfterTargets="ResolvePackageAssets"
+          Condition="'$(TargetPlatformIdentifier)' == 'Windows' and '$(UseWPF)' == 'true'
+                     and '$(RuntimeIdentifier)' == '' and '$(_IsPublishing)' != 'true'">
+    <ItemGroup>
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)"
+          Condition="'%(RuntimeTargetsCopyLocalItems.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime'
+                 and '%(RuntimeTargetsCopyLocalItems.AssetType)' == 'native'
+                 and $([System.Text.RegularExpressions.Regex]::IsMatch('%(RuntimeTargetsCopyLocalItems.RuntimeIdentifier)', '^(android|ios|linux|osx)(-|$)'))" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -59,8 +59,18 @@ public sealed partial class Renderer
             _valid = 0;
         }
 
+        // The two sun pages never store a main-view pose. Their unused normal
+        // matrices stay zero from allocation, including inside merged gaps.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Add(in Pose pose) => Add(pose.World, pose.Normal, pose.Tint);
+        public void AddShadow(in Matrix4x4 world, Vector4 tint)
+        {
+            int i = _used++;
+            ref var old = ref _poses[i];
+            if (i < _previous && old.World == world && old.Tint == tint) return;
+            MarkChanged(i);
+            old.World = world;
+            old.Tint = tint;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Add(in Matrix4x4 world, in Matrix4x4 normal, Vector4 tint)
@@ -69,13 +79,19 @@ public sealed partial class Renderer
             ref var old = ref _poses[i];
             if (i < _previous && old.World == world && old.Normal == normal && old.Tint == tint)
                 return;
+            MarkChanged(i);
+            old.World = world;
+            old.Normal = normal;
+            old.Tint = tint;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MarkChanged(int i)
+        {
             // Added in slot order. A dense run never needs to revisit its start.
             if (_end == 0) _first = i;
             else if (i - _end >= MinGap) KeepGap(_end, i);
             _end = i + 1;
-            old.World = world;
-            old.Normal = normal;
-            old.Tint = tint;
         }
 
         private void KeepGap(int start, int end)
@@ -168,6 +184,18 @@ public sealed partial class Renderer
         ? new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint }
         : new Pose { World = _bounds[entry.Item].World, Normal = _items[entry.Item].Normal, Tint = entry.Tint };
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AddOpaquePose(InstancePage page, ReadOnlySpan<DrawCommand> commands, in OpaqueEntry entry)
+    {
+        if (entry.Item >= 0)
+            page.Add(_bounds[entry.Item].World, _items[entry.Item].Normal, entry.Tint);
+        else
+        {
+            ref readonly var draw = ref commands[entry.Command];
+            page.Add(draw.Data.World, draw.Data.NormalMatrix, draw.Data.Tint);
+        }
+    }
+
     private unsafe void UploadShared(ReadOnlySpan<DrawCommand> commands, ReadOnlySpan<OpaqueEntry> order, bool retain)
     {
         if (retain && _opaquePage.TryReplay(this, -1, order.Length, out _)) return;
@@ -177,13 +205,7 @@ public sealed partial class Renderer
             _opaquePage.Begin(this, order.Length);
             // Compare straight from the visible items instead of returning a
             // temporary 144-byte pose for every slot of a shared command.
-            foreach (ref readonly var entry in order)
-            {
-                if (entry.Item < 0)
-                    _opaquePage.Add(SharedPose(commands[entry.Command], entry));
-                else
-                    _opaquePage.Add(_bounds[entry.Item].World, _items[entry.Item].Normal, entry.Tint);
-            }
+            foreach (ref readonly var entry in order) AddOpaquePose(_opaquePage, commands, entry);
             _opaquePage.Flush(this);
         }
         else

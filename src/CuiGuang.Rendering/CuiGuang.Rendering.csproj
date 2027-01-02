@@ -5,6 +5,9 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version>1.0.0-preview</Version>
+    <!-- Share validated variants and compiler slots across isolated builds of this
+         checkout. Each build still assembles its own shaders.bin under IntermediateOutputPath. -->
+    <ShaderCacheDirectory Condition="'$(ShaderCacheDirectory)' == '' and '$(UseArtifactsOutput)' == 'true'">$(MSBuildProjectDirectory)/obj/shader-cache</ShaderCacheDirectory>
     <ShaderCacheDirectory Condition="'$(ShaderCacheDirectory)'==''">$(BaseIntermediateOutputPath)shader-cache</ShaderCacheDirectory>
     <ShaderCompilerSlots Condition="'$(ShaderCompilerSlots)'==''">6</ShaderCompilerSlots>
     <PrecompileShaders Condition="'$(PrecompileShaders)'=='' and '$(OS)'=='Windows_NT' and Exists('$(SystemRoot)\System32\d3dcompiler_47.dll')">true</PrecompileShaders>

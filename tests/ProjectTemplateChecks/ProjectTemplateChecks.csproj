@@ -11,4 +11,5 @@
     <ProjectReference Include="../../tools/CuiGuang.Studio2D/CuiGuang.Studio2D.csproj" />
     <ProjectReference Include="../../src/CuiGuang.StudioBridge/CuiGuang.StudioBridge.csproj" />
   </ItemGroup>
+  <Import Project="../../src/Shared/Portrait/Portrait.targets" />
 </Project>

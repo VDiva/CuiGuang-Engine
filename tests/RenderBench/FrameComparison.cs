@@ -33,12 +33,18 @@ static class FrameComparison
         readonly BenchmarkView scene;
         readonly Renderer gpu;
         readonly int[] frameIds = new int[Frames];
+        readonly Func<Task?>? notify;
+        int signals, fallbacks;
 
-        public View(string mode)
+        public View(string mode, bool waitGpu)
         {
             if (!NativeEngine.Enabled) throw new InvalidOperationException("A compatible Rust backend is required.");
+            // Older comparison builds have no notification API. Keep their default polling path usable.
+            var arm = waitGpu ? typeof(Renderer).GetMethod("TryNotifyReadback", Type.EmptyTypes)
+                ?? throw new NotSupportedException("--wait-gpu requires TryNotifyReadback in both renderers.") : null;
             scene = new BenchmarkView(mode);
             gpu = new Renderer { EnableGpuProfiling = true };
+            notify = arm?.CreateDelegate<Func<Task?>>(gpu);
             if (gpu.IsSoftware)
             {
                 gpu.Dispose();
@@ -59,7 +65,18 @@ static class FrameComparison
             while (!gpu.TryReadLatest(pixels, scene.Width * 4, out _))
             {
                 misses++;
-                Thread.SpinWait(40);
+                // Only one frame in flight. Arm once and always verify readiness on this same thread.
+                // A missing/late notification falls back to the existing bounded poll loop.
+                if (misses == 1 && notify != null)
+                {
+                    bool woke = notify()?.Wait(50) == true;
+                    if (i >= 0)
+                    {
+                        if (woke) signals++;
+                        else fallbacks++;
+                    }
+                }
+                else Thread.SpinWait(40);
                 // Reuse the timeout timestamp. Only the successful poll includes a copy.
                 attempt = Stopwatch.GetTimestamp();
                 if (Stopwatch.GetElapsedTime(sent, attempt).TotalSeconds > 10) throw new TimeoutException();
@@ -71,6 +88,7 @@ static class FrameComparison
         }
 
         public double? Post(int i) => gpu.TimingFor(frameIds[i])?.Post;
+        public (int Signals, int Fallbacks) Notifications() => (signals, fallbacks);
         public void Dispose() => gpu.Dispose();
     }
 
@@ -94,8 +112,10 @@ static class FrameComparison
     public static void Run(string[] args)
     {
         if (args.Length < 4)
-            throw new ArgumentException("--pair <old-bridge> <new-bridge> <fresh-directory> [scenes...]");
-        string[] modes = args.Length == 4 ? Standard : args[4..];
+            throw new ArgumentException("--pair <old-bridge> <new-bridge> <fresh-directory> [--wait-gpu] [scenes...]");
+        bool waitGpu = args.Length > 4 && args[4] == "--wait-gpu";
+        int start = waitGpu ? 5 : 4;
+        string[] modes = args.Length == start ? Standard : args[start..];
         if (modes.Distinct().Count() != modes.Length ||
             modes.Any(m => !Standard.Contains(m) && m is not ("SSR" or "DoF")))
             throw new ArgumentException("Choose distinct scenes: Fly, Drag, SSR, DoF, SSR+DoF, Instances, StaticInstances.");
@@ -103,28 +123,32 @@ static class FrameComparison
         if (Directory.Exists(path)) throw new IOException($"Choose a fresh output directory: {path}");
         Directory.CreateDirectory(path);
         using var log = File.CreateText(Path.Combine(path, "inputs.txt"));
+        log.WriteLine($"readback {(waitGpu ? "notify" : "poll")}");
         var a = Load(args[1], "previous", log);
         var b = Load(args[2], "current", log);
         using var samples = File.CreateText(Path.Combine(path, "samples.csv"));
         using var summary = File.CreateText(Path.Combine(path, "summary.csv"));
+        using var cost = File.CreateText(Path.Combine(path, "cost.csv"));
+        cost.WriteLine("scene,waitMode,pairs,wallMs,processCpuMs,allocatedBytes,oldMisses,newMisses,oldSignals,newSignals,oldFallbacks,newFallbacks");
         samples.WriteLine("scene,frame,first,oldSubmit,newSubmit,oldTotal,newTotal,oldPost,newPost,oldWait,newWait,oldReady,newReady,oldMisses,newMisses");
         summary.WriteLine("scene,stage,count,old50,new50,old95,new95,oldWins,newWins");
         foreach (string mode in modes)
         {
-            using var before = (IDisposable)Activator.CreateInstance(a, mode)!;
-            using var after = (IDisposable)Activator.CreateInstance(b, mode)!;
+            using var before = (IDisposable)Activator.CreateInstance(a, mode, waitGpu)!;
+            using var after = (IDisposable)Activator.CreateInstance(b, mode, waitGpu)!;
             var setup = Bind<Func<string>>(before, nameof(View.Setup))();
             if (setup != Bind<Func<string>>(after, nameof(View.Setup))())
                 throw new InvalidOperationException("Device, MSAA or resolution mismatch");
             log.WriteLine($"{mode} {setup}");
-            Compare(mode, [before, after], samples, summary);
+            Compare(mode, [before, after], samples, summary, cost, waitGpu);
         }
         string result = $"MATCH {modes.Length * (Frames + BenchmarkView.Warmup)} frame pairs including warmups";
         Console.WriteLine(result);
         File.WriteAllText(Path.Combine(path, "passed.txt"), result);
     }
 
-    static void Compare(string mode, IDisposable[] views, TextWriter samples, TextWriter summary)
+    static void Compare(string mode, IDisposable[] views, TextWriter samples, TextWriter summary,
+        TextWriter cost, bool waitGpu)
     {
         var render = views.Select(v => Bind<Func<int, byte[],
             (double Submit, double Total, double Wait, double Ready, int Misses)>>(v, nameof(View.Render))).ToArray();
@@ -138,8 +162,17 @@ static class FrameComparison
         var ready = new (double Old, double New)[Frames];
         var misses = new (int Old, int New)[Frames];
         var gpu = new List<(double Old, double New)>();
+        using var process = Process.GetCurrentProcess();
+        TimeSpan cpuStart = default;
+        long started = 0, allocated = 0;
         for (int i = -BenchmarkView.Warmup; i < Frames; i++)
         {
+            if (i == 0)
+            {
+                cpuStart = process.TotalProcessorTime;
+                allocated = GC.GetTotalAllocatedBytes(precise: true);
+                started = Stopwatch.GetTimestamp();
+            }
             int first = i & 1;
             var x = render[first](i, pixels[first]);
             var y = render[1-first](i, pixels[1-first]);
@@ -159,6 +192,13 @@ static class FrameComparison
             ready[i] = (x.Ready, y.Ready);
             misses[i] = (x.Misses, y.Misses);
         }
+        double wallMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        long bytesAllocated = GC.GetTotalAllocatedBytes(precise: true) - allocated;
+        double cpuMs = (process.TotalProcessorTime - cpuStart).TotalMilliseconds;
+        var notifications = views.Select(v => Bind<Func<(int Signals, int Fallbacks)>>(v, nameof(View.Notifications))()).ToArray();
+        cost.WriteLine($"{mode},{(waitGpu ? "notify" : "poll")},{Frames},{wallMs:F4},{cpuMs:F4},{bytesAllocated}," +
+            $"{misses.Sum(p => p.Old)},{misses.Sum(p => p.New)},{notifications[0].Signals},{notifications[1].Signals}," +
+            $"{notifications[0].Fallbacks},{notifications[1].Fallbacks}");
         for (int i = 0; i < Frames; ++i)
         {
             double? x = post[0](i), y = post[1](i);

@@ -28,11 +28,15 @@ Windows 上准备两份接口兼容的 Studio，在源码根目录运行以下�
 ```powershell
 dotnet run --project tests/RenderBench -c Release -- --pair D:/before/bridge D:/after/bridge work/paired-a
 dotnet run --project tests/RenderBench -c Release -- --pair D:/after/bridge D:/before/bridge work/paired-b SSR DoF SSR+DoF
+dotnet run --project tests/RenderBench -c Release -- --pair D:/before/bridge D:/after/bridge work/paired-c --wait-gpu Instances StaticInstances
 ```
 
 不指定场景时运行 Fly、Drag、SSR+DoF、Instances 和 StaticInstances。还可以单独指定 SSR 或 DoF。每个场景两版各预热 32 帧、测量 120 帧。输入目录必须包含 Core、Rendering 和原生 Rust 库，使用同一份 RenderBench、Demos、Gameplay 和图形依赖。每版在独立的程序集加载上下文创建硬件渲染器。按帧交替先后，同一帧的相机和物件由同一个场景生成器驱动。两套渲染器轮换有额外开销，结果适用于版本对照。
 
-- `inputs.txt` 记录六个库文件的路径和 SHA-256、显卡、MSAA 和分辨率。两版的图形设置须一致。
+默认持续轮询，以便沿用原有计时基线。做画面核对时，在输出目录后、场景名前加 `--wait-gpu` 可减少忙等。两版渲染器都需要提供 `TryNotifyReadback`。首次读取未就绪时，等待一次 GPU 完成通知，再在原线程验证并读取。通知不可用或 50 毫秒内未唤醒时恢复轮询，仍受原有 10 秒超时限制。通知有分配和线程调度开销，对比耗时时应保持相同模式。
+
+- `inputs.txt` 记录等待方式、六个库文件的路径和 SHA-256、显卡、MSAA 和分辨率。两版的图形设置须一致。
+- `cost.csv` 按场景记录正式帧对照循环的墙钟时间、进程 CPU 时间（均为毫秒）、进程托管分配字节、两版各自读取未就绪的次数、通知唤醒数及降级数。进程用量包含两套渲染器、逐字节比对和后台线程，不含预热、设备创建和写报告。多核下 CPU 时间可能超过墙钟时间。
 - `samples.csv` 包含正式帧明细。`first` 为 0 表示第一个目录先画，1 表示第二个目录先画。旧版和新版列分别对应第一个和第二个目录。手动交换输入时要相应交换列含义。
 - `summary.csv` 按场景输出 CPU 提交、等待、成功读回、总耗时和 GPU 后处理时间，单位为毫秒。P50 与 P95 使用向上取整的样本排名。GPU 后处理只统计两版都已返回时间戳的帧，没有成对数据时不输出这一项。
 - 单帧的 `total` 等于 `submit`、`wait` 和 `ready` 之和。等待包含提交结束后到最后一次读取尝试之间的轮询、线程自旋和调度时间。`ready` 包含最后一次读取的映射、像素复制和解映射。`samples.csv` 中的 `oldMisses` 和 `newMisses` 是未成功读取的次数，首次就绪时为零。轮询频率会影响次数。不要把各阶段的 P95 相加，也不要再把并行执行的 GPU 时间加到总耗时里。

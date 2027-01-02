@@ -24,6 +24,8 @@ internal sealed partial class ModelView
     Renderer? renderer;
     WriteableBitmap? bitmap, nextBitmap;
     RenderFrame? pending;
+    Task? readbackSignal;
+    WeakReference<ModelView>? readbackOwner;
     bool smoothMesh, meshDirty, redraw, queued;
     ModelMaterial[]? pendingMaterials;
     Vector3 pivot;
@@ -60,7 +62,7 @@ internal sealed partial class ModelView
         IsVisibleChanged += (_,_) =>
         {
             if (IsVisible) RequestFrame();
-            else { poll.Stop(); StopSurfaceAnimation(); }
+            else { StopReadback(); StopSurfaceAnimation(); }
         };
         Unloaded += (_,_) => ReleaseRenderer();
     }
@@ -113,11 +115,29 @@ internal sealed partial class ModelView
     internal void ReleaseRenderer()
     {
         StopSurfaceAnimation();
-        poll.Stop();
+        StopReadback();
         renderer?.Dispose();
         renderer = null;
         pending = null;
         engineImage.Source = bitmap = nextBitmap = null;
+    }
+
+    void StopReadback()
+    {
+        readbackSignal = null;
+        poll.Stop();
+    }
+
+    // DXGI completion can arrive after an exact capture, unload or another
+    // submission. Keep neither the window nor its device alive during the wait.
+    static async Task WakeReadback(Task signal, WeakReference<ModelView> owner)
+    {
+        await signal.ConfigureAwait(false);
+        if (!owner.TryGetTarget(out var view) || view.Dispatcher.HasShutdownStarted) return;
+        _ = view.Dispatcher.InvokeAsync(() =>
+        {
+            if (view.readbackSignal == signal) view.DrawFrame(false);
+        }, DispatcherPriority.Render);
     }
 
     void FailRenderer(Exception error)
@@ -135,7 +155,7 @@ internal sealed partial class ModelView
     {
         if (!EngineActive || !IsLoaded || !IsVisible || doc == null || ActualWidth < 2 || ActualHeight < 2)
         {
-            poll.Stop();
+            StopReadback();
             return;
         }
         try
@@ -148,7 +168,7 @@ internal sealed partial class ModelView
                     return;
                 }
                 pending = null;
-                poll.Stop();
+                StopReadback();
             }
             if (!redraw && !capture) return;
             redraw = false;
@@ -173,7 +193,7 @@ internal sealed partial class ModelView
             var frame = MakeFrame();
             if (capture)
             {
-                poll.Stop();
+                StopReadback();
                 pending = null;
                 var target = FrameTarget(frame);
                 CuiGuang.Editor.ProjectRendering.RenderSnapshot(device, scene, frame, target);
@@ -183,7 +203,11 @@ internal sealed partial class ModelView
             {
                 if (!device.TrySubmit(scene, frame)) throw new InvalidOperationException("渲染队列未释放。");
                 pending = frame;
+                // The timer remains the fallback if a signal is unavailable or
+                // WPF still owns the bitmap when the notification arrives.
                 poll.Start();
+                readbackSignal = device.TryNotifyReadback();
+                if (readbackSignal != null) _ = WakeReadback(readbackSignal, readbackOwner ??= new(this));
             }
         }
         catch (Exception e) { FailRenderer(e); }

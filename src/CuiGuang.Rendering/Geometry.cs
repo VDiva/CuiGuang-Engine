@@ -463,7 +463,26 @@ public sealed partial class Renderer
                 int count = _links[head].Count;
                 if (count < 2) continue;
                 if (used + count > BatchSize) break;
-                for (int index = head; index >= 0; index = _links[index].Next)
+                if (page != null)
+                {
+                    // Retained pages compare their source fields directly. Avoid
+                    // building and copying a 144-byte Pose for each linked slot.
+                    if (shadow != null)
+                    {
+                        for (int index = head; index >= 0; index = _links[index].Next)
+                        {
+                            ref readonly var caster = ref casters[index];
+                            page.AddShadow(caster.World, caster.MaskIndex < 0 ? default : shadow.Mask(caster).Tint);
+                        }
+                    }
+                    else
+                    {
+                        for (int index = head; index >= 0; index = _links[index].Next)
+                            AddOpaquePose(page, draws, order[index]);
+                    }
+                    used += count;
+                }
+                else for (int index = head; index >= 0; index = _links[index].Next)
                 {
                     Pose pose;
                     if (shadow != null)
@@ -478,9 +497,7 @@ public sealed partial class Renderer
                         ref readonly var draw = ref draws[index];
                         pose = new Pose { World = draw.Data.World, Normal = draw.Data.NormalMatrix, Tint = draw.Data.Tint };
                     }
-                    if (page != null) page.Add(pose);
-                    else poses[used] = pose;
-                    used++;
+                    poses[used++] = pose;
                 }
                 if (used == BatchSize) { head++; break; }
             }

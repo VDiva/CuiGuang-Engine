@@ -8,4 +8,5 @@
     <None Include="$(PkgMicrosoft_ML_OnnxRuntime)/LICENSE" Link="Licenses/OnnxRuntime-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(PkgMicrosoft_ML_OnnxRuntime)/ThirdPartyNotices.txt" Link="Licenses/OnnxRuntime-ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <Import Project="Portrait.targets" />
 </Project>

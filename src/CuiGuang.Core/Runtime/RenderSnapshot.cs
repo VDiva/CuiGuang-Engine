@@ -168,7 +168,7 @@ public sealed class RenderSnapshot
             if (ReferenceEquals(cached, component)) cached = null;
             Component next;
             if (component is MeshRendererComponent or ColliderComponent or LodGroupComponent or
-                LightComponent or PointLightComponent or SpotLightComponent or CameraComponent)
+                LightComponent or PointLightComponent or SpotLightComponent or RectLightComponent or CameraComponent)
                 next = CopySimpleComponent(component, cached);
             else if (component is Graphic2DComponent { Enabled: true } graphic)
                 next = graphic.RenderCopy(cached);
