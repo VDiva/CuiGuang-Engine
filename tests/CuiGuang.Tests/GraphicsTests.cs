@@ -31,6 +31,7 @@ internal static class GraphicsTests
         CheckLocalShadows(renderer);
         CheckMaterials(renderer);
         CheckSurfaces(renderer);
+        CheckClearSea(renderer);
         CheckTransparency(renderer);
         CheckBlockTextures(renderer);
         CheckGpuSkinning(renderer);
@@ -44,6 +45,7 @@ internal static class GraphicsTests
             {
                 CheckTintedInstances(device);
                 CheckMeshRenderer(device);
+                CheckClearSea(device);
                 CheckBackgroundAndProfiler(device);
                 CheckThreadedProfiler();
                 CheckLocalShadows(device);
@@ -53,6 +55,101 @@ internal static class GraphicsTests
         }
         if (Environment.GetEnvironmentVariable("CGE_GRAPHICS_BENCH") == "1") Benchmark();
         Console.WriteLine("PASS  MeshRenderer / GPU instancing and skinning / local lights / alpha modes / BC1 and BC3 / HDR / LOD / cascades / eviction");
+    }
+
+    static void CheckClearSea(Renderer renderer)
+    {
+        var sea = World.Primitive("水流");
+        sea.Scale = new(18, 1, 22);
+        sea.Rotation = new(0, 12, 0);
+        var flow = new WaterFlowComponent { Speed = 0, WaveHeight = .14f, WaveLength = 4, Interaction = 0 };
+        sea.Add(flow);
+        var floor = World.Primitive("立方体");
+        floor.Position = new(0, -1.1f, 0);
+        floor.Scale = new(20, .2f, 20);
+        var scene = new Scene();
+        scene.AddObject(sea);
+        scene.AddObject(floor);
+        const float time = 2.25f;
+        Vector3[] points = [Vector3.Zero, new(1, 0, -2), new(99, 0, 99)];
+        Span<Vector4> samples = stackalloc Vector4[3];
+        Require(flow.Clarity == 0 && flow.FluidChannel == -1 &&
+                !WaterFlow.SampleSurface(sea, time, points, samples[..2]) &&
+                WaterFlow.SampleSurface(sea, time, points, samples) && float.IsNaN(samples[2].W),
+            "Water sampling bounds or legacy defaults");
+        for (int i = 0; i < 2; i++)
+        {
+            var p = points[i] with { Y = samples[i].W };
+            Require(WaterFlow.TrySample(scene, p, time, out var hit) &&
+                    Vector4.Distance(samples[i], new Vector4(hit.Velocity, hit.SurfaceY)) < .0001f,
+                "Buoyancy and batch sampling disagree");
+        }
+        var frame = View(new(0, 3, 3)) with { Time = time, Pipeline = new() { PostProcessing = false, Weather = false } };
+        var original = renderer.Render(scene, frame).ToArray();
+        flow.Clarity = 5;
+        flow.Caustics = 0;
+        var plain = renderer.Render(scene, frame).ToArray();
+        flow.Caustics = 1;
+        var focused = renderer.Render(scene, frame).ToArray();
+        int changed = 0;
+        for (int i = 0; i < plain.Length; i += 4)
+            if (Math.Abs(plain[i+1] - focused[i+1]) > 2) changed++;
+        Require(changed > Width * Height / 10, $"Missing underwater light projection ({changed} pixels)");
+        flow.Caustics = 0;
+        Require(renderer.Render(scene, frame).SequenceEqual(plain), "Stale caustic map");
+        flow.Clarity = 0;
+        Require(renderer.Render(scene, frame).SequenceEqual(original), "Clear water leaked into legacy water");
+
+        // Two identical flow fields, only the first has been driving surface waves.
+        // Switch between them at a frozen clock to isolate the extra height state.
+        flow.Clarity = 5;
+        flow.Breaking = 0;
+        flow.Foam = 0;
+        flow.FluidChannel = 1;
+        for (int channel = 1; channel <= 2; channel++)
+        {
+            var field = new GameObject("Patch " + channel);
+            field.Add(new FluidFieldComponent { Channel = channel, Size = 6, Resolution = 64,
+                Display = FluidDisplay.Hidden, UpdateRate = 60, Readback = false });
+            scene.AddObject(field);
+            var source = new GameObject("Jet " + channel);
+            source.Add(new FluidEmitterComponent { Channel = channel, Velocity = new(3,0,0),
+                Radius = 1, Force = 38, Density = 0 });
+            scene.AddObject(source);
+        }
+        for (int step = 0; step < 8; step++)
+            renderer.Render(scene, frame = frame with { Time = frame.Time + 1f/30 });
+        var driven = renderer.Render(scene, frame).ToArray();
+        flow.FluidChannel = 2;
+        var still = renderer.Render(scene, frame).ToArray();
+        Require(renderer.FluidSteps == 0 && renderer.ActiveFluidFields == 2 && !driven.SequenceEqual(still),
+            "Free surface did not retain the jet impulse");
+        flow.FluidChannel = 1;
+        Require(renderer.Render(scene, frame).SequenceEqual(driven), "Paused wave state changed");
+        flow.Foam = 1;
+        for (int step = 0; step < 5; step++)
+            renderer.Render(scene, frame = frame with { Time = frame.Time + 1f/30 });
+        var froth = renderer.Render(scene, frame).ToArray();
+        flow.Foam = 0;
+        Require(!renderer.Render(scene, frame).SequenceEqual(froth), "Compressed water produced no foam");
+        flow.Foam = 1;
+        Require(renderer.Render(scene, frame).SequenceEqual(froth), "Paused foam changed with the clock stopped");
+
+        // A stationary dye source has neither shear nor compression.
+        var ink = new GameObject("Dye only");
+        ink.Add(new FluidFieldComponent { Channel = 3, Size = 6, Resolution = 64,
+            Display = FluidDisplay.Hidden, Current = Vector3.Zero, Lift = 0 });
+        scene.AddObject(ink);
+        var paint = new GameObject("Paint");
+        paint.Add(new FluidEmitterComponent { Channel = 3, Velocity = Vector3.Zero, Radius = 2,
+            Density = 12, Force = 0, Swirl = 0 });
+        scene.AddObject(paint);
+        flow.FluidChannel = 3;
+        for (int step = 0; step < 5; step++)
+            renderer.Render(scene, frame = frame with { Time = frame.Time + 1f/30 });
+        var dyed = renderer.Render(scene, frame).ToArray();
+        flow.Foam = 0;
+        Require(renderer.Render(scene, frame).SequenceEqual(dyed), "Dye was rendered as white water");
     }
 
     static void CheckMeshRenderer(Renderer renderer)

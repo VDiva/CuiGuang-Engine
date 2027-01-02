@@ -259,6 +259,38 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         (AirFlowComponent, "Drive") => new("风场驱动力", "数值越高，风口附近的空气越快达到风场设定的速度。", Range: (0f, 32f)),
         (AirFlowComponent, "PressureIterations") => new("压力迭代次数", "较高的迭代次数能减少气流压缩，同时增加显卡开销。", Range: (2f, 20f)),
         (AirFlowComponent, "Collide") => new("障碍物阻风", "让盒形和球形碰撞体阻挡并改变域内气流。"),
+        (FluidFieldComponent or FluidEmitterComponent, "Channel") =>
+            new("流场通道", "二维流场只接收同通道内的流体交互。", Range: (0, 255)),
+        (FluidFieldComponent, "Size") => new("边长 (m)", "正方形模拟区域的边长。边长越小，相同分辨率下细节越丰富。", Range: (.5f, 1024)),
+        (FluidFieldComponent, "Thickness") => new("交互厚度 (m)", "沿平面法线方向接收交互的总厚度。", Range: (.01f, 1024)),
+        (FluidFieldComponent, "Resolution") => new("网格分辨率", "每边网格数取最接近的 64、128 或 256。每边翻倍时总网格数变为四倍。",
+            Range: (64, 256), Header: "模拟质量"),
+        (FluidFieldComponent, "UpdateRate") => new("更新频率 (Hz)", "每秒模拟步数。降低此值可减少显卡开销。", Range: (15, 60)),
+        (FluidFieldComponent, "PressureIterations") => new("压力迭代次数", "增加次数可减少流体压缩，同时增加显卡开销。", Range: (2, 20)),
+        (FluidFieldComponent, "Vertical") => new("竖直平面", "默认在世界 XZ 平面模拟，开启后使用 XY 平面。"),
+        (FluidFieldComponent, "FollowCamera") => new("跟随相机", "让模拟区域在平面内跟随相机移动。"),
+        (FluidFieldComponent, "TrailsOnly") => new("仅轨迹", "适合只需保留足迹、划痕等痕迹的场景。"),
+        (FluidFieldComponent, "Readback") => new("异步读回", "开启后脚本可采样已完成的流场，会增加显存传输。"),
+        (FluidFieldComponent, "VelocityDecay") => new("速度衰减", "数值越大，流体越快静止。", Range: (0, 30), Header: "流动"),
+        (FluidFieldComponent, "DensityDecay") => new("密度衰减", "数值越大，染料或烟雾越快消散。", Range: (0, 30)),
+        (FluidFieldComponent, "Vorticity") => new("涡量增强", "补偿网格计算损失的涡旋，0 表示关闭。", Range: (0, 8)),
+        (FluidFieldComponent, "Lift") => new("浮升强度", "沿流场第二轴作用，负值反向。", Range: (-50, 50)),
+        (FluidFieldComponent, "Drive") => new("基础流驱动力", "控制流体向基础流速靠近的强度。", Range: (0, 30)),
+        (FluidFieldComponent, "FoamDecay") => new("泡沫衰减", "数值越大，泡沫越快消失。", Range: (0, 30)),
+        (FluidFieldComponent, "Current") => new("基础流速 (m/s)", "使用世界坐标，取模拟平面内的分量。"),
+        (FluidFieldComponent, "Display") => new("显示模式", "可查看速度或密度，也可隐藏表面并继续模拟。", Header: "流场显示"),
+        (FluidFieldComponent, "Color") => new("主体颜色", "线性 RGB。"),
+        (FluidFieldComponent, "Accent") => new("强调颜色", "线性 RGB。"),
+        (FluidFieldComponent, "Opacity") => new("不透明度", Range: (0, 1)),
+        (FluidFieldComponent, "Displacement") => new("表面位移 (m)", Range: (0, 2)),
+        (FluidEmitterComponent, "Brush") => new("交互方式", "注入源向流场添加密度和速度。障碍物用于阻挡流动。"),
+        (FluidEmitterComponent, "Radius") => new("半径 (m)", "使用矩形障碍时表示半宽。", Range: (.005f, 512)),
+        (FluidEmitterComponent, "RadiusY") => new("矩形半高 (m)", "沿流场第二轴的半高，水平面用 Z 轴，竖直面用 Y 轴。", Range: (.005f, 512)),
+        (FluidEmitterComponent, "Velocity") => new("注入速度 (m/s)", "使用世界坐标，取模拟平面内的分量。"),
+        (FluidEmitterComponent, "Motion") => new("继承物体速度", "1 表示继承全部运动速度，0 表示忽略物体运动。", Range: (-4, 4)),
+        (FluidEmitterComponent, "Density") => new("密度注入率", "设为 0 可只扰动速度。", Range: (0, 30)),
+        (FluidEmitterComponent, "Force") => new("速度作用强度", Range: (0, 80)),
+        (FluidEmitterComponent, "Swirl") => new("旋转强度", "正负值产生方向相反的旋转。", Range: (-20, 20)),
         (FabricComponent, "PinStart") => new("固定起点"),
         (FabricComponent, "PinEnd") => new("固定终点"),
         (FabricComponent, "StartAnchor") => new("起点对象名"),
@@ -348,6 +380,7 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Fxaa" => new("快速近似抗锯齿 FXAA"),
                 "Sharpen" => new("锐化"),
                 "TemporalAA" => new("时域抗锯齿 TAA"),
+                "TemporalHistory" => new("时域历史权重", "调低权重可减少快速水波、泡沫和细小遮挡拖影。1 保留默认累积。", (0, 1)),
                 "MotionBlur" => new("相机运动模糊"),
                 "FilmGrain" => new("胶片颗粒"),
                 "ChromaticAberration" => new("色差"),
@@ -432,6 +465,7 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "SunShafts" => new("云隙光束", "调节阳光穿过云隙后在空气中形成的光束强度，设为 0 关闭。", (0, 3)),
                 "CloudSilverLining" => new("云边辉光", "调节逆光下云层边缘的亮度。", (0, 2)),
                 "CloudDetail" => new("积云细节", "调节云团表面和边缘的细小起伏。", (0, 1)),
+                "OpenHorizon" => new("开阔地平线", "用随日光方向变化的晴空和地平线散射替换默认远山，适合海洋和高空场景。"),
                 "AerialPerspective" => new("大气透视", "调节空气散射对远景色彩和对比度的影响。", (0, 2)),
                 "Ghosts" => new("鬼影强度"),
                 "UseSun" => new("跟随主光"),
@@ -569,6 +603,16 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         _ => UiTextInspector.Option(value)
     };
 
+    public static string FluidOption(string value) => value switch
+    {
+        nameof(FluidDisplay.Water) => "水面", nameof(FluidDisplay.Dye) => "染料",
+        nameof(FluidDisplay.Smoke) => "烟雾", nameof(FluidDisplay.Fire) => "火焰",
+        nameof(FluidDisplay.Tracks) => "轨迹", nameof(FluidDisplay.Velocity) => "速度",
+        nameof(FluidDisplay.Density) => "密度", nameof(FluidDisplay.Hidden) => "隐藏表面",
+        nameof(FluidBrush.Source) => "注入源", nameof(FluidBrush.Disc) => "圆盘障碍",
+        nameof(FluidBrush.Box) => "矩形障碍", _ => value
+    };
+
     public static string Option(string value) => value switch
     {
         "Legacy" => "原有强度", "Candela" => "坎德拉 (cd)", "Lumen" => "流明 (lm)",
@@ -614,8 +658,15 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
             if (property.Name == nameof(ClimateComponent.DaySeconds) && amount < 0)
                 throw new InvalidDataException("一天时长不能为负。");
         }
-        if (component is AirFlowComponent or WindZoneComponent)
+        if (component is AirFlowComponent or WindZoneComponent or FluidFieldComponent or FluidEmitterComponent)
         {
+            if (component is FluidFieldComponent or FluidEmitterComponent)
+            {
+                if (value is System.Numerics.Vector3 vector && !float.IsFinite(vector.LengthSquared()))
+                    throw new InvalidDataException("流体参数必须是有限数值。");
+                if (property.Name == nameof(FluidFieldComponent.Resolution) && value is int resolution)
+                    return resolution < 96 ? 64 : resolution < 192 ? 128 : 256;
+            }
             if (component is AirFlowComponent && value is System.Numerics.Vector3 extent)
             {
                 if (!float.IsFinite(extent.LengthSquared()))
@@ -623,7 +674,8 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 return System.Numerics.Vector3.Clamp(extent,new(2f),new(250f));
             }
             if (value is float scalar && !float.IsFinite(scalar))
-                throw new InvalidDataException("气流参数必须是有限数值。");
+                throw new InvalidDataException(component is FluidFieldComponent or FluidEmitterComponent
+                    ? "流体参数必须是有限数值。" : "气流参数必须是有限数值。");
             if (Describe(component,property.Name)?.Range is { } limits)
             {
                 if (value is float f) return Math.Clamp(f,limits.Min,limits.Max);

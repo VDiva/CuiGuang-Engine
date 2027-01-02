@@ -107,7 +107,8 @@ internal sealed class ScriptReload : IDisposable
         {
             foreach (var owner in session.Scene.Objects)
                 foreach (var script in owner.Components.OfType<ScriptComponent>())
-                    if (previous?.Has(script.ClassName) == true && next?.Has(script.ClassName) != true)
+                    if (ScriptLibrary.ResolveType(previous, script.ClassName) != null &&
+                        ScriptLibrary.ResolveType(next, script.ClassName) == null)
                         throw new InvalidDataException($"正在使用的脚本已丢失 · {script.ClassName}");
             try { session.Scripts.Bind(session.Scene, next); }
             catch

@@ -26,6 +26,7 @@ cbuffer QualitySettings : register(b9)
     float4 SkyScattering; // shafts, silver lining, cumulus detail, aerial perspective
     MistBox MistVolumes[8];
     CameraFlare CameraFlares[8];
+    float4 Daylight; // x selects an open sky
 };
 SamplerState MaterialSampler : register(s3);
 Texture2D<float4> CaptureImage : register(t70);
@@ -39,6 +40,20 @@ Texture3D<float4> MistLighting : register(t77);
 
 // CG_CLOUDS
 
+// The same directional radiance drives the sky, the horizon haze and wave reflections.
+float3 openSky(float3 ray)
+{
+    float mu = dot(ray,SunIntensity.xyz);
+    float h = saturate(ray.y);
+    float air = exp2(-h * lerp(27,10,AirProfile.x));
+    float beam = pow(saturate(.56+.69*mu),1.78);
+    float3 horizon = float3(.072,.146,.272)+float3(.48,.56,.62)*beam;
+    float3 zenith = float3(.019,.086,.239)*(.76+.4*mu*mu);
+    float mie = pow(saturate(.5+.5*mu),18)*(.4+AirProfile.x);
+    float day = smoothstep(-.09,.22,SunIntensity.y)*saturate(SunIntensity.w);
+    return (lerp(zenith,horizon,air)+mie*SunColor.rgb)*day*Sky.z;
+}
+
 float3 qualitySky(float3 sky,float3 ray,SkyVertex input)
 {
     float elevation=max(.025,ray.y);
@@ -46,7 +61,7 @@ float3 qualitySky(float3 sky,float3 ray,SkyVertex input)
     float mu=saturate(dot(ray,SunIntensity.xyz));
     float3 haze=lerp(float3(.45,.67,.93),float3(1,.66,.32),pow(mu,8));
     float day=saturate(SunIntensity.w*max(.1,SunIntensity.y*3+.2));
-    sky=lerp(haze*day,sky,trans);
+    sky=Daylight.x>.5 && SceneFlags.x<=0 ? openSky(ray) : lerp(haze*day,sky,trans);
     sky+=SunColor.rgb*SunIntensity.w*AirProfile.y*(exp2(-44000*(1-mu))+.07*exp2(-280*(1-mu)));
     float4 cloud=0;
     [branch] if (CloudProfile.x>0 && CloudProfile.y>0)

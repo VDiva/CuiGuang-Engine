@@ -121,7 +121,11 @@ public sealed partial class Renderer
                         MarkGpu(4);
                         break;
                     case Op.Sky: DrawSky(); break;
-                    case Op.Transparent: DrawTransparent(frame, out waves, out capturedDepth); break;
+                    case Op.Transparent:
+                        MarkGpu(5);
+                        DrawFluids(frame, constants);
+                        DrawTransparent(frame, out waves, out capturedDepth);
+                        break;
                     case Op.Weather: DrawWeather(constants); break;
                     case Op.Resolve:
                         BeginDetail(GpuSection.Resolve);
@@ -213,7 +217,7 @@ public sealed partial class Renderer
         try
         {
             commands.RSSetViewport(0, 0, _width, _height);
-            step.Execute!(new(scene, frame, asset, _device, commands, resources, _passInputs.AsSpan(0,inputCount)));
+            step.Execute!(new(this, scene, frame, asset, _device, commands, resources, _passInputs.AsSpan(0,inputCount)));
             commands.FinishCommandList(false, out var list).CheckError();
             using (list) _context.ExecuteCommandList(list, true);
         }

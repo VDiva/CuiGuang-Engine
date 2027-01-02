@@ -9,6 +9,8 @@ public sealed class WaterFlowComponent : GameComponent
 {
     float speed = 1.5f, depth = 2, drag = 6, buoyancy = 2, foam = .55f, ripples = .55f;
     float waveHeight, waveLength = 10, waveDirection, breaking = .85f, interaction = 1;
+    float clarity, caustics = 1;
+    int fluidChannel = -1;
 
     /// <summary>World metres per second along local +Z or increasing river V.</summary>
     public float Speed { get => speed; set => speed = Limit(value, -50, 50); }
@@ -34,6 +36,12 @@ public sealed class WaterFlowComponent : GameComponent
     public bool FollowRiver { get; set; }
     /// <summary>Integrate local fog above this plane in its planar reflection pass.</summary>
     public bool ReflectFog { get; set; }
+    /// <summary>Optical attenuation length in metres. Zero preserves the original water model.</summary>
+    public float Clarity { get => clarity; set => clarity = Limit(value, 0, 40); }
+    /// <summary>Light focused by the moving surface onto submerged geometry.</summary>
+    public float Caustics { get => caustics; set => caustics = Limit(value, 0, 4); }
+    /// <summary>XZ LiveFlow field to use for local shear and foam, or -1 to leave disconnected.</summary>
+    public int FluidChannel { get => fluidChannel; set => fluidChannel = Math.Clamp(value, -1, 255); }
 
     static float Limit(float value, float min, float max) => float.IsFinite(value)
         ? Math.Clamp(value, min, max) : throw new ArgumentOutOfRangeException(nameof(value));
@@ -46,6 +54,20 @@ public static class WaterFlow
     /// <summary>Restrict steepness on short waves. River heights are defined by their ribbon.</summary>
     public static float WaveAmplitude(WaterFlowComponent flow) =>
         flow.FollowRiver ? 0 : Math.Min(flow.WaveHeight, .095f * flow.WaveLength);
+
+    /// <summary>Evaluate a known water surface at many world positions with one transform
+    /// inversion. XYZ is wave orbital velocity, W is elevation or NaN outside this surface.
+    /// Excludes local contact wakes and mean current.</summary>
+    public static bool SampleSurface(GameObject owner, float time, ReadOnlySpan<Vector3> points, Span<Vector4> samples)
+    {
+        if (samples.Length < points.Length || !float.IsFinite(time) || !owner.ActiveInHierarchy ||
+            owner.Get<WaterFlowComponent>() is not { } flow || !Volume.TryCreate(owner, flow, time, out var volume))
+            return false;
+        for (int i = 0; i < points.Length; ++i)
+            samples[i] = volume.Evaluate(points[i], out var y, out _, out var orbital)
+                ? new Vector4(orbital, y) : new Vector4(0, 0, 0, float.NaN);
+        return true;
+    }
 
     /// <summary>World XZ heading, preserving mirrored axes without stretching the wave with the object.</summary>
     public static Vector2 WaveDirection(Matrix4x4 world, float degrees)

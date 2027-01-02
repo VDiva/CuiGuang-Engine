@@ -8,6 +8,9 @@ internal readonly record struct WaterFlowField(string Caption, string Hint, (flo
     public static WaterFlowField? Describe(string name) => name switch
     {
         nameof(WaterFlowComponent.ReflectFog) => new("倒影局部雾", "在主要水位的平面反射中计算雾气。"),
+        nameof(WaterFlowComponent.Clarity) => new("海水透明距离 (m)", "数值越大，水下景物越清晰。大于零时启用清澈海水着色，设为零使用原有水面。", (0, 40)),
+        nameof(WaterFlowComponent.Caustics) => new("海底焦散", "阳光穿过清澈海水后在水下几何表面形成的聚光纹强度。", (0, 4)),
+        nameof(WaterFlowComponent.FluidChannel) => new("LiveFlow 通道", "清澈海水读取同通道水平流场的流速与泡沫。建议将流场显示设为隐藏。-1 断开连接。", (-1, 255)),
         nameof(WaterFlowComponent.Speed) => new("流速 (m/s)", "正值沿局部 +Z 或河流节点顺序，负值反向，0 为无水流。海浪传播速度独立于流速。", (-50, 50)),
         nameof(WaterFlowComponent.Depth) => new("水深 (m)", "从水面向下作用 0.01 至 1000 米。缩放物体不会改变水深。"),
         nameof(WaterFlowComponent.Drag) => new("水阻", "越大，浸水刚体的速度越快接近水流速度。", (0, 100)),

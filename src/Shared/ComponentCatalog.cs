@@ -87,7 +87,11 @@ internal sealed class ComponentCatalog
     {
         if (types.TryGetValue(name,out var exact)) return exact;
         var list=types.Values.Where(t=>t.Type.EndsWith("."+name,StringComparison.Ordinal)).Take(2).ToArray();
-        return list.Length==1 ? list[0] : null;
+        if (list.Length != 0) return list.Length==1 ? list[0] : null;
+        // Built-ins have no project source asset. They can also satisfy a
+        // RequireComponent declaration in a project script.
+        if (ScriptLibrary.BuiltinType(name)?.FullName is not { } builtin) return null;
+        return new(builtin, "", "", true, [builtin], [], [builtin], "", 0);
     }
 
     public ScriptComponent FromFile(string path,string? selected)
@@ -118,6 +122,11 @@ internal sealed class ComponentCatalog
         void Visit(Script item,ScriptComponent script)
         {
             if (!item.Concrete || stack.Count>=128) throw new InvalidOperationException("组件不可实例化或依赖过深   "+item.Type);
+            // An existing package may still use the unqualified class name.
+            if (ScriptLibrary.BuiltinType(item.Type) is { } builtIn &&
+                owner.Components.Concat(added).OfType<ScriptComponent>().Any(c =>
+                    ScriptLibrary.BuiltinType(c.ClassName) == builtIn))
+                throw new InvalidOperationException("此对象已经挂载同类组件   "+item.Type);
             if (item.Unique.Any(Satisfies)) throw new InvalidOperationException("此对象已经挂载同类或派生组件   "+item.Type);
             stack.Add(item);
             foreach (var required in item.Requires)

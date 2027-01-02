@@ -87,6 +87,8 @@ public sealed class LocalFogVolumeComponent : GameComponent
 [ComponentDiscriminator("skyAtmosphere")]
 public sealed class SkyAtmosphereComponent : GameComponent
 {
+    /// <summary>Use directional daylight scattering in place of the default landscape sky.</summary>
+    public bool OpenHorizon { get; set; }
     public float Haze { get; set; } = .4f;
     public float SunDisk { get; set; } = 1;
     public float CloudCoverage { get; set; } = .48f;

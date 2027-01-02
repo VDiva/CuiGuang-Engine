@@ -11,10 +11,11 @@ public sealed partial class Renderer
     public readonly record struct GpuTiming(int Frame, double Shadows, double Opaque, double Transparent,
         double Post, double Overlay)
     {
-        // Air precedes mark 0. All other details subdivide existing regions.
+        // Air and 2D fluids precede mark 0. Other details subdivide existing regions.
         public double LegacyTotal => Captures + Shadows + Opaque + Transparent + Post + Overlay;
-        public double Total => LegacyTotal + Air;
+        public double Total => LegacyTotal + Air + Fluid;
         public double Air { get; init; }
+        public double Fluid { get; init; }
         public double AirReadCpu { get; init; }
         public double FogAndSmoke { get; init; }
         public double Smoke { get; init; }
@@ -61,12 +62,12 @@ public sealed partial class Renderer
         return frame>0 && value.Frame==frame ? value : null;
     }
 
-    enum GpuSection { Air, Fog, Scale, Temporal, Meter, Copy, Interface, Resolve, Effects, Smoke0, Count=Smoke0+8 }
+    enum GpuSection { Air, Fluid, Fog, Scale, Temporal, Meter, Copy, Interface, Resolve, Effects, Smoke0, Count=Smoke0+8 }
     // Optional boundaries. A fresh mask prevents disabled passes from inheriting
     // timings from the last use of this query slot. Never wait for the GPU.
     void BeginDetail(GpuSection section)
     {
-        if (_recording is not {} q || (!EnableGpuProfiling && section!=GpuSection.Air)) return;
+        if (_recording is not {} q || (!EnableGpuProfiling && section is not (GpuSection.Air or GpuSection.Fluid))) return;
         int i=(int)section;
         var pair=q.Detail[i]??=new QueryPair(
             Own(_device.CreateQuery(QueryType.Timestamp,QueryFlags.None)),
@@ -165,6 +166,7 @@ public sealed partial class Renderer
                     {
                         Captures = captures,
                         Air=detail[(int)GpuSection.Air], AirReadCpu=q.AirReadCpu,
+                        Fluid=detail[(int)GpuSection.Fluid],
                         FogAndSmoke=detail[(int)GpuSection.Fog], Smoke=smoke,
                         Scale=detail[(int)GpuSection.Scale], Temporal=detail[(int)GpuSection.Temporal],
                         Meter=detail[(int)GpuSection.Meter], FinalCopy=detail[(int)GpuSection.Copy],

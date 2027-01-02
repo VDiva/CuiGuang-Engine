@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/CuiGuang.Rendering/CuiGuang.Rendering.csproj" />
+    <EmbeddedResource Include="Tide.cs;SandBank.cs;DiverRig.cs;Shoal.cs" LogicalName="Scripts.%(Filename).cs" />
+  </ItemGroup>
+</Project>

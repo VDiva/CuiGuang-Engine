@@ -361,7 +361,7 @@ public sealed partial class Renderer
                 while (i + count < commands.Length && count < BatchSize)
                 {
                     ref readonly var next = ref commands[i + count];
-                    if (IsAtlasSprite(next) || KeyFor(next) != key) break;
+                    if (IsAtlasSprite(next) || next.Sea != draw.Sea || KeyFor(next) != key) break;
                     count++;
                 }
             }
@@ -402,7 +402,10 @@ public sealed partial class Renderer
                 draw.Data.Transmission.X == 0 && draw.Data.Transmission.Y == 0 && draw.Data.Transmission.Z == 0;
             if (rain) _context.PSSetShader(_rainGlassPS ??=
                 Own(_device.CreatePixelShader(ShaderLibrary.Get("RainGlass","PSRainGlass").Span)));
+            bool sea = !depthOnly && !mirror && draw.Sea.Clarity > 0;
+            if (sea) BeginSea(draw.Sea, draw.Data.Grain.Z > 0);
             Draw(draw, count, firstInstance: first);
+            if (sea) EndSea();
             if (rain) _context.PSSetShader(_mainPS);
             DrawCalls++;
             i += count;

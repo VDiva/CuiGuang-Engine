@@ -27,6 +27,8 @@ namespace CuiGuang.Rendering
             if (asset == "SpriteBatch") return Source("Scene",mode,1,read) + "\n" + source;
             if (asset == "SmokeLighting") return Source("Scene",mode,1,read) + "\n" + source;
             if (asset == "RainGlass") return Source("Scene",mode,1,read) + "\n" + source;
+            if (asset == "ClearSea") return Source("Scene",mode,1,read) + "\n" + read("SeaWaves") + "\n" + source;
+            if (asset == "SeaFocus") return read("SeaWaves") + "\n" + source;
             if (asset == "ClusterDepth") return "#define SAMPLES " + samples + "\n" + source;
             if (asset != "Scene") return source;
             source = "#define SAMPLES " + samples + "\n" +
@@ -478,6 +480,10 @@ namespace CuiGuang.Rendering
             add("ClusterCull","Standard",1,"CSCompact");
             add("Smoke","Standard",1,"CSAdvect CSDivergence CSRelax CSProject");
             add("AirFlow","Standard",1,"CSAdvect CSCurl CSDivergence CSRelax CSProject");
+            add("FluidField","Standard",1,"CSAdvect CSTracks CSDivergence CSRelax CSProject CSCoordinates CSRipple");
+            add("FluidDisplay","Standard",1,"VSFluid PSFluid");
+            add("ClearSea","Standard",1,"PSClearSea");
+            add("SeaFocus","Standard",1,"VSFocus PSFocus");
             add("SmokeLighting","Standard",1,"CSFogLight");
 
             var keys = jobs.Keys.ToArray();

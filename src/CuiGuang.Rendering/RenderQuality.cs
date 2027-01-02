@@ -116,6 +116,7 @@ public sealed partial class Renderer
         public Vector4 Options, Sky, Clouds, CloudLighting, SkyScattering;
         public FogArray Volumes;
         public FlareArray Flares;
+        public Vector4 Daylight;
     }
 
     ID3D11Buffer? _qualityBuffer;
@@ -204,6 +205,7 @@ public sealed partial class Renderer
                         input.Time >= -5 && frame.Background.W==0 && !input.TransparentBackground:
                         float speed = float.IsFinite(input.Time * sky.CloudSpeed) ? sky.CloudSpeed : 0;
                         data.Sky=new(Unit(sky.Haze),Bounded(sky.SunDisk,0,10),Bounded(sky.CloudHeight,5,5000,110),1);
+                        data.Daylight.X = sky.OpenHorizon ? 1 : 0;
                         data.Clouds=new(Unit(sky.CloudCoverage*_cloudScale),Bounded(sky.CloudDensity*_cloudScale,0,5),speed,0);
                         data.CloudLighting=new(Bounded(sky.CloudThickness,.02f,2,.22f),Unit(sky.CloudSelfShadow),
                             Unit(sky.CloudGroundShadow),Unit(sky.CloudMultiScattering));

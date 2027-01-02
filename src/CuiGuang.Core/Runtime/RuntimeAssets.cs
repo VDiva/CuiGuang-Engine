@@ -32,7 +32,7 @@ public static class RuntimeAssets
         {
             foreach (var obj in scene.Objects)
                 foreach (var script in obj.Components.OfType<ScriptComponent>())
-                    if (script.Enabled && library?.Has(script.ClassName) != true)
+                    if (script.Enabled && ScriptLibrary.ResolveType(library, script.ClassName) == null)
                     {
                         missing.Add($"{path} · {obj.Name} · {script.ClassName}");
                         if (missing.Count >= 50) return;

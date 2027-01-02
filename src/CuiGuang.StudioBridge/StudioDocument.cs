@@ -1205,6 +1205,11 @@ internal sealed partial class StudioDocument
 
     void Add(GameObject o, string type)
     {
+        if (ScriptLibrary.BuiltinType(type) is { } builtin)
+        {
+            o.Components.AddRange(catalog.Plan(o, new ScriptComponent { ClassName = builtin.FullName! }));
+            return;
+        }
         if (type is "Text" or "Canvas" || UiWidgets.Known(type))
         {
             SceneObjectFactory.AddUIComponent(o, SceneObjectFactory.CreateUIComponent(type));
@@ -1249,6 +1254,8 @@ internal sealed partial class StudioDocument
             "LensFlare" => new LensFlareComponent(),
             "WindZone" => new WindZoneComponent(),
             "AirFlow" => new AirFlowComponent(),
+            "FluidField" => new FluidFieldComponent(),
+            "FluidEmitter" => new FluidEmitterComponent(),
             "CineCamera" => new CineCameraComponent(),
             "WeatherDirector" => new WeatherDirectorComponent(),
             "MeshDistanceField" => new MeshDistanceFieldComponent(),

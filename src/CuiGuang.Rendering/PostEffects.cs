@@ -143,7 +143,8 @@ public sealed partial class Renderer
                 }
             }
             foreach (var (volume,weight) in _volumes)
-                temporal = Mix(temporal,volume.TemporalAA ? 1 : 0,weight);
+                temporal = Mix(temporal,volume.TemporalAA ? Math.Clamp(float.IsFinite(volume.TemporalHistory)
+                    ? volume.TemporalHistory : 1,0,1) : 0,weight);
         }
         var direction = new Vector3(frame.View.M13, frame.View.M23, frame.View.M33);
         long identity = _frameCamera?.RenderIdentity ?? 0;

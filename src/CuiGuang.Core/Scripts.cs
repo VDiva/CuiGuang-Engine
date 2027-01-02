@@ -142,12 +142,27 @@ public sealed class ScriptLibrary : IDisposable
     public static string Reference(Component target)
         => "@c:" + (target.ScriptId ??= Guid.NewGuid().ToString("N"));
     public bool Has(string name) => Resolve(name) != null;
-    internal Type? ScriptType(string name) => Resolve(name) is { } key ? types[key] : null;
+    // Only these engine-owned behaviours may run when no project assembly was
+    // loaded. This also covers a standalone scene and a script-free export.
+    internal static Type? BuiltinType(string name) => name switch
+    {
+        "CuiGuang.LiveFlowPreset" or nameof(LiveFlowPreset) => typeof(LiveFlowPreset),
+        "CuiGuang.LiveFlowBrush" or nameof(LiveFlowBrush) => typeof(LiveFlowBrush),
+        "CuiGuang.LiveFlowDrift" or nameof(LiveFlowDrift) => typeof(LiveFlowDrift),
+        _ => null
+    };
+
+    internal Type? ScriptType(string name) => Resolve(name) is { } key
+        ? types.GetValueOrDefault(key) ?? BuiltinType(key) : null;
+    internal static Type? ResolveType(ScriptLibrary? library, string name) =>
+        library == null ? BuiltinType(name) : library.ScriptType(name);
     public string? Resolve(string name)
     {
         if (string.IsNullOrEmpty(name)) return null;
-        return types.TryGetValue(name, out var type) && typeof(Behaviour).IsAssignableFrom(type)
-            ? name : shortNames.GetValueOrDefault(name);
+        if (types.TryGetValue(name, out var type) && typeof(Behaviour).IsAssignableFrom(type)) return name;
+        // A project may still ship the original package or a customized copy.
+        if (shortNames.TryGetValue(name, out var project)) return project;
+        return BuiltinType(name)?.FullName;
     }
 
     static JsonSerializerOptions OptionsForType(Type type) =>
@@ -183,15 +198,13 @@ public sealed class ScriptLibrary : IDisposable
     }
 
     static IEnumerable<FieldInfo> Exposed(Type type) => StructuredFields.Fields(type);
-    internal Behaviour Instantiate(ScriptComponent spec, List<ScriptReferences.Assignment>? pending = null)
+    internal static Behaviour Instantiate(ScriptLibrary? library, ScriptComponent spec,
+        List<ScriptReferences.Assignment>? pending = null)
     {
-        if (Resolve(spec.ClassName) is not { } key || !types.TryGetValue(key, out var t))
+        if (ResolveType(library, spec.ClassName) is not { } t)
             throw new InvalidDataException("缺少脚本 " + spec.ClassName);
         var script = (Behaviour)Activator.CreateInstance(t)!;
-        var serializerOptions = options ?? new JsonSerializerOptions
-        {
-            IncludeFields = true, IgnoreReadOnlyProperties = true, PropertyNameCaseInsensitive = true
-        };
+        var serializerOptions = library?.options ?? PrimitiveOptions;
         foreach (var field in Exposed(t))
         {
             if (!spec.Fields.TryGetValue(field.Name, out var raw))
@@ -231,7 +244,7 @@ public sealed class ScriptLibrary : IDisposable
         }
         return script;
     }
-    public IEnumerable<ScriptField> Inspect(ScriptComponent spec) => Inspect(Instantiate(spec));
+    public IEnumerable<ScriptField> Inspect(ScriptComponent spec) => Inspect(Instantiate(this, spec));
 
     internal static IEnumerable<ScriptField> Inspect(Behaviour script)
     {
@@ -549,12 +562,12 @@ public sealed partial class ScriptRuntime
     }
     void AttachScripts(GameObject owner)
     {
-        if (library == null) return;
+        if (owner.Components.Count == 0) return;
         foreach (var spec in owner.Components.OfType<ScriptComponent>().ToArray())
         {
             if (lookup.ContainsKey(spec)) continue;
-            if (library.ScriptType(spec.ClassName) is { } type) new Installation(owner, this).Install(type, spec);
-            else Debug.Log("缺少脚本 " + spec.ClassName);
+            if (ScriptLibrary.ResolveType(library, spec.ClassName) is { } type) new Installation(owner, this).Install(type, spec);
+            else if (library != null) Debug.Log("缺少脚本 " + spec.ClassName);
         }
     }
     internal void AttachTree(GameObject root, Action? beforeAwake = null)
@@ -597,20 +610,20 @@ public sealed partial class ScriptRuntime
         this.scene = scene;
         this.library = library;
         structureDirty = true;
-        if (library == null) { network?.Configure(); return; }
-        library.Initialize(false);
+        library?.Initialize(false);
         foreach (var owner in scene.Objects.ToArray()) AttachScripts(owner);
+        if (library == null && instances.Count == 0) { network?.Configure(); return; }
         ScriptReferences.Bind(scene, this, references);
-        foreach (var name in library.Plugins)
+        foreach (var name in library?.Plugins ?? [])
             try
             {
-                var plugin = library.Plugin(name);
+                var plugin = library!.Plugin(name);
                 plugin.OnLoad(scene); plugins.Add(plugin);
             }
             catch (Exception e) { Debug.Log(FormatError(e)); }
         for (int i = 0; i < instances.Count; i++) Sync(instances[i], awakeOnly: true);
         for (int i = 0; i < instances.Count; i++) Sync(instances[i]);
-        library.Initialize(true);
+        library?.Initialize(true);
         if (PlaySession.Current?.Scene == scene) PlaySession.Current.Scenes?.Initial();
         StartReady();
         network?.Configure();

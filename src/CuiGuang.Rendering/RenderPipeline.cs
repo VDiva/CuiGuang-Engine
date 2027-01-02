@@ -1,4 +1,5 @@
 using CuiGuang.Core;
+using System.Numerics;
 using Vortice.Direct3D11;
 
 namespace CuiGuang.Rendering;
@@ -9,6 +10,12 @@ public enum RenderStage { Shadows, Opaque, Sky, Transparent, Weather, Resolve, P
 /// <summary>Runs once when compiling a graph, not once per frame.</summary>
 public delegate void RenderFeature(RenderGraph graph);
 public delegate void RenderPass(RenderContext context);
+
+/// <summary>Read-only RGBA16F view borrowed for one render pass. XY is velocity in
+/// metres per second, Z is dye, W is foam or a negative solid marker. UV=(0,0)
+/// corresponds to the minimum corner of the XZ or XY square.</summary>
+public readonly record struct FluidTexture(ID3D11ShaderResourceView State, Vector3 Center,
+    float Size, int Resolution, bool Vertical);
 
 /// <summary>Borrowed views, valid only within one pass. Before resolve the target is HDR and may
 /// be multisampled. After resolve the inputs are single-sample and the output target is BGRA.</summary>
@@ -24,6 +31,11 @@ public readonly record struct RenderResources(
 /// Treat all inputs as borrowed and the scene as read-only.</summary>
 public readonly ref struct RenderContext
 {
+    readonly Renderer renderer;
+    /// <summary>Gets the first active field on this channel, including hidden fields.
+    /// Do not dispose the view or keep it after the pass.</summary>
+    public bool TryGetFluid(int channel, out FluidTexture texture) => renderer.TryGetFluid(channel, out texture);
+
     public RenderFrame Frame { get; }
     public Scene Scene { get; }
     public RenderPipelineAsset Asset { get; }
@@ -33,10 +45,11 @@ public readonly ref struct RenderContext
     /// <summary>Transient texture dependencies in declaration order. Valid only for this call.</summary>
     public ReadOnlySpan<ID3D11ShaderResourceView> Inputs { get; }
 
-    internal RenderContext(Scene scene, RenderFrame frame, RenderPipelineAsset asset,
+    internal RenderContext(Renderer renderer, Scene scene, RenderFrame frame, RenderPipelineAsset asset,
         ID3D11Device device, ID3D11DeviceContext commands, RenderResources resources,
         ReadOnlySpan<ID3D11ShaderResourceView> inputs = default)
     {
+        this.renderer = renderer;
         Scene = scene;
         Frame = frame;
         Asset = asset;

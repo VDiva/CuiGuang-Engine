@@ -43,8 +43,8 @@ internal sealed record InspectorProperty(string name, string value, string type,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? driveSun { get; init; }
 }
 
-// Reads syntax only. Never compile a project, resolve a user assembly, instantiate
-// a script, or invoke a field initializer to populate the inspector.
+// Project scripts are inspected from syntax only. Never load or run user code
+// to populate the inspector. Built-in defaults come from the engine itself.
 internal sealed partial class ScriptProperties
 {
     static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
@@ -74,10 +74,14 @@ internal sealed partial class ScriptProperties
     }
 
     sealed record Field(string Name, Type Type, object? Initial, string[] Aliases, Dictionary<string,int>? Enum,
-        string? Target, string? Header, string? Tooltip, InspectorRange? Range, Shape? Shape=null);
+        string? Target, string? Header, string? Tooltip, InspectorRange? Range, Shape? Shape=null, string? Caption=null);
     Field[] Fields(ScriptComponent script, string root, Func<string,ProjectAsset> asset)
     {
-        if (root.Length == 0 || script.ClassName.Length == 0) return [];
+        if (script.ClassName.Length == 0) return [];
+        var builtin = ScriptLibrary.BuiltinType(script.ClassName);
+        // Old projects may supply their own short-name script. Only the fully
+        // qualified engine name can bypass looking for that source.
+        if (root.Length == 0 || builtin?.FullName == script.ClassName) return BuiltinFields(builtin);
         try
         {
             if (!indexed)
@@ -92,7 +96,7 @@ internal sealed partial class ScriptProperties
             }
             var name = script.ClassName.Split('.').Last();
             if (!paths.TryGetValue(script.AssetPath,out var path) &&
-                !paths.TryGetValue("class:" + name,out path)) return [];
+                !paths.TryGetValue("class:" + name,out path)) return BuiltinFields(builtin);
             var fileInfo = new FileInfo(path);
             if (!fileInfo.Exists || fileInfo.Length > 4*1024*1024 ||
                 fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint)) return [];
@@ -242,6 +246,15 @@ internal sealed partial class ScriptProperties
                 "Vector3" => typeof(Vector3), _=>null
             };
             var choices = type==null ? ReadEnum(tree,typeName) : null;
+            // Legacy project copies reference the two engine enums rather than
+            // declaring them in the script. Source-defined choices still win.
+            if (choices == null && ScriptLibrary.BuiltinType(className) != null)
+                choices = typeName switch
+                {
+                    nameof(FluidDisplay) => LiveFlowFields.Choices(typeof(FluidDisplay)),
+                    nameof(FluidBrush) => LiveFlowFields.Choices(typeof(FluidBrush)),
+                    _ => null
+                };
             string? target = null;
             if (type==null && choices==null)
             {
@@ -377,6 +390,7 @@ internal sealed partial class ScriptProperties
                         tooltip = field.Hint,
                         range = field.Range is { } range ? new(range.Min,range.Max) : null,
                         optionLabels = row.options?.Select(v => c is UiControllerComponent ? SceneComponentField.LayoutOption(v)
+                            : c is FluidFieldComponent or FluidEmitterComponent ? SceneComponentField.FluidOption(v)
                             : c is ColliderComponent && v == "Box" ? "盒体" : SceneComponentField.Option(v)).ToArray()
                     };
                 continue;
@@ -471,13 +485,18 @@ internal sealed partial class ScriptProperties
                 var value = Value(snapshot,f);
                 if (f.Target != null)
                 {
-                    yield return references.Describe(name,f.Target,value as string) with { header=f.Header, tooltip=f.Tooltip };
+                    yield return references.Describe(name,f.Target,value as string) with { header=f.Header, tooltip=f.Tooltip, caption=f.Caption };
                     continue;
                 }
                 var title=f.Header;
                 foreach (var row in Rows(name,f.Type,value,f.Enum))
                 {
-                    yield return row with { header=title, tooltip=f.Tooltip, range=f.Range };
+                    yield return row with
+                    {
+                        header=title, tooltip=f.Tooltip, range=f.Range,
+                        caption=f.Caption == null || row.name == name ? f.Caption : f.Caption + " " + row.name[^1],
+                        optionLabels=f.Caption == null ? null : row.options?.Select(SceneComponentField.FluidOption).ToArray()
+                    };
                     title=null;
                 }
             }
@@ -700,7 +719,10 @@ internal sealed partial class ScriptProperties
         if (field.Range is {} range)
         {
             if (axis != "") throw new InvalidDataException("属性选项无效。");
-            Write(ScriptLibrary.Serialize(range.ReadValue(text,field.Type)));
+            var bounded = range.ReadValue(text,field.Type);
+            if (field.Caption != null && field.Name == nameof(LiveFlowPreset.Resolution) && bounded is int resolution)
+                bounded = resolution < 96 ? 64 : resolution < 192 ? 128 : 256;
+            Write(ScriptLibrary.Serialize(bounded));
             return;
         }
         object value=field.Enum is {} choices ? choices.TryGetValue(text,out int n) ? n :

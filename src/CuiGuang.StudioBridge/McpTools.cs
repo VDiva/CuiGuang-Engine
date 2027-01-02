@@ -159,6 +159,7 @@ static partial class Program
             "AudioSource", "CharacterController", "FollowCamera", "Particles", "Pickup", "HUD", "LODGroup",
             "RectLight", "ReflectionProbe", "LightProbeVolume", "PostProcessVolume", "DecalProjector",
             "LayeredMaterial", "LocalFogVolume", "SkyAtmosphere", "LensFlare", "WindZone", "AirFlow",
+            "FluidField", "FluidEmitter", "LiveFlowPreset", "LiveFlowBrush", "LiveFlowDrift",
             "CineCamera", "WeatherDirector", "MeshDistanceField",
             "Cloth",
             "Strand",

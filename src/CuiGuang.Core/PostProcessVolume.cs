@@ -36,6 +36,8 @@ public sealed record PostProcessProfile
     public float Aperture { get; init; }
     public bool Fxaa { get; init; }
     public bool TemporalAA { get; init; }
+    /// <summary>Scale history contribution for scenes with rapidly moving fine detail.</summary>
+    public float TemporalHistory { get; init; } = 1;
     public float Sharpen { get; init; }
     public float MotionBlur { get; init; }
     public float FilmGrain { get; init; }
@@ -132,6 +134,7 @@ public sealed class PostProcessVolumeComponent : Component
     [JsonIgnore] public float Aperture { get => Profile.Aperture; set => Local(Profile with { Aperture = value }); }
     [JsonIgnore] public bool Fxaa { get => Profile.Fxaa; set => Local(Profile with { Fxaa = value }); }
     [JsonIgnore] public bool TemporalAA { get => Profile.TemporalAA; set => Local(Profile with { TemporalAA = value }); }
+    [JsonIgnore] public float TemporalHistory { get => Profile.TemporalHistory; set => Local(Profile with { TemporalHistory = value }); }
     [JsonIgnore] public float Sharpen { get => Profile.Sharpen; set => Local(Profile with { Sharpen = value }); }
     [JsonIgnore] public float MotionBlur { get => Profile.MotionBlur; set => Local(Profile with { MotionBlur = value }); }
     [JsonIgnore] public float FilmGrain { get => Profile.FilmGrain; set => Local(Profile with { FilmGrain = value }); }

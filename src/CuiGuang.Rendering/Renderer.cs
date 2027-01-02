@@ -108,7 +108,7 @@ public sealed partial class Renderer : IDisposable
         ID3D11ShaderResourceView? EmissionMap = null, Vector2[]? SecondaryUV = null,
         ID3D11ShaderResourceView? HeightMap = null, ID3D11ShaderResourceView? DetailMap = null,
         SurfaceShaderProgram? Graph = null, ID3D11ShaderResourceView? CoatNormal = null,
-        ID3D11ShaderResourceView? CoatMask = null);
+        ID3D11ShaderResourceView? CoatMask = null, SeaSettings Sea = default);
     private readonly List<DrawCommand> _draws = new(), _transparent = new();
     private readonly Dictionary<Mesh, GpuMesh> _uploaded = new();
     private readonly List<Mesh> _unused = new();
@@ -688,6 +688,7 @@ public sealed partial class Renderer : IDisposable
         if (BypassEffects.HasFlag(PostEffectBypass.DepthOfField)) frame.Lens.Y=0;
         if (BypassEffects.HasFlag(PostEffectBypass.Bloom)) frame.Effects.Y=0;
         PrepareAir(scene,input);
+        PrepareFluids(scene,input);
         PrepareQuality(scene, input, asset, ref frame);
         bool lit = input.ViewMode == SceneViewMode.Lit;
         if (lit && asset.Weather) PrepareWeather(scene, input, ref frame);
@@ -1025,6 +1026,7 @@ public sealed partial class Renderer : IDisposable
         CompilingSurface = false;
         (SurfacePixelInstructions,SurfaceTextureInstructions) = baseStats;
         writingGBuffer = false;
+        PrepareSeaFocus(frame);
         if (_cloudsEnabled) DrawCloudLayer();
         _context.OMSetRenderTargets(_sceneTargets, _depth);
         if (_mistMask != 0) DrawMistFields();
@@ -1067,7 +1069,6 @@ public sealed partial class Renderer : IDisposable
     private void DrawTransparent(RenderFrame frame, out ID3D11DepthStencilView? waves, out bool capturedDepth)
     {
         // Transparent 3D geometry blends over opaque + sky with read-only depth testing.
-        MarkGpu(5);
         waves = null;
         capturedDepth = frame.ViewMode == SceneViewMode.Lit && !frame.Wireframe && frame.Time >= -5 &&
             PrepareWaterBackground(out waves);
@@ -1197,6 +1198,8 @@ public sealed partial class Renderer : IDisposable
         if (_drawing) throw new InvalidOperationException("不能在绘制过程中释放渲染器。");
         _disposed = true;
         _airSolver?.Detach();
+        foreach (var field in _fluidDomains) field.Dispose();
+        _fluidDomains.Clear();
         videoInputs?.Release();
         foreach (var target in _captureTargets) target.Dispose();
         foreach (var shader in graphCache.Values) shader.Dispose();

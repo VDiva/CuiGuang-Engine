@@ -2244,6 +2244,8 @@ impl Studio {
                 "LensFlareComponent" => "镜头光晕",
                 "WindZoneComponent" => "风场",
                 "AirFlowComponent" => "三维气流域",
+                "FluidFieldComponent" => "二维流场",
+                "FluidEmitterComponent" => "流体交互",
                 "CineCameraComponent" => "电影镜头",
                 "WeatherDirectorComponent" => "天气联动",
                 "MeshDistanceFieldComponent" => "网格距离场",
@@ -2297,6 +2299,9 @@ impl Studio {
                     Some("StaticMesh") => "静态网格碰撞体  Static Mesh Collider",
                     _ => name,
                 },
+                "ScriptComponent" if name == "CuiGuang.LiveFlowPreset" => "流体预设  LiveFlowPreset",
+                "ScriptComponent" if name == "CuiGuang.LiveFlowBrush" => "流体笔刷  LiveFlowBrush",
+                "ScriptComponent" if name == "CuiGuang.LiveFlowDrift" => "随流漂移  LiveFlowDrift",
                 "ScriptComponent" => {
                     script = format!("{name} (Script)");
                     &script

@@ -324,6 +324,54 @@ static partial class Program
         Require(doc.Object.Get<WaterFlowComponent>()?.WaveHeight == 0, "wave height undo");
         Console.WriteLine("PASS water preset, signed flow speed, inspector, undo and component attachment");
 
+        Create("empty");
+        Add("FluidField");
+        Add("FluidEmitter");
+        var fluidRows = Rows(0);
+        Require(fluidRows["Display"].GetProperty("optionLabels")[(int)FluidDisplay.Tracks].GetString() == "轨迹" &&
+            fluidRows["Accent"].GetProperty("type").GetString() == "rgb" &&
+            Rows(1)["Brush"].GetProperty("optionLabels")[(int)FluidBrush.Box].GetString() == "矩形障碍",
+            "fluid inspector");
+        Change("property", new { index=0, name="Resolution", value="210" });
+        Change("property", new { index=0, name="Display", value="Water" });
+        Set("Brush", "Box");
+        Set("Velocity.Z", "-2.5");
+        Set("Swirl", "37");
+        Require(doc.Object.Get<FluidFieldComponent>() is { Resolution:256, Display:FluidDisplay.Water } &&
+            doc.Object.Get<FluidEmitterComponent>() is { Brush:FluidBrush.Box, Velocity.Z:-2.5f, Swirl:20 },
+            "fluid settings and limits");
+        doc.History(false);
+        Require(doc.Object.Get<FluidEmitterComponent>()?.Swirl == 0, "fluid edit undo");
+        var field = doc.Object.Get<FluidFieldComponent>()!;
+        var accent = field.Accent;
+        using (new InspectorColors.Preview(doc.Object,0,"Accent","#00FF00").Show(doc.Object))
+            Require(field.Accent == Vector3.UnitY, "fluid color preview");
+        Require(field.Accent == accent, "fluid color preview restore");
+        Console.WriteLine("PASS fluid field, brush, inspector limits, undo and color preview");
+
+        Create("empty");
+        Add("LiveFlowPreset");
+        Add("LiveFlowBrush");
+        Add("LiveFlowDrift");
+        Reject(() => Add("LiveFlowPreset"));
+        var builtins = doc.Object.Components.OfType<ScriptComponent>().ToArray();
+        Require(builtins.Select(s => s.ClassName).SequenceEqual(
+            ["CuiGuang.LiveFlowPreset", "CuiGuang.LiveFlowBrush", "CuiGuang.LiveFlowDrift"]) &&
+            builtins.All(s => s.AssetPath.Length == 0), "LiveFlow built-ins have no project source dependency");
+        var presetRows = Rows(0);
+        Require(presetRows["Preset"].GetProperty("caption").GetString() == "流体预设" &&
+            presetRows["Preset"].GetProperty("optionLabels")[(int)FluidDisplay.Water].GetString() == "水面" &&
+            Rows(1)["Brush"].GetProperty("optionLabels")[(int)FluidBrush.Box].GetString() == "矩形障碍" &&
+            Rows(2)["FieldOwner"].GetProperty("type").GetString() == "ref:GameObject", "LiveFlow inspector");
+        Change("property", new { index=0, name="Resolution", value="200" });
+        Change("property", new { index=0, name="Preset", value="Smoke" });
+        Set("Brush", "Box");
+        Require(builtins[0].Fields["Resolution"] == "256" && builtins[0].Fields["Preset"] == "2" &&
+            builtins[1].Fields["Brush"] == "2", "LiveFlow editable built-ins");
+        doc.History(false);
+        Require(!doc.Object.Components.OfType<ScriptComponent>().ElementAt(1).Fields.ContainsKey("Brush"), "LiveFlow undo");
+        Console.WriteLine("PASS built-in LiveFlow preset, brush and drift without project scripts, duplicate rejection and undo");
+
         int sky = Create("empty");
         Add("Climate");
         Require(doc.Object.Get<ClimateComponent>() is { DriveSun:false, DaySeconds:0, Weather:SkyWeather.Rain },

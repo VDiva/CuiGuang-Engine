@@ -203,9 +203,14 @@ public sealed partial class Renderer
                 // The cel pass compares the front wave to the opaque depth at the same sample.
                 if (frame.PipelineStyle.Z > 0 && draw.Data.RenderFlags.X > .5f && DisplacedWater(draw))
                     frame.PipelineStyle.W = 1;
-                if (input.Time >= -5 && item.Index==0 &&
-                    item.Owner.Get<WaterFlowComponent>() is { Interaction: > 0 } flow)
-                    draw = BindWaterPatch(scene, input, item.Owner, flow, draw);
+                if (input.Time >= -5 && item.Index==0 && item.Owner.Get<WaterFlowComponent>() is { } flow)
+                {
+                    if (flow.Interaction > 0)
+                        draw = BindWaterPatch(scene, input, item.Owner, flow, draw);
+                    if (flow.Clarity > 0 && input.ViewMode == SceneViewMode.Lit && !flow.FollowRiver &&
+                        draw.Graph == null && draw.Data.RenderFlags.X > .5f && !_captureOnly)
+                        draw = draw with { Sea = new(flow.Clarity, flow.Caustics, flow.FluidChannel) };
+                }
                 if (waterReflections) SelectWaterMirror(ref frame, draw, item.Owner, worldCenter, ref mirrorPriority);
             }
             VisibleTriangleCount += (int)(draw.Geometry.Count / 3);

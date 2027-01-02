@@ -45,6 +45,8 @@ partial class Studio
         ("渲染/灯光", "镜头光晕", typeof(LensFlareComponent)),
         ("渲染/自然", "风场", typeof(WindZoneComponent)),
         ("渲染/自然", "三维气流域", typeof(AirFlowComponent)),
+        ("渲染/自然", "二维流场", typeof(FluidFieldComponent)),
+        ("渲染/自然", "流体交互", typeof(FluidEmitterComponent)),
         ("渲染/自然", "天气联动", typeof(WeatherDirectorComponent)),
         ("渲染/自然", "网格距离场", typeof(MeshDistanceFieldComponent)),
         ("渲染/摄影机", "电影镜头", typeof(CineCameraComponent)),
@@ -76,6 +78,13 @@ partial class Studio
         ("玩法", "事件逻辑", typeof(VisualLogicComponent))
     ];
 
+    static readonly (string Label, Type Kind)[] liveFlowComponents =
+    [
+        ("流体预设", typeof(LiveFlowPreset)),
+        ("流体笔刷", typeof(LiveFlowBrush)),
+        ("随流漂移", typeof(LiveFlowDrift))
+    ];
+
     static readonly (string Group, string Label, string TypeName)[] uiComponents =
     [
         ("UI", "画布组", "CanvasGroup"),
@@ -105,6 +114,8 @@ partial class Studio
             nameof(LodGroupComponent) => "VirtualGeometry Virtualized Geometry Nanite 高面数 分簇 像素误差",
             nameof(WaterFlowComponent) => "Waves 海浪 浪花",
             nameof(AirFlowComponent) => "Airflow Wind 风场 空气 气流模拟",
+            nameof(FluidFieldComponent) => "流体模拟 水面 烟雾 火焰 染料 轨迹",
+            nameof(FluidEmitterComponent) => "流场 发射器 注入源 障碍物",
             "Text" => "TMPText 文本",
             "ScrollView" => "滚动视图 滚动框",
             "ContentSizeFitter" => "自适应大小",
@@ -122,6 +133,9 @@ partial class Studio
         if (copiedComponent is { } copy) yield return new("粘贴组件", "", () => RegisterComponent(owner, copy.Clone()));
         foreach (var (group, label, type) in components)
             yield return new(label, type.Name, () => RegisterComponent(owner, (Component)Activator.CreateInstance(type)!), group);
+        foreach (var (label, type) in liveFlowComponents)
+            yield return new(label, type.Name, () => RegisterComponent(owner,
+                new ScriptComponent { ClassName = type.FullName! }), "渲染/自然/LiveFlow");
         yield return new("昼夜天气", nameof(ClimateComponent), () => RegisterComponent(owner, ClimateComponent.CreateWeather()), "渲染");
         yield return new("矩形碰撞体 2D", "BoxCollider2D", () => RegisterComponent(owner, new Collider2DComponent()), "2D");
         yield return new("圆形碰撞体 2D", "CircleCollider2D", () => RegisterComponent(owner, new Collider2DComponent { Shape = CollisionShape2D.Circle }), "2D");
@@ -335,11 +349,12 @@ partial class Studio
             try { additions = SceneObjectFactory.PlanUIComponents(owner, component); }
             catch (Exception ex) { Log(ex.GetBaseException().Message); return; }
         }
-        else if (component is ScriptComponent spec && project!=null)
+        else if (component is ScriptComponent spec && (project != null || ScriptLibrary.BuiltinType(spec.ClassName) != null))
         {
             try
             {
-                scriptCatalog.Refresh(ProjectScripts(), ProjectSettings.Load(ProjectRoot));
+                if (project != null && ScriptLibrary.BuiltinType(spec.ClassName)?.FullName != spec.ClassName)
+                    scriptCatalog.Refresh(ProjectScripts(), ProjectSettings.Load(ProjectRoot));
                 additions=scriptCatalog.Plan(owner,spec);
             }
             catch(Exception e) { Log(e.GetBaseException().Message); return; }
@@ -427,7 +442,9 @@ partial class Studio
         if (value is bool enabled) { Property(body,label,Tick(enabled,()=>Apply(!enabled))); return; }
         if (value is Enum option)
         {
-            string Title(object v) => v is CollisionShape or CollisionShape2D or Core.Navigation.NavLinkKind or SkyWeather or LightBakeMode or LightIntensityUnit
+            string Title(object v) => v is FluidDisplay or FluidBrush
+                ? SceneComponentField.FluidOption(v.ToString()!)
+                : v is CollisionShape or CollisionShape2D or Core.Navigation.NavLinkKind or SkyWeather or LightBakeMode or LightIntensityUnit
                 ? v is CollisionShape.Box ? "盒体" : SceneComponentField.Option(v.ToString()!)
                 : v is UiFitMode or UiGridAxis or UiGridCorner ? SceneComponentField.LayoutOption(v.ToString()!)
                 : v is UiTextAlignment or UiTextOverflow
@@ -495,21 +512,24 @@ partial class Studio
         Property(body,label,input);
     }
 
+    void InspectorChoice(StackPanel settings, string title, string[] options, int selected, Action<int> change)
+    {
+        var label = (uint)selected < options.Length ? options[selected] : "未识别";
+        var button = Btn(label + "   ▾",title,()=>{});
+        button.Click += (_,_) => Menu(button, options.Select((text,i) => (text,"",(Action)(() =>
+        {
+            if (i == selected) return;
+            Remember();
+            change(i);
+            RebuildInspector();
+        }))).ToArray());
+        Property(settings,title,button);
+    }
+
     void InspectCanvas(GameObject owner, CanvasComponent canvas, StackPanel settings)
     {
-        void Choice(string title, string[] options, int selected, Action<int> change)
-        {
-            var label = (uint)selected < options.Length ? options[selected] : "未识别";
-            var button = Btn(label + "   ▾",title,()=>{});
-            button.Click += (_,_) => Menu(button, options.Select((text,i) => (text,"",(Action)(() =>
-            {
-                if (i == selected) return;
-                Remember();
-                change(i);
-                RebuildInspector();
-            }))).ToArray());
-            Property(settings,title,button);
-        }
+        void Choice(string title, string[] options, int selected, Action<int> change) =>
+            InspectorChoice(settings, title, options, selected, change);
         if (!UiRoot(owner))
         {
             settings.Children.Add(Text("渲染模式跟随根画布",Muted,11));
@@ -560,7 +580,8 @@ partial class Studio
         };
         string name = uiComponents.FirstOrDefault(item => item.TypeName == widgetType).Label ?? component switch
         {
-            ScriptComponent script => script.ClassName,
+            ScriptComponent script => liveFlowComponents.FirstOrDefault(item => item.Kind.FullName == script.ClassName).Label
+                ?? script.ClassName,
             ColliderComponent => "碰撞体",
             Collider2DComponent => "碰撞体 2D",
             Skeleton2DComponent => "2D 骨骼角色",
@@ -631,13 +652,29 @@ partial class Studio
         })));
         if (component is ScriptComponent spec)
         {
-            if (scripts?.Has(spec.ClassName) == true)
+            if (ScriptLibrary.ResolveType(scripts, spec.ClassName) is { } scriptType)
             {
                 try
                 {
                     var runtime = session?.Scripts;
+                    if (scriptType == typeof(LiveFlowDrift))
+                    {
+                        const string key = nameof(LiveFlowDrift.FieldOwner);
+                        var fieldsInScene = scene.Objects.Where(o => o != owner &&
+                            (o.GetComponent<FluidFieldComponent>() != null || o.Components.OfType<ScriptComponent>()
+                                .Any(s => ScriptLibrary.ResolveType(scripts, s.ClassName) == typeof(LiveFlowPreset)))).ToList();
+                        var target = spec.Fields.GetValueOrDefault(key);
+                        int selected = target?.StartsWith("@g:") == true
+                            ? fieldsInScene.FindIndex(o => o.ScriptId == target[3..]) + 1 : 0;
+                        InspectorChoice(settings, "流场物体", ["无", ..fieldsInScene.Select(o=>o.Name)], selected, i =>
+                        {
+                            string raw = i == 0 ? "null" : ScriptLibrary.Reference(fieldsInScene[i-1]);
+                            if (runtime == null) spec.Fields[key] = raw;
+                            else runtime.ApplyField(spec,key,raw);
+                        });
+                    }
                     var fields = runtime?.Lookup(spec) is { } instance
-                        ? ScriptLibrary.Inspect(instance) : scripts.Inspect(spec);
+                        ? ScriptLibrary.Inspect(instance) : ScriptLibrary.Inspect(ScriptLibrary.Instantiate(scripts, spec));
                     foreach (var field in fields)
                         Field(settings, field.Name, field.Value, value =>
                         {

@@ -32,6 +32,8 @@ internal static class InspectorColors
             (LightComponent light, "Color") => Rgb(name, "颜色", light.Color),
             (LocalLightComponent light, "Color") => Rgb(name, "颜色", light.Color),
             (EnvironmentComponent env, "FogTint") => Rgb(name, "雾色叠加", env.FogTint),
+            (FluidFieldComponent fluid, "Color") => Rgb(name, "主体颜色", fluid.Color),
+            (FluidFieldComponent fluid, "Accent") => Rgb(name, "强调颜色", fluid.Accent),
             (Graphic2DComponent sprite, "Tint") => Argb(name, "颜色", sprite.Tint),
             (RopeComponent rope, "RopeColor") => Argb(name, "绳索颜色", rope.RopeColor),
             _ => null
@@ -124,6 +126,8 @@ internal static class InspectorColors
                 (LightComponent light, "Color") => Replace(light.Color, rgb, v => light.Color = v),
                 (LocalLightComponent light, "Color") => Replace(light.Color, rgb, v => light.Color = v),
                 (EnvironmentComponent env, "FogTint") => Replace(env.FogTint, rgb, v => env.FogTint = v),
+                (FluidFieldComponent fluid, "Color") => Replace(fluid.Color, rgb, v => fluid.Color = v),
+                (FluidFieldComponent fluid, "Accent") => Replace(fluid.Accent, rgb, v => fluid.Accent = v),
                 (Graphic2DComponent sprite, "Tint") => Replace(sprite.Tint, color, v => sprite.Tint = v),
                 (RopeComponent rope, "RopeColor") => Replace(rope.RopeColor, color, v => rope.RopeColor = v),
                 _ => null

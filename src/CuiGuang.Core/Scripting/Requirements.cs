@@ -78,9 +78,9 @@ public sealed partial class ScriptRuntime
             if (Has(type)) return;
             // Reuse an unbound component even if it appears later in the scene file.
             // Its serialized state and ID must win over a generated default instance.
-            if (runtime?.library is { } library)
+            if (runtime != null)
                 foreach (var raw in owner.Components)
-                    if (raw is ScriptComponent spec && library.ScriptType(spec.ClassName) is { } found &&
+                    if (raw is ScriptComponent spec && ScriptLibrary.ResolveType(runtime.library, spec.ClassName) is { } found &&
                         type.IsAssignableFrom(found))
                     {
                         Visit(found, spec);
@@ -124,7 +124,7 @@ public sealed partial class ScriptRuntime
                 foreach (var step in ordered)
                     if (step.Raw is ScriptComponent spec)
                         step.Script = step.Add ? (Behaviour)Activator.CreateInstance(step.Type)!
-                            : runtime!.library!.Instantiate(spec, assignments);
+                            : ScriptLibrary.Instantiate(runtime!.library, spec, assignments);
             }
             catch (Exception error)
             {
