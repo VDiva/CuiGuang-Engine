@@ -120,8 +120,11 @@ void shadeSprite(Surface s, inout float3 base, inout float alpha, inout float3 n
         alpha *= box.Shape.y > 0 ? 1-a : a;
     }
     if (alpha <= .001) discard;
-    if (ObjectFlags.z > 0) normal = mappedNormal(s,normal,0);
-    if (VisualCount.y <= 0 || Swell.y > 0 || ViewMode.x > .5) return;
+    // -1 keeps a flat normal despite the shared texture, 0 uses the draw's
+    // normal, 1 is unlit. Direct draws have zero delta, even after a page split.
+    float lightingMode = Swell.y + s.Compression;
+    if (ObjectFlags.z > 0 && lightingMode > -.5) normal = mappedNormal(s,normal,0);
+    if (VisualCount.y <= 0 || lightingMode > .5 || ViewMode.x > .5) return;
     float3 light = SpriteAmbient.rgb;
     [loop] for (int i = 0; i < (int)VisualCount.y; ++i)
     {

@@ -68,6 +68,7 @@ public sealed partial class Physics : IDisposable
     }
 
     readonly List<Body> bodies = [];
+    readonly List<GameObject> stepOwners = [];
     readonly List<Bounds> bounds = [];
     readonly List<int> active = [];
     readonly NativeSimulation.Broadphase broadphase = new();
@@ -104,7 +105,7 @@ public sealed partial class Physics : IDisposable
         public ulong LastSeen;
     }
     readonly Dictionary<GameObject, BepuBinding> bepuHandles = [];
-    ulong syncStep;
+    ulong syncStep, syncedStaticRevision;
     readonly List<(GameObject Owner, RigidBodyComponent Body, BepuBinding Binding)> actors = [];
     bool useBepu3D = ProjectSettings.DefaultUseBepu3D;
     double accumulated;
@@ -117,6 +118,32 @@ public sealed partial class Physics : IDisposable
     public bool UseBepu3D { get => useBepu3D; set => EnableBepu3D(value); }
     /// <summary>Active BepuPhysics 3D world when <see cref="UseBepu3D"/> is enabled.</summary>
     public BepuWorld? BepuBackend { get; private set; }
+
+    /// <summary>
+    /// Creates the 3D solver synchronously during loading, without registering scene
+    /// bodies or advancing game time. Returns false when the backend is disabled.
+    /// Optional dynamics warmup exercises box contacts in a disposable world once
+    /// per process on runtimes that compile managed code on demand.
+    /// </summary>
+    public bool PrewarmBepu3D(bool includeDynamics = false)
+    {
+        if (!UseBepu3D) return false;
+        EnsureBepuWorld().PrepareSolver();
+        if (includeDynamics && RuntimeFeature.IsDynamicCodeCompiled) _ = WarmDynamics.Value;
+        return true;
+    }
+
+    static readonly Lazy<bool> WarmDynamics = new(() =>
+    {
+        // Never consume real handles, disturb contact callbacks or change the
+        // solver's step count, even when called on a running game.
+        using var probe = new BepuWorld();
+        probe.AddBody(new() { IsStatic = true });
+        probe.AddBody(new() { Position = new(0, .99f, 0) });
+        probe.Step(Time.fixedDeltaTime);
+        return true;
+    });
+
     /// <summary>Lookup after a fixed step. A collider rebuild or backend switch invalidates the old handle.</summary>
     public bool TryGetBepuBody(GameObject owner, out PhysicsBodyHandle handle)
     {
@@ -175,6 +202,7 @@ public sealed partial class Physics : IDisposable
                 BepuBackend?.RemoveBody(binding.Handle);
         }
         bodies.Clear();
+        stepOwners.Clear();
         moving.Clear();
     }
 
@@ -184,6 +212,7 @@ public sealed partial class Physics : IDisposable
         previous.Clear();
         contacts.Clear();
         bodies.Clear();
+        stepOwners.Clear();
         moving.Clear();
         characters.Clear();
         ropes.Clear();
@@ -210,11 +239,15 @@ public sealed partial class Physics : IDisposable
             while (accumulated + 1e-8 >= Time.fixedDeltaTime)
             {
                 session.Scripts.Event("FixedUpdate");
-                PrepareMotion(session.Scene, Time.fixedDeltaTime, SampleTime(session.Elapsed));
+                // Only share this negative result within the fixed step. A 3D
+                // exit or an externally populated backend can still run user
+                // callbacks that insert 2D components before Physics2D.Step.
+                bool empty2D = PrepareMotion(session.Scene, Time.fixedDeltaTime, SampleTime(session.Elapsed))
+                    && previous.Count == 0 && bepuHandles.Count == 0 && BepuBackend is not { BodyCount: > 0 };
                 if (UseBepu3D) TickBepu3D(session, Time.fixedDeltaTime);
                 else Tick(session, Time.fixedDeltaTime);
                 foreach (var (actor, body) in characters) actor.EndMotion(body);
-                session.Physics2D.Step(session, Time.fixedDeltaTime);
+                session.Physics2D.Step(session, Time.fixedDeltaTime, empty2D);
                 session.Scripts.Jobs("Fixed");
                 accumulated = Math.Max(0, accumulated - Time.fixedDeltaTime);
             }
@@ -233,25 +266,12 @@ public sealed partial class Physics : IDisposable
         }
     }
 
-    // Reject render-only objects in one pass, before touching the hierarchy
-    // or resolving body mobility. FixedUpdate can replace components directly.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    static bool HasPhysicsInput(GameObject obj, bool preparingMotion)
-    {
-        foreach (var component in CollectionsMarshal.AsSpan(obj.Components))
-            if (component is RigidBodyComponent ||
-                (preparingMotion ? component is WaterFlowComponent : component is ColliderComponent))
-                return true;
-        return false;
-    }
-
     void Tick(PlaySession session, float step)
     {
         bodies.Clear(); bounds.Clear(); active.Clear(); moving.Clear();
         int subdivisions = 1;
-        foreach (var obj in session.Scene.Objects)
+        foreach (var obj in stepOwners)
         {
-            if (!HasPhysicsInput(obj, preparingMotion:false) || !obj.ActiveInHierarchy) continue;
             var rb = MovableBody(obj);
             int first = bodies.Count;
             foreach (var component in obj.Components)
@@ -363,15 +383,33 @@ public sealed partial class Physics : IDisposable
 
     // Prepare all participants before solving a rope so that a dynamic endpoint
     // receives its reaction in the same step regardless of scene object order.
-    void PrepareMotion(Scene scene, float step, float time)
+    bool PrepareMotion(Scene scene, float step, float time)
     {
+        stepOwners.Clear();
         characters.Clear();
         ropes.Clear();
         water.Clear();
         GameObject? camera = null;
+        bool simpleScene = true;
         foreach (var obj in scene.Objects)
         {
-            if (!HasPhysicsInput(obj, preparingMotion:true) || !obj.ActiveInHierarchy) continue;
+            // Rebuild after every FixedUpdate, including direct list edits.
+            // Motion preparation and both 3D backends consume the same owners
+            // before any contact callbacks can change the component lists.
+            var components = CollectionsMarshal.AsSpan(obj.Components);
+            if (components.Length == 0 || (components.Length == 1 &&
+                components[0] is MeshRendererComponent or NavAgentComponent)) continue;
+            simpleScene = false;
+            bool bodyInput = false, motionInput = false;
+            foreach (var component in components)
+            {
+                if (component is RigidBodyComponent) { bodyInput = motionInput = true; break; }
+                if (component is ColliderComponent) bodyInput = true;
+                if (component is WaterFlowComponent) motionInput = true;
+            }
+            if ((!bodyInput && !motionInput) || !obj.ActiveInHierarchy) continue;
+            if (bodyInput) stepOwners.Add(obj);
+            if (!motionInput) continue;
             if (obj.Get<WaterFlowComponent>() is { } flow && WaterFlow.Volume.TryCreate(obj, flow, time, out var volume))
                 water.Add(volume);
             if (MovableBody(obj) is not { } body) continue;
@@ -393,6 +431,7 @@ public sealed partial class Physics : IDisposable
         }
         if (water.Count > 0) ApplyWater(scene, step);
         foreach (var (owner, body, rope) in ropes) rope.Solve(scene, owner, body, Gravity, step);
+        return simpleScene;
     }
 
     static void CheckSupport(GameObject owner, RigidBodyComponent body, GameObject support, Vector3 normal, float tolerance)
@@ -416,24 +455,30 @@ public sealed partial class Physics : IDisposable
         return bepu ? velocity * MathF.Exp(-drag) : velocity / (1 + drag);
     }
 
-    void TickBepu3D(PlaySession session, float step)
+    BepuWorld EnsureBepuWorld()
     {
         if (BepuBackend == null)
         {
-            BepuBackend = new BepuWorld(Gravity);
+            BepuBackend = BepuWorld.ForScene(Gravity);
             for (int i = 0; i < 32; i++)
                 for (int j = i; j < 32; j++)
                     if (!GetLayerCollision(i,j)) BepuBackend.SetLayerCollision(i,j,false);
         }
-        BepuBackend.Gravity = Gravity;
+        return BepuBackend;
+    }
+
+    void TickBepu3D(PlaySession session, float step)
+    {
+        var world = EnsureBepuWorld();
+        world.Gravity = Gravity;
 
         ulong stepId = ++syncStep;
+        bool verifyStatics = syncedStaticRevision != world.StaticRevision;
         actors.Clear();
         bool moved = false;
 
-        foreach (var obj in session.Scene.Objects)
+        foreach (var obj in stepOwners)
         {
-            if (!HasPhysicsInput(obj, preparingMotion:false) || !obj.ActiveInHierarchy) continue;
             var col = PrimaryCollider(obj, out bool multiple);
             var rb = col is { Static: true, Trigger: false } ? null : MovableBody(obj);
             if (col == null)
@@ -446,20 +491,26 @@ public sealed partial class Physics : IDisposable
                 }
                 continue;
             }
-            var actor = obj.Get<CharacterComponent>();
+            var actor = obj.Components.Count == 1 ? null : obj.Get<CharacterComponent>();
             bepuHandles.TryGetValue(obj, out var cached);
             StaticShape? simple = null;
             if (!multiple && col.Static && !col.Trigger && col.Shape is not (CollisionShape.StaticMesh or CollisionShape.ConvexHull))
             {
                 simple = new(obj.WorldRevision, col.Shape, col.Center, col.Size, col.Bounce);
                 if (cached != null && cached.Config.Collider == col && cached.Config.Layer == obj.Layer &&
-                    cached.Config.Character == (actor != null) && cached.Static == simple &&
-                    BepuBackend.TryGetPose(cached.Handle, out var pos, out var rotation))
+                    cached.Config.Character == (actor != null) && cached.Static == simple)
                 {
-                    // The public backend permits SetPose and RemoveBody between fixed steps.
-                    SyncPose(cached.Handle, Vector3.Transform(col.Center, obj.World), obj.WorldRotation, pos, rotation);
-                    cached.LastSeen = stepId;
-                    continue;
+                    if (!verifyStatics)
+                    {
+                        cached.LastSeen = stepId;
+                        continue;
+                    }
+                    if (world.TryGetPose(cached.Handle, out var pos, out var rotation))
+                    {
+                        SyncPose(cached.Handle, Vector3.Transform(col.Center, obj.World), obj.WorldRotation, pos, rotation);
+                        cached.LastSeen = stepId;
+                        continue;
+                    }
                 }
             }
             ExtractColliderTransform(obj, col, out var center, out var half, out _, out _);
@@ -475,10 +526,10 @@ public sealed partial class Physics : IDisposable
             // A rotated transform can change the measured extents by a few ulps.
             if (cached == null || cached.Config != config ||
                 Vector3.DistanceSquared(half, cached.Half) > 1e-10f * MathF.Max(1f, half.LengthSquared()) ||
-                !BepuBackend.TryGetPose(cached.Handle, out var oldPosition, out var oldRotation))
+                !world.TryGetPose(cached.Handle, out var oldPosition, out var oldRotation))
             {
-                if (cached != null) BepuBackend.RemoveBody(cached.Handle);
-                var handle = RegisterShapes(BepuBackend, obj, col, rb);
+                if (cached != null) world.RemoveBody(cached.Handle);
+                var handle = RegisterShapes(world, obj, col, rb);
                 bepuHandles[obj] = cached = new(handle, config, half);
             }
             else
@@ -487,7 +538,7 @@ public sealed partial class Physics : IDisposable
                 // Only forward changes from the scene. Replaying the last velocity here
                 // would cancel direct impulses applied through BepuBackend between steps.
                 if (rb != null && (actor != null || rb.Velocity != cached.Velocity))
-                    BepuBackend.SetVelocity(cached.Handle, rb.Velocity, actor != null ? Vector3.Zero : null);
+                    world.SetVelocity(cached.Handle, rb.Velocity, actor != null ? Vector3.Zero : null);
             }
             cached.Static = simple;
             cached.LastSeen = stepId;
@@ -500,27 +551,30 @@ public sealed partial class Physics : IDisposable
             if (cached.LastSeen != stepId)
             {
                 bepuHandles.Remove(obj);
-                BepuBackend.RemoveBody(cached.Handle);
+                world.RemoveBody(cached.Handle);
             }
 
-        BepuBackend.Step(step);
+        // Record this before stepping. Attachment updates and game callbacks
+        // are allowed to mutate the backend before the next fixed step.
+        syncedStaticRevision = world.StaticRevision;
+        world.Step(step);
 
         // Sync transforms & velocities back to scene GameObjects.
         foreach (var (obj, rb, binding) in actors)
         {
             var handle = binding.Handle;
-            if (BepuBackend.TryGetPose(handle, out var pos, out var rot))
+            if (world.TryGetPose(handle, out var pos, out var rot))
             {
                 if (!binding.Config.Character) obj.WorldRotation = rot;
                 var col = binding.Config.Collider;
                 obj.TrySetWorldPosition(pos - Vector3.TransformNormal(col.Center, obj.World));
             }
-            if (BepuBackend.TryGetVelocity(handle, out var linVel, out _))
+            if (world.TryGetVelocity(handle, out var linVel, out _))
                 rb.Velocity = binding.Velocity = linVel;
         }
 
         contacts.Clear();
-        var stepContacts = BepuBackend.LastStepContacts;
+        var stepContacts = world.LastStepContacts;
         for (int i = 0; i < stepContacts.Count; i++)
         {
             var ev = stepContacts[i];
@@ -544,7 +598,7 @@ public sealed partial class Physics : IDisposable
         {
             if (Vector3.DistanceSquared(center, oldPosition) > 1e-10f ||
                 MathF.Abs(Quaternion.Dot(rotation, oldRotation)) < .9999999f)
-                BepuBackend.SetPose(handle, center, rotation);
+                world.SetPose(handle, center, rotation);
         }
     }
 
@@ -751,6 +805,16 @@ public sealed partial class NavAgentComponent : GameComponent
     {
         if (PlaySession.Current is not { } game) return;
         if (owner.Get<LogicAssetsComponent>()?.Agent?.ControlsMotion == true) return;
+        FollowTarget(game, owner, dt);
+    }
+
+    internal void UpdateStandalone(GameObject owner, float dt)
+    {
+        if (PlaySession.Current is { } game) FollowTarget(game, owner, dt);
+    }
+
+    void FollowTarget(PlaySession game, GameObject owner, float dt)
+    {
         if (game.Scene.AgentTarget(game, Target) is not { ActiveInHierarchy: true } target)
         {
             ResetPath();
@@ -759,16 +823,16 @@ public sealed partial class NavAgentComponent : GameComponent
         AdvanceTo(game, owner, target, target.WorldPosition, dt, Speed);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal void AdvanceTo(PlaySession game, GameObject owner, GameObject? target, Vector3 goal, float dt, float speed)
     {
         RefreshNavigation(game);
         bool use3DNav = NavMesh is { NodeCount: > 0 };
-        if (!use3DNav) goal.Y = owner.WorldPosition.Y;
+        var origin = owner.WorldPosition;
+        if (!use3DNav) goal.Y = origin.Y;
 
         float stop = Math.Max(0, StopDistance);
-        float distToGoal = use3DNav
-            ? Vector3.Distance(goal, owner.WorldPosition)
-            : Vector3.Distance(new Vector3(goal.X, owner.WorldPosition.Y, goal.Z), owner.WorldPosition);
+        float distToGoal = Vector3.Distance(goal, origin);
         if (distToGoal <= stop + 1e-4f) { ResetPath(); return; }
 
         wait -= dt;
@@ -778,7 +842,7 @@ public sealed partial class NavAgentComponent : GameComponent
             target != plannedTarget || Vector3.DistanceSquared(plannedGoal, goal) > Math.Max(.25f, CellSize * CellSize) ? NavPlanReason.TargetMoved :
             wait > 0 ? NavPlanReason.None : route.Count == 0 ? NavPlanReason.Retry : NavPlanReason.Periodic;
         if (reason != NavPlanReason.None && use3DNav && route is { Count: > 0 } &&
-            NavMesh!.FindNearestNode(owner.WorldPosition, .02f) < 0)
+            NavMesh!.FindNearestNode(origin, .02f) < 0)
         {
             // Between levels, snapping to the nearest floor may send a slow agent
             // back to its departure point indefinitely. Finish crossing first.
@@ -810,7 +874,10 @@ public sealed partial class NavAgentComponent : GameComponent
             var moveDir = dir / length;
             if (neighbors != null)
             {
-                var steered = RuntimeNavMesh.Avoid(position, moveDir * speed, neighbors, radius);
+                // An empty indexed neighborhood still follows the same
+                // velocity normalization as the ordinary steering path.
+                var desired = moveDir * speed;
+                var steered = neighbors.Count == 0 ? desired : RuntimeNavMesh.Avoid(position, desired, neighbors, radius);
                 float sl = steered.Length();
                 if (sl > 1e-4f) moveDir = steered / sl;
             }
@@ -827,6 +894,8 @@ public sealed partial class NavAgentComponent : GameComponent
                 return;
             }
             if (!owner.TrySetWorldPosition(next)) break;
+            // Descendant colliders also follow agents on baked 3D routes.
+            game.Scene.NavigationMoved(owner);
             IsBlocked = false;
             budget -= step;
             if (length <= step + .0001f) route.Dequeue();

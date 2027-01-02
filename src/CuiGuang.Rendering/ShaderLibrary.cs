@@ -25,6 +25,8 @@ namespace CuiGuang.Rendering
         {
             string source = read(asset);
             if (asset == "SpriteBatch") return Source("Scene",mode,1,read) + "\n" + source;
+            if (asset == "SmokeLighting") return Source("Scene",mode,1,read) + "\n" + source;
+            if (asset == "RainGlass") return Source("Scene",mode,1,read) + "\n" + source;
             if (asset == "ClusterDepth") return "#define SAMPLES " + samples + "\n" + source;
             if (asset != "Scene") return source;
             source = "#define SAMPLES " + samples + "\n" +
@@ -246,9 +248,70 @@ namespace CuiGuang.Rendering
             }
         }
 
+        // A hit never waits for another build. On a miss, serialize only the
+        // same cache slot and input, then verify the winner's published bytes.
+        // A bounded wait and optional locking keep an unavailable cache harmless.
+        static Mutex TryOwnCompilation(string path,byte[] input,bool wait,out bool busy)
+        {
+            busy = false;
+            Mutex gate = null;
+            try
+            {
+                using (var hash = SHA256.Create())
+                {
+                    var scope = Path.GetFullPath(path).ToUpperInvariant()+"|"+BitConverter.ToString(input);
+                    gate = new Mutex(false,@"Local\CuiGuang.Shader."+BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(scope))));
+                }
+                if (gate.WaitOne(wait ? TimeSpan.FromMinutes(3) : TimeSpan.Zero)) return gate;
+                busy = !wait;
+            }
+            catch (AbandonedMutexException) { return gate; }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                e is WaitHandleCannotBeOpenedException || e is ArgumentException || e is NotSupportedException) {}
+            if (gate != null) gate.Dispose();
+            return null;
+        }
+
+        // Share the build's six compiler slots across processes using the same
+        // cache. Named mutexes recover on process exit. Cache hits need no slots.
+        Lazy<Mutex[]> compilerSlots;
+        Mutex[] OpenCompilerSlots()
+        {
+            var slots = new Mutex[Math.Min(6,Environment.ProcessorCount)];
+            try
+            {
+                using (var hash = SHA256.Create())
+                {
+                    var cache = Path.GetFullPath(CacheDirectory).TrimEnd('\\','/').ToUpperInvariant();
+                    string group = @"Local\CuiGuang.ShaderSlots."+BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(cache)));
+                    for (int i=0;i<slots.Length;i++) slots[i]=new Mutex(false,group+"."+i);
+                }
+                return slots;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                e is WaitHandleCannotBeOpenedException || e is ArgumentException || e is NotSupportedException)
+            {
+                foreach (var slot in slots) if (slot!=null) slot.Dispose();
+                return null;
+            }
+        }
+
+        byte[] CompileShared(string asset,string entry,byte[] source,bool wait)
+        {
+            var slots = compilerSlots.Value;
+            if (slots==null) return Compile(asset,entry,source);
+            int index;
+            try { index=WaitHandle.WaitAny(slots,wait ? TimeSpan.FromMinutes(3) : TimeSpan.Zero); }
+            catch (AbandonedMutexException e) { index=e.MutexIndex; }
+            if (index==WaitHandle.WaitTimeout && !wait) return null;
+            if (index<0 || index>=slots.Length) return Compile(asset,entry,source);
+            try { return Compile(asset,entry,source); }
+            finally { slots[index].ReleaseMutex(); }
+        }
+
         // Keep just the newest result for each variant. Never trust a partial or stale
         // cache record, and never make the cache a prerequisite for a successful build.
-        byte[] GetOrCompile(string key,string asset,string entry,byte[] source,string fingerprint,string whole)
+        byte[] GetOrCompile(string key,string asset,string entry,byte[] source,string fingerprint,string whole,bool wait)
         {
             if (CacheDirectory == null) return Compile(asset,entry,source);
             string path = Path.Combine(CacheDirectory,key+".bin");
@@ -256,48 +319,78 @@ namespace CuiGuang.Rendering
             {
                 var suffix = "|"+ShaderLibrary.Resource(asset)+"|"+entry+"|"+ShaderLibrary.Target(entry);
                 var input = hash.ComputeHash(Encoding.UTF8.GetBytes(fingerprint+suffix));
-                byte[] code = null;
+                bool current;
+                byte[] code = ReadCached(path,hash,input,fingerprint,whole,suffix,out current);
+                if (current) return code;
+                bool busy;
+                var gate = TryOwnCompilation(path,input,wait,out busy);
+                if (busy) return null;
                 try
                 {
-                    var file = new FileInfo(path);
-                    if (file.Exists && file.Length > 64 && file.Length <= 32*1024*1024)
-                    using (var reader = new BinaryReader(File.OpenRead(path)))
+                    if (gate != null)
                     {
-                        var stored = reader.ReadBytes(32);
-                        bool current = input.SequenceEqual(stored);
-                        if (current || (whole!=fingerprint && stored.SequenceEqual(hash.ComputeHash(Encoding.UTF8.GetBytes(whole+suffix)))))
-                        {
-                            byte[] digest = reader.ReadBytes(32);
-                            byte[] bytes = reader.ReadBytes((int)reader.BaseStream.Length-64);
-                            if (bytes.Length>0 && digest.SequenceEqual(hash.ComputeHash(bytes)))
-                            {
-                                Interlocked.Increment(ref reused);
-                                if (current) return bytes;
-                                code = bytes; // Migrate a verified whole-source hit without recompiling.
-                            }
-                        }
+                        code = ReadCached(path,hash,input,fingerprint,whole,suffix,out current) ?? code;
+                        if (current) return code;
                     }
-                }
-                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException) {}
-                if (code==null) code = Compile(asset,entry,source);
-                string tmp = path+"."+Guid.NewGuid().ToString("N")+".tmp";
-                try
-                {
-                    using (var writer = new BinaryWriter(File.Create(tmp)))
+                    if (code == null)
                     {
-                        writer.Write(input);
-                        writer.Write(hash.ComputeHash(code));
-                        writer.Write(code);
+                        code = CompileShared(asset,entry,source,wait);
+                        if (code == null) return null;
                     }
-                    if (File.Exists(path)) File.Replace(tmp,path,null);
-                    else File.Move(tmp,path);
+                    else Interlocked.Increment(ref reused); // Migrate a verified whole-source hit.
+                    Publish(path,hash,input,code);
+                    return code;
                 }
-                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                finally
                 {
-                    try { File.Delete(tmp); }
-                    catch (Exception ignored) when (ignored is IOException || ignored is UnauthorizedAccessException) {}
+                    if (gate != null) { gate.ReleaseMutex(); gate.Dispose(); }
                 }
-                return code;
+            }
+        }
+
+        byte[] ReadCached(string path,SHA256 hash,byte[] input,string fingerprint,string whole,string suffix,out bool current)
+        {
+            current = false;
+            try
+            {
+                if (!File.Exists(path)) return null;
+                using (var reader = new BinaryReader(File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)))
+                {
+                    long length = reader.BaseStream.Length;
+                    if (length<=64 || length>32*1024*1024) return null;
+                    var stored = reader.ReadBytes(32);
+                    bool exact = input.SequenceEqual(stored);
+                    if (!exact && (whole==fingerprint || !stored.SequenceEqual(hash.ComputeHash(Encoding.UTF8.GetBytes(whole+suffix)))))
+                        return null;
+                    byte[] digest = reader.ReadBytes(32);
+                    byte[] bytes = reader.ReadBytes((int)length-64);
+                    if (bytes.Length!=length-64 || !digest.SequenceEqual(hash.ComputeHash(bytes))) return null;
+                    current = exact;
+                    if (exact) Interlocked.Increment(ref reused);
+                    return bytes;
+                }
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException) { return null; }
+        }
+
+        static void Publish(string path,SHA256 hash,byte[] input,byte[] code)
+        {
+            string tmp = path+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try
+            {
+                using (var writer = new BinaryWriter(File.Create(tmp)))
+                {
+                    writer.Write(input);
+                    writer.Write(hash.ComputeHash(code));
+                    writer.Write(code);
+                }
+                if (File.Exists(path)) File.Replace(tmp,path,null);
+                else File.Move(tmp,path);
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                try { File.Delete(tmp); }
+                catch (Exception ignored) when (ignored is IOException || ignored is UnauthorizedAccessException) {}
             }
         }
 
@@ -322,7 +415,7 @@ namespace CuiGuang.Rendering
                 }
             }
             else CacheDirectory=null;
-            var jobs = new SortedDictionary<string,Func<byte[]>>(StringComparer.Ordinal);
+            var jobs = new SortedDictionary<string,Func<bool,byte[]>>(StringComparer.Ordinal);
             var graphs = new Dictionary<string,Dependencies>();
             // Repeated permutations and the full-source validation passes must
             // see the same text even if a file is saved during the build.
@@ -346,7 +439,7 @@ namespace CuiGuang.Rendering
                     {
                         string key=ShaderLibrary.Key(asset,mode,samples,entry);
                         string fingerprint=graph==null ? whole : graph.For(entry,whole);
-                        jobs.Add(key,()=>GetOrCompile(key,asset,entry,source,compiler+"|"+fingerprint,compiler+"|"+whole));
+                        jobs.Add(key,wait=>GetOrCompile(key,asset,entry,source,compiler+"|"+fingerprint,compiler+"|"+whole,wait));
                     }
             };
             foreach (string mode in new[]{"Standard","GoldenHour","Moonlight","Studio"})
@@ -355,31 +448,49 @@ namespace CuiGuang.Rendering
                     "VSMain VSBatch PSMain VSShadow VSFarShadow VSShadowBatch VSFarShadowBatch PSShadowMask PSReflector VSSkin VSSkinShadow VSSkinFarShadow VSSky PSSky PSPost VSWeather PSWeather" +
                     " VSSpray PSSpray VSImpact PSImpact PSGBuffer PSMaterial PSDeferred" + (samples>1 ? " PSDepth PSInterior" : ""));
             add("Scene","Standard",4,"PSDeferredSplit");
-            add("Scene","Standard",1,"PSHalfBounce PSDeferredBounce PSOpaqueMaterial");
+            add("Scene","Standard",1,"PSHalfBounce PSDeferredBounce PSOpaqueMaterial PSPostLit");
             foreach (string mode in new[]{"Standard","GoldenHour","Moonlight","Studio"})
                 add("SpriteBatch",mode,1,"VSSpriteBatch");
             add("Hud","Standard",1,"VSHud PSHud VSText PSText");
+            add("MeshOverlay","Standard",1,"VS PS");
+            add("RainGlass","Standard",1,"PSRainGlass");
             add("ViewHandles","Standard",1,"VS PS");
             add("Particles","Standard",1,"VS PS CSAdvance");
-            add("ObjectMotion","Standard",1,"VSMotion PSMotion");
+            add("ObjectMotion","Standard",1,"VSMotion VSMotionDeformed VSMotionSkin PSMotion");
             add("Spatial","Standard",1,"PSScale");
-            add("PostEffects","Standard",1,"PSMeter PSBloom PSReduce PSUpsample PSFinish PSTemporal PSDisplayTemporal");
+            add("PostEffects","Standard",1,"PSMeter PSBloom PSReduce PSUpsample PSFinish PSTemporal PSDisplayTemporal PSDisplayFinish");
             add("Scene","Standard",1,"PSAmbientOcclusion PSCloudLayer PSCloudSun");
             add("ClusterDepth","Standard",1,"CSDepthTiles CSDepthReduce");
             add("ClusterDepth","Standard",4,"CSDepthTiles");
             add("ClusterCull","Standard",1,"CSCompact");
+            add("Smoke","Standard",1,"CSAdvect CSDivergence CSRelax CSProject");
+            add("SmokeLighting","Standard",1,"CSFogLight");
 
             var keys = jobs.Keys.ToArray();
             var compiled = new byte[keys.Length][];
+            int deferred = 0;
+            compilerSlots = new Lazy<Mutex[]>(OpenCompilerSlots);
             try
             {
-                Parallel.For(0,keys.Length,new ParallelOptions {MaxDegreeOfParallelism=Math.Min(6,Environment.ProcessorCount)},
-                    i=>compiled[i]=jobs[keys[i]]());
+                var options = new ParallelOptions {MaxDegreeOfParallelism=Math.Min(6,Environment.ProcessorCount)};
+                // Do not tie up workers waiting for another build while local
+                // work is available. Each job releases its gate before either
+                // pass completes. Retry busy entries once, in original slots.
+                Parallel.For(0,keys.Length,options,i=>compiled[i]=jobs[keys[i]](false));
+                var pending = Enumerable.Range(0,keys.Length).Where(i=>compiled[i]==null).ToArray();
+                deferred = pending.Length;
+                if (deferred != 0)
+                    Parallel.ForEach(pending,options,i=>compiled[i]=jobs[keys[i]](true));
             }
             catch (AggregateException ex)
             {
                 foreach (var error in ex.Flatten().InnerExceptions) Log.LogError(error.Message);
                 return false;
+            }
+            finally
+            {
+                if (compilerSlots.IsValueCreated && compilerSlots.Value!=null)
+                    foreach (var slot in compilerSlots.Value) slot.Dispose();
             }
 
             // Write in key order and share identical programs between profiles.
@@ -397,8 +508,8 @@ namespace CuiGuang.Rendering
                 output.Write(bytes);
             }
             File.SetLastWriteTimeUtc(Destination,started);
-            Log.LogMessage(MessageImportance.High,"Shader library: {0} reused, {1} compiled in {2:F2}s",
-                reused,keys.Length-reused,(DateTime.UtcNow-started).TotalSeconds);
+            Log.LogMessage(MessageImportance.High,"Shader library: {0} reused, {1} compiled in {2:F2}s, {3} deferred",
+                reused,keys.Length-reused,(DateTime.UtcNow-started).TotalSeconds,deferred);
             return true;
         }
     }

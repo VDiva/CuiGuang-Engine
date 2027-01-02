@@ -99,6 +99,131 @@ public static class RuntimeAssets
         });
     }
 
+    // Keep a bounded supplement of byte assets that aren't shown in any
+    // picker. If it overflows, aliases must still check disk for ambiguity.
+    internal static string[] PickerPaths(string root,HashSet<string> extensions,bool aliases,out string[]? otherBytes)
+    {
+        const int extraLimit = 8;
+        string assets = Path.Combine(root,"Assets");
+        var accepted = extensions.GetAlternateLookup<ReadOnlySpan<char>>();
+        var kinds = new Dictionary<string,bool>(StringComparer.Ordinal);
+        var known = kinds.GetAlternateLookup<ReadOnlySpan<char>>();
+        List<string>? extra = aliases ? [] : null;
+        string Relative(ref FileSystemEntry entry) => Path.GetRelativePath(root,entry.ToFullPath()).Replace('\\','/');
+        var paths = new FileSystemEnumerable<string>(assets,Relative,FileOptions())
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+            {
+                if (entry.IsDirectory) return false;
+                var ext = Path.GetExtension(entry.FileName);
+                if (accepted.Contains(ext)) return true;
+                if (extra == null || ext.Equals(".meta",StringComparison.OrdinalIgnoreCase)) return false;
+                if (!known.TryGetValue(ext,out var bytes))
+                {
+                    // A folder of arbitrary extensions must not grow this cache.
+                    if (kinds.Count >= 32) { extra=null; return false; }
+                    string key = ext.ToString();
+                    kinds[key] = bytes = AssetIndex.KindOf(key) == typeof(byte[]);
+                }
+                if (bytes)
+                {
+                    if (extra.Count >= extraLimit) { extra=null; return false; }
+                    string path = Relative(ref entry);
+                    if (IsRuntimePath(path)) extra.Add(path);
+                }
+                return false;
+            }
+        };
+        var result = paths.Where(IsRuntimePath).Order(Names).ToArray();
+        otherBytes = extra?.ToArray();
+        return result;
+    }
+
+    // A legacy texture name can also match audio, meshes and other byte[]
+    // assets. Use the runtime's extension rules, without opening sidecars.
+    static IEnumerable<string> ByteAliasCandidates(string assets,string? leaf,string[]? menu = null)
+    {
+        if (!Directory.Exists(assets)) return [];
+        if (!LocalRoot(assets)) throw new IOException("运行资源必须位于本地项目，不能使用链接目录。");
+        var kinds = new Dictionary<string,bool>(StringComparer.Ordinal);
+        var extensions = kinds.GetAlternateLookup<ReadOnlySpan<char>>();
+        // Only a selectable file can change a label. Retain *all* byte assets
+        // sharing a possible key with it, including types absent from the menu.
+        var keys = new HashSet<string>(Names);
+        if (menu != null)
+            foreach (string path in menu)
+            {
+                keys.Add(Path.GetFileName(path));
+                keys.Add(Path.GetFileNameWithoutExtension(path));
+            }
+        var possible = keys.GetAlternateLookup<ReadOnlySpan<char>>();
+        return new FileSystemEnumerable<string>(assets,static (ref FileSystemEntry entry) =>
+            entry.ToFullPath(),FileOptions())
+        {
+            ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+            {
+                if (entry.IsDirectory) return false;
+                // Every relative, Resources or short address ends in the file
+                // name with either its full extension or just the last one removed.
+                if (leaf != null && !entry.FileName.Equals(leaf,StringComparison.OrdinalIgnoreCase) &&
+                    !Path.GetFileNameWithoutExtension(entry.FileName).Equals(leaf,StringComparison.OrdinalIgnoreCase))
+                    return false;
+                var ext = Path.GetExtension(entry.FileName);
+                if (!extensions.TryGetValue(ext,out var accepted))
+                {
+                    string key = ext.ToString();
+                    kinds[key] = accepted = AssetIndex.KindOf(key) == typeof(byte[]);
+                }
+                return accepted && (menu == null || possible.Contains(entry.FileName) ||
+                    possible.Contains(Path.GetFileNameWithoutExtension(entry.FileName)));
+            }
+        };
+    }
+
+    // Group small picker menus on the first request to avoid a second disk
+    // traversal. Keep large or unknown menus lazy for a single name.
+    internal sealed class ByteAliasFiles(string root,string[]? menu,string[]? otherBytes)
+    {
+        readonly string assets = Path.Combine(root,"Assets");
+        readonly Lazy<ILookup<string,string>> byStem = new(() =>
+            (menu != null && otherBytes != null ? menu.Concat(otherBytes) :
+                ByteAliasCandidates(Path.Combine(root,"Assets"),null,menu))
+            .ToLookup(path => Path.GetFileNameWithoutExtension(path),Names));
+        int requests;
+
+        IEnumerable<string> LocalFiles(IEnumerable<string> paths,string leaf)
+        {
+            foreach (string path in paths)
+            {
+                if (!Path.GetFileNameWithoutExtension(path.AsSpan()).Equals(leaf,StringComparison.OrdinalIgnoreCase) &&
+                    !Path.GetFileName(path.AsSpan()).Equals(leaf,StringComparison.OrdinalIgnoreCase)) continue;
+                if (AssetIndex.KindOf(Path.GetExtension(path)) == typeof(byte[]))
+                    yield return Path.GetFullPath(path,root);
+            }
+        }
+
+        public IEnumerable<string> Match(string leaf)
+        {
+            const int eagerMenuLimit = 64;
+            ++requests;
+            if (menu != null && otherBytes != null)
+            {
+                // Most replies need one or two names. Scan the existing paths
+                // without allocating a lookup for every selectable image.
+                if (menu.Length <= eagerMenuLimit || requests <= 2)
+                    return LocalFiles(menu.Concat(otherBytes),leaf);
+            }
+            else if (requests == 1 && menu is not { Length: <= eagerMenuLimit })
+                return AllowedFiles(assets,ByteAliasCandidates(assets,leaf));
+            // A leaf may mean both "water.png" and the stem of "water.png.wav".
+            var files = byStem.Value[leaf];
+            string stem = Path.GetFileNameWithoutExtension(leaf);
+            if (stem != leaf)
+                files = files.Concat(byStem.Value[stem].Where(path => Names.Equals(Path.GetFileName(path),leaf)));
+            return menu != null && otherBytes != null ? LocalFiles(files,leaf) : AllowedFiles(assets,files);
+        }
+    }
+
     static IEnumerable<string> AllowedFiles(string assets,IEnumerable<string> files)
     {
         foreach (var path in files)
@@ -135,7 +260,7 @@ public static class RuntimeAssets
         return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
     }
 
-    static string? Media(string? root,string? name,bool video)
+    internal static string? Media(string? root,string? name,bool video,IReadOnlyDictionary<string,string?>? localNames=null)
     {
         if (string.IsNullOrWhiteSpace(root) || string.IsNullOrWhiteSpace(name) || Path.IsPathRooted(name) ||
             name.Contains(':') || name.Contains('\0')) return null;
@@ -160,14 +285,22 @@ public static class RuntimeAssets
         }
         try
         {
-            if (!LocalRoot(root)) return null;
             var assets = Path.Combine(root,"Assets");
-            if ((File.GetAttributes(assets) & FileAttributes.ReparsePoint) != 0) return null;
-            if (Names.Equals(parts[0],"Assets")) return ExactFile(assets,parts.Skip(1));
-            // VideoPlayer treats non-project paths as relative to StreamingAssets.
-            if (video && ExactFile(assets,parts.Prepend("StreamingAssets")) is { } stream) return stream;
-            if (parts.Length > 1) return ExactFile(assets,parts);
+            // Local picker names are display-only and have already passed the
+            // root and visibility checks for this reply. Runtime callers always
+            // validate the live filesystem, as do explicit and streaming paths.
+            if (localNames == null || parts.Length > 1 || video)
+            {
+                if (!LocalRoot(root) || (File.GetAttributes(assets) & FileAttributes.ReparsePoint) != 0) return null;
+                if (Names.Equals(parts[0],"Assets")) return ExactFile(assets,parts.Skip(1));
+                // VideoPlayer treats non-project paths as relative to StreamingAssets.
+                if (video && ExactFile(assets,parts.Prepend("StreamingAssets")) is { } stream) return stream;
+                if (parts.Length > 1) return ExactFile(assets,parts);
+            }
             // Legacy scenes stored just a file name. Never guess between two matches.
+            if (localNames != null)
+                return localNames.GetValueOrDefault(parts[0]) is {} relative && IsRuntimePath(relative)
+                    ? Path.GetFullPath(relative,root) : null;
             string? found = null;
             foreach (var file in Files(assets))
             {

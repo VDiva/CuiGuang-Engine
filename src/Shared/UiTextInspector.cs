@@ -1,4 +1,5 @@
 using System.IO;
+using System.IO.Enumeration;
 using System.Reflection;
 using System.Text;
 using System.Windows.Media;
@@ -80,7 +81,12 @@ internal static class UiTextInspector
         return next;
     }
 
-    static bool FontPath(string name) => Path.GetExtension(name).ToLowerInvariant() is ".ttf" or ".otf";
+    static bool FontPath(ReadOnlySpan<char> name)
+    {
+        var extension = Path.GetExtension(name);
+        return extension.Equals(".ttf",StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".otf",StringComparison.OrdinalIgnoreCase);
+    }
 
     public static IEnumerable<string> FontFiles(string root)
     {
@@ -90,10 +96,12 @@ internal static class UiTextInspector
             string assets = ProjectDatabase.Inside(root,Path.Combine(root,"Assets"));
             var options = new EnumerationOptions { RecurseSubdirectories=true, IgnoreInaccessible=true,
                 AttributesToSkip=FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System };
-            return new DirectoryInfo(assets).EnumerateFiles("*",options)
-                .Where(f => FontPath(f.Name) && f.Length is >= 28 and <= UiFontFile.MaxBytes)
-                .Select(f => Path.GetRelativePath(assets,f.FullName).Replace('\\','/'))
-                .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            return new FileSystemEnumerable<string>(assets,(ref FileSystemEntry file) =>
+                Path.GetRelativePath(assets,file.ToFullPath()).Replace('\\','/'),options)
+            {
+                ShouldIncludePredicate = static (ref FileSystemEntry file) =>
+                    !file.IsDirectory && FontPath(file.FileName) && file.Length is >= 28 and <= UiFontFile.MaxBytes
+            }.Order(StringComparer.OrdinalIgnoreCase).ToArray();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
     }

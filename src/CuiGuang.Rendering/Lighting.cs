@@ -429,6 +429,13 @@ public sealed partial class Renderer
                 data.Swell = new(height, 1, 0, 0);
         }
         var transmission = surface?.Transmission ?? SurfaceSettings.DefaultTransmission(model);
+        if (model != SurfaceModel.Water && obj.Get<LayeredMaterialComponent>() is { Backlight: > 0 } thin &&
+            (thin.Slot < 0 || thin.Slot == item.Index))
+        {
+            var extinction = Positive(thin.Absorption) * Bounded(thin.Thickness, 0, 100);
+            transmission = Unit(thin.Backlight) * Positive(thin.ScatterColor) *
+                new Vector3(MathF.Exp(-extinction.X),MathF.Exp(-extinction.Y),MathF.Exp(-extinction.Z));
+        }
         // Both regular and clustered draws pass through here. Opaque water
         // shades forward and uses these channels for wave parameters instead.
         if (!transparent && model != SurfaceModel.Water && transmission != Vector3.Zero)
@@ -508,23 +515,36 @@ public sealed partial class Renderer
         slot is { Metallic: >= 0 } ? slot.Metallic :
         obj.Metallic < 0 ? obj.Meshes[index].Material.Metallic : obj.Metallic;
 
+    // Only explicit fibrous blends cast partial shadows. Ordinary glass,
+    // water films, sprites and overlay meshes must leave the depth map alone.
+    private static bool WovenShadow(MaterialSlot? slot) =>
+        slot is { AlphaMode: MaterialAlphaMode.Blend, Finish.FiberScatter: > 0 };
+
     private readonly record struct ShadowMask(float Cutoff, Vector4 Tint, Vector4 UV,
-        ID3D11ShaderResourceView? Texture, float Metal, ID3D11ShaderResourceView? Orm, Vector4 Motion = default);
+        ID3D11ShaderResourceView? Texture, float Metal, ID3D11ShaderResourceView? Orm, Vector4 Motion = default,
+        bool Woven = false);
 
     private ShadowMask CasterMask(GameObject obj, int index, GpuMesh mesh, bool reflective = false)
     {
         var slot = obj.MaterialSlots.GetValueOrDefault(index);
-        bool opaque = slot?.AlphaMode == MaterialAlphaMode.Opaque || slot?.AlphaCutoff == 0;
+        bool woven = WovenShadow(slot);
+        bool opaque = !woven && (slot?.AlphaMode == MaterialAlphaMode.Opaque || slot?.AlphaCutoff == 0);
         bool dissolve = slot?.Animation is { Dissolve: > 0 };
         if (!reflective && opaque && !dissolve) return default;
         var tint = slot?.Tint ?? obj.Tint;
         var map = MapTexture(slot?.Albedo, srgb:true) ?? mesh.BaseColor;
-        if (!reflective && !dissolve && map == null && !mesh.HasVertexAlpha && tint.W >= 1) return default;
+        if (!reflective && !dissolve && !woven && map == null && !mesh.HasVertexAlpha && tint.W >= 1) return default;
         Vector4 uv = SurfaceTransform(slot, out var motion);
-        if (!reflective) return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, new(0,0,0,tint.W), uv, map, 0, null, motion);
+        if (woven && obj.Get<LayeredMaterialComponent>() is { Backlight: > 0 } thin &&
+            (thin.Slot < 0 || thin.Slot == index))
+            tint.W *= 1 - .55f * Unit(thin.Backlight);
+        // The smallest ordered threshold also keeps the depth-only pixel
+        // shader enabled when artists have turned off the regular alpha test.
+        float cutoff = woven ? 1f/32 : opaque ? 0 : slot?.AlphaCutoff ?? .5f;
+        if (!reflective) return new(cutoff, new(0,0,0,tint.W), uv, map, 0, null, motion, woven);
         float metal = MetalFactor(obj, index, slot);
         var orm = metal > 0 ? MapTexture(slot?.Orm, srgb:false) : null;
-        return new(opaque ? 0 : slot?.AlphaCutoff ?? .5f, tint, uv, map, metal, orm, motion);
+        return new(cutoff, tint, uv, map, metal, orm, motion, woven);
     }
 
     // Most depth-only casters need no material information. Keep their hot
@@ -628,6 +648,7 @@ public sealed partial class Renderer
             var mask = Mask(caster);
             var data = new ObjectData { World = caster.World };
             data.Material.W = caster.Kind;
+            data.RenderFlags.X = mask.Woven ? 1 : 0;
             data.RenderFlags.Y = mask.Cutoff;
             data.Tint = mask.Tint;
             data.Material.Y = mask.Metal;

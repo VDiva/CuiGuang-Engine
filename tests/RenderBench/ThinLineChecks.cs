@@ -90,7 +90,7 @@ internal static class ThinLineChecks
             last = next;
         }
         double drift = Mae(early, late);
-        if (drift > 2 || flicker > 3 || Mae(first, late) == 0)
+        if (drift > 1 || flicker > .75 || Mae(first, late) == 0)
             throw new InvalidOperationException($"Static TAA failed to settle (windows {drift:F3}, adjacent frames {flicker:F3}).");
         var settled = last;
         var still = Contrast(settled, 0);
@@ -102,6 +102,8 @@ internal static class ThinLineChecks
             last = next;
         }
         var moving = Contrast(last, 8);
+        if (moving.Wire < .82 * still.Wire || moving.Fence < .82 * still.Fence)
+            throw new InvalidOperationException("Camera pan washed out the wires or fence.");
         float displacement = PostCenter(late) - PostCenter(last);
         if (!float.IsFinite(displacement) || Math.Abs(displacement - 8) > .8f)
             throw new InvalidOperationException($"Camera pan left the near post at an unexpected offset: {displacement:F2}px.");
@@ -119,19 +121,74 @@ internal static class ThinLineChecks
             throw new InvalidOperationException("Moving post left a trail against the newly exposed wall.");
         post.Position = Vector3.Zero;
 
+        CheckSlowPan((tick, shift) => Draw(192 + tick, shift), late);
         Console.WriteLine($"{gpu.DeviceName} High60 TAA gray MAE static={flicker:F3} windows={drift:F3} pan={panDelta:F3} " +
             $"contrast wire/fence static={still.Wire:F1}/{still.Fence:F1} pan={moving.Wire:F1}/{moving.Fence:F1}");
         if (gpu.MaxSamples == 4)
         {
             volume.TemporalAA = false;
-            var reference = Draw(192, 0, high with { PerformanceMode = RenderPerformance.Quality });
+            var reference = Draw(336, 0, high with { PerformanceMode = RenderPerformance.Quality });
             if (gpu.Samples != 4) throw new InvalidOperationException("Missing 4x reference.");
             Console.WriteLine($"4x MSAA gray MAE first={Mae(first, reference):F3} settled={Mae(settled, reference):F3} " +
                 $"mean16={Mae(late, reference):F3}");
             if (Mae(settled, reference) >= Mae(first, reference))
                 throw new InvalidOperationException("Settled thin-line coverage did not improve over a single frame.");
         }
-        Console.WriteLine("PASS thin lines, distant fence, camera pan and TAA history reset");
+        Console.WriteLine("PASS thin lines, distant fence, pan reversal, stop and TAA history reset");
+    }
+
+    static void CheckSlowPan(Func<int, float, float[]> draw, float[] reference)
+    {
+        // Project 36 complete periods onto the fence frequency. Its phase
+        // tracks fractional translation without rounding each bar to a pixel,
+        // and its amplitude falls if the bright bars bleed into the gaps.
+        static (double Shift, double Contrast) Fence(float[] gray)
+        {
+            const double frequency = Math.Tau / 5.5;
+            double real = 0, imag = 0;
+            for (int y = 104; y < 144; y++)
+            for (int x = 24; x < 222; x++)
+            {
+                double angle = frequency * (x + .5 - 16 - (y + .5 - 98) * 7 / 52);
+                var (sin, cos) = Math.SinCos(angle);
+                real += gray[y*W+x] * cos;
+                imag += gray[y*W+x] * sin;
+            }
+            return (-Math.Atan2(imag, real) / frequency, Math.Sqrt(real*real + imag*imag));
+        }
+
+        var start = Fence(reference);
+        double peakError = 0, minContrast = double.PositiveInfinity, flicker = 0, residual = 0;
+        var mean = new float[W*H];
+        var previous = reference;
+        // Two stationary cycles after the object test, then 1/8 px per
+        // frame at the near post (1/56 px at the fence). Reverse without
+        // a cut and hold the original view for four more jitter cycles.
+        for (int tick = 0; tick < 144; tick++)
+        {
+            float shift = Math.Max(0, 48 - Math.Abs(tick - 63)) / 8f;
+            var next = draw(tick, shift);
+            var fence = Fence(next);
+            double error = Math.Abs(fence.Shift - start.Shift - shift*Near/Far);
+            peakError = Math.Max(peakError, error);
+            minContrast = Math.Min(minContrast, fence.Contrast / start.Contrast);
+            if (tick >= 128)
+            {
+                for (int i = 104*W; i < 144*W; i++)
+                {
+                    mean[i] += next[i] / 16;
+                    flicker += Math.Abs(previous[i] - next[i]);
+                }
+            }
+            previous = next;
+        }
+        for (int i = 104*W; i < 144*W; i++) residual += Math.Abs(mean[i] - reference[i]);
+        flicker /= 16*40*W;
+        residual /= 40*W;
+        Console.WriteLine($"Slow fence reversal: peak error={peakError:F3}px min contrast={minContrast:P1} " +
+            $"stopped MAE adjacent={flicker:F3} vs original={residual:F3}");
+        if (!(peakError < .2 && minContrast > .85 && flicker < 1.2 && residual < 3))
+            throw new InvalidOperationException("Slow fence pan lost contrast, lagged the camera or failed to settle.");
     }
 
     static double Mae(float[] a, float[] b)

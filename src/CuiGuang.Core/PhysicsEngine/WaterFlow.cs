@@ -32,6 +32,8 @@ public sealed class WaterFlowComponent : GameComponent
     public float Interaction { get => interaction; set => interaction = Limit(value, 0, 2); }
     /// <summary>Use the first mesh's triangles and river UVs instead of a unit rectangle.</summary>
     public bool FollowRiver { get; set; }
+    /// <summary>Integrate local fog above this plane in its planar reflection pass.</summary>
+    public bool ReflectFog { get; set; }
 
     static float Limit(float value, float min, float max) => float.IsFinite(value)
         ? Math.Clamp(value, min, max) : throw new ArgumentOutOfRangeException(nameof(value));

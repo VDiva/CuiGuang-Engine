@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text.Json.Serialization;
 
 namespace CuiGuang.Core;
 
@@ -22,6 +23,11 @@ public sealed class LayeredMaterialComponent : GameComponent
     public float Wetness { get; set; }
     /// <summary>Screen refraction requires a Blend material and a positive thickness in metres.</summary>
     public float Thickness { get; set; }
+    /// <summary>Rain on refractive glass, from 0 (dry) to 1. UV +V points down the pane.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public float RainFilm { get; set; }
+    /// <summary>Diffuse transmission through a thin sheet, attenuated by Thickness and Absorption.</summary>
+    public float Backlight { get; set; }
     public float RefractiveIndex { get; set; } = 1.5f;
     public Vector3 Absorption { get; set; } = new(.55f,.15f,.08f);
 }
@@ -37,6 +43,34 @@ public sealed class LocalFogVolumeComponent : GameComponent
     public float Noise { get; set; } = .3f;
     public float Speed { get; set; } = .24f;
     public float LightScattering { get; set; } = .6f;
+    /// <summary>Additional in-scattering from nearby point and spot lights. Zero keeps sunlight only.</summary>
+    public float LocalLightScattering { get; set; }
+    /// <summary>Extra forward (+) or backward (-) scattering. Zero retains the original phase function.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public float Anisotropy { get; set; }
+    /// <summary>Resolve local lighting on a 64 x 64 x 32 grid. Simulation stays on its own grid.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool FineLighting { get; set; }
+    /// <summary>Samples along a ray through a lit volume. Zero follows the pipeline budget.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int RaySamples { get; set; }
+    /// <summary>Track density and velocity on a local grid instead of filling the whole volume.</summary>
+    public bool SimulateSmoke { get; set; }
+    /// <summary>Air velocity in world metres per second, added to wind zones.</summary>
+    public Vector3 Wind { get; set; }
+    public float WindInfluence { get; set; } = 1;
+    public float Turbulence { get; set; } = .4f;
+    public float Buoyancy { get; set; } = 1.2f;
+    /// <summary>Fractional density loss rate per second.</summary>
+    public float Dissipation { get; set; } = .35f;
+    public float SelfShadow { get; set; } = .7f;
+    /// <summary>Relative to the box centre. The opposite sides are at -0.5 and +0.5.</summary>
+    public Vector3 SourcePosition { get; set; } = new(0,-.32f,0);
+    /// <summary>Source radius as a fraction of the shortest box dimension.</summary>
+    public float SourceRadius { get; set; } = .13f;
+    public float EmissionRate { get; set; } = 2;
+    /// <summary>Use non-trigger box and sphere colliders as solid boundaries.</summary>
+    public bool Collide { get; set; } = true;
 }
 
 [ComponentDiscriminator("skyAtmosphere")]

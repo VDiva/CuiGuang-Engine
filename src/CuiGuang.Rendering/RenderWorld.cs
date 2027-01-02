@@ -107,7 +107,7 @@ public sealed partial class Renderer
             LocalFogVolumeComponent or LensFlareComponent or SkyAtmosphereComponent => Role.Quality,
             SceneCaptureComponent => Role.Capture,
             CaptureDisplayComponent => Role.Display,
-            LocalLightComponent or LightComponent or LightVolumeComponent or RopeComponent or Graphic2DComponent or VisualComponent => Role.Extra,
+            RadianceComponent or LocalLightComponent or LightComponent or LightVolumeComponent or RopeComponent or Graphic2DComponent or VisualComponent => Role.Extra,
             _ => Role.Ignore
         };
 
@@ -127,6 +127,19 @@ public sealed partial class Renderer
             foreach (var owner in CollectionsMarshal.AsSpan(scene.Objects))
             {
                 if (!owner.ActiveInHierarchy) continue;
+                // The public lists may change without a scene notification. Only
+                // skip the slot if it still describes a plain mesh at this index.
+                if (owner.Components.Count == 0 && owner.Meshes.Count != 0 && index < count)
+                {
+                    ref readonly var prior = ref entities[index];
+                    if (ReferenceEquals(prior.Owner, owner) && prior.DrawMesh && prior.CastShadows &&
+                        !prior.Animated && prior.Lod == null && prior.Count == 0 && prior.First == extra &&
+                        transforms[index].Valid && transforms[index].Revision == owner.WorldRevision)
+                    {
+                        index++;
+                        continue;
+                    }
+                }
                 var components = CollectionsMarshal.AsSpan(owner.Components);
                 Grow(ref sources, componentIndex + components.Length);
                 var entity = new Entity { Owner = owner, First = extra, CastShadows = true, DrawMesh = owner.Meshes.Count != 0 };

@@ -207,6 +207,7 @@ pub struct Check {
     pub peak_rows: usize,
     pub editor: bool,
     pub original_count: usize,
+    pub layer_pair: [u8; 2],
     pub original_path: String,
     pub tested_assets: bool,
 }
@@ -294,7 +295,40 @@ impl Studio {
             (6, "changed") => {
                 assert_eq!(count, test.original_count + 1);
                 assert!(self.doc.nodes[id].triangles > 0);
-                self.request(json!({"op":"rename","id":id,"name":"校验对象 · Rust"}));
+                assert_ne!(id, 0);
+                test.layer_pair = [self.doc.nodes[id].layer, self.doc.nodes[0].layer];
+                self.request(json!({"op":"layer","id":id,"ids":[id,0],"value":(test.layer_pair[0]+1)%32}));
+                stage = 280;
+            }
+            (280..=283, "nodeUpdated") if !self.session.busy => {
+                assert_eq!(self.doc.ids(), vec![id, 0]);
+                let changed = (test.layer_pair[0]+1)%32;
+                let expected = if test.stage % 2 == 0 { [changed; 2] } else { test.layer_pair };
+                assert_eq!([self.doc.nodes[id].layer, self.doc.nodes[0].layer], expected);
+                if test.stage < 283 {
+                    self.request(json!({"op":if test.stage == 281 { "redo" } else { "undo" }}));
+                } else {
+                    test.expected = Some(self.doc.nodes[0].state);
+                    self.request(json!({"op":"reset","id":id,"ids":[id,0]}));
+                }
+            }
+            (284..=287, "nodeUpdated") if !self.session.busy => {
+                assert_eq!(self.doc.ids(), vec![id, 0]);
+                if test.stage % 2 == 0 {
+                    for index in [id, 0] {
+                        assert_eq!(self.doc.nodes[index].state.values, [0.,0.,0.,0.,0.,0.,1.,1.,1.]);
+                    }
+                } else {
+                    assert_eq!(Some(self.doc.nodes[0].state), test.expected);
+                }
+                if test.stage < 287 {
+                    self.request(json!({"op":if test.stage == 285 { "redo" } else { "undo" }}));
+                } else {
+                    self.doc.select(id);
+                    self.sync_selection();
+                    stage = 7;
+                    self.request(json!({"op":"rename","id":id,"name":"校验对象 · Rust"}));
+                }
             }
             (7, "changed") => {
                 self.doc.set_filter("校验对象".into());
@@ -365,7 +399,30 @@ impl Studio {
                     .iter()
                     .position(|n| n.name == "校验对象 · Rust")
                     .unwrap();
-                self.request(json!({"op":"reparent","id":id,"parent":parent}));
+                let slot = self.doc.nodes[id].components.iter().position(|c| c == "ColliderComponent").unwrap();
+                self.request(json!({"op":"property","id":id,"ids":[id,parent],
+                    "index":slot,"name":"Trigger","value":"True"}));
+                stage = 288;
+            }
+            (288..=291, "nodeUpdated") if !self.session.busy => {
+                let ids = self.doc.ids();
+                assert_eq!(ids.len(), 2);
+                assert_eq!(ids[0], id);
+                for &index in &ids {
+                    let component = self.doc.nodes[index].properties.iter()
+                        .find(|c| c.name == "ColliderComponent").unwrap();
+                    let trigger = component.fields.iter().find(|f| f.name == "Trigger").unwrap();
+                    assert_eq!(trigger.value, if test.stage % 2 == 0 { "True" } else { "False" });
+                }
+                if test.stage < 291 {
+                    self.request(json!({"op":if test.stage == 289 { "redo" } else { "undo" }}));
+                } else {
+                    let parent = ids[1];
+                    self.doc.select(id);
+                    self.sync_selection();
+                    stage = 11;
+                    self.request(json!({"op":"reparent","id":id,"parent":parent}));
+                }
             }
             (11, "changed") => {
                 assert!(self.doc.nodes[id].parent >= 0);

@@ -44,7 +44,42 @@ public sealed class InventoryList : Behaviour
 
 ## 批量射线
 
-同一步中多条探地或可见性射线可以共用一次场景遍历。复用 `CuiGuang.Core.PhysicsEngine.RaycastRequest[]` 和 `PhysicsHit[]`，调用 `Physics.RaycastBatch(scene, requests, hits)`。返回值为命中数，`hits[i]` 对应输入第 i 条射线，未命中时为默认值。每批按射线范围建索引，动态编辑在下一批立即生效。盒形碰撞体可以利用范围筛选，复杂形状仍使用精确查询。
+同一步中多条探地或可见性射线可以共用一次场景遍历。复用 `CuiGuang.Core.PhysicsEngine.RaycastRequest[]` 和 `PhysicsHit[]`，调用 `Physics.RaycastBatch(scene, requests, hits)`。返回值为命中数，`hits[i]` 对应输入第 i 条射线，未命中时为默认值。每批按射线范围建索引，动态编辑在下一批立即生效。
+
+`RaycastBatch` 和 `RaycastAllBatch` 为同一个球、胶囊或圆柱复用世界变换，胶囊和圆柱还会复用 Bepu 求交所需的姿态与形状。有限射程的请求按组内最大射程筛掉足够远的目标。筛选范围留有余量，候选仍交给原来的求交算法，保留擦边命中。
+
+可以在同一批中混用长、短和无限射程。引擎把相近的有限射程放在同一组，球体扫掠还会计入查询半径。比如 15 条 10 米的射线与 1 条 200 米的射线会分组筛选，前 15 条仍按 10 米判断。射程相近时跳过排序。无限射程、超大起点等无法安全按距离筛选的请求使用独立索引。所有组共用一次场景遍历，盒形目标还可按整批范围一次排除。分组不改变输出位置、层掩码、触发器和忽略层级的语义。
+
+对于整批长射线，引擎还根据起点的分布、目标到起点的距离和线段经过的范围，排除偏离射线路径很远的球、胶囊与圆柱。短射线能靠射程直接排除的目标会跳过额外的距离计算。起点分散或方向相差较大时，整批范围会变宽，收益通常小于从相邻位置向同一方向探测的情况。
+
+斜向长射线的轴对齐包围盒可能覆盖离射线很远的物体。引擎从可安全按距离筛选的有限射线中选取第一条作为参考直线，根据起点分布、各条射线的方向偏差、长度和扫掠半径确定横向范围。对横向距离过大的盒、球、胶囊和圆柱，可一次跳过所有有限射程分组。同批中的无限射程、极大距离或异常起点仍按原路径检测，保留原请求顺序和同距命中顺序。起点或方向过于分散、参考方向接近坐标轴时，跳过这项额外筛选。单条查询的算法和精确求交结果保持原样。
+
+当整批有效射线均为正无限射程，且归一化方向完全一致或相反时，批量射线和球体扫掠可用参考直线排除横向距离很远的目标。筛选余量包含起点散布、扫掠半径、目标尺寸和随目标距离增长的浮点误差。实际命中仍按原算法求交，保留无限射程。方向有偏差、数值超出保守范围时沿用原路径。射线与胶囊或圆柱的求交仅对无旋转目标启用这项筛选，并对接近平行于圆柱端盖的非零纵向分量回退。
+
+### 一条射线的多个命中
+
+需要获取沿途的全部命中时，可调用 `Physics.RaycastAll(scene, origin, direction, hits, maxDistance, mask, false)`。传入可复用的 `Span<PhysicsHit>` 后，返回值为实际写入数。容量不足时保留与原数组版排序后相同的前缀。仅需要最近一个命中时，仍建议使用 `Raycast` 或 `RaycastBatch`。
+
+多条射线可使用 [RaycastAllBatch](../src/CuiGuang.Core/PhysicsEngine/RaycastAllBatch.cs)。请求、命中和范围类型位于 `CuiGuang.Core.PhysicsEngine`。以下三个数组可在初始化时分配并跨帧复用。
+
+~~~csharp
+const int capacity = 8;
+RaycastRequest[] rays = [
+    new(left, direction, 10, mask, false, owner),
+    new(right, direction, 10, mask, false, owner)
+];
+var hits = new PhysicsHit[rays.Length * capacity];
+var ranges = new OverlapRange[rays.Length];
+
+int written = Physics.RaycastAllBatch(scene, rays, hits, capacity, ranges);
+foreach (var range in ranges)
+{
+    var contacts = hits.AsSpan(range.Start, range.Count);
+    // range.Truncated 表示空间不足，range.TotalCount 为这条射线的完整命中数。
+}
+~~~
+
+每组按距离升序排列，同距离时沿用原数组版的排序结果，不能假定同距命中保持场景顺序。未写入的槽位可能保留旧值。只需计数时将容量设为 0 并传入空命中缓冲区。非零容量不足时会从数组池借用空间保存完整命中，再排序截断，因此密集场景的临时内存仍取决于实际命中数。
 
 ## 长列表与帧分析
 
@@ -60,7 +95,52 @@ F8 的寻路项显示规划次数、耗时与展开节点数。布局项统计�
 
 ## 批量球体扫掠
 
-需要给路径留出半径时，可复用 `CuiGuang.Core.PhysicsEngine.SphereCastRequest[]` 和 `PhysicsHit[]`，调用 `Physics.SphereCastBatch(scene, requests, hits)`。每项依次指定起点、半径、方向、距离、层掩码、是否命中触发器及忽略的对象。结果按输入顺序写入，返回命中数。每批重新读取场景，球形目标仍逐条精确求交。绳索发射轨迹预览的场景查询分支按最多 16 段一组检测，在首个接触点截断。
+需要给路径留出半径时，可复用 `CuiGuang.Core.PhysicsEngine.SphereCastRequest[]` 和 `PhysicsHit[]`，调用 `Physics.SphereCastBatch(scene, requests, hits)`。每项依次指定起点、半径、方向、距离、层掩码、是否命中触发器及忽略的对象。结果按输入顺序写入，返回命中数。每批重新读取场景，筛选远球时计入扫掠半径，保留的候选仍逐条精确求交。绳索发射轨迹预览的场景查询分支按最多 16 段一组检测，在首个接触点截断。
+
+## 盒体扫掠与重叠
+
+沿方向移动盒体并查找第一次接触时，用 `Physics.BoxCastBatch(scene, requests, hits)`。每个 `BoxCastRequest` 对应一个 `PhysicsHit`，未命中时该位置会写入默认值。
+
+查询当前位置的多个重叠对象时，可在 `Physics.OverlapBox` 的旋转参数后传入可复用的 `Span<PhysicsHit>`，写满即停。如果要同时检查多个盒体，可使用[批量重叠](../src/CuiGuang.Core/PhysicsEngine/OverlapBoxBatch.cs)。请求、命中和范围类型位于 `CuiGuang.Core.PhysicsEngine`。数组可在初始化时分配并跨帧复用。
+
+~~~csharp
+const int capacity = 8;
+OverlapBoxRequest[] requests = [
+    new(left, halfExtents, rotation, mask, false, owner),
+    new(right, halfExtents, rotation, mask, false, owner)
+];
+var hits = new PhysicsHit[requests.Length * capacity];
+var ranges = new OverlapRange[requests.Length];
+
+int written = Physics.OverlapBoxBatch(scene, requests, hits, capacity, ranges);
+foreach (var range in ranges)
+{
+    var contacts = hits.AsSpan(range.Start, range.Count);
+    // range.Truncated 表示本组空间不足，range.TotalCount 为实际命中总数。
+}
+~~~
+
+返回值为所有请求实际写入的命中总数。每个请求占用独立的固定长度区间，命中保留场景和组件顺序，未写入的位置可能保留旧值。只需计数时传入空命中缓冲区并将容量设为 0，然后读取每组的 `TotalCount`。
+
+## 球体重叠查询
+
+检查单个球体时，可以调用 `Physics.OverlapSphere(scene, center, radius, hits, mask, false)`，把命中写入已有缓冲区。它写满即停，返回本次实际写入数。需要同时检测多个位置或了解是否发生截断时，使用 `OverlapSphereBatch`。球体和盒体批量查询共用 `OverlapRange`，可以复用同一组输出数组。
+
+~~~csharp
+const int capacity = 8;
+OverlapSphereRequest[] spheres = [
+    new(left, .25f, mask, false, owner),
+    new(right, .4f, mask, false, owner)
+];
+var hits = new PhysicsHit[spheres.Length * capacity];
+var ranges = new OverlapRange[spheres.Length];
+
+// 每帧更新球心后再查询，重复使用上面的数组。
+int written = Physics.OverlapSphereBatch(scene, spheres, hits, capacity, ranges);
+var leftContacts = hits.AsSpan(ranges[0].Start, ranges[0].Count);
+~~~
+
+每个请求独立指定层掩码、是否命中触发器和要忽略的对象。忽略范围包括该对象及其后代。半径为零时检测球心，负半径和 NaN 半径得到空结果。省略 `scene` 使用当前播放会话。查询索引仅在本批有效，下一批会重新读取场景、父级变换和碰撞体数据。
 
 ## 复测命令
 

@@ -68,7 +68,9 @@ internal static class ResourceFiles
     internal static string? ReadId(string path)
     {
         var meta=new FileInfo(path+".meta");
-        if (!Path.Exists(meta.FullName)) return null;
+        // FileInfo caches the attributes and size needed below. Only a
+        // non-file needs a second check to distinguish missing from invalid.
+        if (!meta.Exists && !Path.Exists(meta.FullName)) return null;
         if (meta.Exists && meta.Length<=1024*1024 && !meta.Attributes.HasFlag(FileAttributes.ReparsePoint))
         {
             try

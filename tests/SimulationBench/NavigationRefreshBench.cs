@@ -15,16 +15,54 @@ static class NavigationRefreshBench
     public static void Check()
     {
         CompareSearch();
+        CheckLongGridPaths();
+        CheckDistantObstacles();
         CheckFairness(false);
         CheckFairness(true);
-        CheckGate();
+        CheckGate(fast: false);
+        CheckGate(fast: true);
         CheckRetryCadence();
         CheckFailedSearch(false);
         CheckFailedSearch(true);
         CheckWideBarriers();
+        CheckNarrowRailDetour();
         CheckPathSnapshots();
         CheckSpawn();
         Console.WriteLine("PASS  Detour window / fair refreshes / deferred motion and gate changes");
+    }
+
+    static void CheckDistantObstacles()
+    {
+        var scene = new Scene();
+        var actor = new GameObject("agent");
+        var nav = actor.Add(new NavAgentComponent());
+        scene.AddObject(actor);
+        for (int i=0; i<64; i++) scene.AddObject(Wall(1000+i, 8, 1));
+        var index = new NavAgentComponent.ObstacleIndex();
+        index.Build(scene);
+        bool Blocked(float x) => index.Blocked(nav, actor, null, new(x,0,16));
+        Require(!Blocked(0), "Distant static group in clear corridor");
+        // A later route in the same batch needs the previously unused buckets.
+        actor.Position = new(1001,0,0);
+        Require(Blocked(1001), "Missed first local route after distant rejection");
+        actor.Position = Vector3.Zero;
+        var gate = scene.Objects[1];
+        gate.Position = new(0,.5f,8);
+        index.Build(scene);
+        Require(Blocked(0), "Stale extent after moving a wall");
+        gate.Components.Clear();
+        index.Build(scene);
+        Require(!Blocked(0), "Stale extent after direct removal");
+        var parent = new GameObject("moving") { Position = new(1000,0,0) };
+        parent.Add(new NavAgentComponent());
+        var child = Wall(0,8,1);
+        child.Parent = parent;
+        scene.AddObject(parent);
+        scene.AddObject(child);
+        index.Build(scene);
+        Require(!Blocked(0), "Distant child blocked path");
+        parent.Position = Vector3.Zero;
+        Require(Blocked(0), "Movable child rejected by original static extent");
     }
 
     static void CheckFailedSearch(bool indexed)
@@ -98,21 +136,46 @@ static class NavigationRefreshBench
             index.Build(scene);
             Require(search.Detour(nav,index,actor,null,goal,path) == 0 && path.Count == 0,
                 "Did not reject an unreachable wall end");
-            // Remote obstacles leave the proof intact. A blocker behind the
-            // start, outside the initial search window, forces normal A*.
+            // Small obstacles behind us leave enough one-turn paths.
             var extra = Wall(12000,12000,1);
             scene.AddObject(extra);
             index.Build(scene);
             Require(search.Detour(nav,index,actor,null,goal,path) == 0 && path.Count == 0,
                 "A distant obstacle should not prevent the early exit");
+            extra.Position = start + At(0,-25) + new Vector3(0,.5f,0);
+            index.Build(scene);
+            Require(search.Detour(nav,index,actor,null,goal,path) == 0 && path.Count == 0,
+                "A small prop disabled the full-scan wall test");
             for (int i = 0; i < 40; i++) scene.AddObject(Wall(14000+i,12000,1));
             index.Build(scene);
             Require(search.Detour(nav,index,actor,null,goal,path) == 0 && path.Count == 0,
                 "Indexed obstacle scan missed the wide wall");
-            extra.Position = start + At(0,-59) + new Vector3(0,.5f,0);
+            // A second wall behind us can leave too few reachable cells.
+            // A blocked start row must also cut off all columns beyond it.
+            extra.Position = start + At(0,-19) + new Vector3(0,.5f,0);
+            extra.Get<ColliderComponent>()!.Size = alongX ? new(cell,1,200*cell) : new(200*cell,1,cell);
             index.Build(scene);
             Require(search.Detour(nav,index,actor,null,goal,path) > 0 && path.Count == 0,
                 "Wide barrier disagrees with full search");
+            extra.Position = start + At(6,0) + new Vector3(0,.5f,0);
+            extra.Get<ColliderComponent>()!.Size = new(cell,1,cell);
+            var opposite = Wall(0,0,cell,cell);
+            opposite.Position = start + At(-6,0) + new Vector3(0,.5f,0);
+            scene.AddObject(opposite);
+            index.Build(scene);
+            Require(search.Detour(nav,index,actor,null,goal,path) > 0 && path.Count == 0,
+                "Counted columns across a blocked start row");
+            float radius = nav.Radius;
+            nav.Radius = 0;
+            extra.Position = start + At(.5f,0) + new Vector3(0,.5f,0);
+            opposite.Position = start + At(-.5f,0) + new Vector3(0,.5f,0);
+            extra.Get<ColliderComponent>()!.Size = opposite.Get<ColliderComponent>()!.Size =
+                new(.1f*cell,1,.1f*cell);
+            index.Build(scene);
+            Require(search.Detour(nav,index,actor,null,goal,path) > 0 && path.Count == 0,
+                "Counted a horizontal edge across a sub-cell blocker");
+            nav.Radius = radius;
+            scene.RemoveObject(opposite);
             scene.RemoveObject(extra);
             nav.StopDistance = 32 * cell;
             index.Build(scene);
@@ -141,6 +204,60 @@ static class NavigationRefreshBench
         level.Update(.5f);
         Require(!agent.IsBlocked && agent.RemainingPathCount > 0 && owner.Position != default,
             "Missed a newly opened passage");
+    }
+
+    static void CheckNarrowRailDetour()
+    {
+        var search = new NavAgentComponent.GridSearch();
+        var index = new NavAgentComponent.ObstacleIndex();
+        var blocks = new List<NavAgentComponent.Block>();
+        foreach (bool alongX in new[] { false, true })
+        foreach (int sign in new[] { -1, 1 })
+        foreach (float cell in new[] { .5f, 1f })
+        {
+            var scene = new Scene();
+            var start = new Vector3(13.25f,0,-32.5f);
+            Vector3 At(float lateral, float along) => cell * (alongX
+                ? new Vector3(sign*along,0,lateral) : new Vector3(lateral,0,sign*along));
+            void Rail(float left, float right, float back, float front)
+            {
+                var center = start + At((left+right)*.5f,(back+front)*.5f);
+                var size = Vector3.Abs(At(right-left,front-back));
+                scene.AddObject(Wall(center.X,center.Z,size.X,size.Z));
+            }
+
+            var actor = new GameObject("actor") { Position=start };
+            var nav = actor.Add(new NavAgentComponent { CellSize=cell, Radius=.02f*cell, StopDistance=0 });
+            scene.AddObject(actor);
+            var goal = start + At(0,5);
+            // The two side rails cut start-row edges without covering grid
+            // points. The narrow passage keeps a 300-cell detour affordable.
+            Rail(-1100,300,1.4f,2.7f);
+            Rail(-.6f,-.4f,-2,.6f);
+            Rail(.4f,.6f,-2,.6f);
+            Rail(-.6f,.6f,-1.6f,-1.4f);
+            Rail(-1100,-.5f,.4f,.6f);
+            Rail(.5f,1100,.4f,.6f);
+            Rail(-1100,1100,5.4f,5.6f);
+            foreach (bool indexed in new[] { false, true })
+            {
+                if (indexed) for (int i=0;i<40;i++) Rail(2000+i,2001+i,2000,2001);
+                index.Build(scene);
+                var path = new Queue<Vector3>();
+                int expanded = search.Detour(nav,index,actor,null,goal,path);
+                Require(expanded > 0 && path.Count > 0 && path.Last() == goal &&
+                    path.Any(p => (alongX ? p.Z-start.Z : p.X-start.X) > 300*cell),
+                    "Thin rails hid a reachable detour around the wide wall");
+                index.Collect(nav,actor,null,blocks);
+                var from = start;
+                foreach (var point in path)
+                {
+                    foreach (var block in blocks)
+                        Require(!block.Cuts(from,point), "Narrow-rail detour crossed a wall");
+                    from = point;
+                }
+            }
+        }
     }
 
     static void CheckPathSnapshots()
@@ -213,6 +330,29 @@ static class NavigationRefreshBench
         Require(group.All(actor => actor.Position.Z > 0), "Deferred time was added to the next retry interval");
     }
 
+    static void CheckLongGridPaths()
+    {
+        // Cross the width of the slot table many times. Neighbouring rows
+        // can map to the same slot, including the start slot. Keep the entire
+        // parent chain visible and reuse the scratch table between searches.
+        var scene = new Scene();
+        var actor = new GameObject("long grid");
+        var nav = actor.Add(new NavAgentComponent { SmoothPath=false, StopDistance=0, CellSize=1 });
+        scene.AddObject(actor);
+        var index = new NavAgentComponent.ObstacleIndex();
+        index.Build(scene);
+        var search = new NavAgentComponent.GridSearch();
+        var path = new Queue<Vector3>();
+        foreach (var axis in new[] { Vector3.UnitZ, -Vector3.UnitX, -Vector3.UnitZ, Vector3.UnitX })
+        {
+            const int distance = 1024;
+            int expanded = search.Detour(nav, index, actor, null, axis * distance, path);
+            Require(expanded == distance+1 && path.Count == distance, "Unexpected long grid search");
+            for (int step=1; step<=distance; step++)
+                Require(path.Dequeue() == axis * step, "Lost predecessor on a long grid path");
+        }
+    }
+
     static void CompareSearch()
     {
         // The route must leave the initial window. A second obstacle beyond
@@ -280,7 +420,7 @@ static class NavigationRefreshBench
         Require(agents.All(a => a.PlanCount == 3 && a.DeferredPlanSteps == 0), "Unlimited mode");
     }
 
-    static void CheckGate()
+    static void CheckGate(bool fast)
     {
         var scene = new Scene { NavigationRefreshBudget = 1 };
         scene.AddObject(new GameObject("goal") { Position = new(0,0,8) });
@@ -299,22 +439,28 @@ static class NavigationRefreshBench
         var last = agents[^1].Get<NavAgentComponent>()!;
         scene.Update(2);
         Require(last.DeferredPlanSteps == 1 && last.RemainingPathCount > 0, "Lost previous route");
-        var barrier = Wall(0, .8f, 500, .05f);
+        // Use both a budget-consuming search (movement must catch the gate)
+        // and an early rejection (the pending refresh can finish immediately).
+        var barrier = Wall(0, .8f, fast ? 500 : 180, .05f);
         scene.AddObject(barrier);
         last.Speed = 100;
         scene.Update(.05f);
-        Require(agents[^1].Position == default && last.IsBlocked && last.LastPlanReason == NavPlanReason.Blocked &&
+        Require(agents[^1].Position == default && last.IsBlocked &&
+            last.LastPlanReason == (fast ? NavPlanReason.Periodic : NavPlanReason.Blocked) &&
             last.DeferredPlanSteps == 0, "Deferred movement ignored new barrier");
-        scene.Update(2);
-        Require(last.DeferredPlanSteps == 1 && last.IsBlocked, "Expected a pending retry");
+        if (!fast)
+        {
+            scene.Update(2);
+            Require(last.DeferredPlanSteps == 1 && last.IsBlocked, "Expected a pending retry");
+        }
         scene.RemoveObject(barrier);
         scene.RemoveObject(gate);
-        scene.Update(.01f);
+        scene.Update(fast ? .5f : .01f);
         Require(!last.IsBlocked && last.LastPlanReason == NavPlanReason.Retry && last.DeferredPlanSteps == 0 &&
             agents[^1].Position.Z > 0, "Failed to recover through an opened gate");
     }
 
-    public static void Run()
+    public static void Run(bool stages = false)
     {
         foreach (var (kind, n, far) in new[] { ("emptyAnimator",128,1024), ("narrow",256,0),
                      ("distantX",64,1024), ("noRoute",64,0) })
@@ -343,7 +489,7 @@ static class NavigationRefreshBench
                 if (info.navPlans > 0)
                     foreach (var agent in agents) maxDelay = Math.Max(maxDelay, agent.LastPlanDelaySteps);
                 return (info.navPlans,info.navMs,info.navExpanded);
-            });
+            }, stages ? play : null);
             Require(agents.All(a => a.PlanCount >= 6 && (sealedPath ? a.IsBlocked : a.RemainingPathCount > 0)),
                 "Missing refreshes, retry or route");
             Console.WriteLine($"Refresh {kind} maxDelay={maxDelay} steps minPlans={agents.Min(a => a.PlanCount)}");

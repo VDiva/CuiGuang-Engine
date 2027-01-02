@@ -4,7 +4,18 @@ struct MistBox
     row_major float4x4 inverse;
     float4 tintDensity;
     float4 settings;
+    float4 transport; // local intensity, simulation, self absorption, atlas slice + 1
+    float4 windSteps; // ambient velocity, samples
+    float4 screenRect;
+    float4 phaseGrid; // anisotropy, XY resolution, active fraction of lighting atlas, reserved
 };
+
+float mistPhase(float cosine, float g)
+{
+    // Henyey-Greenstein, relative to isotropic scattering.
+    float inv = rsqrt(max(.04, 1+g*g-2*g*cosine));
+    return (1-g*g)*inv*inv*inv;
+}
 struct CameraFlare { float4 position; float4 color; };
 cbuffer QualitySettings : register(b9)
 {
@@ -20,6 +31,9 @@ SamplerState MaterialSampler : register(s3);
 Texture2D<float4> CaptureImage : register(t70);
 Texture2D<float4> HeightTexture : register(t72);
 Texture2D<float4> DetailTexture : register(t73);
+// Each enhanced volume has 32 slices. RGB is in-scattering per metre,
+// alpha is extinction per metre, both evaluated in world space.
+Texture3D<float4> MistLighting : register(t77);
 
 // CG_CLOUDS
 
@@ -71,7 +85,7 @@ float fogVisibility(float3 q, float3 nearClip)
     return lerp(nearLight,farLight,blend);
 }
 
-float3 composeAtmosphere(float3 color, float3 p, float2 uv)
+float3 composeMist(float3 color, float3 p, float2 uv, bool mirror)
 {
     float3 start=CameraTime.xyz;
     float range=distance(start,p);
@@ -82,9 +96,16 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
         range=max(0,dot(p-start,ray));
         start=p-ray*range;
     }
+    if (mirror && start.y<WaterMirror.x)
+    {
+        if (p.y<=WaterMirror.x) return color;
+        range*=saturate((p.y-WaterMirror.x)/max(1e-6,p.y-start.y));
+        start=p-ray*range;
+    }
     [loop] for (int i=0;i<(int)QualityOptions.z;i++)
     {
         MistBox fog=MistVolumes[i];
+        if (!mirror && (any(uv<fog.screenRect.xy) || any(uv>fog.screenRect.zw))) continue;
         float3 org=mul(float4(start,1),fog.inverse).xyz;
         float3 dir=mul(float4(ray,0),fog.inverse).xyz;
         float3 invDir=1/(lerp(-1,1,step(0,dir))*max(abs(dir),1e-7));
@@ -93,8 +114,32 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
         float entry=max(0,max(mn.x,max(mn.y,mn.z)));
         float exitDepth=min(range,min(mx.x,min(mx.y,mx.z)));
         if (exitDepth<=entry) continue;
+        [branch] if (fog.transport.w>0)
+        {
+            // The two ends of each slab are clamped to texel centres to
+            // avoid sampling the next box in the packed 3D atlas.
+            float ds=(exitDepth-entry)/fog.windSteps.w;
+            float3 halfCell=.5/float3(fog.phaseGrid.yy,32);
+            float3 stepUV=dir*ds;
+            float3 first=org+dir*(entry+.5*ds)+.5;
+            float4 integral=float4(0,0,0,1);
+            [loop] for (int n=0;n<(int)fog.windSteps.w;++n)
+            {
+                float3 where=clamp(first+n*stepUV,halfCell,1-halfCell);
+                where.xy*=fog.phaseGrid.z;
+                where.z=(where.z+fog.transport.w-1)*.125;
+                float4 field=MistLighting.SampleLevel(PostSampler,where,0);
+                float transmission=exp(-ds*field.a);
+                integral.rgb+=integral.a*(1-transmission)*field.rgb/max(field.a,1e-6);
+                integral.a*=transmission;
+                if (integral.a<.005) break;
+            }
+            color=color*integral.a+integral.rgb;
+            continue;
+        }
         float stepLen=(exitDepth-entry)/8;
         float phase=.16+.32*pow(saturate(dot(ray,SunIntensity.xyz)),8);
+        phase*=mistPhase(dot(ray,SunIntensity.xyz),fog.phaseGrid.x);
         float3 nearStart=mul(float4(start,1),LightViewProjection).xyz;
         float3 nearStep=mul(float4(ray,0),LightViewProjection).xyz;
         float3 scatter=0;
@@ -105,7 +150,8 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
             float3 local=abs(org+dir*t);
             float fade=saturate((.5-max(local.x,max(local.y,local.z)))/fog.settings.x);
             float3 q=start+ray*t;
-            float variation=fog.settings.y>0 ? noise(q.xz*.7+q.y*.29+CameraTime.w*fog.settings.z) : .5;
+            float3 drift=q-fog.windSteps.xyz*CameraTime.w;
+            float variation=fog.settings.y>0 ? noise(drift.xz*.7+drift.y*.29+CameraTime.w*fog.settings.z) : .5;
             float density=fog.tintDensity.w*fade*lerp(1,variation*2,fog.settings.y);
             float lit=1;
             if (Flags.y>.5 && fog.settings.w>0)
@@ -124,6 +170,17 @@ float3 composeAtmosphere(float3 color, float3 p, float2 uv)
         }
         color=color*trans+scatter;
     }
+    return color;
+}
+
+float3 composeMirrorMist(float3 color,float3 p)
+{
+    return composeMist(color,p,0,true);
+}
+
+float3 composeAtmosphere(float3 color,float3 p,float2 uv)
+{
+    color=composeMist(color,p,uv,false);
     [loop] for(int k=0;k<(int)QualityOptions.w;k++)
     {
         CameraFlare f=CameraFlares[k];
@@ -184,20 +241,93 @@ float2 reliefUV(Surface s,float3 view)
 // Charlie distribution for soft cloth fibres, with Neubelt visibility.
 // Tint the broad grazing lobe by the yarn dye. Use the already lit surface
 // for the grazing response to indirect light so the pile stays dark in shadow.
-float3 fiberLighting(float3 color,float3 base,float nv,float nl,float nh,float3 sunlight,float coverage)
+float fiberLobe(float nv,float nl,float nh)
 {
     float sin2=saturate(1-nh*nh);
     const float invRoughness=2.6;
     float distribution=(2+invRoughness)*pow(sin2,.5*invRoughness)/(2*3.141593);
     float visibility=.25/max(.05,nl+nv-nl*nv);
+    return nl*distribution*visibility;
+}
+
+float3 fiberLighting(float3 color,float3 base,float nv,float nl,float nh,float3 sunlight,float coverage)
+{
     float3 dye=lerp(base,sqrt(saturate(base)),.72);
     float edge=(1-nv)*(1-nv);
-    float3 scattered=dye*sunlight*(nl*distribution*visibility);
+    float3 scattered=dye*sunlight*fiberLobe(nv,nl,nh);
     float3 bounce=sqrt(max(0,color))*dye*(.48*edge);
     return color*(1-coverage*(.055+.12*edge))+coverage*(scattered+bounce);
 }
 
-float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis,
+// The coat's long axis follows the warp of the actual UV chart. Fall
+// back to a local frame for procedurally coloured and degenerate faces.
+float3 finishTangent(float3 n,float3 p,float2 uv)
+{
+    float3 t=ddx(p)*ddy(uv.y)-ddy(p)*ddx(uv.y);
+    t-=n*dot(n,t);
+    if(dot(t,t)<1e-20) t=cross(abs(n.y)<.96 ? float3(0,1,0) : float3(0,0,1),n);
+    return normalize(t);
+}
+
+float coatDistribution(float3 n,float3 h,float3 t,float rough,float stretch)
+{
+    float r=max(.025,rough*rough);
+    float2 axes=r*float2(1+stretch,1-stretch);
+    float2 ht=float2(dot(h,t),dot(h,cross(n,t)))/axes;
+    float a=dot(ht,ht)+dot(n,h)*dot(n,h);
+    return 1/max(.0002,3.14159*axes.x*axes.y*a*a);
+}
+
+// A continuous film in pane UVs (+V is down). xy is the cap slope, z its
+// coverage and w the cleared wake. Two tributaries run together where the
+// lateral separation approaches zero. No per-frame noise or history buffer.
+float4 rainStream(float2 q,float time)
+{
+    float lane=floor(q.x/12);
+    float seed=hash(float2(lane,31));
+    float stride=86+116*seed;
+    float speed=22+69*hash(float2(7,lane));
+    float travel=time*speed+seed*401+5*sin(3*time+lane);
+    float phase=frac((travel-q.y)/stride+.5)-.5;
+    float age=phase*stride;
+    float x=q.x-12*(lane+.5)+2.2*(seed-.5)+.48*sin(q.y*.15+lane);
+    float fork=smoothstep(-.7,.94,sin(q.y*.048+lane))*2.05;
+    float tailX=x-sign(x)*fork;
+    float width=.8+.36*seed+.36*(1-saturate(fork));
+    float2 d=float2(tailX,-age*.62)/width;
+    float head=saturate(1-.63*dot(d,d));
+    float trail=smoothstep(-.8,2,age)*(1-smoothstep(.03,.49,phase));
+    float streak=trail*saturate(1-1.1*tailX*tailX);
+    float clear=trail*saturate(1-.13*tailX*tailX);
+    return float4(d*head*1.65+float2(tailX*streak,0),saturate(head+.55*streak),clear);
+}
+
+float3 rainNormal(float2 uv,float3 p,float3 n,out float coverage)
+{
+    float2 q=uv*720;
+    float time=CameraTime.w;
+    float4 rivulet=rainStream(q,time);
+    float4 fine=rainStream(q*1.58+41,time*.53);
+    // Condensation stays attached to the pane. Beads collect slowly, then
+    // are swept into passing streams and regrow in the wake.
+    float2 cell=floor(q/5);
+    float seed=hash(cell);
+    float2 d=q-5*(cell+.5)-2.75*(float2(seed,hash(cell+61))-.5);
+    float pulse=frac(time*(.09+.09*seed)+hash(cell-19));
+    float bead=smoothstep(0,.54,pulse)*(1-smoothstep(.91,1,pulse));
+    bead*=saturate(1-rivulet.w-fine.w)*saturate(1-dot(d,d)*.86);
+    float fade=LayerMaps.w*(1-smoothstep(1.2,3.5,max(fwidth(q).x,fwidth(q).y)));
+    float2 slope=(rivulet.xy+.79*fine.xy+1.32*bead*d)*fade;
+    coverage=saturate(rivulet.z+.8*fine.z+bead)*fade;
+    float3 x=ddx(p),y=ddy(p);
+    float2 u=ddx(uv),v=ddy(uv);
+    float3 t=x*v.y-y*u.y, b=y*u.x-x*v.x;
+    float len=max(dot(t,t),dot(b,b));
+    float scale=sign(u.x*v.y-u.y*v.x)*rsqrt(max(1e-20,len));
+    return normalize(n+scale*(t*slope.x+b*slope.y));
+}
+
+float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis,float3 tangent,
                      out float4 refraction)
 {
     refraction=0;
@@ -212,15 +342,13 @@ float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2
         [branch] if(LayerMaps.z>0)
             color=fiberLighting(color,base,nv,nl,saturate(dot(n,h)),sunlight,LayerMaps.z);
         float f=.04+.96*pow(1-nv,5);
-        float3 t=normalize(cross(abs(n.y)<.96 ? float3(0,1,0) : float3(0,0,1),n));
-        float r=max(.025,CoatParams.y*CoatParams.y);
-        float2 axes=r*float2(1+CoatParams.w,1-CoatParams.w);
-        float2 ht=float2(dot(h,t),dot(h,cross(n,t)))/axes;
-        float a=dot(ht,ht)+dot(n,h)*dot(n,h);
-        float distribution=1/max(.0002,3.14159*axes.x*axes.y*a*a);
-        float3 refl=reflect(-v,n);
-        float3 coat=SceneFlags.x>0 ? environment(refl,CoatParams.y)*Sky.z : lerp(.04,.68,saturate(refl.y));
-        color=lerp(color,coat+sunlight*nl*distribution*.25,f*CoatParams.x);
+        [branch] if (CoatParams.x>0)
+        {
+            float distribution=coatDistribution(n,h,tangent,CoatParams.y,CoatParams.w);
+            float3 refl=reflect(-v,n);
+            float3 coat=SceneFlags.x>0 ? environment(refl,CoatParams.y)*Sky.z : lerp(.04,.68,saturate(refl.y));
+            color=lerp(color,coat+sunlight*nl*distribution*.25,f*CoatParams.x);
+        }
         color+=CoatParams.z*sqrt(max(base,0))*pow(1-saturate(dot(h,v)),4)*sunlight*nl;
         float back=saturate((dot(-n,l)+.35)/1.35);
         color+=ScatterParams.rgb*ScatterParams.a*base*back*SunColor.rgb*SunIntensity.w*(.08+.17*vis);
@@ -228,10 +356,30 @@ float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2
         {
             float eta=1/max(1,DisplayParams.y);
             float3 behind=p+refract(-v,n,eta)*GlassParams.w;
+            float wet=0;
+            [branch] if (LayerMaps.w>0)
+            {
+                // Difference between a curved water/air interface and the
+                // flat film. Limit travel to avoid magnifying offscreen data.
+                float3 drop=rainNormal(uv,p,n,wet);
+                behind+=(refract(-v,drop,.7502)-refract(-v,n,.7502))*min(1.2,GlassParams.w*18);
+                float fresnel=.02+.98*pow(1-saturate(dot(drop,v)),5);
+                f=lerp(f,max(f,fresnel),wet);
+                float glint=saturate(dot(drop-n,float3(.34,-.91,.22))+.28);
+                color+=wet*glint*(.48*sunlight+base*Sky.w+color)*4.8;
+            }
             float4 projected=mul(float4(behind,1),ViewProjection);
             float2 tap=projected.xy/max(.001,projected.w)*float2(.5,-.5)+.5;
             if (projected.w<=0 || any(tap<0) || any(tap>1)) tap=screen;
-            if (PostDepth.SampleLevel(PostSampler,tap,0)<PostDepth.SampleLevel(PostSampler,screen,0)-.002) tap=screen;
+            float sceneDepth=PostDepth.SampleLevel(PostSampler,tap,0);
+            if (LayerMaps.w>0)
+            {
+                // Never pull an opaque foreground mullion or silhouette
+                // through the pane, even for a distant window.
+                float4 pane=mul(float4(p,1),ViewProjection);
+                if (sceneDepth*pane.w<pane.z) tap=screen;
+            }
+            else if (sceneDepth<PostDepth.SampleLevel(PostSampler,screen,0)-.002) tap=screen;
             float3 bed=PostColor.SampleLevel(PostSampler,tap,0).rgb;
             refraction=float4(bed*exp(-GlassParams.rgb*GlassParams.w/max(.18,nv))*(1-f),1-f);
             color*=f;

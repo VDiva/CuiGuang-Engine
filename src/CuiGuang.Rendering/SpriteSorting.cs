@@ -86,6 +86,49 @@ public sealed partial class Renderer
 
     bool SortSpriteKeys(Span<SpriteSort> order)
     {
+        bool reordered = OrderSpriteKeys(order);
+        if (_mixSpriteNormals && _instancing)
+            ShareSpriteNormals(order,CollectionsMarshal.AsSpan(_transparent));
+        return reordered;
+    }
+
+    // The permutation is final but still refers to the original commands.
+    // Adjacent flat or unlit sprites can share a texture binding. The shader
+    // still needs the original lighting mode, including on singleton draws.
+    // Distinct maps always start separate runs, without reordering any sprite.
+    static void ShareSpriteNormals(ReadOnlySpan<SpriteSort> order, Span<DrawCommand> draws)
+    {
+        int start = 0;
+        while (start < order.Length)
+        {
+            ref readonly var head = ref draws[order[start].Index];
+            if (!IsAtlasSprite(head)) { start++; continue; }
+            int receiver = -1;
+            int end = start;
+            for (; end < order.Length; ++end)
+            {
+                ref readonly var draw = ref draws[order[end].Index];
+                if (!IsAtlasSprite(draw) || draw.Albedo != head.Albedo) break;
+                if (draw.Normal != null) { receiver = order[end].Index; break; }
+            }
+            if (receiver >= 0)
+                for (end = start; end < order.Length; ++end)
+                {
+                    ref var draw = ref draws[order[end].Index];
+                    if (!IsAtlasSprite(draw) || draw.Albedo != head.Albedo) break;
+                    if (draw.Normal != null) { receiver = order[end].Index; continue; }
+                    ref readonly var source = ref draws[receiver];
+                    var data = draw.Data;
+                    if (data.Swell.Y <= .5f) data.Swell.Y = -1;
+                    data.ObjectFlags.Z = source.Data.ObjectFlags.Z;
+                    draw = draw with { Normal=source.Normal, Data=data };
+                }
+            start = end;
+        }
+    }
+
+    bool OrderSpriteKeys(Span<SpriteSort> order)
+    {
         Comparison<SpriteSort> compare = _groupCount == 1 ? SpriteSort.Compare : _compareGroups ??= CompareSpriteGroups;
         int i = 1;
         while (i < order.Length && compare(order[i-1],order[i]) <= 0) ++i;

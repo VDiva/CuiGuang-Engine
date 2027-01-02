@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace CuiGuang.Core;
 
@@ -24,6 +25,11 @@ internal sealed class CrowdGrid
     const int GridThreshold = 32;
     readonly List<Member> slots = [];
     readonly Dictionary<(int X, int Z), Member> cells = [];
+    // A compact crowd probes several neighboring cells per agent. Keep
+    // those heads in a small rectangle and use the sparse map for wide
+    // scenes or members moving outside the rectangle within this step.
+    Member?[] heads = [];
+    int left, back, width, depth;
     readonly List<Member> moved = [];
     readonly List<int> candidates = [];
     readonly List<Vector3> neighbors = [];
@@ -38,6 +44,7 @@ internal sealed class CrowdGrid
         public readonly int Index = index;
         public GameObject Owner = null!;
         public (int X, int Z) Cell;
+        public Vector3 Position;
         public Member? Next, Previous;
         public bool Dirty;
 
@@ -61,6 +68,8 @@ internal sealed class CrowdGrid
         }
         moved.Clear();
         cells.Clear();
+        if (width != 0) Array.Clear(heads, 0, width * depth);
+        width = depth = 0;
         count = 0;
         Ready = false;
     }
@@ -79,7 +88,10 @@ internal sealed class CrowdGrid
         hierarchy = GameObject.HierarchyStateVersion;
         foreach (var obj in scene.Objects)
         {
-            if (!obj.ActiveInHierarchy || obj.Get<NavAgentComponent>() == null) continue;
+            if (obj.Components.Count == 1
+                ? obj.Components[0] is not NavAgentComponent { Enabled: true }
+                : obj.Get<NavAgentComponent>() == null) continue;
+            if (!obj.ActiveInHierarchy) continue;
             if (slots.Count == count) slots.Add(new Member(count, moved));
             slots[count++].Owner = obj;
         }
@@ -87,18 +99,39 @@ internal sealed class CrowdGrid
         builds++;
         indexed = count >= GridThreshold;
         if (!indexed) return;
+        int minX = int.MaxValue, minZ = int.MaxValue, maxX = int.MinValue, maxZ = int.MinValue;
         for (int i = 0; i < count; i++)
         {
             var member = slots[i];
             var obj = member.Owner;
-            if (obj.CrowdMember != null || !TryCell(obj.WorldPosition, out var cell))
+            if (obj.CrowdMember != null || !TryCell(member.Position = obj.WorldPosition, out var cell))
             {
                 // Duplicate objects and non-finite transforms keep the linear path.
                 indexed = false;
-                break;
+                return;
             }
             obj.CrowdMember = member;
-            Insert(member, cell);
+            member.Cell = cell;
+            minX = Math.Min(minX, cell.X);
+            minZ = Math.Min(minZ, cell.Z);
+            maxX = Math.Max(maxX, cell.X);
+            maxZ = Math.Max(maxZ, cell.Z);
+        }
+        // Leave one cell on each side for ordinary movement. Bound both
+        // clearing work and retained memory (at most 512 KiB on x64).
+        long area = (long)(maxX - minX + 3) * (maxZ - minZ + 3);
+        if (area <= 65536 && area <= 12L * count)
+        {
+            left = minX - 1;
+            back = minZ - 1;
+            width = maxX - minX + 3;
+            depth = maxZ - minZ + 3;
+            if (heads.Length < area) heads = new Member?[System.Numerics.BitOperations.RoundUpToPowerOf2((uint)area)];
+        }
+        for (int i = 0; i < count; i++)
+        {
+            var member = slots[i];
+            Insert(member, member.Cell);
         }
     }
 
@@ -114,13 +147,25 @@ internal sealed class CrowdGrid
         return true;
     }
 
+    Member? Head(int x, int z) =>
+        (uint)(x - left) < width && (uint)(z - back) < depth
+            ? heads[(z - back) * width + x - left] : cells.GetValueOrDefault((x, z));
+
+    void SetHead((int X, int Z) cell, Member? head)
+    {
+        int x = cell.X - left, z = cell.Z - back;
+        if ((uint)x < width && (uint)z < depth) heads[z * width + x] = head;
+        else if (head != null) cells[cell] = head;
+        else cells.Remove(cell);
+    }
+
     void Insert(Member member, (int X, int Z) cell)
     {
         member.Cell = cell;
         member.Previous = null;
-        member.Next = cells.GetValueOrDefault(cell);
+        member.Next = Head(cell.X, cell.Z);
         if (member.Next != null) member.Next.Previous = member;
-        cells[cell] = member;
+        SetHead(cell, member);
     }
 
     void Refresh()
@@ -128,17 +173,22 @@ internal sealed class CrowdGrid
         foreach (var member in moved)
         {
             member.Dirty = false;
-            if (!TryCell(member.Owner.WorldPosition, out var cell)) { indexed = false; break; }
+            // Update even on motion inside one cell. Earlier agents and
+            // moving parents must be visible to later queries in this tick.
+            member.Position = member.Owner.WorldPosition;
+            if (!TryCell(member.Position, out var cell)) { indexed = false; break; }
             if (member.Cell == cell) continue;
             if (member.Previous != null) member.Previous.Next = member.Next;
-            else if (member.Next != null) cells[member.Cell] = member.Next;
-            else cells.Remove(member.Cell);
+            else SetHead(member.Cell, member.Next);
             if (member.Next != null) member.Next.Previous = member.Previous;
             Insert(member, cell);
         }
         moved.Clear();
     }
 
+    // A newly spawned group makes hundreds of calls before the runtime
+    // normally upgrades this loop. Compile it once at full optimization.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public List<Vector3>? Query(Scene scene, GameObject owner, float radius, float travel, bool cache)
     {
         neighbors.Clear();
@@ -166,17 +216,31 @@ internal sealed class CrowdGrid
             int x0 = (int)Math.Floor((double)origin.X - reach), x1 = (int)Math.Floor((double)origin.X + reach);
             int z0 = (int)Math.Floor((double)origin.Z - reach), z1 = (int)Math.Floor((double)origin.Z + reach);
             candidates.Clear();
-            for (int x = x0; x <= x1; x++)
+            // Most compact groups never touch the sparse map. Resolve a
+            // complete rectangular query once instead of checking each cell.
+            bool dense = x0 >= left && x1 < left + width && z0 >= back && z1 < back + depth;
             for (int z = z0; z <= z1; z++)
-                for (var member = cells.GetValueOrDefault((x, z)); member != null; member = member.Next)
-                    if (member.Owner != owner) candidates.Add(member.Index);
+            {
+                int row = dense ? (z - back) * width - left : 0;
+                for (int x = x0; x <= x1; x++)
+                    for (var member = dense ? heads[row + x] : Head(x, z); member != null; member = member.Next)
+                        if (member.Owner != owner) candidates.Add(member.Index);
+            }
 
             // Match the original floating-point accumulation order. In a dense
             // cell it is cheaper to just traverse the original ordered members.
             if (candidates.Count < count / 2)
             {
-                candidates.Sort();
-                foreach (int index in candidates) neighbors.Add(slots[index].Owner.WorldPosition);
+                if (candidates.Count == 0) return neighbors;
+                if (candidates.Count == 2)
+                {
+                    int a = candidates[0], b = candidates[1];
+                    neighbors.Add(slots[Math.Min(a, b)].Position);
+                    neighbors.Add(slots[Math.Max(a, b)].Position);
+                    return neighbors;
+                }
+                if (candidates.Count > 1) candidates.Sort();
+                foreach (int index in candidates) neighbors.Add(slots[index].Position);
                 return neighbors;
             }
         }

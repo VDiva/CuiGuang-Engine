@@ -57,6 +57,41 @@ pub struct PlayEdit {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LayerUpdate {
+    id: usize,
+    view_key: u64,
+    layer: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StateUpdate {
+    id: usize,
+    view_key: u64,
+    values: Option<[f32; 9]>,
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct FlagUpdate {
+    component: String,
+    field: String,
+    changes: Vec<FlagValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FlagValue {
+    id: usize,
+    view_key: u64,
+    slot: usize,
+    value: bool,
+    #[serde(skip)]
+    field_index: usize,
+}
+
+#[derive(Deserialize)]
 pub struct Node {
     #[serde(default, rename = "viewKey")]
     pub view_key: u64,
@@ -272,6 +307,81 @@ impl Document {
             self.visible.take();
         }
     }
+    pub fn apply_layers(&mut self, value: serde_json::Value) -> bool {
+        let Ok(changes) = serde_json::from_value::<Vec<LayerUpdate>>(value) else {
+            return false;
+        };
+        // A structural edit may reuse an index. Check the whole reply before
+        // touching any node, including edits outside the current selection.
+        if changes.is_empty() || changes.iter().any(|c| {
+            c.layer >= 32 || c.view_key == 0 ||
+                self.nodes.get(c.id).is_none_or(|node| node.view_key != c.view_key)
+        }) {
+            return false;
+        }
+        for change in changes {
+            self.nodes[change.id].layer = change.layer;
+        }
+        true
+    }
+
+    pub fn apply_states(&mut self, value: serde_json::Value) -> bool {
+        let Ok(changes) = serde_json::from_value::<Vec<StateUpdate>>(value) else {
+            return false;
+        };
+        // Validate the complete group before changing the first object. A
+        // visibility reply must not replace a more recent transform, or vice versa.
+        if changes.is_empty() || changes.iter().any(|c| {
+            c.view_key == 0 || self.nodes.get(c.id).is_none_or(|node| node.view_key != c.view_key)
+                || c.enabled.is_some() == c.values.is_some()
+                || c.values.is_some_and(|v| v.iter().any(|n| !n.is_finite()))
+        }) {
+            return false;
+        }
+        for change in changes {
+            let state = &mut self.nodes[change.id].state;
+            if let Some(values) = change.values {
+                state.values = values;
+            }
+            if let Some(enabled) = change.enabled {
+                state.enabled = enabled;
+            }
+        }
+        true
+    }
+
+    pub fn apply_flags(&mut self, value: serde_json::Value) -> bool {
+        let Ok(mut batch) = serde_json::from_value::<FlagUpdate>(value) else {
+            return false;
+        };
+        if batch.changes.is_empty() {
+            return false;
+        }
+        // Components can repeat, and the same occurrence can have a different
+        // slot on each object. Validate all targets before writing any field.
+        for change in &mut batch.changes {
+            let Some(node) = self.nodes.get(change.id) else { return false };
+            if change.view_key == 0 || node.view_key != change.view_key
+                || node.components.get(change.slot) != Some(&batch.component) {
+                return false;
+            }
+            let Some(component) = node.properties.get(change.slot) else { return false };
+            if component.name != batch.component {
+                return false;
+            }
+            let Some(index) = component.fields.iter().position(|field| {
+                field.name == batch.field && field.kind == "bool" && field.value.is_string()
+            }) else { return false };
+            change.field_index = index;
+        }
+        for change in batch.changes {
+            let component = &mut self.nodes[change.id].properties[change.slot];
+            let field = &mut component.fields[change.field_index];
+            field.value = serde_json::Value::from(if change.value { "True" } else { "False" });
+        }
+        true
+    }
+
     pub fn update_node(&mut self, index: usize, node: Node) {
         if let Some(slot) = self.nodes.get_mut(index) {
             let structure_changed = slot.parent != node.parent
@@ -527,6 +637,92 @@ mod tests {
 
         doc
     }
+    #[test]
+    fn layer_updates_are_atomic_and_preserve_unrelated_fields() {
+        let mut doc = scene();
+        doc.nodes[1].view_key = 15;
+        doc.nodes[2].view_key = 20;
+        doc.nodes[2].name = "保留名称".into();
+        let first = serde_json::json!({"id": 2, "viewKey": 20, "layer": 31});
+        for bad in [
+            serde_json::json!({"id": 1, "viewKey": 14, "layer": 6}),
+            serde_json::json!({"id": 3, "viewKey": 15, "layer": 6}),
+            serde_json::json!({"id": 1, "viewKey": 15, "layer": 32}),
+            serde_json::json!({"id": 1, "layer": 6}),
+        ] {
+            assert!(!doc.apply_layers(serde_json::json!([first, bad])));
+            assert_eq!(doc.nodes[2].layer, 0);
+        }
+        assert!(doc.apply_layers(serde_json::json!([first, {"id": 1, "viewKey": 15, "layer": 6}])));
+        assert_eq!((doc.nodes[2].layer, doc.nodes[1].layer), (31, 6));
+        assert_eq!(doc.nodes[2].name, "保留名称");
+        assert_eq!(doc.nodes[2].parent, 1);
+    }
+
+    #[test]
+    fn state_updates_validate_identity_and_only_touch_supplied_fields() {
+        let mut doc = scene();
+        doc.nodes[1].view_key = 15;
+        doc.nodes[2].view_key = 20;
+        doc.nodes[2].state.values[0] = 42.;
+        let first = serde_json::json!({"id": 2, "viewKey": 20, "enabled": false});
+        let values = [1.,2.,3.,4.,5.,6.,7.,8.,9.];
+        for bad in [
+            serde_json::json!({"id": 1, "viewKey": 14, "values": values}),
+            serde_json::json!({"id": 3, "viewKey": 15, "enabled": true}),
+            serde_json::json!({"id": 1, "viewKey": 15, "values": [0]}),
+            serde_json::json!({"id": 1, "viewKey": 15, "values": values, "enabled": true}),
+            serde_json::json!({"id": 1, "viewKey": 15}),
+        ] {
+            assert!(!doc.apply_states(serde_json::json!([first, bad])));
+            assert!(doc.nodes[2].state.enabled);
+        }
+        assert!(doc.apply_states(serde_json::json!([first, {"id": 1, "viewKey": 15, "values": values}])));
+        assert_eq!(doc.nodes[1].state.values, values);
+        assert!(doc.nodes[1].state.enabled);
+        assert_eq!(doc.nodes[2].state.values[0], 42.);
+        assert!(!doc.nodes[2].state.enabled);
+        assert_eq!(doc.nodes[2].parent, 1);
+    }
+
+    #[test]
+    fn boolean_edits_validate_every_component_before_mutating() {
+        let mut doc = scene();
+        for (id, count) in [(1, 1), (2, 2)] {
+            let node = &mut doc.nodes[id];
+            node.view_key = id as u64;
+            for _ in 0..count {
+                node.components.push("ColliderComponent".into());
+                node.properties.push(serde_json::from_value(serde_json::json!({
+                    "name":"ColliderComponent", "fields":[
+                        {"name":"Trigger", "value":"False", "type":"bool", "caption":"触发器"},
+                        {"name":"Bounce", "value":"1", "type":"float"}
+                    ]
+                })).unwrap());
+            }
+        }
+        let batch = serde_json::json!({"component":"ColliderComponent","field":"Trigger","changes":[
+            {"id":1,"viewKey":1,"slot":0,"value":true},
+            {"id":2,"viewKey":2,"slot":1,"value":true}
+        ]});
+        for (key, wrong) in [("id",8),("viewKey",5),("slot",2)] {
+            let mut invalid = batch.clone();
+            invalid["changes"][1][key] = wrong.into();
+            assert!(!doc.apply_flags(invalid));
+            assert_eq!(doc.nodes[1].properties[0].fields[0].value, "False");
+        }
+        for (key, wrong) in [("field","Bounce"),("field","Missing"),("component","Other")] {
+            let mut invalid = batch.clone();
+            invalid[key] = wrong.into();
+            assert!(!doc.apply_flags(invalid));
+        }
+        assert!(doc.apply_flags(batch));
+        assert_eq!(doc.nodes[1].properties[0].fields[0].caption.as_deref(), Some("触发器"));
+        assert_eq!(doc.nodes[1].properties[0].fields[0].value, "True");
+        assert_eq!(doc.nodes[2].properties[0].fields[0].value, "False");
+        assert_eq!(doc.nodes[2].properties[1].fields[0].value, "True");
+    }
+
     #[test]
     fn project_layer_labels_keep_numeric_slots_and_fallback_for_standalone_scenes() {
         let mut doc: Document = serde_json::from_value(serde_json::json!({

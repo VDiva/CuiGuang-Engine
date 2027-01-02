@@ -23,7 +23,10 @@ public sealed partial class Renderer
     {
         relief = normals = null;
         Vector4 coat=default, scatter=default, detail=default, glass=default, highlight=default, display=default;
-        float fiberScatter=0;
+        float rainFilm=0;
+        // The per-object layer controls transmission, but has no yarn channel.
+        // A curtain may specify both a scattering layer and dyed surface fibres.
+        float fiberScatter=Unit(slot?.Finish?.FiberScatter ?? 0);
         if (obj.Get<LayeredMaterialComponent>() is { } m && (m.Slot < 0 || m.Slot == index))
         {
             coat = new(Unit(m.ClearCoat),Math.Clamp(m.CoatRoughness,.06f,1),Unit(m.Sheen),Math.Clamp(m.Anisotropy,-.95f,.95f));
@@ -40,11 +43,11 @@ public sealed partial class Renderer
             {
                 glass = new(Positive(m.Absorption),Math.Min(m.Thickness,10));
                 display.Y = Math.Clamp(m.RefractiveIndex,1,2.5f);
+                rainFilm = Unit(m.RainFilm);
             }
         }
         else if(slot?.Finish is {} finish)
         {
-            fiberScatter=Unit(finish.FiberScatter);
             coat=new(Unit(finish.ClearCoat),Math.Clamp(finish.CoatRoughness,.06f,1),Unit(finish.Sheen),Math.Clamp(finish.Anisotropy,-.95f,.95f));
             scatter=new(1,.34f,.12f,Unit(finish.Subsurface));
             detail=new(4,0,Unit(finish.Snow),Unit(finish.Wetness));
@@ -69,15 +72,20 @@ public sealed partial class Renderer
                     break;
                 }
         }
+        // Backlight alone fits the existing transmission channels. Avoid
+        // promoting such surfaces to the forward layered-material pass.
+        if (!transparent && coat.X == 0 && coat.Z == 0 && coat.W == 0 && scatter.W == 0 &&
+            detail.Y == 0 && detail.Z == 0 && detail.W == 0 && fiberScatter == 0 && display.Z == 0)
+            coat = default;
         display.W = obj.Get<MeshRendererComponent>() is { ReceiveShadows:false } ? 1 : 0;
-        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,fiberScatter,0));
+        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,fiberScatter,rainFilm));
     }
 
     [StructLayout(LayoutKind.Sequential)]
     struct FogBox
     {
         public Matrix4x4 Inverse;
-        public Vector4 TintDensity, Settings;
+        public Vector4 TintDensity, Settings, Transport, WindSteps, ScreenRect, PhaseGrid;
     }
     [StructLayout(LayoutKind.Sequential)]
     struct Flare
@@ -117,6 +125,8 @@ public sealed partial class Renderer
             frame.MaterialOptions.Y = high60 && !_displayTaa ? -.22f : -.32f;
         var data=new QualityData();
         ActiveFogVolumes = ActiveLensFlares = 0;
+        _mistMask = ActiveSmokeVolumes = SmokeSteps = 0;
+        _fineMist = false;
         if (pipeline.SmoothCutouts && Samples==4 && !input.Wireframe) data.Options.X=1;
         if (pipeline.ContactShadows && frame.Flags.Y>0 && pipeline.PostProcessing) data.Options.Y=1;
         if (pipeline.SpecularAA && input.ViewMode == SceneViewMode.Lit && pipeline.Preset != RenderPipelinePreset.Toon)
@@ -132,12 +142,30 @@ public sealed partial class Renderer
                 {
                     case LocalFogVolumeComponent fog when pipeline.Weather && pipeline.PostProcessing && ActiveFogVolumes<8 && fog.Density>0:
                         var box = Matrix4x4.CreateScale(Vector3.Max(Vector3.Abs(fog.Size),new(.001f))) * node.World;
-                        if (!Matrix4x4.Invert(box,out var inv)) continue;
-                        data.Volumes[ActiveFogVolumes++] = new FogBox
+                        if (!Matrix4x4.Invert(box,out var inv) || !float.IsFinite(inv.GetDeterminant())) continue;
+                        int slot=ActiveFogVolumes++;
+                        float local=Bounded(fog.LocalLightScattering,0,8);
+                        bool grid=fog.SimulateSmoke || local>0;
+                        var wind=Vector3.Clamp(fog.Wind,new(-50),new(50));
+                        if (!float.IsFinite(wind.LengthSquared())) wind=default;
+                        int steps=fog.SimulateSmoke ? pipeline.PerformanceMode switch
                         {
+                            RenderPerformance.Performance => 8,
+                            RenderPerformance.Quality => 20,
+                            _ => 12
+                        } : 8;
+                        if (fog.RaySamples>0) steps=Math.Clamp(fog.RaySamples,2,32);
+                        int side=grid && fog.FineLighting ? 64 : 32;
+                        _fineMist |= side>32;
+                        data.Volumes[slot] = new FogBox
+                        {
+                            PhaseGrid=new(Bounded(fog.Anisotropy,-.8f,.8f),side,1,0),
                             Inverse=inv, TintDensity=new(Positive(fog.Color),Math.Min(10,fog.Density)),
-                            Settings=new(Math.Clamp(fog.EdgeFade,.001f,.5f),Unit(fog.Noise),fog.Speed,Unit(fog.LightScattering))
+                            Settings=new(Bounded(fog.EdgeFade,.001f,.5f,.2f),Unit(fog.Noise),Bounded(fog.Speed,-100,100),Bounded(fog.LightScattering,0,16)),
+                            Transport=new(local,fog.SimulateSmoke ? 1 : 0,Unit(fog.SelfShadow),grid ? slot+1 : 0),
+                            WindSteps=new(wind,steps), ScreenRect=MistBounds(box*frame.ViewProjection)
                         };
+                        if (grid) PrepareMist(scene,input,slot,node.RenderIdentity,fog,box,inv,wind);
                         break;
                     case LensFlareComponent lamp when pipeline.PostProcessing && ActiveLensFlares<8 && lamp.Intensity>0:
                         if (lamp.UseSun && frame.SunIntensity.W<=0) continue;
@@ -170,10 +198,17 @@ public sealed partial class Renderer
             }
         }
         data.Options.Z=ActiveFogVolumes;
+        if (_fineMist)
+            for (int i=0; i<ActiveFogVolumes; i++)
+                data.Volumes[i].PhaseGrid.Z=data.Volumes[i].PhaseGrid.Y/64;
         // Independent of the serialized enum order. High60 uses the middle
         // cloud budget and half-resolution AO, with its own shading controls.
         data.Clouds.W=high60 ? 1 : (int)pipeline.PerformanceMode;
         frame.MaterialOptions.Z = high60 ? 1 : 0;
+        // Share only diffuse irradiance across frames. Wait for a full
+        // history cycle after a cut or a lens change before interleaving.
+        if (_displayTaa && _post.Controls.W >= .999f && _historyAge >= 8)
+            frame.MaterialOptions.W = 1 + (_frameNumber & 1);
         _cloudsEnabled = data.Clouds.X > 0 && data.Clouds.Y > 0;
         _cloudSunEnabled = _cloudsEnabled && frame.SunIntensity.Y > .01f && frame.SunIntensity.W > 0 &&
             (data.SkyScattering.X > 0 || (data.CloudLighting.Z > 0 && frame.Flags.Y > 0));

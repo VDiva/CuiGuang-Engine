@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 
 namespace CuiGuang.Core;
@@ -30,7 +31,7 @@ public partial class GameObject
     }
     public T? Get<T>() where T : Component
     {
-        foreach (var component in Components)
+        foreach (var component in CollectionsMarshal.AsSpan(Components))
             if (component is T match && match.Enabled) return match;
         return null;
     }

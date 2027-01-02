@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using CuiGuang.Core;
 
 namespace CuiGuang.Rendering;
@@ -6,7 +7,14 @@ namespace CuiGuang.Rendering;
 public static class UiPictureAsset
 {
     const int MaxBytes = 4 * 1024 * 1024;
-    static bool Supported(string path) => Path.GetExtension(path).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".bmp";
+    static bool Supported(ReadOnlySpan<char> path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".png",StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".jpg",StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".jpeg",StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".bmp",StringComparison.OrdinalIgnoreCase);
+    }
 
     public static List<string> Names(string projectRoot)
     {
@@ -16,10 +24,15 @@ public static class UiPictureAsset
             var assets = ProjectDatabase.Inside(projectRoot,Path.Combine(projectRoot,"Assets"));
             var options = new EnumerationOptions { RecurseSubdirectories=true, IgnoreInaccessible=true,
                 AttributesToSkip=FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System };
-            return new DirectoryInfo(assets).EnumerateFiles("*",options)
-                .Where(f => Supported(f.Name) && f.Length is > 0 and <= MaxBytes)
-                .Select(f => Path.GetRelativePath(assets,f.FullName).Replace('\\','/'))
-                .Order(StringComparer.OrdinalIgnoreCase).ToList();
+            // Embedded UI pictures use their own size and visibility rules.
+            // Reject unrelated entries before materializing a path or FileInfo.
+            var files = new FileSystemEnumerable<string>(assets,(ref FileSystemEntry entry) =>
+                Path.GetRelativePath(assets,entry.ToFullPath()).Replace('\\','/'),options)
+            {
+                ShouldIncludePredicate = static (ref FileSystemEntry entry) =>
+                    !entry.IsDirectory && Supported(entry.FileName) && entry.Length is > 0 and <= MaxBytes
+            };
+            return files.Order(StringComparer.OrdinalIgnoreCase).ToList();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return []; }
     }

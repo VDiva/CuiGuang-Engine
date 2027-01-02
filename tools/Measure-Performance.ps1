@@ -24,7 +24,7 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($FailOnRegression -and !$Baseline) { throw '-FailOnRegression requires -Baseline.' }
 if ($Baseline) {
     $previous = Get-Content -LiteralPath $Baseline -Encoding UTF8 -Raw | ConvertFrom-Json
-    if ($previous.schema -notin 1,2,3 -or !$previous.metrics) { throw 'Invalid baseline.' }
+    if ($previous.schema -notin 1,2,3,4,5 -or !$previous.metrics) { throw 'Invalid baseline.' }
 }
 if (!$OutputDirectory) {
     $OutputDirectory = Join-Path $root "work\perf-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
@@ -113,7 +113,7 @@ function Invoke-Benchmark([string]$Name, [string]$Program, [string[]]$Options, [
                 Add-Measurement $case rebuilds $Matches[1]
             }
             $found++
-        } elseif ($line -match '^(Undo(?:2|100)? \d+) p50=[\d.,]+ p95=([\d.,]+) ms B/op=(\d+) utf8=(\d+)') {
+        } elseif ($line -match '^((?:Undo(?:2|100)?|Reset100|Enable100|Flag100) \d+) p50=[\d.,]+ p95=([\d.,]+) ms B/op=(\d+) utf8=(\d+)') {
             Add-Measurement $Matches[1] p95_ms $Matches[2]
             Add-Measurement $Matches[1] bytes $Matches[3]
             Add-Measurement $Matches[1] utf8 $Matches[4]
@@ -170,7 +170,7 @@ try {
         Invoke-Benchmark obstacles SimulationBench @('--require-native','--obstacles') 2
         Invoke-Benchmark tiles SimulationBench @('--require-native','--tiles-long') 7
         Invoke-Benchmark frame SimulationBench @('--require-native','--frame') 5
-        Invoke-Benchmark edit CuiGuang.StudioBridge @('--edit-bench') 6
+        Invoke-Benchmark edit CuiGuang.StudioBridge @('--edit-bench') 9
         if ($IncludeGpu) {
             Invoke-Benchmark render RenderBench @('--require-rust') 5
             Invoke-Benchmark sprites RenderBench @('--sprites') 1
@@ -199,6 +199,12 @@ try {
             $key -match '^(Crowd \d+ (emptyAnimator|narrow|distantX|noRoute)/|Refresh |Tiles runs=32768 bodies=\d+ (mixed|repaint|toggle|substeps)/|Shadows/|Mixed/)') {
             $newCase = $true
         }
+        if ($Baseline -and $previous.schema -lt 4 -and $key -match '^(Reset100|Enable100) 5000/') {
+            $newCase = $true
+        }
+        if ($Baseline -and $previous.schema -lt 5 -and $key -match '^Flag100 5000/') {
+            $newCase = $true
+        }
         if ($Baseline -and !$newCase) {
             $match = @($previous.metrics | Where-Object key -EQ $key)
             if ($match.Count -ne 1 -or $null -eq $match[0].median) { throw "No unique baseline for $key." }
@@ -210,7 +216,7 @@ try {
     }
     $path = Join-Path $OutputDirectory 'summary.json'
     [ordered]@{
-        schema=3; utc=[DateTime]::UtcNow.ToString('o'); commit=$commit; dirty=$dirty; sha256=$hashes; system=$system; rounds=$Rounds
+        schema=5; utc=[DateTime]::UtcNow.ToString('o'); commit=$commit; dirty=$dirty; sha256=$hashes; system=$system; rounds=$Rounds
         regressionPercent=$RegressionPercent; slackMs=$SlackMs; slackBytes=256; metrics=$metrics
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding UTF8
     $metrics | Format-Table key, median, baseline, regression -AutoSize

@@ -8,7 +8,7 @@ public sealed partial class Renderer
     // The draw, shadow and bounds lists already belong to the last view.
     // Retain just the numeric inputs that cannot be recovered from them.
     // Do not retain a scene, an additional set of owners or a rendered image.
-    readonly record struct StaticStyle(Vector4 Tint, float Roughness, float Metal, bool CastShadows);
+    readonly record struct StaticStyle(Vector4 Tint, float Roughness, float Metal, bool CastShadows, ulong Revision);
     StaticStyle[] staticStyles = [];
     int staticViewCount, staticCandidateCount;
     Matrix4x4 staticView, staticProjection, staticNear, staticFar;
@@ -37,18 +37,33 @@ public sealed partial class Renderer
                 obj.Components.Count > 1 || (obj.Components.Count == 1 &&
                     obj.Components[0] is not MeshRendererComponent { Enabled: true, ReceiveShadows: true }))
                 return false;
-            var style = new StaticStyle(obj.Tint, obj.Roughness, obj.Metallic, entity.CastShadows);
+            // Sync resolves world revisions, including parent changes. Compare
+            // the recorded owner version instead of loading two full matrices.
+            var style = new StaticStyle(obj.Tint, obj.Roughness, obj.Metallic, entity.CastShadows, obj.WorldRevision);
             if (record)
             {
                 if (item.Model != SurfaceModel.Standard || item.Slot != null || item.Graphic != null ||
+                    item.Clusters != null || item.Mesh.Source.Skin != null ||
                     item.Mesh.Source.Pose != null || item.Mesh.Source.BaseColorBgra != null ||
                     item.Mesh.Revision != 0 || !(obj.Tint.W >= 1)) return false;
                 staticStyles[i] = style;
             }
             else
             {
-                if (style != staticStyles[i] || item.Selected != IsSelected(obj) ||
-                    _bounds[i].World != _activeWorld.Transform(i).World) return false;
+                bool selected = input.Selection == null && obj.Parent == null
+                    ? obj == input.Selected : IsSelected(obj);
+                if (item.Selected != selected) return false;
+                if (style != staticStyles[i])
+                {
+                    // Only a transform changed. A later mismatch abandons the
+                    // entire list and CollectScene rebuilds every slot.
+                    if (transformUpdates == 0 || style != (staticStyles[i] with { Revision = style.Revision })) return false;
+                    ref readonly var transform = ref _activeWorld.Transform(i);
+                    if (!transform.Invertible) return false;
+                    _bounds[i].World = transform.World;
+                    _items[i] = item with { Normal = transform.Normal };
+                    staticStyles[i] = style;
+                }
                 // Resource retirement must see the same usage as a fresh queue.
                 item.Mesh.LastUsed = _frameNumber;
                 if ((_masks[i] & 7) != 0) item.Mesh.LastConventionalUse = _frameNumber;
@@ -60,7 +75,7 @@ public sealed partial class Renderer
     void RememberStaticView(RenderFrame input, uint passes, bool reflectors, in FrameData frame)
     {
         if (!CanReplayStaticView() || _itemCount != _activeWorld.Entities.Length || _transparent.Count != 0 ||
-            _opaqueOrder.Count < 128 || (transformUpdates != 0 && transformUpdates < _itemCount / 2)) return;
+            _opaqueOrder.Count < 128) return;
         if (staticStyles.Length < _itemCount) Array.Resize(ref staticStyles, _itemCount);
         if (!CheckStaticItems(input, true)) return;
         staticView = input.View;
@@ -75,19 +90,23 @@ public sealed partial class Renderer
         staticViewCount = _itemCount;
     }
 
-    bool ReuseStaticView(RenderFrame input, uint passes, bool reflectors, ref FrameData frame)
+    bool ReuseStaticItems(RenderFrame input, uint passes, bool reflectors, ref FrameData frame)
     {
         int count = staticViewCount;
         staticViewCount = 0;
         staticViewReused = false;
-        if (count == 0 || transformUpdates != 0 || count != _activeWorld.Entities.Length ||
+        if (count == 0 || transformUpdates >= count / 2 || count != _activeWorld.Entities.Length ||
             passes != staticPasses || reflectors != staticReflectors || _far != staticFarCascade ||
             staticView != input.View || staticProjection != frame.ViewProjection ||
             staticNear != frame.LightViewProjection || staticFar != frame.FarLightViewProjection ||
             !CanReplayStaticView() || !CheckStaticItems(input, false)) return false;
-        frame.SceneFlags.Z = staticSelection;
-        shadowCandidates = staticCandidateCount;
         staticViewCount = count;
-        return staticViewReused = opaqueSortReused = true;
+        if (transformUpdates == 0)
+        {
+            frame.SceneFlags.Z = staticSelection;
+            shadowCandidates = staticCandidateCount;
+            staticViewReused = opaqueSortReused = true;
+        }
+        return true;
     }
 }

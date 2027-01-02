@@ -231,7 +231,16 @@ public sealed partial class BepuWorld : IDisposable
 
     readonly BufferPool pool = new();
     readonly SharedState state = new();
-    readonly Simulation sim;
+    // Scene worlds exist even in navigation-only and 2D levels. Keep their
+    // public state available without starting the solver until the first body.
+    const int DefaultIterations = 8, DefaultSubsteps = 1;
+    Simulation? solver;
+    Simulation sim => solver ?? CreateSolver(DefaultIterations, DefaultSubsteps);
+    internal bool SolverInitialized => solver != null;
+    // Scene-owned statics cannot move during integration. A public pose edit
+    // or removal must still be observed at the next scene synchronization.
+    internal ulong StaticRevision { get; private set; }
+    bool deterministic = true;
     readonly Dictionary<int, (ConstraintHandle Constraint, PhysicsBodyHandle A, PhysicsBodyHandle B)> joints = [];
     // Solver constraints require body handles. Static distance endpoints use an
     // inert, shapeless kinematic proxy, invisible to queries and public body IDs.
@@ -248,19 +257,45 @@ public sealed partial class BepuWorld : IDisposable
 
     public bool Deterministic
     {
-        get => sim.Deterministic;
-        set => sim.Deterministic = value;
+        get => deterministic;
+        set
+        {
+            deterministic = value;
+            if (solver != null) solver.Deterministic = value;
+        }
     }
 
     public int BodyCount => state.EntriesById.Count;
     public IReadOnlyList<PhysicsContactEvent> LastStepContacts => state.Contacts;
 
-    public BepuWorld(Vector3? gravity = null, int velocityIterations = 8, int substepCount = 1, bool deterministic = true)
+    public BepuWorld(Vector3? gravity = null, int velocityIterations = DefaultIterations,
+        int substepCount = DefaultSubsteps, bool deterministic = true)
     {
         if (gravity.HasValue) state.Gravity = gravity.Value;
-        sim = Simulation.Create(pool, new NarrowPhaseCallbacks(state), new PoseCallbacks(state),
+        this.deterministic = deterministic;
+        CreateSolver(velocityIterations, substepCount);
+    }
+
+    private BepuWorld(Vector3 gravity, bool deterministic)
+    {
+        state.Gravity = gravity;
+        this.deterministic = deterministic;
+    }
+
+    internal static BepuWorld ForScene(Vector3 gravity) => new(gravity, deterministic: true);
+
+    internal void PrepareSolver()
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        _ = sim;
+    }
+
+    Simulation CreateSolver(int velocityIterations, int substepCount)
+    {
+        var result = Simulation.Create(pool, new NarrowPhaseCallbacks(state), new PoseCallbacks(state),
             new SolveDescription(velocityIterations, substepCount));
-        sim.Deterministic = deterministic;
+        result.Deterministic = deterministic;
+        return solver = result;
     }
 
     public void SetLayerCollision(int layerA, int layerB, bool collide)
@@ -505,6 +540,7 @@ public sealed partial class BepuWorld : IDisposable
             if (joint.A == handle || joint.B == handle) RemoveJoint(new(id));
         if (entry.IsStatic)
         {
+            StaticRevision++;
             state.StaticByHandle.Remove(entry.StaticHandle.Value);
             sim.Statics.Remove(entry.StaticHandle);
         }
@@ -535,6 +571,7 @@ public sealed partial class BepuWorld : IDisposable
         var worldPos = position + Vector3.Transform(entry.CenterOffset, rotation);
         if (entry.IsStatic)
         {
+            StaticRevision++;
             var sref = sim.Statics[entry.StaticHandle];
             sref.Pose = new RigidPose(worldPos, rotation);
             sref.UpdateBounds();
@@ -717,10 +754,14 @@ public sealed partial class BepuWorld : IDisposable
     public void Step(float dt)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        if (!float.IsFinite(dt) || dt <= 0f) return;
+        if (solver == null || !float.IsFinite(dt) || dt <= 0f) return;
         state.Contacts.Clear();
         state.Bounces.Clear();
         SyncAttachments();
+        // Statics are inserted into the query tree immediately. There are no
+        // contact pairs or constraints to solve until a non-static body joins.
+        // DynamicByHandle also includes kinematics and trigger proxies.
+        if (state.DynamicByHandle.Count == 0) return;
         sim.Timestep(dt);
         SyncAttachments();
         // Apply post-solver restitution impulses without injecting energy beyond target normal speed.
@@ -742,7 +783,8 @@ public sealed partial class BepuWorld : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        sim.Dispose();
+        StaticRevision++;
+        solver?.Dispose();
         pool.Clear();
         state.EntriesById.Clear();
         state.DynamicByHandle.Clear();

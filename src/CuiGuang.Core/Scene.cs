@@ -12,9 +12,24 @@ public sealed record Material(string Name, float Roughness = 0.65f, float Metall
 // Public vertex arrays remain stable even if a later frame reuses the animation stream.
 public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
 {
+    /// <summary>Original geometry of a simulated surface. Vertex snapshots are immutable across render frames.</summary>
+    public Mesh? RestMesh { get; internal init; }
+    public bool IsDeformed => RestMesh != null;
     volatile Vertex[]? current = vertices;
     volatile bool borrowed;
     internal SkinPose? Pose { get; }
+    readonly FabricPose? fabric;
+    internal Mesh(FabricPose frame, Vertex[] stream)
+        : this(stream, frame.Source.Indices, frame.Source.Material)
+    {
+        fabric = frame;
+        RestMesh = frame.Source;
+        borrowed = true;
+        ToonHeadWeights = frame.Source.ToonHeadWeights;
+        BaseColorBgra = frame.Source.BaseColorBgra;
+        TextureWidth = frame.Source.TextureWidth;
+        TextureHeight = frame.Source.TextureHeight;
+    }
     // Missing normals require deformed topology, so only expose GPU-ready poses to the renderer.
     internal SkinPose? Skin => Pose?.Attributes.GpuReady == true ? Pose : null;
     internal Mesh(SkinPose pose, Vertex[]? stream = null)
@@ -36,7 +51,7 @@ public sealed class Mesh(Vertex[] vertices, int[] indices, Material material)
             if (!borrowed && current is { } ready) return ready;
             lock (this)
             {
-                if (current == null) current = AnimatorComponent.Deform(Pose!);
+                if (current == null) current = fabric?.Expand() ?? AnimatorComponent.Deform(Pose!);
                 else if (borrowed) current = (Vertex[])current.Clone();
                 borrowed = false;
                 return current;
@@ -126,6 +141,7 @@ public partial class GameObject(string name)
     Matrix4x4 cachedLocal = Matrix4x4.Identity, cachedWorld = Matrix4x4.Identity;
     Quaternion cachedWorldRotation = Quaternion.Identity;
     bool localDirty = true, worldDirty = true;
+    bool localTranslationOnly, worldTranslationOnly;
     // Each consumer remembers its own last read. Resolving World on the script or
     // physics thread must not consume a change still pending for a renderer.
     internal ulong WorldRevision { get; private set; }
@@ -138,8 +154,12 @@ public partial class GameObject(string name)
         set
         {
             if (position == value) return;
+            // The affine basis is independent of translation. Leave non-finite
+            // inputs on the full matrix path, including recovery after a bad edit.
+            if (!localDirty && FinitePosition(position) && FinitePosition(value))
+                cachedLocal.Translation = value;
+            else localDirty = true;
             position = value;
-            localDirty = true;
             MarkWorldDirty();
         }
     }
@@ -274,10 +294,13 @@ public partial class GameObject(string name)
         Matrix4x4.CreateFromYawPitchRoll(rotation.Y * Rad, rotation.X * Rad, rotation.Z * Rad) *
         Matrix4x4.CreateTranslation(position);
 
+    static bool FinitePosition(Vector3 p) => float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
+
     void ComputeLocal()
     {
         if (!localDirty) return;
-        cachedLocal = Matrix4x4.CreateScale(scale) *
+        localTranslationOnly = localRotation == Quaternion.Identity && scale == Vector3.One && FinitePosition(position);
+        cachedLocal = localTranslationOnly ? Matrix4x4.CreateTranslation(position) : Matrix4x4.CreateScale(scale) *
             Matrix4x4.CreateFromQuaternion(localRotation) *
             Matrix4x4.CreateTranslation(position);
         localDirty = false;
@@ -290,13 +313,21 @@ public partial class GameObject(string name)
 
     void MarkWorldDirty()
     {
-        if (worldDirty) return;
-        worldDirty = true;
-        WorldRevision++;
-        CrowdMember?.Moved();
-        if (children.Count == 0) return;
-        var stack = hierarchyStack ??= new Stack<GameObject>(children.Count);
-        for (int i = 0; i < children.Count; i++) stack.Push(children[i]);
+        // A moving joint often has exactly one child. Only use the work
+        // stack when there are siblings to revisit.
+        var root = this;
+        while (true)
+        {
+            if (root.worldDirty) return;
+            root.worldDirty = true;
+            root.WorldRevision++;
+            root.CrowdMember?.Moved();
+            if (root.children.Count == 0) return;
+            if (root.children.Count != 1) break;
+            root = root.children[0];
+        }
+        var stack = hierarchyStack ??= new Stack<GameObject>(root.children.Count);
+        for (int i = 0; i < root.children.Count; i++) stack.Push(root.children[i]);
         while (stack.Count > 0)
         {
             var node = stack.Pop();
@@ -309,44 +340,45 @@ public partial class GameObject(string name)
         }
     }
 
+    // The parent has already been resolved by EnsureWorld. Do not propagate
+    // the translation shortcut through a rotated, scaled or invalid ancestor.
+    void ResolveWorld()
+    {
+        ComputeLocal();
+        if (parent == null)
+        {
+            cachedWorld = cachedLocal;
+            cachedWorldRotation = localRotation;
+            worldTranslationOnly = localTranslationOnly;
+        }
+        else if (localTranslationOnly && parent.worldTranslationOnly)
+        {
+            var translation = position + parent.cachedWorld.Translation;
+            cachedWorld = Matrix4x4.CreateTranslation(translation);
+            cachedWorldRotation = Quaternion.Identity;
+            worldTranslationOnly = FinitePosition(translation);
+        }
+        else
+        {
+            worldTranslationOnly = false;
+            cachedWorld = cachedLocal * parent.cachedWorld;
+            cachedWorldRotation = NormalizeOrIdentity(parent.cachedWorldRotation * localRotation);
+        }
+        worldDirty = false;
+    }
+
     void EnsureWorld()
     {
         if (!worldDirty) return;
-        if (parent == null)
+        if (parent == null || !parent.worldDirty)
         {
-            ComputeLocal();
-            cachedWorld = cachedLocal;
-            cachedWorldRotation = localRotation;
-            worldDirty = false;
-            return;
-        }
-        if (!parent.worldDirty)
-        {
-            ComputeLocal();
-            cachedWorld = cachedLocal * parent.cachedWorld;
-            cachedWorldRotation = NormalizeOrIdentity(parent.cachedWorldRotation * localRotation);
-            worldDirty = false;
+            ResolveWorld();
             return;
         }
         var chain = hierarchyStack ??= new Stack<GameObject>();
         for (var cur = this; cur != null && cur.worldDirty; cur = cur.parent)
             chain.Push(cur);
-        while (chain.Count > 0)
-        {
-            var node = chain.Pop();
-            node.ComputeLocal();
-            if (node.parent == null)
-            {
-                node.cachedWorld = node.cachedLocal;
-                node.cachedWorldRotation = node.localRotation;
-            }
-            else
-            {
-                node.cachedWorld = node.cachedLocal * node.parent.cachedWorld;
-                node.cachedWorldRotation = NormalizeOrIdentity(node.parent.cachedWorldRotation * node.localRotation);
-            }
-            node.worldDirty = false;
-        }
+        while (chain.Count > 0) chain.Pop().ResolveWorld();
     }
 
     void MarkActiveDirty()
@@ -405,7 +437,11 @@ public partial class GameObject(string name)
     [JsonIgnore]
     public Vector3 WorldPosition
     {
-        get => World.Translation;
+        get
+        {
+            EnsureWorld();
+            return cachedWorld.Translation;
+        }
         set
         {
             if (!TrySetWorldPosition(value)) throw new InvalidOperationException("无法将世界坐标转换到父级空间。");
@@ -466,7 +502,7 @@ public partial class GameObject(string name)
         copy.PrefabOverrides = PrefabOverrides?.Clone();
         copy.MaterialId = MaterialId;
         copy.AssetLinks = new(AssetLinks, StringComparer.OrdinalIgnoreCase);
-        copy.Meshes.AddRange(Meshes);
+        foreach (var mesh in Meshes) copy.Meshes.Add(mesh.RestMesh ?? mesh);
         copy.ImportedModel = ImportedModel;
         CopyGraphics(copy);
         foreach (var component in Components)
@@ -607,20 +643,24 @@ public partial class Scene
 
     // Appends leave every existing index intact. After an insertion or removal,
     // the next stretch of the snapshot usually has the same displacement.
+    // Callbacks can replace Objects[i] without changing the list size or
+    // StructureVersion. Check the expected slot even on an ordinary frame.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     bool StillPresent(GameObject owner, int index, ref int offset)
     {
         int expected = index + offset;
         if ((uint)expected < (uint)Objects.Count && ReferenceEquals(Objects[expected], owner)) return true;
-        int current = Objects.IndexOf(owner);
-        if (current < 0) return false;
-        offset = current - index;
-        return true;
+        for (int current = 0; current < Objects.Count; current++)
+        {
+            if (!ReferenceEquals(Objects[current], owner)) continue;
+            offset = current - index;
+            return true;
+        }
+        return false;
     }
 
     public void Start()
     {
-        int startVersion = StructureVersion;
-        int startCount = Objects.Count;
         int offset = 0;
         var owners = SnapshotObjects(out bool pooledObjects);
         iterationDepth++;
@@ -629,8 +669,7 @@ public partial class Scene
             for (int i = 0; i < owners.Count; i++)
             {
                 var owner = owners[i];
-                if ((StructureVersion != startVersion || Objects.Count != startCount) && !StillPresent(owner, i, ref offset))
-                    continue;
+                if (!StillPresent(owner, i, ref offset)) continue;
                 if (owner.Components.Count == 0) continue;
                 var components = SnapshotComponents(owner, out bool pooledComponents);
                 try
@@ -664,8 +703,6 @@ public partial class Scene
         if (!float.IsFinite(dt) || dt < 0) throw new ArgumentOutOfRangeException(nameof(dt));
         animationEye=null;
         if (iterationDepth == 0) BeginNavigationStep();
-        int startVersion = StructureVersion;
-        int startCount = Objects.Count;
         int offset = 0;
         var owners = SnapshotObjects(out bool pooledObjects);
         iterationDepth++;
@@ -674,21 +711,43 @@ public partial class Scene
             for (int i = 0; i < owners.Count; i++)
             {
                 var owner = owners[i];
-                if ((StructureVersion != startVersion || Objects.Count != startCount) && !StillPresent(owner, i, ref offset))
+                var local = owner.Components;
+                // A started, sealed mesh renderer has no update callback.
+                // Check the live component slot before skipping it, since
+                // scripts can replace it without a structural notification.
+                if (local.Count == 0 || (local.Count == 1 && local[0] is MeshRendererComponent { Started: true }))
                     continue;
-                if (owner.Components.Count == 0 || !owner.ActiveInHierarchy) continue;
-                if (owner.Components.Count == 1)
+                if (!StillPresent(owner, i, ref offset) || !owner.ActiveInHierarchy) continue;
+                if (local.Count == 1)
                 {
                     // A single local reference is already a complete snapshot.
-                    var only = owner.Components[0];
-                    if (only.Enabled) UpdateComponent(owner, only, dt);
+                    var only = local[0];
+                    if (!only.Enabled) continue;
+                    if (iterationDepth == 1 && only is NavAgentComponent { Started: true } agent)
+                    {
+                        // This sealed agent has no sibling that could drive its
+                        // motion. Keep the same batching flags as UpdateComponent.
+                        updatingCrowd = shareNavigation = true;
+                        agent.UpdateStandalone(owner, dt);
+                    }
+                    else UpdateComponent(owner, only, dt);
                     continue;
                 }
-                // The two sealed UI records inherit empty updates. Check the
-                // actual list each time: a script can attach a behaviour or
-                // replace a row part without a structure notification.
-                if (owner.Components is [RectTransformComponent { Started: true }, HudComponent { Started: true }])
+                if (owner.Components.Count == 2)
+                {
+                    // Capture both references before a callback can reorder or
+                    // replace the second slot. New components wait until next step.
+                    var first = owner.Components[0];
+                    var second = owner.Components[1];
+                    if (first is RectTransformComponent { Started: true } && second is HudComponent { Started: true })
+                        continue;
+                    if (first.Enabled) UpdateComponent(owner, first, dt);
+                    if (second.Enabled && owner.ActiveInHierarchy &&
+                        ((owner.Components.Count > 1 && ReferenceEquals(owner.Components[1], second)) ||
+                         owner.Components.Contains(second)))
+                        UpdateComponent(owner, second, dt);
                     continue;
+                }
                 var components = SnapshotComponents(owner, out bool pooledComponents);
                 try
                 {
@@ -716,6 +775,8 @@ public partial class Scene
             }
             if (pooledObjects) objectSnapshot.Clear();
         }
+        // Resolve moving attachment points after all object transforms have advanced.
+        if (iterationDepth == 0 && Fabrics != null) FabricSimulation.Step(this,dt);
         // Run one last pass when the final layout controller was disabled or removed.
         if (iterationDepth == 0 && (uiLayoutRequested || HasDrivenRects)) RequestUiLayout();
     }
@@ -725,11 +786,13 @@ public partial class Scene
         // User components can also edit the public object and component lists
         // directly, bypassing structural notifications. Never cache across them.
         updatingCrowd = component is NavAgentComponent or LogicAssetsComponent;
+        // These sealed components have no Update behaviour. ScriptRuntime
+        // dispatches scripts outside Scene.Update. Keep late Start intact.
+        bool inert = component is ColliderComponent or MeshRendererComponent or
+            RigidBodyComponent or ScriptComponent or LodGroupComponent;
+        if (inert && component.Started) return;
         if (component is NavAgentComponent && iterationDepth == 1) shareNavigation = true;
-        // ScriptComponent is only the record here. ScriptRuntime dispatches
-        // actual script updates before and after Scene.Update.
-        else if (shareNavigation && component is not (ColliderComponent or MeshRendererComponent or
-                 RigidBodyComponent or ScriptComponent or LodGroupComponent or AnimatorComponent { InertUpdate: true }))
+        else if (shareNavigation && !inert && component is not AnimatorComponent { InertUpdate: true })
             EndNavigationBatch();
         if (!updatingCrowd && crowd is { Ready: true } &&
             (component is VisualLogicComponent || component.GetType().Assembly != typeof(Scene).Assembly))
@@ -742,6 +805,7 @@ public partial class Scene
             component.Start(owner);
             if (!component.Enabled || !owner.ActiveInHierarchy || !owner.Components.Contains(component)) return;
         }
+        if (component is FabricComponent) Fabrics ??= new();
         if(component is AnimatorComponent visual)
         {
             visual.PoseInterval=0;
@@ -752,6 +816,7 @@ public partial class Scene
                 if(lod.FarDistance>0 && distance>=lod.FarDistance*lod.FarDistance)visual.PoseInterval=1f/12;
                 else if(lod.MediumDistance>0 && distance>=lod.MediumDistance*lod.MediumDistance)visual.PoseInterval=1f/24;
             }
+            if (visual.InertUpdate) return;
         }
         if (MeasureAnimation && component is AnimatorComponent)
         {
@@ -759,6 +824,8 @@ public partial class Scene
             component.Update(owner, dt);
             AnimationTicks += System.Diagnostics.Stopwatch.GetTimestamp() - start;
         }
+        else if (component is SuspendedMotionComponent suspended) suspended.Advance(this,owner,dt);
+        else if (component is WaterFloatComponent floater) floater.Advance(this,owner,dt);
         else component.Update(owner, dt);
     }
 

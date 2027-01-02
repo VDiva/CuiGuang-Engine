@@ -72,6 +72,26 @@ Texture2D<float4> GNormal : register(t22);
 Texture2D<float4> GTransmission : register(t23);
 Texture2D<float> GDepth : register(t24);
 #define CG_LOAD_GBUFFER(t) t.Load(int3(pixel,0))
+
+// Trace in the opaque depth buffer, before mixing lamp, sun and emissive
+// contributions. Never march farther than the actual emitter.
+float lampContact(float3 p,float3 n,float3 l,float distance2)
+{
+    float4 start=mul(float4(p+n*.009,1),ViewProjection);
+    float4 stride=mul(float4(l*min(.045,.21*sqrt(distance2)),0),ViewProjection);
+    float block=0;
+    [unroll] for(int j=1;j<=4;j++)
+    {
+        float4 clipPos=start+stride*j;
+        float2 ndc=clipPos.xy/max(.0001,clipPos.w);
+        float2 uv=ndc*float2(.5,-.5)+.5;
+        float z=GDepth.Load(int3(saturate(uv)/WaterMirror.zw,0));
+        float gap=clipPos.w-rcp(dot(float4(ndc,z,1),InverseViewProjection._14_24_34_44));
+        float hit=smoothstep(.012,.025,gap)*(1-smoothstep(.066,.096,gap));
+        block=max(block,all(abs(ndc)<1) && clipPos.w>0 ? hit*(1-j*.16) : 0);
+    }
+    return 1-.6*block*saturate(dot(n,l))*(1-smoothstep(25,36,distance2));
+}
 #endif
 
 float3 deferredNormal(float2 oct)
@@ -84,8 +104,8 @@ float3 deferredNormal(float2 oct)
 #if SAMPLES == 1
 Texture2D<float4> HalfBounce : register(t46);
 
-// Gather the full 24-tap disk once per 2x2 block. Only irradiance is
-// shared. Albedo, direct lighting, material AO and specular remain native.
+// Neighbouring texels use complementary halves of the same 24-point
+// disk once TAA has settled. All direct light and specular stay native.
 float4 PSHalfBounce(float4 position : SV_POSITION) : SV_TARGET
 {
     int2 q = int2(position.xy)*2;
@@ -95,35 +115,55 @@ float4 PSHalfBounce(float4 position : SV_POSITION) : SV_TARGET
     float4 world = mul(float4(xy,depth,1),InverseViewProjection);
     float3 p = world.xyz/world.w;
     float3 n = deferredNormal(GNormal.Load(int3(q,0)).xy);
-    return float4(bouncedSun(p,n,SHARED_BOUNCE),min(length(p-CameraTime.xyz),65504));
+    int lane = SHARED_BOUNCE;
+    if (MaterialOptions.w > 0)
+        lane -= 1 + ((int(position.x)+int(position.y)+int(MaterialOptions.w)) & 1);
+    return float4(bouncedSun(p,n,lane),min(length(p-CameraTime.xyz),65504));
+}
+
+float4 weightedBounce(int2 q, float4 light, float3 n, float range, float invWidth)
+{
+    if (light.a <= 0) return 0; // sky has no initialized G-buffer normal
+    float3 other = deferredNormal(GNormal.Load(int3(q*2,0)).xy);
+    float w = saturate(1-abs(light.a-range)*invWidth)*saturate(3*dot(other,n)-2);
+    return float4(light.rgb,1)*(w*w);
 }
 
 float3 upsampleBounce(float2 at, float3 p, float3 n)
 {
-    float2 halfAt = (at-.5)*.5;
-    int2 last = int2(round(1/WaterMirror.zw)-1)/2;
-    float2 f = frac(halfAt);
+    // PSHalfBounce evaluates the even/even receiver itself. Its depth and
+    // normal need no validation against a quantized copy of the same point.
+    int2 pixel = int2(at);
+    int2 lo = pixel >> 1;
+    float4 first = HalfBounce.Load(int3(lo,0));
+    [branch] if (all((pixel & 1) == 0)) return first.rgb;
+
+    int2 last = (int2(round(1/WaterMirror.zw))-1) >> 1;
+    int2 hi = min((pixel+1) >> 1,last);
     float range = length(p-CameraTime.xyz);
     // Compare approximate distance to the receiver plane rather than
     // rejecting alternating rows of a road viewed at a grazing angle.
     float facing = abs(dot(n,p-CameraTime.xyz))/max(.001,range);
     float invWidth = max(.08,facing)/max(.012,range*WaterMirror.w*5);
-    float3 sum = 0;
-    float total = 0;
-    [unroll] for (int i=0; i<4; ++i)
+    // All nonzero bilinear coefficients are equal on this grid. The
+    // opposite corner is the second tap for BOTH axial cases. Only the
+    // odd/odd interior needs two more taps. Collapse clamped duplicates
+    // at the viewport edge, keeping the original low-confidence fade.
+    float4 sum = weightedBounce(lo,first,n,range,invWidth);
+    float floorWeight = .05;
+    [branch] if (any(hi != lo))
     {
-        int2 offset = int2(i&1,i>>1);
-        int2 q = min(int2(halfAt)+offset,last);
-        float4 light = HalfBounce.Load(int3(q,0));
-        if (light.a <= 0) continue; // sky has no initialized G-buffer normal
-        float3 other = deferredNormal(GNormal.Load(int3(q*2,0)).xy);
-        float2 blend = lerp(1-f,f,float2(offset));
-        float w = saturate(1-abs(light.a-range)*invWidth)*saturate(3*dot(other,n)-2);
-        w *= w*blend.x*blend.y;
-        sum += light.rgb*w;
-        total += w;
+        sum += weightedBounce(hi,HalfBounce.Load(int3(hi,0)),n,range,invWidth);
+        floorWeight = .10;
+        [branch] if (all(hi != lo))
+        {
+            int2 x = int2(hi.x,lo.y), y = int2(lo.x,hi.y);
+            sum += weightedBounce(x,HalfBounce.Load(int3(x,0)),n,range,invWidth);
+            sum += weightedBounce(y,HalfBounce.Load(int3(y,0)),n,range,invWidth);
+            floorWeight = .20;
+        }
     }
-    return sum/max(.05,total);
+    return sum.rgb/max(floorWeight,sum.w);
 }
 #endif
 
@@ -146,11 +186,32 @@ float4 deferredLight(float2 at, float depth, float4 base, float4 normal, float4 
     float3 p = world.xyz / world.w;
     float3 v = EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p);
     float vis = visibility(p,saturate(dot(m.Normal,SunIntensity.xyz)));
+    float sunVis = vis*cloudSunVisibility(p);
     float3 bounce = 0;
 #if SAMPLES == 1
     if (bounceLane == SHARED_BOUNCE) bounce = upsampleBounce(at,p,m.Normal);
+    [branch] if (MaterialOptions.z > 1.5)
+    {
+        // Screen occlusion only attenuates environment and bounced light.
+        // Estimate depth variation from the receiving plane instead of
+        // taking derivatives across discarded pixels at silhouettes.
+        float range = length(p-CameraTime.xyz);
+        float limit = lerp(20,84,saturate(SunColor.w));
+        [branch] if (Effects.z>0 && range<limit && m.AO>0)
+        {
+            float nv = abs(dot(v,m.Normal));
+            float slope = range*WaterMirror.w*(1-nv*nv)/max(nv,.05);
+            float ao = rangeOcclusion(at,WaterMirror.zw,range,slope);
+            ao *= 1-smoothstep(.65*limit,limit,range);
+            m.AO *= 1-min(.62,ao*1.27*Effects.z);
+        }
+        // Occluding the sun must not dim nearby lamps or self-emission.
+        m.LocalContact = QualityOptions.y>0 && range<24 && all(ViewProjection._14_24_34 == -EyeAxis.xyz);
+        [branch] if (QualityOptions.y>0 && sunVis>0 && range<32)
+            sunVis *= contactVisibility(GDepth,WaterMirror.zw,p,m.Normal,range);
+    }
 #endif
-    float3 color=shadeMaterial(m,p,v,at,vis,vis*cloudSunVisibility(p),0,0,bounceLane,bounce);
+    float3 color=shadeMaterial(m,p,v,at,vis,sunVis,0,0,bounceLane,bounce);
     return float4(cloudsToSurface(color,p,v,at,1),1);
 }
 

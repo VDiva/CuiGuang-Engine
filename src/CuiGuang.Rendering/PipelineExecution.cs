@@ -27,7 +27,8 @@ public sealed partial class Renderer
     public IReadOnlyList<string> PassNames => _graph?.Names ?? [];
 
     private ID3D11Texture2D DrawScene(Scene scene, RenderFrame frame, bool uiDepth = false, bool overlay = false,
-        SceneParticles? particles = null, bool gameView = false, bool backgroundReload = false)
+        SceneParticles? particles = null, bool gameView = false, bool backgroundReload = false,
+        (ID3D11Texture2D Texture, ID3D11RenderTargetView View)? window = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_drawing) throw new InvalidOperationException("渲染阶段不能递归提交帧。");
@@ -57,6 +58,11 @@ public sealed partial class Renderer
                 _graph = Pipeline.Compile(asset);
                 if (asset.Path == RenderPath.Forward) ReleaseDeferred();
             }
+            // Borrow the swap chain only for the final native-size built-in pass.
+            // Scaling samples _postColor; custom passes may replace or reuse it.
+            if (window.HasValue && (_captureOnly || frame.Width != _outputWidth || frame.Height != _outputHeight ||
+                Array.Exists(_graph.Steps, static step => step.Op == Op.Custom)))
+                window = null;
             FrameData constants = default;
             ID3D11DepthStencilView? waves = null;
             bool capturedDepth = false;
@@ -81,7 +87,7 @@ public sealed partial class Renderer
                         MarkGpu(3);
                         break;
                     case Op.DeferredLighting:
-                        ShadeDeferred(asset.AdaptiveShading, constants.SunColor.W > 0);
+                        ShadeDeferred(asset.AdaptiveShading, in constants);
                         MarkGpu(4);
                         break;
                     case Op.ForwardOpaque:
@@ -104,7 +110,7 @@ public sealed partial class Renderer
                             _context.IASetInputLayout(null);
                         }
                         break;
-                    case Op.PostProcess: PostProcess(ref constants, asset.PostProcessing); break;
+                    case Op.PostProcess: PostProcess(ref constants, asset.PostProcessing, window?.View ?? _postTarget); break;
                     case Op.Custom:
                         ExecutePass(step, scene, frame, asset, constants.Flags.Y != 0, waves);
                         // Refraction can cache the original opaque depth before these passes.
@@ -114,7 +120,7 @@ public sealed partial class Renderer
                     default: throw new InvalidOperationException(step.Name);
                 }
             }
-            var image = _postColor;
+            var image = window?.Texture ?? _postColor;
             if (IsScaled)
             {
                 if (!asset.HdrParticles && particles is { Items.Count: > 0 })
@@ -122,6 +128,13 @@ public sealed partial class Renderer
                 image = ScaleScene();
             }
             MarkGpu(7);
+            if (_meshOverlays.Count != 0 && !ParticleOverdraw)
+            {
+                if (!IsScaled && particles is { Items.Count: > 0 } &&
+                    (!asset.HdrParticles || frame.ViewMode != SceneViewMode.Lit))
+                    DrawParticleLayer(image, frame, particles);
+                DrawMeshOverlays(IsScaled ? _scaleTarget! : window?.View ?? _postTarget);
+            }
             if (!overlay) EndGpuFrame();
             return image;
         }

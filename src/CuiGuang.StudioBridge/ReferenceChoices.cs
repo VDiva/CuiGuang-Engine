@@ -22,10 +22,26 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
     internal sealed class AssetFiles(string root,bool editing = true)
     {
         readonly Lazy<Runtime.AssetIndex> index = new(() => new(root));
-        readonly Lazy<IReadOnlyDictionary<string,string>?> guids = new(() => SceneGuidIndex.RuntimePaths(root));
+        Runtime.AssetIndex.ByteAliases? byteAliases;
+        readonly Lazy<SceneGuidIndex.RuntimeLookup?> guids = new(() => SceneGuidIndex.RuntimeEntries(root));
+        HashSet<Guid>? guidFileNames;
         readonly Dictionary<(string Kind,string Value),string> addresses = [];
         readonly Dictionary<string,string[]> choices = [];
+        Dictionary<string,string?>? audioNames, videoNames;
         string[]? files;
+        string[]? otherBytes;
+
+        // Plain media names use their own resolver. A GUID-shaped stem also
+        // participates in the byte lookup, even after the supplement overflows.
+        static Guid? GuidFileName(string path)
+        {
+            var name = Path.GetFileNameWithoutExtension(path.AsSpan());
+            return name.Length == 32 && Guid.TryParseExact(name,"N",out var id) ? id : null;
+        }
+
+        Runtime.AssetIndex.ByteAliases Aliases => byteAliases ??= new(root,index,
+            otherBytes == null ? files?.Where(path => SceneAssetField.AliasTarget(path) ||
+                GuidFileName(path) != null).ToArray() : files,otherBytes);
 
         string[] Files()
         {
@@ -34,8 +50,7 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
             {
                 string assets = Path.Combine(root,"Assets");
                 if (Directory.Exists(assets) && Runtime.RuntimeAssets.LocalRoot(assets))
-                    return SceneAssetField.PickerFiles(assets).Select(path=>Path.GetRelativePath(root,path).Replace('\\','/'))
-                        .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                    return SceneAssetField.PickerPaths(root,editing,out otherBytes);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             return [];
@@ -57,16 +72,78 @@ internal sealed class ReferenceChoices(Scene scene, PlayInspector? play = null)
             return path;
         }
 
+        Dictionary<string,string?> MediaNames(SceneAssetField field)
+        {
+            ref var names = ref (field.Kind == "AudioClip" ? ref audioNames : ref videoNames);
+            if (names != null) return names;
+            var options = Choices(field);
+            names = new(options.Length-1,StringComparer.OrdinalIgnoreCase);
+            for (int i=1;i<options.Length;i++) // skip None
+            {
+                string key = Path.GetFileName(options[i]);
+                if (!names.TryAdd(key,options[i])) names[key] = null;
+            }
+            return names;
+        }
+
+        bool HasGuidFileName(Guid id)
+        {
+            if (guidFileNames == null)
+            {
+                guidFileNames = [];
+                // A bare normalized ID can only match a selectable file after
+                // stripping its final extension. The runtime still ranks all
+                // byte assets if there is a possible match.
+                foreach (string file in files ??= Files())
+                    if (GuidFileName(file) is {} candidate) guidFileNames.Add(candidate);
+            }
+            return guidFileNames.Contains(id);
+        }
+
         string Resolve(SceneAssetField field,string raw)
         {
-            // Only a unique, visible GUID of the requested type outranks every
-            // alias. In particular, a missing GUID may still be a valid filename.
-            if (editing && !index.IsValueCreated && field.Kind is "Skeleton2D" or "Stage2D" &&
-                Guid.TryParse(raw,out var guid) && guids.Value?.GetValueOrDefault(guid.ToString("N")) is {} relative)
+            // Never retain a name lookup beyond this edit-mode reply. Legacy
+            // short names can become ambiguous as soon as a file is imported.
+            if (editing && field.Kind is "AudioClip" or "VideoClip" &&
+                !raw.AsSpan().ContainsAny('/','\\') && field.Accepts(raw))
+                return field.Resolve(raw,root,index,MediaNames(field));
+            if (editing && !index.IsValueCreated && field.Kind is "Texture" or "Panorama" or "Skeleton2D" or "Stage2D" &&
+                !raw.StartsWith("Assets/",StringComparison.OrdinalIgnoreCase) &&
+                !raw.StartsWith(@"Assets\",StringComparison.OrdinalIgnoreCase) && !Guid.TryParse(raw,out _))
             {
-                var options = Choices(field);
-                int i = Array.BinarySearch(options,1,options.Length-1,relative,StringComparer.OrdinalIgnoreCase);
-                if (i >= 0 && options[i] == relative) return relative;
+                return field.Resolve(raw,root,Aliases.For(raw));
+            }
+            // Mounted archives and inconclusive disk scans still use the
+            // full runtime index. A duplicate affects only the requested ID.
+            if (editing && !index.IsValueCreated && field.Kind is
+                    "Skeleton2D" or "Stage2D" or "Texture" or "Panorama" or "AudioClip" or "VideoClip" &&
+                Guid.TryParse(raw,out var guid) && guids.Value is {} lookup)
+            {
+                string id = guid.ToString("N");
+                string? relative;
+                if (lookup.Conflicts?.TryGetValue(id,out var conflict) == true)
+                {
+                    if (conflict.NeedsFallback) return field.Resolve(raw,root,index);
+                    if (conflict.Ambiguous) return SceneAssetField.Missing;
+                    relative = conflict.BytePath;
+                    if (relative != null && !field.Accepts(relative)) return SceneAssetField.Missing;
+                }
+                else relative = lookup.Unique.GetValueOrDefault(id);
+                // Non-byte IDs cannot win a byte[] lookup. A matching file
+                // name may still exist, just as it can for an absent ID.
+                if (relative == null ||
+                    Runtime.AssetIndex.KindOf(Path.GetExtension(relative)) != typeof(byte[]))
+                {
+                    if (!HasGuidFileName(guid)) return SceneAssetField.Missing;
+                    return field.Resolve(raw,root,Aliases.For(id));
+                }
+                // A visible byte asset wins even when this particular field
+                // rejects its extension. Never fall through to a lower alias.
+                var available = files ??= Files();
+                int i = Array.BinarySearch(available,relative,StringComparer.OrdinalIgnoreCase);
+                if (i >= 0 && available[i] == relative)
+                    return field.Accepts(relative) ? relative : SceneAssetField.Missing;
+                if (!field.Accepts(relative) && !HasGuidFileName(guid)) return SceneAssetField.Missing;
             }
             return field.Resolve(raw,root,index);
         }

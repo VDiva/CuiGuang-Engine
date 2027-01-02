@@ -13,7 +13,10 @@ static partial class Program
     {
         const int warmup = 4, count = 20;
         var camera = new FlyCamera();
-        foreach (var (size, selection) in new[] { (100,1), (1000,1), (5000,1), (10000,1), (5000,2), (5000,100) })
+        foreach (var (size, selection, op) in new[] {
+            (100,1,"layer"), (1000,1,"layer"), (5000,1,"layer"), (10000,1,"layer"),
+            (5000,2,"layer"), (5000,100,"layer"), (5000,100,"reset"), (5000,100,"enabled"),
+            (5000,100,"property") })
         {
             var doc = new StudioDocument();
             doc.Open("",true);
@@ -30,27 +33,36 @@ static partial class Program
             int id = size-1, layer = doc.Scene.Objects[id].Layer;
             var selected = Enumerable.Range(size-selection,selection).Reverse().ToArray();
             if (selection > 1) doc.Selected = id;
-            var change = selection == 1 ? JsonSerializer.SerializeToElement(new { id, value = layer+1 })
+            var change = op == "property" ? JsonSerializer.SerializeToElement(new {
+                    id, ids = selected, index = cube.Components.Count - 1, name = "CastShadows", value = "False" })
+                : op == "enabled" ? JsonSerializer.SerializeToElement(new { id, ids = selected, value = false })
+                : selection == 1 ? JsonSerializer.SerializeToElement(new { id, value = layer+1 })
                 : JsonSerializer.SerializeToElement(new { id, ids = selected, value = layer+1 });
             var undo = JsonSerializer.SerializeToElement(new { op = "undo" });
             var times = new double[count];
             long allocated = 0, bytes = 0;
             for (int i = -warmup; i < count; i++)
             {
-                doc.Change("layer",change,camera);
-                var edit = doc.TryTakeIncrementalIds("layer",change) ?? throw new InvalidDataException("Missing layer delta.");
-                _ = EncodeReply(doc.NodeUpdatedMessage(edit.Updated,selectionIds:edit.Selection),10);
-                if (doc.Scene.Objects[id].Layer != layer+1) throw new InvalidDataException("Layer edit failed.");
+                doc.Change(op,change,camera);
+                var edit = doc.TryTakeIncrementalIds(op,change) ?? throw new InvalidDataException("Missing edit delta.");
+                _ = EncodeReply(doc.EditReply(edit,op,acceptLayers:true,acceptStates:true,acceptFlags:true),10);
+                if (selected.Any(index => op switch {
+                    "property" => ((MeshRendererComponent)doc.Scene.Objects[index].Components[^1]).CastShadows,
+                    "enabled" => doc.Scene.Objects[index].Enabled,
+                    "reset" => doc.Scene.Objects[index].Position != default,
+                    _ => doc.Scene.Objects[index].Layer != layer+1
+                })) throw new InvalidDataException("Failed edit: " + op);
                 doc.History(false);
                 var delta = doc.TryTakeIncrementalIds("undo",undo) ?? throw new InvalidDataException("Missing undo delta.");
-                if (!delta.Updated.SequenceEqual(selected) ||
+                if (!delta.Updated.Take(selection).SequenceEqual(selected) ||
                     selection > 1 && (delta.Selection == null || !delta.Selection.SequenceEqual(selected)) ||
-                    selected.Any(index => doc.Scene.Objects[index].Layer != layer))
-                    throw new InvalidDataException("Undo did not restore the expected layer.");
+                    selected.Any(index => doc.Scene.Objects[index].Layer != layer || !doc.Scene.Objects[index].Enabled ||
+                        !((MeshRendererComponent)doc.Scene.Objects[index].Components[^1]).CastShadows ||
+                        doc.Scene.Objects[index].Position != new System.Numerics.Vector3(index % 64,0,index / 64)))
+                    throw new InvalidDataException("Undo did not restore the expected state.");
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 long start = Stopwatch.GetTimestamp();
-                string reply = EncodeReply(doc.NodeUpdatedMessage(delta.Updated,selectionIds:delta.Selection,
-                    resetSelection:true),10);
+                string reply = EncodeReply(doc.EditReply(delta,"undo",acceptLayers:true,acceptStates:true,acceptFlags:true),10);
                 double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 if (i < 0) continue;
                 times[i] = elapsed;
@@ -58,7 +70,10 @@ static partial class Program
                 bytes += Encoding.UTF8.GetByteCount(reply);
             }
             Array.Sort(times);
-            string label = selection == 1 ? "Undo" : "Undo"+selection;
+            string label = op switch {
+                "reset" => "Reset100", "enabled" => "Enable100", "property" => "Flag100",
+                _ => selection == 1 ? "Undo" : "Undo"+selection
+            };
             Console.WriteLine(FormattableString.Invariant(
                 $"{label} {size} p50={times[count/2-1]:F4} p95={times[(int)Math.Ceiling(.95*count)-1]:F4} ms B/op={allocated/count} utf8={bytes/count}"));
         }

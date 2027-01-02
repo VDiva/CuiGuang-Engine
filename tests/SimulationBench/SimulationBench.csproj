@@ -8,6 +8,9 @@
   <ItemGroup>
     <ProjectReference Include="../../src/CuiGuang.Core/CuiGuang.Core.csproj" />
     <Compile Include="../CuiGuang.Tests/PhysicsTests.cs" Link="PhysicsTests.cs" />
+    <Compile Include="../CuiGuang.Tests/OverlapBoxTests.cs" Link="OverlapBoxTests.cs" />
+    <Compile Include="../CuiGuang.Tests/OverlapSphereTests.cs" Link="OverlapSphereTests.cs" />
+    <Compile Include="../CuiGuang.Tests/RaycastAllTests.cs" Link="RaycastAllTests.cs" />
     <Compile Include="../CuiGuang.Tests/CrowdTests.cs" Link="CrowdTests.cs" />
     <Compile Include="../CuiGuang.Tests/AnimationTests.cs" Link="AnimationTests.cs" />
   </ItemGroup>

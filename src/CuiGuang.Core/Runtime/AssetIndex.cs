@@ -96,6 +96,39 @@ internal sealed class AssetIndex
         aliases = new(BuildAliases);
     }
 
+    // For byte[] aliases in a single inspector reply, including GUID-shaped
+    // names only when a validated snapshot ruled out a matching byte ID.
+    internal sealed class ByteAliases(string projectRoot,Lazy<AssetIndex> fallback,string[]? menu,string[]? otherBytes)
+    {
+        readonly Dictionary<string,Lazy<AssetIndex>> names = new(StringComparer.OrdinalIgnoreCase);
+        RuntimeAssets.ByteAliasFiles? files;
+
+        internal Lazy<AssetIndex> For(string address)
+        {
+            string leaf = Path.GetFileName(address.Replace('\\','/'));
+            if (!names.TryGetValue(leaf,out var index))
+                names[leaf] = index = new(() => Create(leaf));
+            return index;
+        }
+
+        AssetIndex Create(string leaf)
+        {
+            if (string.IsNullOrWhiteSpace(projectRoot) || GameFiles.At(projectRoot) != null)
+                return fallback.Value;
+            string root = Path.GetFullPath(projectRoot);
+            files ??= new(root,menu,otherBytes);
+            return new(root,files.Match(leaf));
+        }
+    }
+
+    AssetIndex(string projectRoot,IEnumerable<string> byteFiles)
+    {
+        root = projectRoot;
+        entries = byteFiles.Select(file => new Entry(
+            Path.GetRelativePath(projectRoot,file).Replace('\\','/'),file,"",typeof(byte[]))).ToArray();
+        aliases = new(BuildAliases);
+    }
+
     internal Stream OpenStream(string name)
     {
         // Address resolution is shared with Load<T>, but each consumer needs its

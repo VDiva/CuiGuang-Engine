@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CuiGuang.Core;
 using CuiGuang.Editor;
 
@@ -301,6 +302,8 @@ internal sealed partial class StudioDocument
     {
         affected = null;
         restoredGroup = null;
+        restoredFields = EditFields.Node;
+        localFlags = null;
         localFields = false;
         var (from, to) = forward ? (redo, undo) : (undo, redo);
         if (from.Count == 0) return;
@@ -313,6 +316,7 @@ internal sealed partial class StudioDocument
         else
         {
             to.Add(SwapFields(entry));
+            if (entry is LayerState or BatchState { Property: null }) restoredFields = EditFields.Layer;
             Selected = entry.Selection;
             revision = entry.Revision;
         }
@@ -480,6 +484,10 @@ internal sealed partial class StudioDocument
         _ => c.GetType().Name
     };
 
+    static float[] TransformValues(GameObject node) =>
+        [node.Position.X, node.Position.Y, node.Position.Z, node.Rotation.X, node.Rotation.Y,
+            node.Rotation.Z, node.Scale.X, node.Scale.Y, node.Scale.Z];
+
     object DescribeNode(GameObject node, Dictionary<GameObject, int>? indices, ReferenceChoices references,
         PlayInspector? play = null, object?[]? rendererFields = null)
     {
@@ -521,8 +529,7 @@ internal sealed partial class StudioDocument
             triangles = node.Meshes.Sum(mesh => (long)mesh.Indices.Length / 3),
             components = node.Components.Select(c => ComponentName(node, c)),
             properties = node.Components.Select(Description).ToArray(),
-            values = new[] { node.Position.X, node.Position.Y, node.Position.Z, node.Rotation.X, node.Rotation.Y,
-                node.Rotation.Z, node.Scale.X, node.Scale.Y, node.Scale.Z }
+            values = TransformValues(node)
         };
     }
 
@@ -540,14 +547,23 @@ internal sealed partial class StudioDocument
             ids, skySettings, assetPath = TakeCreatedAsset(), canUndo = CanUndo, canRedo = CanRedo, dirty = Dirty };
     }
 
-    public (int[] Updated, int[]? Selection)? TryTakeIncrementalIds(string op, JsonElement data)
+    internal enum EditFields { Node, Layer, Transform, Enabled }
+    EditFields restoredFields;
+    internal readonly record struct IncrementalEdit(int[] Updated, int[]? Selection,
+        EditFields Fields = EditFields.Node, FlagEdit? Flags = null);
+
+    public IncrementalEdit? TryTakeIncrementalIds(string op, JsonElement data)
     {
         if (op is "undo" or "redo" || localFields && op is ("property" or "addComponent"))
         {
             if (affected is not { Length: > 0 } local) return null;
             affected = null;
             localFields = false;
-            return (local, op is "undo" or "redo" ? restoredGroup : local.Length > 1 ? local : null);
+            bool history = op is "undo" or "redo";
+            var flags = localFlags;
+            localFlags = null;
+            return new(local, history ? restoredGroup : local.Length > 1 ? local : null,
+                history ? restoredFields : EditFields.Node, flags);
         }
         if (op is "enabled" or "reset" or "layer")
         {
@@ -555,12 +571,15 @@ internal sealed partial class StudioDocument
             affected = null;
             int[] updated = batch ?? [Selected];
             if (op == "enabled") updated = updated.Union(EnvironmentIds()).ToArray();
-            return (updated, batch);
+            return new(updated, batch, op switch
+            {
+                "layer" => EditFields.Layer, "enabled" => EditFields.Enabled, _ => EditFields.Transform
+            });
         }
         if (op is "anchorPreset" or "alignCamera" or "panorama")
         {
             affected = null;
-            return (new[] { Selected }, null);
+            return new([Selected], null);
         }
         if (op == "property")
         {
@@ -573,7 +592,7 @@ internal sealed partial class StudioDocument
                 var comp = Scene.Objects[Selected].Components[idx];
                 if (comp is CameraComponent or LightComponent or ClimateComponent &&
                     propName is "SolidBackground" or "ClearColor" or "IsMain" or "Depth" or "Kind" or "Enabled" or "DriveSun")
-                    return (EnvironmentIds().Prepend(Selected).Distinct().ToArray(), null);
+                    return new(EnvironmentIds().Prepend(Selected).Distinct().ToArray(), null);
                 if (comp is ColliderComponent && propName == "Shape") return null;
                 if (comp is UiControllerComponent { Kind: UiControllerKind.HorizontalLayoutGroup or UiControllerKind.VerticalLayoutGroup or UiControllerKind.GridLayoutGroup }
                     && propName == "Enabled")
@@ -582,10 +601,10 @@ internal sealed partial class StudioDocument
                     var ids = new List<int> { Selected };
                     for (int i = 0; i < Scene.Objects.Count; i++)
                         if (Scene.Objects[i].Parent == owner) ids.Add(i);
-                    return (ids.ToArray(), null);
+                    return new(ids.ToArray(), null);
                 }
             }
-            return (new[] { Selected }, null);
+            return new([Selected], null);
         }
         return null;
     }
@@ -597,13 +616,96 @@ internal sealed partial class StudioDocument
         return ids is { Length: > 0 } ? ids : new[] { Selected };
     }
 
+    internal readonly record struct LayerUpdate(int id, long viewKey, int layer);
+    internal readonly record struct FlagValue(int id, long viewKey, int slot, bool value);
+    internal sealed record FlagUpdate(string component, string field, FlagValue[] changes);
+    internal readonly record struct StateUpdate(int id, long viewKey,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] float[]? values,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] bool? enabled);
     internal sealed record NodeReply(string kind, bool resetSelection, int id, int[]? ids, object[] updates,
-        Dictionary<string,string[]>? references, bool ortho, bool canUndo, bool canRedo, bool dirty,
+        Dictionary<string,string[]>? references,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+        bool? ortho, bool canUndo, bool canRedo, bool dirty,
         bool reconcile, bool background, string? message,
-        [property: System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        ulong? reqId = null);
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+        ulong? reqId = null,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+        LayerUpdate[]? layers = null,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+        StateUpdate[]? states = null,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
+        FlagUpdate? flags = null);
 
-    public object NodeUpdatedMessage(IReadOnlyList<int> updatedIds, bool reconcile = false, string? message = null,
+    public NodeReply EditReply(IncrementalEdit edit, string op, bool acceptLayers, bool acceptStates = false,
+        bool acceptFlags = false)
+    {
+        bool reset = op is "undo" or "redo" or "addComponent";
+        // Negotiate each payload independently. A layer-only client still
+        // needs full nodes for transforms and visibility.
+        if (acceptFlags && edit.Flags is {} flags)
+        {
+            var property = flags.Property;
+            var values = new FlagValue[flags.Items.Length];
+            for (int i = 0; i < values.Length; ++i)
+            {
+                ref readonly var item = ref flags.Items[i];
+                var node = Scene.Objects[item.Index];
+                var component = node.Components[item.Slot];
+                // The history item holds the old value. Read the live field
+                // after the edit, since different nodes may restore different values.
+                values[i] = new(item.Index, InspectorKey(node), item.Slot, (bool)property.GetValue(component)!);
+            }
+            return new NodeReply("nodeUpdated",reset,Selected,edit.Selection is { Length: > 1 } ? edit.Selection : null,
+                [],null,null,CanUndo,CanRedo,Dirty,false,false,null,
+                flags:new(property.ReflectedType!.Name,property.Name,values));
+        }
+        if (acceptStates && edit.Fields is EditFields.Enabled or EditFields.Transform)
+            return StateReply(edit, reset);
+        if (!acceptLayers || edit.Fields != EditFields.Layer)
+            return NodeUpdatedMessage(edit.Updated, selectionIds:edit.Selection, resetSelection:reset);
+        var changes = new LayerUpdate[edit.Updated.Length];
+        for (int i = 0; i < changes.Length; ++i)
+        {
+            int id = edit.Updated[i];
+            var node = Scene.Objects[id];
+            changes[i] = new(id, InspectorKey(node), node.Layer);
+        }
+        // Changing a layer cannot select a different camera or projection.
+        // Omit the unchanged value to avoid a full scene scan on every edit.
+        return new NodeReply("nodeUpdated",reset,Selected,edit.Selection is { Length: > 1 } ? edit.Selection : null,
+            [],null,null,CanUndo,CanRedo,Dirty,false,false,null,layers:changes);
+    }
+
+    NodeReply StateReply(IncrementalEdit edit, bool reset)
+    {
+        bool toggled = edit.Fields == EditFields.Enabled;
+        // Disabling a parent can change the active camera, light or climate
+        // elsewhere in the tree. Keep the projection and sky warnings current.
+        List<int>? environments = null;
+        if (toggled)
+            foreach (int id in edit.Updated)
+                if (Scene.Objects[id].GetComponent<EnvironmentComponent>() != null)
+                    (environments ??= []).Add(id);
+        int count = edit.Updated.Length - (environments?.Count ?? 0);
+        if (count == 0)
+            return NodeUpdatedMessage(edit.Updated, selectionIds:edit.Selection, resetSelection:reset);
+        var changes = new StateUpdate[count];
+        int index = 0;
+        foreach (int id in edit.Updated)
+        {
+            var node = Scene.Objects[id];
+            if (environments != null && node.GetComponent<EnvironmentComponent>() != null) continue;
+            changes[index++] = new(id, InspectorKey(node), toggled ? null : TransformValues(node),
+                toggled ? node.Enabled : null);
+        }
+        if (environments != null)
+            return NodeUpdatedMessage(environments, selectionIds:edit.Selection, resetSelection:reset)
+                with { states = changes };
+        return new NodeReply("nodeUpdated",reset,Selected,edit.Selection is { Length: > 1 } ? edit.Selection : null,
+            [],null,toggled ? IsOrthographic : null,CanUndo,CanRedo,Dirty,false,false,null,states:changes);
+    }
+
+    public NodeReply NodeUpdatedMessage(IReadOnlyList<int> updatedIds, bool reconcile = false, string? message = null,
         int[]? selectionIds = null, bool background = false, PlayInspector? play = null, bool resetSelection = false)
     {
         var references = new ReferenceChoices(play?.Session.Scene ?? Scene,play);
@@ -806,6 +908,7 @@ internal sealed partial class StudioDocument
         int Number(string k) => data.GetProperty(k).GetInt32();
         affected=null;
         restoredGroup=null;
+        localFlags=null;
         localFields=false;
         if (op == "skySettings")
         {
@@ -1118,6 +1221,12 @@ internal sealed partial class StudioDocument
             "BoxCollider" => new ColliderComponent(), "SphereCollider" => new ColliderComponent { Shape = CollisionShape.Sphere },
             "Rigidbody" => new RigidBodyComponent(), "Rotate" => new RotateComponent(), "Bob" => new BobComponent(),
             "WaterFlow" => new WaterFlowComponent(),
+            "Cloth" => new ClothComponent(),
+            "Strand" => new StrandComponent(),
+            "SuspendedMotion" => new SuspendedMotionComponent(),
+            "WaterFloat" => new WaterFloatComponent(),
+            "WaterReflection" => new WaterReflectionComponent(),
+            "Radiance" => new RadianceComponent(),
             "Climate" => ClimateComponent.CreateWeather(),
             "MeshRenderer" => new MeshRendererComponent(), "Camera" => new CameraComponent(),
             "DirectionalLight" => new LightComponent(),

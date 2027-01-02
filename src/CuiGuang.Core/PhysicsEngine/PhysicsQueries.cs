@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using CuiGuang.Core.PhysicsEngine;
 
 namespace CuiGuang.Core;
@@ -241,9 +242,9 @@ public sealed partial class Physics
         out PhysicsHit hit, float maxDistance = float.PositiveInfinity, int layerMask = -1, bool hitTriggers = true) =>
         BoxCastIgnoring(scene, center, halfExtents, orientation, direction, out hit, maxDistance, layerMask, hitTriggers, null);
 
-    // Prepare the querying box once. Both the scalar and indexed paths use the
-    // same target-local projection and the same slab test, including spheres.
-    readonly struct SweepBox(Vector3 halfExtents, Quaternion orientation)
+    // Normalize once per request. The scalar and indexed paths use the same
+    // projection for sweeps and the same shape tests for overlaps.
+    readonly struct QueryBox(Vector3 halfExtents, Quaternion orientation)
     {
         public readonly Vector3 Half = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
         public readonly Quaternion Rotation = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
@@ -260,6 +261,15 @@ public sealed partial class Physics
             var combined = isSphere ? new Vector3(targetHalf.X) + projected : targetHalf + projected;
             return RayHitCollider(center, dir, targetCenter, combined, targetRot, false, 0f, out t, out normal);
         }
+
+        public bool Overlaps(Vector3 center, Vector3 targetCenter, Vector3 targetHalf, Quaternion targetRot, bool isSphere)
+        {
+            if (!isSphere)
+                return BepuWorld.ObbIntersectsObb(center, Half, Rotation, targetCenter, targetHalf, targetRot);
+            var local = Vector3.Transform(targetCenter - center, Quaternion.Conjugate(Rotation));
+            var closest = Vector3.Clamp(local, -Half, Half);
+            return (local - closest).LengthSquared() <= targetHalf.X * targetHalf.X;
+        }
     }
 
     internal static bool BoxCastIgnoring(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation,
@@ -269,7 +279,7 @@ public sealed partial class Physics
         float len = direction.Length();
         if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
         var dir = direction / len;
-        var query = new SweepBox(halfExtents, orientation);
+        var query = new QueryBox(halfExtents, orientation);
         float best = maxDistance;
         bool found = false;
 
@@ -298,51 +308,52 @@ public sealed partial class Physics
     public static PhysicsHit[] OverlapSphere(Scene scene, Vector3 position, float radius, int layerMask = -1, bool hitTriggers = true)
     {
         var results = new List<PhysicsHit>();
-        OverlapSphere(scene, position, radius, default, results, layerMask, hitTriggers);
+        CollectOverlaps(scene, new OverlapSphereRequest(position, radius, layerMask, hitTriggers), default, results);
         return results.ToArray();
     }
 
     public static int OverlapSphere(Vector3 position, float radius, Span<PhysicsHit> hits, int layerMask = -1, bool hitTriggers = true) =>
-        PlaySession.Current?.Scene is { } scene ? OverlapSphere(scene, position, radius, hits, null, layerMask, hitTriggers) : 0;
+        PlaySession.Current?.Scene is { } scene ? OverlapSphere(scene, position, radius, hits, layerMask, hitTriggers) : 0;
 
-    static int OverlapSphere(Scene scene, Vector3 position, float radius, Span<PhysicsHit> hits, List<PhysicsHit>? results,
-        int layerMask, bool hitTriggers)
+    /// <summary>Writes matches in scene order up to hits.Length. Unused slots are untouched.</summary>
+    // Preserve calls that passed an untyped default for the existing layer mask.
+    [OverloadResolutionPriority(-1)]
+    public static int OverlapSphere(Scene scene, Vector3 position, float radius, Span<PhysicsHit> hits,
+        int layerMask = -1, bool hitTriggers = true) =>
+        hits.IsEmpty ? 0 : CollectOverlaps(scene, new OverlapSphereRequest(position, radius, layerMask, hitTriggers), hits);
+
+    // Keep the original distance comparisons and inside-contact normals for
+    // sphere and box targets. Count-only queries skip constructing the hit.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static bool SphereOverlap(GameObject obj, ColliderComponent col, Vector3 position, float radius,
+        Vector3 center, Vector3 half, Quaternion rot, bool isSphere, bool store, out PhysicsHit hit)
     {
-        if (!(radius >= 0f) || results == null && hits.IsEmpty) return 0;
-        int count = 0;
-        foreach (var obj in scene.Objects)
+        hit = default;
+        if (isSphere)
         {
-            if (!MatchesQueryFilter(obj, layerMask)) continue;
-            foreach (var c in obj.Components)
+            var delta = position - center;
+            float d = delta.Length();
+            if (d > radius + half.X) return false;
+            if (store)
             {
-                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
-                ExtractColliderTransform(obj, col, out var center, out var half, out var rot, out bool isSphere);
-                PhysicsHit hit;
-                if (isSphere)
-                {
-                    var delta = position - center;
-                    float d = delta.Length();
-                    if (d > radius + half.X) continue;
-                    var n = d > 1e-6f ? delta / d : Vector3.UnitY;
-                    hit = new PhysicsHit(obj, col, null, center + n * MathF.Min(d, half.X), n, MathF.Max(0f, d - half.X), PhysicsBodyHandle.Invalid);
-                }
-                else
-                {
-                    var local = Vector3.Transform(position - center, Quaternion.Conjugate(rot));
-                    var closestLocal = Vector3.Clamp(local, -half, half);
-                    var diff = local - closestLocal;
-                    float d = diff.Length();
-                    if (d > radius) continue;
-                    var n = d > 1e-6f ? Vector3.Transform(diff / d, rot) : Vector3.UnitY;
-                    hit = new PhysicsHit(obj, col, null, center + Vector3.Transform(closestLocal, rot), n, d, PhysicsBodyHandle.Invalid);
-                }
-                if (results != null) results.Add(hit);
-                else hits[count] = hit;
-                count++;
-                if (results == null && count == hits.Length) return count;
+                var n = d > 1e-6f ? delta / d : Vector3.UnitY;
+                hit = new PhysicsHit(obj, col, null, center + n * MathF.Min(d, half.X), n, MathF.Max(0f, d - half.X), PhysicsBodyHandle.Invalid);
             }
         }
-        return count;
+        else
+        {
+            var local = Vector3.Transform(position - center, Quaternion.Conjugate(rot));
+            var closestLocal = Vector3.Clamp(local, -half, half);
+            var diff = local - closestLocal;
+            float d = diff.Length();
+            if (d > radius) return false;
+            if (store)
+            {
+                var n = d > 1e-6f ? Vector3.Transform(diff / d, rot) : Vector3.UnitY;
+                hit = new PhysicsHit(obj, col, null, center + Vector3.Transform(closestLocal, rot), n, d, PhysicsBodyHandle.Invalid);
+            }
+        }
+        return true;
     }
 
     public static PhysicsHit[] OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion orientation,
@@ -354,35 +365,64 @@ public sealed partial class Physics
     public static PhysicsHit[] OverlapBox(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation,
         int layerMask = -1, bool hitTriggers = true)
     {
-        var queryHalf = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
-        var queryRot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
         var results = new List<PhysicsHit>();
+        CollectOverlaps(scene, new OverlapBoxRequest(center, halfExtents, orientation, layerMask, hitTriggers), default, results);
+        return results.ToArray();
+    }
+
+    /// <summary>Writes matches in scene order up to hits.Length. Returns the number written.</summary>
+    public static int OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion orientation, Span<PhysicsHit> hits,
+        int layerMask = -1, bool hitTriggers = true) =>
+        PlaySession.Current?.Scene is { } scene ? OverlapBox(scene, center, halfExtents, orientation, hits, layerMask, hitTriggers) : 0;
+
+    /// <summary>Writes matches in scene order up to hits.Length. Unused slots are untouched.</summary>
+    public static int OverlapBox(Scene scene, Vector3 center, Vector3 halfExtents, Quaternion orientation,
+        Span<PhysicsHit> hits, int layerMask = -1, bool hitTriggers = true) =>
+        hits.IsEmpty ? 0 : CollectOverlaps(scene, new OverlapBoxRequest(center, halfExtents, orientation, layerMask, hitTriggers), hits);
+
+    static PhysicsHit BoxOverlapHit(GameObject obj, ColliderComponent col, Vector3 center, Vector3 targetCenter)
+    {
+        var delta = targetCenter - center;
+        float d = delta.Length();
+        var n = d > 1e-6f ? delta / d : Vector3.UnitY;
+        return new PhysicsHit(obj, col, null, targetCenter, n, d, PhysicsBodyHandle.Invalid);
+    }
+
+    static int CollectOverlaps<T>(Scene scene, in T query, Span<PhysicsHit> hits,
+        List<PhysicsHit>? results = null, bool countAll = false) where T : struct, ISceneOverlap
+    {
+        if (T.IsSphere && !(query.Radius >= 0f)) return 0;
+        var box = T.IsSphere ? default : new QueryBox(query.HalfExtents, query.Orientation);
+        int count = 0;
         foreach (var obj in scene.Objects)
         {
-            if (!MatchesQueryFilter(obj, layerMask)) continue;
+            if (!MatchesQueryFilter(obj, query.LayerMask) || InIgnoredHierarchy(obj, query.Ignore)) continue;
             foreach (var c in obj.Components)
             {
-                if (c is not ColliderComponent { Enabled: true } col || (!hitTriggers && col.Trigger)) continue;
+                if (c is not ColliderComponent { Enabled: true } col || (!query.HitTriggers && col.Trigger)) continue;
                 ExtractColliderTransform(obj, col, out var targetCenter, out var targetHalf, out var targetRot, out bool isSphere);
-                bool overlaps;
-                if (isSphere)
+                bool store = results != null || count < hits.Length;
+                PhysicsHit hit;
+                if (T.IsSphere)
                 {
-                    var local = Vector3.Transform(targetCenter - center, Quaternion.Conjugate(queryRot));
-                    var closest = Vector3.Clamp(local, -queryHalf, queryHalf);
-                    overlaps = (local - closest).LengthSquared() <= targetHalf.X * targetHalf.X;
+                    if (!SphereOverlap(obj, col, query.Center, query.Radius, targetCenter, targetHalf, targetRot, isSphere, store, out hit))
+                        continue;
                 }
                 else
                 {
-                    overlaps = BepuWorld.ObbIntersectsObb(center, queryHalf, queryRot, targetCenter, targetHalf, targetRot);
+                    if (!box.Overlaps(query.Center, targetCenter, targetHalf, targetRot, isSphere)) continue;
+                    hit = store ? BoxOverlapHit(obj, col, query.Center, targetCenter) : default;
                 }
-                if (!overlaps) continue;
-                var delta = targetCenter - center;
-                float d = delta.Length();
-                var n = d > 1e-6f ? delta / d : Vector3.UnitY;
-                results.Add(new PhysicsHit(obj, col, null, targetCenter, n, d, PhysicsBodyHandle.Invalid));
+                if (store)
+                {
+                    if (results != null) results.Add(hit);
+                    else hits[count] = hit;
+                }
+                count++;
+                if (!countAll && results == null && count == hits.Length) return count;
             }
         }
-        return results.ToArray();
+        return count;
     }
 
     /// <summary>Builds a standalone BepuPhysics 3D simulation populated from all active colliders in a scene.</summary>

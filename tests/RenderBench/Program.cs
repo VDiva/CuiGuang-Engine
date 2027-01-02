@@ -6,7 +6,13 @@ using CuiGuang.Rendering;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is ["--native-fps", ..]) { NativeFrameBench.Run(args); return; }
+if (args is ["--window-output"]) { WindowOutputChecks.Run(); return; }
+if (args is ["--mesh-overlay"]) { MeshOverlayChecks.Run(); return; }
 if (args is ["--thin-lines"]) { ThinLineChecks.Run(); return; }
+if (args is ["--shape-motion"]) { ShapeMotionChecks.Run(); return; }
+if (args is ["--surface-light"]) { SurfaceLightChecks.Run(); return; }
+if (args is ["--radiance"]) { RadianceChecks.Run(); return; }
+if (args is ["--smoke"]) { SmokeChecks.Run(); return; }
 if (args.Contains("--quality")) { RenderQualityChecks.Run(); return; }
 if (args.Contains("--instances")) { InstanceChecks.Run(); return; }
 if (args.Contains("--all-quality"))
@@ -17,6 +23,7 @@ if (args.Contains("--all-quality"))
     PostQualityChecks.Run();
     ThinLineChecks.Run();
     LightQualityChecks.Run();
+    SurfaceLightChecks.Run();
     VisualComponentsChecks.Run();
     PipelineChecks.Run();
     return;
@@ -62,6 +69,8 @@ if (args.Contains("--water"))
     WaterChecks.Run();
     return;
 }
+if (args is ["--water-surface"]) { WaterSurfaceChecks.Run(); return; }
+if (args is ["--rain-film"]) { RainFilmChecks.Run(); return; }
 if (args.Contains("--gi"))
 {
     IndirectLightChecks.Run();

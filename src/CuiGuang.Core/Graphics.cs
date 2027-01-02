@@ -68,7 +68,13 @@ public sealed record TextureMap
 }
 
 /// <summary>Auto keeps authored tint fades and the default 0.5 texture cutout.</summary>
-public enum MaterialAlphaMode { Auto, Opaque, Mask, Blend }
+public enum MaterialAlphaMode
+{
+    Auto, Opaque, Mask, Blend,
+    /// <summary>Display-referred, unlit mesh. World XY spans (0,0) top left to (1,1) bottom right.
+    /// Composited in scene order at output resolution, outside lighting and temporal history.</summary>
+    Overlay
+}
 
 /// <summary>Legacy mesh material kinds 0–7 map to these models. A slot can override the mesh.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<SurfaceModel>))]

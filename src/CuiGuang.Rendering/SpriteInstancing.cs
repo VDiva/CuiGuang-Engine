@@ -15,20 +15,67 @@ public sealed partial class Renderer
         ReferenceEquals(draw.Mesh.Source, SpriteRendererComponent.UnitQuad) &&
         draw.Graph == null && draw.SecondaryUV == null && draw.Data.Motion == Vector4.Zero;
 
-    private static BatchKey TransparentKey(in DrawCommand draw, bool sprite)
+    private BatchKey SpriteKey(in DrawCommand draw)
     {
-        var key = KeyFor(draw);
-        // Preserve every other boundary, including mask order and normal maps.
-        return sprite ? key with { Uv = default } : key;
+        var swell = draw.Data.Swell;
+        // VSSpriteBatch reads the lighting mode from each instance.
+        swell.Y = 0;
+        if (_spriteMaskCount == 0) return KeyFor(draw, default, default, swell);
+
+        // shadeSprite uses the order only to decide which masks to apply.
+        // Compare that set for adjacent commands, leaving the actual order
+        // intact in the first command sent to the shader. UV and RGBA are
+        // both per-instance inputs to VSSpriteBatch.
+        int masks = 0;
+        for (int i = 0; i < _spriteMaskCount; ++i)
+        {
+            var range = _spriteMaskRanges[i];
+            if (swell.X >= range.X && swell.X <= range.Y) masks |= 1 << i;
+        }
+        swell.X = masks;
+        return KeyFor(draw, default, default, swell);
+    }
+
+    // Each length describes one draw in transparent order. Single draws use
+    // the ordinary vertex shader and take no space in the instance buffer.
+    // Never look past a non-sprite: it may overwrite the same dynamic buffer.
+    private ushort[] _spriteRuns = [];
+    private int PrepareSpritePage(ReadOnlySpan<DrawCommand> draws)
+    {
+        if (_spriteRuns.Length < Math.Min(draws.Length, BatchSize))
+            _spriteRuns = new ushort[Math.Min(_transparent.Capacity, BatchSize)];
+        int head = 0, runs = 0, used = 0;
+        while (head < draws.Length && runs < BatchSize && used < BatchSize && IsAtlasSprite(draws[head]))
+        {
+            var key = SpriteKey(draws[head]);
+            int count = 1;
+            while (count < BatchSize && head + count < draws.Length)
+            {
+                ref readonly var next = ref draws[head + count];
+                if (!IsAtlasSprite(next) || SpriteKey(next) != key) break;
+                ++count;
+            }
+            // Start the next page before this run rather than splitting a draw.
+            if (count > 1)
+            {
+                if (used + count > BatchSize) break;
+                used += count;
+            }
+            _spriteRuns[runs++] = (ushort)count;
+            head += count;
+        }
+        if (used > 0) UploadConsecutiveInstances(draws, used, _spriteRuns.AsSpan(0, runs));
+        return head;
     }
 
     private ID3D11VertexShader SpriteBatchShader() => _spriteBatchVS ??=
         Own(_device.CreateVertexShader(ShaderLibrary.Get("SpriteBatch","VSSpriteBatch",profile).Span));
 
-    // The vertex shader transforms normals as directions (w=0). Only this
-    // shader reads the unused fourth row as two UV scales and two offsets.
-    private static void PackSpriteUV(ref Matrix4x4 normal, Vector4 uv)
+    // Only the upper 3x3 contributes to transformed normals. Keep these
+    // spare entries in sync with VSSpriteBatch, without growing Pose.
+    private static void PackSpriteData(ref Matrix4x4 normal, Vector4 uv, float lightingMode)
     {
+        normal.M14 = lightingMode;
         normal.M41 = uv.X;
         normal.M42 = uv.Y;
         normal.M43 = uv.Z;

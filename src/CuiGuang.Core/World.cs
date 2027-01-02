@@ -47,38 +47,48 @@ public static class World
     public static GameObject? FindMainCamera(Scene scene)
     {
         if (scene.CapturedView is { } view) return view.Camera;
-        var scenes = ActiveScenes(scene);
-        GameObject? fallback = null;
-        var camera = FindCamera(scene, scenes?.Active, ref fallback);
-        if (camera == null && scenes != null) camera = FindCamera(scene, scenes.Persistent, ref fallback);
-        // Preserve a view for editing an entirely disabled camera rig.
-        return camera ?? fallback;
+        return FindCamera(scene, ActiveScenes(scene));
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    static GameObject? FindCamera(Scene scene, SceneSession.Loaded? owner, ref GameObject? fallback)
+    struct CameraChoice
     {
-        GameObject? primary = null, secondary = null, legacy = null;
-        float best = float.NegativeInfinity, other = float.NegativeInfinity;
-        foreach (var obj in scene.Objects)
+        GameObject? primary, secondary, legacy;
+        float best, other;
+        public GameObject? Fallback;
+        public readonly GameObject? Active => primary ?? legacy ?? secondary;
+
+        public void Consider(GameObject obj, CameraComponent? cam)
         {
-            if (obj.Source != Camera && obj.Components.Count == 0) continue;
-            // A disabled first camera still supplies the editor fallback.
-            CameraComponent? cam = null;
-            foreach (var component in obj.Components)
-                if (component is CameraComponent lens) { cam = lens; break; }
-            if (cam == null && obj.Source != Camera) continue;
-            if (owner != null && owner.Host.Owner(obj) != owner) continue;
-            fallback ??= obj;
-            if (!obj.ActiveInHierarchy) continue;
+            Fallback ??= obj;
+            if (!obj.ActiveInHierarchy) return;
             if (cam is { Enabled: true })
             {
-                if (cam.IsMain && cam.Depth >= best) { primary = obj; best = cam.Depth; }
-                if (!cam.IsMain && cam.Depth >= other) { secondary = obj; other = cam.Depth; }
+                if (cam.IsMain && (primary == null || cam.Depth >= best))
+                { primary = obj; best = cam.Depth; }
+                if (!cam.IsMain && (secondary == null || cam.Depth >= other))
+                { secondary = obj; other = cam.Depth; }
             }
             else if (cam == null) legacy ??= obj;
         }
-        return primary ?? legacy ?? secondary;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    static GameObject? FindCamera(Scene scene, SceneSession? scenes)
+    {
+        // Classify only camera candidates. A level without a camera used to
+        // scan every component again looking for a persistent camera.
+        CameraChoice level = default, persistent = default;
+        foreach (var obj in CollectionsMarshal.AsSpan(scene.Objects))
+        {
+            CameraComponent? cam = null;
+            foreach (var component in CollectionsMarshal.AsSpan(obj.Components))
+                if (component is CameraComponent lens) { cam = lens; break; }
+            if (cam == null && obj.Source != Camera) continue;
+            var owner = scenes?.Owner(obj);
+            if (scenes == null || owner == scenes.Active) level.Consider(obj, cam);
+            else if (owner == scenes.Persistent) persistent.Consider(obj, cam);
+        }
+        return level.Active ?? persistent.Active ?? level.Fallback ?? persistent.Fallback;
     }
 
     public static GameObject? FindPrimaryLight(Scene scene)

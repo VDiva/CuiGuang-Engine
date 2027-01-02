@@ -20,7 +20,7 @@ struct MotionVertex
     float4 Previous : TEXCOORD1;
 };
 
-MotionVertex VSMotion(float3 vertex : POSITION, uint id : SV_InstanceID)
+MotionVertex motionPair(float3 vertex, float3 previous, uint id)
 {
     MotionInstance instance = Poses[id];
     MotionVertex v;
@@ -29,8 +29,50 @@ MotionVertex VSMotion(float3 vertex : POSITION, uint id : SV_InstanceID)
     float4 world = mul(float4(vertex,1),instance.World);
     v.Position = mul(world,CurrentVP);
     v.Current = v.Position;
-    v.Previous = mul(mul(float4(vertex,1),instance.PreviousWorld),LastVP)*instance.HasHistory.x;
+    v.Previous = mul(mul(float4(previous,1),instance.PreviousWorld),LastVP)*instance.HasHistory.x;
     return v;
+}
+
+MotionVertex VSMotion(float3 vertex : POSITION, uint id : SV_InstanceID)
+{
+    return motionPair(vertex,vertex,id);
+}
+
+MotionVertex VSMotionDeformed(float3 vertex : POSITION, float3 previous : TEXCOORD0, uint id : SV_InstanceID)
+{
+    return motionPair(vertex,previous,id);
+}
+
+struct Influence { uint4 joints; float4 weights; };
+struct Bone { row_major float4x4 transform; };
+StructuredBuffer<Influence> Influences : register(t12);
+StructuredBuffer<Bone> Palette : register(t13);
+StructuredBuffer<Bone> PreviousBones : register(t14);
+
+MotionVertex VSMotionSkin(float3 vertex : POSITION, uint index : SV_VertexID, uint id : SV_InstanceID)
+{
+    // Preserve the same multiplication order as skinVertex for depth equality.
+    Influence inf = Influences[index];
+    uint first = inf.joints.x & 0x7fffffffu;
+    float4x4 now = Palette[first].transform * inf.weights.x;
+    float4x4 old = PreviousBones[first].transform * inf.weights.x;
+    [unroll] for (int i=1;i<4;i++) if (inf.weights[i]>0)
+    {
+        now += Palette[inf.joints[i]].transform * inf.weights[i];
+        old += PreviousBones[inf.joints[i]].transform * inf.weights[i];
+    }
+    [branch] if ((inf.joints.x & 0x80000000u) != 0)
+    {
+        uint count,stride;
+        Influences.GetDimensions(count,stride);
+        Influence extra=Influences[index+count/2];
+        [unroll] for(int j=0;j<4;j++) if(extra.weights[j]>0)
+        {
+            now += Palette[extra.joints[j]].transform * extra.weights[j];
+            old += PreviousBones[extra.joints[j]].transform * extra.weights[j];
+        }
+    }
+    return motionPair(mul(float4(vertex,1),now).xyz,mul(float4(vertex,1),old).xyz,id);
 }
 
 float4 PSMotion(MotionVertex v) : SV_TARGET

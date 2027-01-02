@@ -1,5 +1,6 @@
 using CuiGuang.Core;
 using CuiGuang.Rendering;
+using CuiGuang.Runtime;
 
 namespace CuiGuang.StudioBridge;
 
@@ -21,7 +22,17 @@ internal sealed partial class StudioDocument
         int cursor;
         bool changed;
 
-        public void Begin() { cursor=0; changed=false; }
+        public readonly Dictionary<string,string> Aliases = new(StringComparer.OrdinalIgnoreCase);
+
+        public void Begin(Renderer.AtlasStats[] stats)
+        {
+            cursor=0;
+            changed=false;
+            Aliases.Clear();
+            foreach (var s in stats)
+                if (s.Aliases != null)
+                    foreach (var alias in s.Aliases) Aliases[alias] = s.Address;
+        }
         public void Visit(int id,string name)
         {
             if(cursor==uses.Count) { uses.Add((id,name)); changed=true; }
@@ -124,15 +135,45 @@ internal sealed partial class StudioDocument
                 }));
         }
         if(section is not ("textures" or "references")) throw new InvalidOperationException("未知诊断类别。");
+        // Atlas stats use forward slashes. Keep a script's original path intact
+        // while grouping its references under the same key as the renderer.
         // Include inactive owners and assets that have not yet entered the view.
         var catalog = section=="textures" ? textures ??= new() : null;
-        catalog?.Begin();
+        catalog?.Begin(stats);
+        // Reference requests follow a texture page and carry no renderer stats.
+        // Use that page's binding, then resolve never-rendered owners lazily.
+        AssetIndex? index = null;
+        Dictionary<string,string>? extra = null;
+        string Resolve(string raw)
+        {
+            var name = raw.Replace('\\','/');
+            if (name.StartsWith(AssetIndex.Prefix,StringComparison.OrdinalIgnoreCase) && Path.HasExtension(name))
+                return name;
+            if (textures != null && textures.Aliases.TryGetValue(name,out var path)) return path;
+            if (string.IsNullOrWhiteSpace(ProjectRoot)) return name;
+            extra ??= new(StringComparer.OrdinalIgnoreCase);
+            if (extra.TryGetValue(name,out var cached)) return cached;
+            try
+            {
+                index ??= Resources.CurrentIndex is {} shared &&
+                    string.Equals(shared.Root,ProjectRoot,StringComparison.OrdinalIgnoreCase)
+                    ? shared : new AssetIndex(ProjectRoot);
+                return extra[name] = index.Find(typeof(byte[]),name)?.Relative ?? name;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+                or InvalidOperationException or InvalidDataException or OperationCanceledException)
+            {
+                return extra[name] = name;
+            }
+        }
+        if (address != null) address=Resolve(address);
         List<int> matches=[];
         for(int i=0;i<scene.Objects.Count;i++)
         {
             void Add(string? name)
             {
                 if(string.IsNullOrWhiteSpace(name)) return;
+                name=Resolve(name);
                 if(catalog!=null) catalog.Visit(i,name);
                 else if((matches.Count==0 || matches[^1]!=i) && string.Equals(address,name,StringComparison.OrdinalIgnoreCase))
                     matches.Add(i);

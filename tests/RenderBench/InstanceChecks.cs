@@ -40,7 +40,7 @@ internal static class InstanceChecks
             gpu.EnableGpuProfiling = true;
             if (!gpu.Render(scene, view).SequenceEqual(reference) ||
                 gpu.RenderStats is not { InstanceUploads: 0, InstanceUploadBytes: 0, StaticInstanceReuses: 4096,
-                                         SceneSyncMs: > 0, VisibilityMs: > 0, SortMs: 0, StaticViewReused: true, InstanceUploadMs: > 0 })
+                                         SceneSyncMs: > 0, VisibilityMs: > 0, SortMs: 0, StaticViewReused: true, InstanceUploadMs: 0 })
                 throw new InvalidOperationException($"Static page replay: {gpu.RenderStats}");
             var replay = gpu.RenderStats;
             var moved = scene.Objects[20];
@@ -122,9 +122,53 @@ internal static class InstanceChecks
             CheckPoseAndShadowCulling(gpu, view);
             CheckShadowGroups(gpu, view with { Shadows = true });
             CheckPageBoundaries(gpu, view);
+            CheckSparseUploads(gpu, view);
             CheckStaticView(gpu, view with { Shadows = true });
             Console.WriteLine($"PASS opaque instance order, overrides and batch split, {gpu.DeviceName}");
         }
+    }
+
+    private static void CheckSparseUploads(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent { FogDensity = 0, Bloom = 0, Instancing = true });
+        var mesh = World.Primitive("立方体");
+        mesh.Scale = new(.15f);
+        var actors = new GameObject[4096];
+        // Give every pose a distinct depth so scene slots remain adjacent in the sorted page.
+        for (int i = 0; i < actors.Length; i++)
+        {
+            scene.AddObject(actors[i] = mesh.Clone());
+            actors[i].Position = new(0, 0, i / 4096f);
+        }
+        var baseline = gpu.Render(scene, view).ToArray();
+        void Change(int[] slots, int calls, int uploaded)
+        {
+            for (int i = 0; i < slots.Length; i++)
+                actors[slots[i]].Position = new(-1.4f + i * .4f, .5f, slots[i] / 4096f);
+            var image = gpu.Render(scene, view).ToArray();
+            var stats = gpu.RenderStats;
+            if (stats.InstanceUploads != calls || stats.InstanceUploadBytes != 144 * uploaded ||
+                stats.StaticInstanceReuses != 4096 - uploaded || image.SequenceEqual(baseline))
+                throw new InvalidOperationException($"Unexpected sparse upload: {stats}");
+            if (!gpu.Render(scene, view).SequenceEqual(image) || gpu.RenderStats.InstanceUploads != 0)
+                throw new InvalidOperationException("Sparse instance replay lost a range");
+            foreach (int slot in slots) actors[slot].Position = new(0, 0, slot / 4096f);
+            if (!gpu.Render(scene, view).SequenceEqual(baseline) || gpu.RenderStats.InstanceUploads != calls ||
+                gpu.RenderStats.InstanceUploadBytes != uploaded * 144)
+                throw new InvalidOperationException("Sparse instance reset lost a range");
+            Console.WriteLine($"Sparse page {slots.Length} poses, {calls} transfers, {stats.InstanceUploadBytes} bytes");
+        }
+        Change([0,4095], 2, 2);
+        Change([10,11,15], 1, 6);
+        Change([0,150,600,1400,4095], 4, 154);
+        actors[0].Position = new(-1, .4f, 0);
+        actors[^1].Position = new(1, -.4f, 4095 / 4096f);
+        var expected = gpu.Render(scene, view).ToArray();
+        env.Instancing = false;
+        scene.Objects.RemoveRange(3, actors.Length - 3);
+        if (!gpu.Render(scene, view).SequenceEqual(expected))
+            throw new InvalidOperationException("Sparse update differs from independent draws");
     }
 
     private static void CheckStaticView(Renderer gpu, RenderFrame view)
@@ -159,11 +203,58 @@ internal static class InstanceChecks
             env.Instancing = true;
         }
         Prime();
+        var origin = obj.Position;
+        var scale = obj.Scale;
+        void Move(int step)
+        {
+            obj.Position = step == 1 ? new(250, 0, 0) : origin + new Vector3(.12f * step, 0, .03f * step);
+            obj.Scale = step switch { 3 => -scale, 4 => Vector3.Zero, _ => scale };
+            obj.LocalRotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, .2f * step);
+        }
+        var frames = new byte[6][];
+        for (int i = 0; i < frames.Length; i++)
+        {
+            Move(i + 1);
+            frames[i] = gpu.Render(scene, view).ToArray();
+            if (gpu.RenderStats.StaticViewReused)
+                throw new InvalidOperationException($"Static view reused after move {i + 1}");
+        }
+        env.Instancing = false;
+        for (int i = 0; i < frames.Length; i++)
+        {
+            Move(i + 1);
+            if (!gpu.Render(scene, view).SequenceEqual(frames[i]))
+                throw new InvalidOperationException($"Moving instance disagreed with individual draws at {i + 1}");
+        }
+        env.Instancing = true;
+        Move(0);
+        Prime();
         obj.Tint = new(1,.2f,.1f,1);
         Invalidate("tint");
         Prime();
         renderer.CastShadows = false;
         Invalidate("shadow toggle");
+        Prime();
+        var plain = scene.Objects[73];
+        plain.Components.Add(new MeshRendererComponent { CastShadows = false });
+        Invalidate("plain mesh gained renderer");
+        Prime();
+        plain.Components.Clear();
+        Invalidate("plain mesh lost renderer");
+        Prime();
+        var parent = new GameObject("Static parent");
+        scene.AddObject(parent);
+        if (!scene.Reparent(obj, parent, false)) throw new InvalidOperationException("Cannot set static parent.");
+        Prime();
+        parent.Position = new(.05f, .12f, 0);
+        _ = obj.World;
+        Invalidate("parent moved before world read");
+        Prime();
+        view = view with { Selection = [parent] };
+        Invalidate("parent selection");
+        Prime();
+        view = view with { Selection = null };
+        Invalidate("deselection");
         Prime();
         view = view with { Selected = obj };
         Invalidate("selection");

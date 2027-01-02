@@ -79,6 +79,15 @@ public sealed partial class Physics
             return found;
         }
 
+        hits[..requests.Length].Clear();
+        return TraverseCasts(scene, requests, hits);
+    }
+
+    // In all-hits mode the caller finishes sorting and counts the output.
+    // Otherwise keep only the nearest contact and return the number of hits.
+    static int TraverseCasts<T>(Scene scene, ReadOnlySpan<T> requests, Span<PhysicsHit> hits,
+        Span<RayHits> all = default, int capacity = 0) where T : struct, ISceneCast
+    {
         // Index the rays, not the colliders. This keeps memory proportional to
         // the batch and preserves scene/component order even for exact ties.
         var rays = ArrayPool<BatchRay>.Shared.Rent(requests.Length);
@@ -86,11 +95,13 @@ public sealed partial class Physics
         // binary tree fits in one node per request.
         var nodes = ArrayPool<RayNode>.Shared.Rent(requests.Length);
         // Indexed by original request slot, independent of tree partitioning.
-        var boxes = T.Kind == SceneCastKind.Box ? ArrayPool<SweepBox>.Shared.Rent(requests.Length) : null;
+        var boxes = T.Kind == SceneCastKind.Box ? ArrayPool<QueryBox>.Shared.Rent(requests.Length) : null;
         try
         {
-            hits[..requests.Length].Clear();
-            int count = 0;
+            int count = 0, finiteCount = 0;
+            float reach = 0, shortest = float.PositiveInfinity;
+            Vector3 anchor = default, axis = default;
+            float spreadSquared = 0, lateral = 0;
             for (int i = 0; i < requests.Length; i++)
             {
                 ref readonly var q = ref requests[i];
@@ -102,24 +113,87 @@ public sealed partial class Physics
                 if (T.Kind == SceneCastKind.Sphere) area = area.ExpandedForSweep(q.Radius);
                 if (T.Kind == SceneCastKind.Box)
                 {
-                    var box = boxes![i] = new SweepBox(q.HalfExtents, q.Orientation);
+                    var box = boxes![i] = new QueryBox(q.HalfExtents, q.Orientation);
                     area = area.ExpandedForBox(box);
                 }
-                rays[count++] = new(i, dir, q.MaxDistance, area);
+                // Keep the bounded prefix contiguous so one infinite request
+                // cannot disable distance rejection for the rest of the batch.
+                // BoxCast uses only the existing projected box test.
+                float distance = q.MaxDistance + q.Radius;
+                int index = count++;
+                if (T.Kind != SceneCastKind.Box && distance <= 1e16f && q.Origin.LengthSquared() <= 1e32f)
+                {
+                    if (finiteCount == 0)
+                    {
+                        anchor = q.Origin;
+                        // Axis-aligned rays already have tight bounds.
+                        var d = Vector3.Abs(dir);
+                        if (MathF.Max(d.X, MathF.Max(d.Y, d.Z)) < .9999f) axis = dir;
+                    }
+                    else spreadSquared = MathF.Max(spreadSquared, Vector3.DistanceSquared(anchor, q.Origin));
+                    if (axis != default)
+                    {
+                        // Distance to the reference line grows by at most
+                        // |axis x direction| * travel. Include the projected
+                        // sweep and room for rounding over a long segment.
+                        float drift = (Vector3.Cross(axis, dir).Length() + .0001f) * q.MaxDistance;
+                        lateral = MathF.Max(lateral, drift + 1.733f * q.Radius);
+                    }
+                    reach = MathF.Max(reach, distance);
+                    shortest = MathF.Min(shortest, distance);
+                    if (finiteCount != index) rays[index] = rays[finiteCount];
+                    index = finiteCount++;
+                }
+                rays[index] = new(i, dir, q.MaxDistance, area, Reach: distance);
             }
             if (count == 0) return 0;
-            int end = BuildRayTree(rays, nodes, requests, 0, 0, count);
+            // Separate outliers without sorting the common uniform case.
+            // Each group owns a contiguous tree with at most one node per ray.
+            bool split = reach > MathF.Max(.001f, shortest) * 2;
+            if (split) rays.AsSpan(0, finiteCount).Sort(static (a,b) => a.Reach.CompareTo(b.Reach));
+            int end = 0, finiteEnd = 0, layers = 0, triggers = 0;
+            var bounds = rays[0].Area;
+            for (int start = 0; start < count;)
+            {
+                int limit = start < finiteCount ? finiteCount : count;
+                float groupReach = start < finiteCount ? reach : float.PositiveInfinity;
+                if (split && start < finiteCount)
+                {
+                    float max = MathF.Max(.001f, rays[start].Reach) * 2;
+                    limit = start + 1;
+                    while (limit < finiteCount && rays[limit].Reach <= max) limit++;
+                    groupReach = rays[limit-1].Reach;
+                }
+                int root = end;
+                end = BuildRayTree(rays, nodes, requests, root, start, limit);
+                // This is a node offset. The bounded prefix can contain
+                // multiple trees, with fewer nodes than input requests.
+                if (limit == finiteCount) finiteEnd = end;
+                nodes[root] = nodes[root] with { Reach = groupReach };
+                layers |= nodes[root].Layers;
+                triggers |= nodes[root].TriggerLayers;
+                bounds = bounds.Union(nodes[root].Area);
+                start = limit;
+            }
+            float spread = MathF.Sqrt(spreadSquared);
+            // Only the bounded rays contributed to axis, spread and lateral.
+            float width = axis != default && lateral + spread < reach
+                ? (spread + lateral) * 1.001f + .001f : 0;
+            var batch = new CastBounds(bounds, anchor, spread, finiteEnd, axis, width);
+            if (finiteCount == 0 && count > 1 && T.Kind != SceneCastKind.Box)
+                batch = ParallelBounds(batch, rays.AsSpan(0, count), requests);
             foreach (var obj in scene.Objects)
             {
-                if (!MatchesQueryFilter(obj, nodes[0].Layers)) continue;
+                if (!MatchesQueryFilter(obj, layers)) continue;
                 int layer = 1 << obj.Layer;
                 foreach (var component in obj.Components)
                 {
                     if (component is not ColliderComponent { Enabled: true } col ||
-                        (col.Trigger && (layer & nodes[0].TriggerLayers) == 0)) continue;
-                    TestCollider(obj, col, layer, nodes.AsSpan(0, end), rays, requests, hits, boxes);
+                        (col.Trigger && (layer & triggers) == 0)) continue;
+                    TestCollider(obj, col, layer, nodes.AsSpan(0, end), rays, requests, hits, boxes, all, capacity, in batch);
                 }
             }
+            if (!all.IsEmpty) return 0;
             int found = 0;
             for (int i = 0; i < count; i++)
             {
@@ -136,12 +210,12 @@ public sealed partial class Physics
             // All arrays contain only numbers, never GameObject references.
             ArrayPool<BatchRay>.Shared.Return(rays);
             ArrayPool<RayNode>.Shared.Return(nodes);
-            if (boxes != null) ArrayPool<SweepBox>.Shared.Return(boxes);
+            if (boxes != null) ArrayPool<QueryBox>.Shared.Return(boxes);
         }
     }
 
     static int BuildRayTree<T>(BatchRay[] items, RayNode[] tree, ReadOnlySpan<T> requests,
-        int nodeIndex, int start, int limit) where T : struct, ISceneCast
+        int nodeIndex, int start, int limit) where T : struct, ISceneQuery
     {
         var bounds = items[start].Area;
         int layers = 0, triggers = 0;
@@ -181,27 +255,175 @@ public sealed partial class Physics
         return next;
     }
 
+    // Infinite rays have no endpoint error bound. Only exactly parallel
+    // normalized directions (including reversals) allow a constant width.
+    // A single exceptional input leaves the entire group on its old path.
+    static CastBounds ParallelBounds<T>(CastBounds fallback, ReadOnlySpan<BatchRay> rays,
+        ReadOnlySpan<T> requests) where T : struct, ISceneCast
+    {
+        var anchor = requests[rays[0].Index].Origin;
+        var axis = rays[0].Direction;
+        if (MathF.Abs(axis.LengthSquared() - 1f) > 1e-5f) return fallback;
+        float spreadSquared = 0, radius = 0;
+        foreach (ref readonly var ray in rays)
+        {
+            ref readonly var q = ref requests[ray.Index];
+            if (!float.IsPositiveInfinity(q.MaxDistance) || !(q.Origin.LengthSquared() <= 1e24f) ||
+                !(q.Radius <= 1e12f) || (ray.Direction != axis && ray.Direction != -axis)) return fallback;
+            spreadSquared = MathF.Max(spreadSquared, Vector3.DistanceSquared(anchor, q.Origin));
+            radius = MathF.Max(radius, q.Radius);
+        }
+        float spread = MathF.Sqrt(spreadSquared);
+        return new(fallback.Area, anchor, spread, 0, axis, spread * 1.001f + 2f * radius + .001f);
+    }
+
+    readonly record struct CastBounds(RayArea Area, Vector3 Anchor, float Spread, int FiniteEnd,
+        Vector3 Axis, float Width)
+    {
+        // Use the infinite line, not a fitted hit point. A sphere of twice
+        // the padded half-extent covers all corners of the target cube.
+        public bool OutsideLine(Vector3 center, float extent)
+        {
+            float limit = Width + 2f * extent;
+            return Vector3.Cross(Axis, center - Anchor).LengthSquared() > limit * limit;
+        }
+
+        // Every origin is within Spread of Anchor. Retain at least D/4
+        // beyond the shape for cancellation in squared distances, where
+        // D bounds the distance from any origin to this target. In
+        // particular, never reject on an exact tangent or a tight AABB.
+        public bool OutsideParallel(Vector3 center, float radius) =>
+            center.LengthSquared() + radius * radius <= 1e24f &&
+            OutsideLine(center, 4f * radius + .125f * (Vector3.Distance(center, Anchor) + Spread));
+    }
+
     static void TestCollider<T>(GameObject obj, ColliderComponent col, int layer, ReadOnlySpan<RayNode> nodes,
-        Span<BatchRay> rays, ReadOnlySpan<T> requests, Span<PhysicsHit> hits, ReadOnlySpan<SweepBox> boxes)
+        Span<BatchRay> rays, ReadOnlySpan<T> requests, Span<PhysicsHit> hits, ReadOnlySpan<QueryBox> boxes,
+        Span<RayHits> all, int capacity, in CastBounds batch)
         where T : struct, ISceneCast
     {
         // Scene SphereCast expands the local box for *all* non-spherical
         // shapes, even at radius zero. Raycast uses actual mesh/curve tests.
-        bool simple = T.Kind != SceneCastKind.Ray || col.Shape == CollisionShape.Box;
+        bool simple = T.Kind != SceneCastKind.Ray || col.Shape is CollisionShape.Box or CollisionShape.Sphere;
+        bool axial = !simple && col.Shape is CollisionShape.Capsule or CollisionShape.Cylinder;
+        BepuPhysics.RigidPose pose = default;
+        BepuPhysics.Collidables.Capsule capsule = default;
+        BepuPhysics.Collidables.Cylinder cylinder = default;
         bool sphere = false;
         Vector3 center = default, half = default;
         Quaternion rotation = default;
         var area = RayArea.All;
-        // Mesh bounds need not match Size. Curved shapes can report
-        // grazing hits outside a float AABB. Keep their exact shape tests.
-        if (simple) ExtractColliderTransform(obj, col, out center, out half, out rotation, out sphere);
-        bool box = T.Kind == SceneCastKind.Box || (simple && !sphere);
-        if (box) area = RayArea.ForBox(center, half, rotation);
-        for (int n = 0; n < nodes.Length;)
+        // Mesh bounds need not match Size. Leave mesh queries unchanged.
+        if (simple || axial) ExtractColliderTransform(obj, col, out center, out half, out rotation, out sphere);
+        // Match RayHitShape even when the scaled parent matrix is sheared.
+        if (axial)
         {
+            pose = new(center, obj.WorldRotation);
+            if (col.Shape == CollisionShape.Cylinder) cylinder = RayCylinder(half);
+            else capsule = RayCapsule(half);
+        }
+        bool bounded = T.Kind == SceneCastKind.Box || (simple && !sphere);
+        float baseExtent = 0, clearance = 0;
+        int firstNode = 0, nextGroup = -1;
+        if (bounded)
+        {
+            area = RayArea.ForBox(center, half, rotation);
+            // Boxes use the same test for every group. Reject once, even
+            // when the request set contains infinite and finite distances.
+            if (!batch.Area.Overlaps(area)) return;
+            if (batch.Width > 0 && center.LengthSquared() + half.LengthSquared() <= 1e32f &&
+                MathF.Abs(rotation.LengthSquared() - 1f) <= 1e-5f)
+            {
+                if (batch.FiniteEnd == 0)
+                {
+                    if (batch.OutsideParallel(center, half.Length())) return;
+                }
+                else if (batch.OutsideLine(center, half.Length())) firstNode = batch.FiniteEnd;
+            }
+        }
+        else if ((sphere || axial) && float.IsFinite(nodes[0].Reach))
+        {
+            // Do not cull at a tight sphere AABB. Cancellation in b²-c can
+            // make a grazing ray hit outside it. Every node contains its ray
+            // origins. If the origin-center distance D exceeds 3*(r+travel),
+            // c >= 8D²/9 and |b| <= D for a unit direction. Even allowing
+            // 0.1% rounding error, a real forward root is > 0.59D, beyond
+            // travel. Bound magnitudes above to exclude overflow and add
+            // an absolute floor so this argument never relies on subnormals.
+            // For Bepu axial primitives use half length plus radius, including
+            // the minimum capsule shaft, and leave another full radius/step
+            // for local-space rotation, ray-origin shifting and end-cap tests.
+            float radius = !axial ? half.X : col.Shape == CollisionShape.Cylinder
+                ? cylinder.HalfLength + cylinder.Radius : capsule.HalfLength + capsule.Radius;
+            if (center.LengthSquared() + radius * radius <= 1e32f &&
+                (!axial || MathF.Abs(pose.Orientation.LengthSquared() - 1f) <= 1e-5f))
+            {
+                float factor = axial ? 4f : 3f;
+                nextGroup = nodes[0].Next;
+                var extent = new Vector3(factor * (nodes[0].Reach + radius) + .001f);
+                area = new(center - extent, center + extent);
+                bounded = true;
+                if (nextGroup == nodes.Length && !batch.Area.Overlaps(area)) return;
+                // The ray bounds already contain the entire segment. A long
+                // segment should not expand a small target by its full length
+                // on both transverse axes. D is bounded, by the triangle
+                // inequality, by the center-anchor distance plus start spread.
+                // Allow D/8 for grazing roots (the discriminant loses precision
+                // on the scale of sqrt(unit roundoff)*D), in addition to the
+                // original several radii. Retain the tighter travel cap on
+                // short rays and never apply this test to exceptional inputs.
+                baseExtent = factor * radius + .001f;
+                clearance = (Vector3.Distance(center, batch.Anchor) + batch.Spread) * .125f;
+                if (clearance < factor * nodes[0].Reach)
+                {
+                    extent = new Vector3(baseExtent + clearance);
+                    area = new(center - extent, center + extent);
+                    if (batch.FiniteEnd == nodes.Length && !batch.Area.Overlaps(area)) return;
+                }
+                if (batch.Width > 0 && batch.OutsideLine(center, baseExtent + clearance))
+                {
+                    // Infinite and exceptional rays still need the original
+                    // curve test. Do not pass a finite group's area to them.
+                    firstNode = batch.FiniteEnd;
+                    bounded = false;
+                    nextGroup = -1;
+                }
+            }
+        }
+        else if ((sphere || axial) && batch.Width > 0)
+        {
+            // No finite root. For Bepu, restrict the test to identity poses.
+            // A nearly parallel cylinder cap can divide by a subnormal Y
+            // and report an infinite hit. Keep that observable scalar result.
+            if (sphere)
+            {
+                if (batch.OutsideParallel(center, half.X)) return;
+            }
+            else if (pose.Orientation == Quaternion.Identity)
+            {
+                if (col.Shape == CollisionShape.Capsule)
+                {
+                    if (batch.OutsideParallel(center, capsule.HalfLength + capsule.Radius)) return;
+                }
+                else if ((batch.Axis.Y == 0f || MathF.Abs(batch.Axis.Y) >= 1e-4f) &&
+                    batch.OutsideParallel(center, cylinder.HalfLength + cylinder.Radius)) return;
+            }
+        }
+        for (int n = firstNode; n < nodes.Length;)
+        {
+            if (n == nextGroup)
+            {
+                nextGroup = nodes[n].Next;
+                float reach = nodes[n].Reach;
+                bounded = float.IsFinite(reach);
+                if (bounded)
+                {
+                    var extent = new Vector3(baseExtent + MathF.Min(clearance, (axial ? 4f : 3f) * reach));
+                    area = new(center - extent, center + extent);
+                }
+            }
             ref readonly var node = ref nodes[n++];
-            if ((layer & (col.Trigger ? node.TriggerLayers : node.Layers)) == 0 ||
-                (box && !node.Area.Overlaps(area)))
+            if (!node.Accepts(layer, col.Trigger) || (bounded && !node.Area.Overlaps(area)))
             {
                 n = node.Next;
                 continue;
@@ -211,7 +433,7 @@ public sealed partial class Physics
                 ref var ray = ref rays[i];
                 ref readonly var q = ref requests[ray.Index];
                 if ((q.LayerMask & layer) == 0 || (!q.HitTriggers && col.Trigger) ||
-                    (box && !ray.Area.Overlaps(area)) || InIgnoredHierarchy(obj, q.Ignore)) continue;
+                    (bounded && !ray.Area.Overlaps(area)) || InIgnoredHierarchy(obj, q.Ignore)) continue;
                 bool hit;
                 float t;
                 Vector3 normal;
@@ -219,20 +441,34 @@ public sealed partial class Physics
                     hit = boxes[ray.Index].Intersects(q.Origin, ray.Direction, center, half, rotation, sphere, out t, out normal);
                 else if (simple)
                     hit = RayHitCollider(q.Origin, ray.Direction, center, half, rotation, sphere, q.Radius, out t, out normal);
+                else if (axial)
+                    hit = col.Shape == CollisionShape.Cylinder
+                        ? cylinder.RayTest(pose, q.Origin, ray.Direction, out t, out normal)
+                        : capsule.RayTest(pose, q.Origin, ray.Direction, out t, out normal);
                 else
                     hit = RayHitShape(obj, col, q.Origin, ray.Direction, out t, out normal);
                 if (!hit || t > ray.Best) continue;
-                if (float.IsNaN(t)) ray.Retry = true;
-                ray.Best = t;
                 var point = q.Origin + ray.Direction * t;
                 if (T.Kind == SceneCastKind.Sphere) point -= normal * q.Radius;
-                hits[ray.Index] = new(obj, col, null, point, normal, t, PhysicsBodyHandle.Invalid);
+                var contact = new PhysicsHit(obj, col, null, point, normal, t, PhysicsBodyHandle.Invalid);
+                if (!all.IsEmpty)
+                {
+                    // Keep the original distance limit so later hits are included.
+                    all[ray.Index].Append(hits.Slice(ray.Index * capacity, capacity), contact);
+                    continue;
+                }
+                if (float.IsNaN(t)) ray.Retry = true;
+                ray.Best = t;
+                hits[ray.Index] = contact;
             }
         }
     }
 
-    readonly record struct RayNode(RayArea Area, int Layers, int TriggerLayers, int Start, int End, int Next);
-    record struct BatchRay(int Index, Vector3 Direction, float Best, RayArea Area, bool Retry = false);
+    readonly record struct RayNode(RayArea Area, int Layers, int TriggerLayers, int Start, int End, int Next, float Reach = 0)
+    {
+        public bool Accepts(int layer, bool trigger) => (layer & (trigger ? TriggerLayers : Layers)) != 0;
+    }
+    record struct BatchRay(int Index, Vector3 Direction, float Best, RayArea Area, bool Retry = false, float Reach = 0);
 
     readonly record struct RayArea(Vector3 Min, Vector3 Max)
     {
@@ -245,7 +481,7 @@ public sealed partial class Physics
             var margin = new Vector3(1.733f * radius);
             return new(Min - margin, Max + margin);
         }
-        public RayArea ExpandedForBox(in SweepBox box)
+        public RayArea ExpandedForBox(in QueryBox box)
         {
             // Every projected half-extent is bounded by the query's half
             // diagonal. The target basis may then rotate that local box again.

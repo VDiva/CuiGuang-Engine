@@ -30,9 +30,11 @@ internal sealed partial class WaterPatch
     readonly Vector2[] wall = new Vector2[Count];
     readonly Vector2[] transport = new Vector2[Count];
     readonly float[] impact = new float[Count];
+    readonly float[] damping = new float[Count];
     readonly float[] height = new float[Count], speed = new float[Count];
     float[] foam = new float[Count], nextFoam = new float[Count];
     internal readonly Vector4[] Samples = new Vector4[Count];
+    internal int SampleVersion { get; private set; } = 1;
     internal Vector2 Origin { get; private set; }
     Matrix4x4 transform;
     Mesh? ribbon;
@@ -167,6 +169,39 @@ internal sealed partial class WaterPatch
         }
     }
 
+    // Sub-cell props can be much narrower than the water grid. Deposit a
+    // smooth dipole, pushing the water ahead up and pulling the wake down.
+    // Only velocity relative to the water creates drag on the free surface.
+    bool FloatWakes(float dt)
+    {
+        bool active=false;
+        foreach (var prop in obstacles.Floaters)
+        {
+            var motion=prop.Velocity;
+            float speedSquared=motion.LengthSquared();
+            if (!float.IsFinite(speedSquared) || speedSquared<.0001f) continue;
+            var pos=(XZ(prop.Position)-Origin)/Cell;
+            float r=Math.Clamp(1+prop.Radius/Cell,1.75f,8);
+            if (pos.X<2 || pos.Y<2 || pos.X>Size-3 || pos.Y>Size-3) continue;
+            // Scale down the displaced volume of props smaller than one cell.
+            float strength=prop.Wake*Math.Min(dt,.1f)*Math.Min(1,prop.Radius/Cell)*4.5f;
+            var push=motion/MathF.Sqrt(1+speedSquared);
+            for (int z=Math.Max(1,(int)(pos.Y-r));z<=Math.Min(Size-2,pos.Y+r);z++)
+            for (int x=Math.Max(1,(int)(pos.X-r));x<=Math.Min(Size-2,pos.X+r);x++)
+            {
+                int i=z*Size+x;
+                if (solid[i]!=0 || float.IsNaN(levels[i])) continue;
+                Vector2 d=(new Vector2(x,z)-pos)/r;
+                float w=1-d.LengthSquared();
+                if (w<=0) continue;
+                var impulse=strength*w*w*(3*Vector2.Dot(XZ(push),d)-push.Y);
+                speed[i]=Math.Clamp(speed[i]+impulse,-1.75f,2.8f);
+                active=true;
+            }
+        }
+        return active;
+    }
+
     void MeasureWalls(float flow,Vector2 wave,float swell)
     {
         fronts.Clear();
@@ -189,8 +224,12 @@ internal sealed partial class WaterPatch
         {
             if(i%Size<Size-1)Relax(i,i+1);
             if(i<Count-Size)Relax(i,i+Size);
-            impact[i]=0;wall[i]=default;transport[i]=default;
+            impact[i]=0;wall[i]=default;transport[i]=default;damping[i]=0;
             if (solid[i]!=0 || float.IsNaN(levels[i])) continue;
+            // Edge damping and dry cells only change with a domain or mask update.
+            int x=i%Size,z=i/Size;
+            int edge=Math.Min(Math.Min(x,Size-1-x),Math.Min(z,Size-1-z));
+            damping[i]=Math.Min(1,.85f+.016f*edge);
             var velocity=current[i]*flow;
             int j=nearest[i];
             if(j>=0)
@@ -251,13 +290,17 @@ internal sealed partial class WaterPatch
             float advected=(foam[i]*(1-ax)+across*ax)*(1-az)+(along*(1-ax)+corner*ax)*az;
             nextFoam[i]=Math.Max(.983f*advected,Math.Min(1,drive*.54f+.25f*Math.Abs(speed[i])));
         }
-        for(int i=0;i<Count;i++)
+        // Count is a power of two, exactly divisible by the native SIMD width.
+        var lower=new Vector<float>(-.20f);
+        var upper=new Vector<float>(.24f);
+        for(int i=0;i<Count;i+=Vector<float>.Count)
         {
-            int x=i%Size,z=i/Size;
-            float damp=Math.Min(1,.85f+.016f*Math.Min(Math.Min(x,Size-1-x),Math.Min(z,Size-1-z)));
-            if(solid[i]!=0 || float.IsNaN(levels[i]))damp=0;
-            height[i]=Math.Clamp(height[i]+Step*speed[i],-.20f,.24f)*damp;
-            speed[i]*=damp; nextFoam[i]*=damp;
+            var damp=new Vector<float>(damping,i);
+            var v=new Vector<float>(speed,i);
+            var h=new Vector<float>(height,i)+Step*v;
+            (Vector.Min(upper,Vector.Max(lower,h))*damp).CopyTo(height,i);
+            (v*damp).CopyTo(speed,i);
+            (new Vector<float>(nextFoam,i)*damp).CopyTo(nextFoam,i);
         }
         (foam,nextFoam)=(nextFoam,foam);
     }
@@ -281,10 +324,14 @@ internal sealed partial class WaterPatch
         float swell=WaterFlow.WaveAmplitude(flow);
         bool occupied=obstacles.Rasterize(scene,owner,Origin,Cell,Size,levels,solid);
         if (swell>0) occupied=SurveyRunup(scene,owner,swell);
+        bool waking=dt>0 && FloatWakes(dt);
+        // A previously empty tank may have skipped the current/shore pass.
+        bool resume=waking && tail<=0 && !occupied;
+        if (waking) tail=4;
         bool changed=!previous.AsSpan().SequenceEqual(solid);
         Vector4 config=new(flow.Speed,swell,flow.WaveDirection,flow.WaveLength);
         var heading=WaterFlow.WaveDirection(world,flow.WaveDirection);
-        bool invalidate=changed || rebase || config!=configuration;
+        bool invalidate=changed || rebase || config!=configuration || resume;
         UpdateCoast(heading,swell,flow.WaveLength,occupied,invalidate);
         if(invalidate)
         {
@@ -310,6 +357,7 @@ internal sealed partial class WaterPatch
             {
                 ClearWaves();
                 Array.Clear(Samples);
+                SampleVersion++;
             }
             // A submerged shelf only needs the cached attenuation texture.
             return HasShore;
@@ -319,6 +367,7 @@ internal sealed partial class WaterPatch
         if (!breaking) ClearSpray();
         var vp=frame.View*frame.Projection;
         remainder+=dt;
+        if (!invalidate && remainder<Step-.000001f) return true;
         while(remainder>=Step-.000001f)
         {
             float t=time-remainder+Step;
@@ -329,6 +378,7 @@ internal sealed partial class WaterPatch
             remainder-=Step;
         }
         for(int i=0;i<Count;i++) Samples[i]=new(height[i],Math.Max(foam[i],impact[i]*.4f),wall[i].X,wall[i].Y);
+        SampleVersion++;
         return true;
     }
 }

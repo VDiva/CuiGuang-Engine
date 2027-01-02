@@ -17,7 +17,26 @@ public sealed partial class Renderer
         public ID3D11ShaderResourceView? Input { get; private set; }
         private Pose[] _poses = [];
         private int _valid, _previous, _used, _first, _end, _lastFrame;
+        // Keep at most four transfers per page. Avoid an extra driver call
+        // for short gaps, even when most of the poses are unchanged.
+        private const int MinGap = 128;
+        private readonly (int Start, int End)[] _gaps = new (int, int)[3];
+        private int _gapCount;
+        private int _packedFrame, _start, _next;
         public long Bytes => (long)_poses.Length * Unsafe.SizeOf<Pose>();
+
+        // A replay keeps the main draw commands and their sorted entries intact.
+        // The trim timestamp can advance without packing, so track this separately.
+        // Start -1 denotes the last page of a single shared command.
+        public bool TryReplay(Renderer owner, int start, int count, out int next)
+        {
+            next = _next;
+            if (!owner.staticViewReused || this != owner._opaquePage || _valid == 0 ||
+                _packedFrame != owner._frameNumber - 1 || _start != start || _valid != count) return false;
+            _packedFrame = _lastFrame = owner._frameNumber;
+            owner.staticInstanceReuses += count;
+            return true;
+        }
 
         public void Begin(Renderer owner, int count)
         {
@@ -34,7 +53,7 @@ public sealed partial class Renderer
             }
             _lastFrame = owner._frameNumber;
             _first = count;
-            _used = _end = 0;
+            _used = _end = _gapCount = 0;
             // Interrupted packing or an unsuccessful GPU update must force a full write.
             _previous = _valid;
             _valid = 0;
@@ -47,24 +66,57 @@ public sealed partial class Renderer
             ref var old = ref _poses[i];
             if (i < _previous && old.World == pose.World && old.Normal == pose.Normal && old.Tint == pose.Tint)
                 return;
+            if (_end != 0 && i - _end >= MinGap) KeepGap(_end, i);
             _first = Math.Min(_first, i);
             _end = i + 1;
             old = pose;
         }
 
-        public unsafe void Flush(Renderer owner)
+        private void KeepGap(int start, int end)
+        {
+            // Add visits slots in order, so a replacement is always last.
+            if (_gapCount == _gaps.Length)
+            {
+                int smallest = -1, size = end - start;
+                for (int i = 0; i < _gapCount; i++)
+                {
+                    int length = _gaps[i].End - _gaps[i].Start;
+                    if (length < size) (smallest, size) = (i, length);
+                }
+                if (smallest < 0) return;
+                for (int i = smallest; i + 1 < _gapCount; i++) _gaps[i] = _gaps[i+1];
+                _gapCount--;
+            }
+            _gaps[_gapCount++] = (start, end);
+        }
+
+        public unsafe void Flush(Renderer owner, int start = -1, int next = 0)
         {
             int changed = Math.Max(0, _end - _first);
             if (changed > 0)
             {
                 int stride = Unsafe.SizeOf<Pose>();
-                var box = new Box(_first * stride, 0, 0, _end * stride, 1, 1);
+                int from = _first;
                 fixed (Pose* data = _poses)
-                    owner._context.UpdateSubresource(_buffer!, 0, box, (nint)(data + _first), 0, 0);
-                owner._instanceUploads++;
+                {
+                    for (int i = 0; i < _gapCount; i++)
+                    {
+                        var gap = _gaps[i];
+                        var region = new Box(from * stride, 0, 0, gap.Start * stride, 1, 1);
+                        owner._context.UpdateSubresource(_buffer!, 0, region, (nint)(data + from), 0, 0);
+                        changed -= gap.End - gap.Start;
+                        from = gap.End;
+                    }
+                    var tail = new Box(from * stride, 0, 0, _end * stride, 1, 1);
+                    owner._context.UpdateSubresource(_buffer!, 0, tail, (nint)(data + from), 0, 0);
+                }
+                owner._instanceUploads += _gapCount + 1;
                 owner.instanceUploadBytes += changed * stride;
             }
             owner.staticInstanceReuses += _used - changed;
+            _packedFrame = owner._frameNumber;
+            _start = start;
+            _next = next;
             _valid = _used;
         }
 
@@ -112,6 +164,7 @@ public sealed partial class Renderer
 
     private unsafe void UploadShared(ReadOnlySpan<DrawCommand> commands, ReadOnlySpan<OpaqueEntry> order, bool retain)
     {
+        if (retain && _opaquePage.TryReplay(this, -1, order.Length, out _)) return;
         long clock = StartMeasure();
         if (retain)
         {

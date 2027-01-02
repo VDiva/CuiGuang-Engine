@@ -215,8 +215,9 @@ public static partial class SceneFile
                     writer.Write(data.ToJsonString());
                 }
                 writer.Write(o.Meshes.Count);
-                foreach (var m in o.Meshes)
+                foreach (var rendered in o.Meshes)
                 {
+                    var m = rendered.RestMesh ?? rendered;
                     // A repeated mesh stores its table index instead of another material/buffer block.
                     if (unique.TryGetValue(m, out int id)) { writer.Write("@" + id); continue; }
                     unique.Add(m, unique.Count);
@@ -284,7 +285,7 @@ public static partial class SceneFile
                 item.Meshes[0].BaseColorBgra != null || item.Meshes[0].ToonHeadWeights != null) return false;
             if (!primitives.TryGetValue(item.Source, out var original))
                 primitives[item.Source] = original = World.Primitive(item.Source).Meshes[0];
-            var mesh = item.Meshes[0];
+            var mesh = item.Meshes[0].RestMesh ?? item.Meshes[0];
             return mesh.Material == original.Material && mesh.Vertices.AsSpan().SequenceEqual(original.Vertices) &&
                 mesh.Indices.AsSpan().SequenceEqual(original.Indices);
         }
@@ -311,7 +312,7 @@ public static partial class SceneFile
                     models[modelPath] = source;
                 }
                 referencedExternalModel = source != null && o.Meshes.Count == source.Meshes.Count &&
-                    o.Meshes.Zip(source.Meshes).All(pair => SameMesh(pair.First,pair.Second));
+                    o.Meshes.Zip(source.Meshes).All(pair => SameMesh(pair.First.RestMesh ?? pair.First,pair.Second));
             }
             string? matPath = o.MaterialId.Length == 0 ? null : guidToRelative.GetValueOrDefault(o.MaterialId);
             var view = o;
@@ -360,16 +361,18 @@ public static partial class SceneFile
             if (builtInPrimitive)
             {
                 // Preserve shared buffers for instancing and for CGS1 replay fingerprints.
-                primitiveIds.TryAdd(o.Meshes[0],primitiveIds.Count);
-                node["PrimitiveId"] = primitiveIds[o.Meshes[0]];
+                var primitive=o.Meshes[0].RestMesh ?? o.Meshes[0];
+                primitiveIds.TryAdd(primitive,primitiveIds.Count);
+                node["PrimitiveId"] = primitiveIds[primitive];
                 node["PrimitiveShape"] = o.Source;
             }
             else if (referencedExternalModel) node["ExternalMesh"] = true;
             else if (o.Meshes.Count > 0)
             {
                 var meshIndices = new JsonArray();
-                foreach (var m in o.Meshes)
+                foreach (var rendered in o.Meshes)
                 {
+                    var m = rendered.RestMesh ?? rendered;
                     if (!uniqueMeshes.TryGetValue(m, out int id))
                     {
                         if (uniqueMeshes.Count >= MaxInlineMeshes)

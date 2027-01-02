@@ -21,6 +21,12 @@ partial class Studio
     [
         ("物理", "刚体", typeof(RigidBodyComponent)), ("物理", "角色控制器", typeof(CharacterComponent)),
         ("物理", "水流", typeof(WaterFlowComponent)),
+        ("物理", "网格布料", typeof(ClothComponent)),
+        ("物理", "柔性绳索", typeof(StrandComponent)),
+        ("物理", "悬挂摆动", typeof(SuspendedMotionComponent)),
+        ("物理", "水面漂浮", typeof(WaterFloatComponent)),
+        ("渲染", "透明水面倒影", typeof(WaterReflectionComponent)),
+        ("渲染", "自发光与间接光", typeof(RadianceComponent)),
         ("渲染", "镜头区域", typeof(CameraZoneComponent)),
         ("物理", "绳索", typeof(RopeComponent)), ("渲染", "第三人称相机", typeof(ThirdPersonCameraComponent)),
         ("渲染", "网格渲染器", typeof(MeshRendererComponent)), ("渲染", "摄像机", typeof(CameraComponent)),

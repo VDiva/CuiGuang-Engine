@@ -11,6 +11,8 @@ cbuffer PostSettings : register(b8)
     row_major float4x4 PostCameraMotion;
     float4 PostShutter; // sample pairs, shutter fraction, native HDRP detail, short directional AA
     float4 PostTemporal; // jitter delta in UV, accumulated weight, display resolve (1 moving, 2 still)
+    float4 PostMotionBounds; // conservative pixel bounds of velocity draws
+    float4 PostRasterOffset; // XY jitter in pixels, Z enables reactive transparency
 };
 Texture2D<float> PostExposure : register(t30);
 Texture2D<float4> Source : register(t31);
@@ -27,7 +29,11 @@ float4 rigidMotion(int2 pixel, float z)
 {
     float4 motion = 0;
     [branch] if (PostPreviousLook.y > 1) motion = RigidVelocityMS.Load(pixel,0);
-    else if (PostPreviousLook.y > 0) motion = RigidVelocity.Load(int3(pixel,0));
+    else if (PostPreviousLook.y > 0)
+    {
+        [branch] if (any(pixel < PostMotionBounds.xy) || any(pixel >= PostMotionBounds.zw)) return 0;
+        motion = RigidVelocity.Load(int3(pixel,0));
+    }
     // The post depth can include a crest in front of an opaque mesh.
     if (abs(motion.w-(1-z)) > max(1e-5,.025*motion.w)) return 0;
     return motion;
@@ -53,7 +59,7 @@ float PSMeter(float4 p : SV_POSITION) : SV_TARGET
 // its two positive central weights into a single bilinear tap per axis.
 float3 historyColor(float2 uv, bool compact)
 {
-    float tension=compact ? .66 : .5;
+    float tension=compact ? .63 : .5;
     float2 pos=uv/PostScreen.xy;
     float2 center=floor(pos-.5)+.5;
     float2 t=pos-center, t2=t*t, t3=t2*t;
@@ -127,13 +133,14 @@ float4 PSTemporal(float4 p : SV_POSITION) : SV_TARGET
 
 // High60 integrates the actual coverage of thin silhouettes on a fixed
 // output grid. Depth follows the jittered raster, unlike resolved RGB.
-float4 PSDisplayTemporal(float4 p : SV_POSITION) : SV_TARGET
+float4 resolveDisplayTemporal(float4 p, out float3 detail)
 {
     int2 pixel = int2(p.xy);
     float2 uv = p.xy*PostScreen.xy;
     float3 color = Source.Load(int3(pixel,0)).rgb;
     float z = Depth.Load(int3(pixel,0));
     float4 current = float4(color,1-z);
+    detail = 0;
     if (PostControls.w <= 0) return current;
     float4 motion = rigidMotion(pixel,z);
     float2 priorUV;
@@ -167,31 +174,62 @@ float4 PSDisplayTemporal(float4 p : SV_POSITION) : SV_TARGET
     float4 d = abs(Previous.GatherAlpha(ClampSampler,priorUV)-expected);
     if (all(d > tolerance)) return current;
     bool mixed = any(d > tolerance);
-    float3 lo = color, hi = color;
-    [unroll] for (int i=-1;i<=1;i++)
-    [unroll] for (int j=-1;j<=1;j++)
-    {
-        if (i==0 && j==0) continue;
-        float3 tap = readTap(uv+float2(i,j)*PostScreen.xy);
-        lo = min(lo,tap);
-        hi = max(hi,tap);
-    }
+    float3 w = Source.SampleLevel(ClampSampler,uv,0,int2(-1,0)).rgb;
+    float3 e = Source.SampleLevel(ClampSampler,uv,0,int2(1,0)).rgb;
+    float3 n = Source.SampleLevel(ClampSampler,uv,0,int2(0,-1)).rgb;
+    float3 s = Source.SampleLevel(ClampSampler,uv,0,int2(0,1)).rgb;
+    float3 lo = min(color,min(min(w,e),min(n,s)));
+    float3 hi = max(color,max(max(w,e),max(n,s)));
+    float3 nw = Source.SampleLevel(ClampSampler,uv,0,int2(-1,-1)).rgb;
+    float3 ne = Source.SampleLevel(ClampSampler,uv,0,int2(1,-1)).rgb;
+    float3 sw = Source.SampleLevel(ClampSampler,uv,0,int2(-1,1)).rgb;
+    float3 se = Source.SampleLevel(ClampSampler,uv,0,int2(1,1)).rgb;
+    lo = min(lo,min(min(nw,ne),min(sw,se)));
+    hi = max(hi,max(max(nw,ne),max(sw,se)));
     float3 history;
     [branch] if (speed < .005) history = Previous.Load(int3(pixel,0)).rgb;
     else history = historyColor(historyUV,true);
     history = clamp(history,lo,hi);
+    // Shift a fraction of this sample back to the display grid in
+    // approximate linear light. The two offsets sum to at most 7/8
+    // in magnitude, so these weights cannot introduce ringing.
+    float2 offset = PostRasterOffset.xy;
+    float2 f = abs(offset);
+    float3 tx = offset.x<0 ? w : e;
+    float3 ty = offset.y<0 ? n : s;
+    float drift = smoothstep(0,.32,speed);
+    float3 energy = color*color;
+    float3 correction = f.x*(tx*tx-energy)+f.y*(ty*ty-energy);
+    energy += correction*lerp(.035,.48,drift);
     float span = luminance(hi-lo);
     float change = abs(luminance(history-color));
     float reactive = smoothstep(.25,.9,change/(.035+span));
     float moving = smoothstep(.15,2.0,speed);
-    // A fractional pan repeatedly interpolates the history. Admit more
-    // current detail as soon as that footprint starts to move.
-    float weight = min(PostTemporal.z,.92-.05*smoothstep(.02,.45,speed)-.12*moving);
-    weight *= 1-lerp(.05,.63,moving)*reactive;
+    // A fractional pan repeatedly interpolates the history. Even a
+    // 1/64 pixel step needs a shorter history to follow distant bars.
+    float weight = min(PostTemporal.z,.964-.056*saturate(speed*64)-.048*drift-.11*moving);
+    weight *= 1-lerp(.01,.63,moving)*reactive;
     if (mixed) weight *= 1-.65*smoothstep(1,5,speed)*reactive;
+    // With no geometric velocity a moving ripple or smoke wisp can linger
+    // for dozens of frames. Reject coherent shifts on smooth surfaces.
+    // Preserve the long history of alternating high-contrast thin silhouettes.
+    if (PostRasterOffset.z > 0 && !mixed)
+    {
+        float centre = luminance(.25*(w+e+n+s));
+        float shift = abs(centre-luminance(history));
+        float coherent = smoothstep(.012,.085,min(change,shift))*(1-smoothstep(.095,.34,span));
+        weight *= 1-.62*coherent;
+    }
+    detail = float3(historyUV,saturate(weight*PostControls.w*1.55));
     // Blend in approximate linear display light to avoid a dark fringe
     // where a subpixel foreground covers only part of a bright background.
-    return float4(sqrt(lerp(color*color,history*history,weight*PostControls.w)),1-z);
+    return float4(sqrt(lerp(energy,history*history,weight*PostControls.w)),1-z);
+}
+
+float4 PSDisplayTemporal(float4 p : SV_POSITION) : SV_TARGET
+{
+    float3 detail;
+    return resolveDisplayTemporal(p,detail);
 }
 
 float3 downsample(float2 pixel)
@@ -335,6 +373,7 @@ float3 edgeFilter(float4 center, float2 uv, float2 stepUV)
         // mortar and other local extrema survive without outlining silhouettes.
         float span = luminance(hi-lo);
         float gain = smoothstep(.008,.045,span)*(1-smoothstep(.17,.44,span));
+        [branch] if (gain == 0) return saturate(c);
         float2 d = stepUV*1.5, b = float2(d.x,-d.y);
         float3 broad = .25*(readTap(uv+d)+readTap(uv-d)+readTap(uv+b)+readTap(uv-b));
         float3 nearMean = (n+s+e+w)*.25;
@@ -359,6 +398,48 @@ float3 edgeFilter(float4 center, float2 uv, float2 stepUV)
     return clamp(c + (center.rgb-(n+s+e+w)*.25)*PostControls.z,lo,hi);
 }
 
+float3 finishColor(float3 c, float2 pixel)
+{
+    float luma = saturate(luminance(c));
+    float shadows = 1-smoothstep(.12,.52,luma);
+    float highlights = smoothstep(.52,.9,luma);
+    c *= PostShadowsTint.rgb*shadows + PostHighlightsTint.rgb*highlights +
+         PostMidtonesTint.rgb*(1-shadows-highlights);
+    [branch] if (PostLensFX.y > 0)
+    {
+        float2 seed = pixel+float2(4.67,5.23)*PostLensFX.w;
+        float noise = frac(52.982*frac(dot(seed,float2(.06711056,.00583715))))-.5;
+        c += noise*.12*PostLensFX.y*(4*luma*(1-luma));
+    }
+    return c;
+}
+
+// Keep the accumulated colour and raster depth free of detail enhancement
+// and grain. Only the second target goes to the display.
+void PSDisplayFinish(float4 p : SV_POSITION, out float4 history : SV_TARGET0, out float4 display : SV_TARGET1)
+{
+    float3 detail;
+    history = resolveDisplayTemporal(p,detail);
+    float3 c = history.rgb;
+    // Estimate local contrast on the stable history grid. Using the
+    // jittered neighbourhood for sharpening makes static detail flicker.
+    [branch] if (PostControls.z > 0 && detail.z > 0)
+    {
+        float2 x = float2(PostScreen.x*1.22,0), y = float2(0,PostScreen.y*1.22);
+        float3 a = Previous.SampleLevel(ClampSampler,detail.xy+x,0).rgb;
+        float3 b = Previous.SampleLevel(ClampSampler,detail.xy-x,0).rgb;
+        float3 d = Previous.SampleLevel(ClampSampler,detail.xy+y,0).rgb;
+        float3 e = Previous.SampleLevel(ClampSampler,detail.xy-y,0).rgb;
+        float3 lo = min(c,min(min(a,b),min(d,e))), hi = max(c,max(max(a,b),max(d,e)));
+        float span = luminance(hi-lo);
+        float gain = smoothstep(.008,.045,span)*(1-smoothstep(.17,.44,span));
+        float delta = luminance(c-.25*(a+b+d+e))*2.65*PostControls.z*gain*detail.z;
+        float headroom = min(.018,span*.12);
+        c = saturate(clamp(c+clamp(delta,-.035,.035),lo-headroom,hi+headroom));
+    }
+    display = float4(finishColor(c,p.xy),1);
+}
+
 float4 PSFinish(float4 p : SV_POSITION) : SV_TARGET
 {
     float2 stepUV = PostScreen.xy, uv = p.xy*stepUV;
@@ -378,16 +459,5 @@ float4 PSFinish(float4 p : SV_POSITION) : SV_TARGET
         float4 blue = Source.SampleLevel(ClampSampler,uv-shift,0);
         c.rb += float2(red.r-center.r,blue.b-center.b)*(PostTemporal.w > 0 ? 1 : float2(red.a,blue.a));
     }
-    float luma = saturate(luminance(c));
-    float shadows = 1-smoothstep(.12,.52,luma);
-    float highlights = smoothstep(.52,.9,luma);
-    c *= PostShadowsTint.rgb*shadows + PostHighlightsTint.rgb*highlights +
-         PostMidtonesTint.rgb*(1-shadows-highlights);
-    [branch] if (PostLensFX.y > 0)
-    {
-        float2 seed = p.xy+float2(4.67,5.23)*PostLensFX.w;
-        float noise = frac(52.982*frac(dot(seed,float2(.06711056,.00583715))))-.5;
-        c += noise*.12*PostLensFX.y*(4*luma*(1-luma));
-    }
-    return float4(c,center.a);
+    return float4(finishColor(c,p.xy),center.a);
 }

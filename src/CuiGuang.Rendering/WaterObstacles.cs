@@ -24,6 +24,8 @@ internal sealed class WaterObstacles
     // Nearest submerged surface within BedRange metres of the local still
     // water level. A bed sample on its own never blocks the horizontal flow.
     internal float[] Bed { get; private set; } = [];
+    internal readonly record struct Floater(Vector3 Position,Vector3 Velocity,float Radius,float Wake);
+    internal readonly List<Floater> Floaters = [];
     readonly List<int> touched = [];
     readonly List<Sample> samples = [];
     readonly List<Bottom> bottom = [];
@@ -39,6 +41,7 @@ internal sealed class WaterObstacles
         float[] levels, byte[] solid)
     {
         Array.Clear(solid);
+        Floaters.Clear();
         if (Top.Length != size*size) Top = new float[size*size];
         Array.Fill(Top,float.NegativeInfinity);
         if (Bed.Length != size*size) Bed = new float[size*size];
@@ -68,10 +71,16 @@ internal sealed class WaterObstacles
             if (obj == water || !obj.ActiveInHierarchy || !scene.WaterLayersInteract(water.Layer,obj.Layer) ||
                 obj.Source is "水流" or "world.precipitation" or
                 "world.clouds" or "world.bolt" || obj.Get<WaterFlowComponent>() != null) continue;
-            bool collider = false, visible = true;
+            bool collider = false, visible = true, floating = false;
             foreach (var component in obj.Components)
             {
                 if (component is MeshRendererComponent { Enabled:false }) visible = false;
+                if (component is WaterFloatComponent { Enabled:true, WaterIdentity:not 0 } prop)
+                {
+                    floating = true;
+                    if (prop.WaterIdentity==water.RenderIdentity && prop.Wake>0)
+                        Floaters.Add(new(obj.WorldPosition,prop.RelativeVelocity,prop.Radius,prop.Wake));
+                }
                 if (component is not ColliderComponent shape) continue;
                 collider = true;
                 if (!shape.Enabled || shape.Trigger) continue;
@@ -84,7 +93,9 @@ internal sealed class WaterObstacles
             }
             // A declared collider takes precedence over the decorative meshes.
             // Trigger-only and disabled colliders never block the simulation.
-            if (collider || !visible) continue;
+            // Thin, moving props use a continuous footprint instead of changing
+            // whole solid cells when a ribbon drifts by a fraction of a pixel.
+            if (collider || !visible || floating) continue;
             for (int i=0; i<obj.Meshes.Count; i++)
             {
                 var mesh = obj.Meshes[i];

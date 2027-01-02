@@ -28,14 +28,14 @@ cbuffer Frame : register(b0)
     LocalLight LocalLights[64];
     row_major float4x4 LocalShadows[12];
     float4 Background;   // linear RGB, solid background enabled
-    float4 WaterMirror;  // plane Y, pass (-1 mirror, 0 off, 1 main), inverse viewport size
+    float4 WaterMirror;  // plane Y, pass (negative mirror, 0 off, positive main, |2| includes fog), inverse viewport size
     float4 Weather;      // rain, snow, thunderstorm, fog
     float4 Atmosphere;   // signed wind, lightning flash, cloud cover, daylight
     float4 TileScale;
     uint4 TileLights[72];
     float4 PipelineStyle; // x: lightweight shadows, y: filmic, z: cel shading, w: cel wave depth
     float4 ViewMode;      // x: SceneViewMode, y: external background, z: ink radius, w: specular AA
-    float4 MaterialOptions; // x: emission-only G-buffer, y: opaque albedo mip bias, z: High60
+    float4 MaterialOptions; // compact G-buffer, albedo mip bias, High60 (2: occlude in lighting), GI phase
 };
 cbuffer ObjectData : register(b1)
 {
@@ -539,11 +539,22 @@ ShadowVertex shadowVertex(Vertex v, float4x4 world, float4x4 light)
     return o;
 }
 
+float shadowThreshold(float2 pixel)
+{
+    if (RenderFlags.x <= .5) return RenderFlags.y;
+    // Bayer coverage is anchored in shadow texels. PCF integrates the
+    // transmissive gaps, including in the reflective and volume passes.
+    uint2 p = (uint2)pixel;
+    uint2 bits = uint2(p.x ^ p.y, p.y);
+    uint rank = ((bits.x & 1)<<3) | ((bits.y & 1)<<2) | (bits.x & 2) | ((bits.y & 2)>>1);
+    return (rank+.5)/16;
+}
+
 void PSShadowMask(ShadowVertex s)
 {
     dissolveEdge(s.UV);
     float alpha = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler,s.UV).a : 1;
-    clip(s.Color.a * alpha - RenderFlags.y);
+    clip(s.Color.a * alpha - shadowThreshold(s.Position.xy));
 }
 
 // Reflective shadow maps store the first hit seen from the sun. Use RGB565
@@ -561,7 +572,7 @@ float4 PSReflector(ShadowVertex s) : SV_TARGET
     float2 oct = n.z < 0 ? octFold(n.xy) : n.xy;
     float4 tex = ObjectFlags.y > .5 ? BaseColorTexture.Sample(BaseColorSampler,s.UV) : 1;
     dissolveEdge(s.UV);
-    clip(s.Color.a * tex.a - RenderFlags.y);
+    clip(s.Color.a * tex.a - shadowThreshold(s.Position.xy));
     float metal = saturate(Material.y);
     if (ObjectFlags.w > 0) metal *= PackedORM.Sample(BaseColorSampler,s.UV).b;
     float3 albedo = fromSRGB(s.Color.rgb) * fromSRGB(saturate(Tint.rgb)) * tex.rgb * (1-metal);
@@ -797,21 +808,22 @@ float3 gatherSun(float3 q, float3 n, float4x4 light, float texel,
     // A fixed golden-angle spiral in light space stays still as the camera moves.
     // Use the full disk in every mode. Each tap represents 1, 2 or 3 of
     // the original radial sectors, with the same phase in both cascades.
-    int count = bounceLane == SHARED_BOUNCE ? 24 : (CloudProfile.w > 1.5 ? 8 : (CloudProfile.w > .5 ? 12 : 24));
+    int count = bounceLane <= SHARED_BOUNCE ? 24 : (CloudProfile.w > 1.5 ? 8 : (CloudProfile.w > .5 ? 12 : 24));
     float sectors = count == 8 ? 3.0 : (count == 12 ? 2.0 : 1.0);
     const float radius = 5;
     float radialStep = (radius/24)*sectors;
-    // A negative lane evaluates the full spiral. On a continuous 4x surface
-    // each lane visits every fourth tap. The MSAA resolve averages the four
-    // estimates, so only the integrated energy (not the radius) scales up.
-    int stride = bounceLane < 0 ? 1 : 4;
+    // Lanes below SHARED_BOUNCE visit the even or odd points. As with
+    // the four MSAA strata, scale only integrated energy, not radius.
+    bool interleaved = bounceLane < SHARED_BOUNCE;
+    int first = interleaved ? SHARED_BOUNCE-1-bounceLane : max(0,bounceLane);
+    int stride = interleaved ? 2 : (bounceLane < 0 ? 1 : 4);
     const float2 turn = float2(-.737369,.675490);
     const float2 twice = rotateSunTap(turn,turn);
-    float2 stepDir = bounceLane < 0 ? turn : rotateSunTap(twice,twice);
+    float2 stepDir = interleaved ? twice : (bounceLane < 0 ? turn : rotateSunTap(twice,twice));
     float2 dir = float2(.8,.6);
     [unroll] for (int j = 0; j < 3; ++j)
-        if (j < bounceLane) dir = rotateSunTap(dir,turn);
-    [loop] for (int i = max(0,bounceLane); i < count; i += stride)
+        if (j < first) dir = rotateSunTap(dir,turn);
+    [loop] for (int i = first; i < count; i += stride)
     {
         float r = (i+.5)*radialStep;
         float2 uv = center + dir * r * scale;
@@ -926,16 +938,25 @@ float localVisibility(LocalLight source, float3 p, float3 d, float nl)
     float2 stepUV = float2(.54,.33) * source.Shadow.y;
     [branch] if (PipelineStyle.y>.5 || source.Shadow.w>0)
     {
-        float radius=source.Shadow.y*(1.35+min(2,source.Shadow.w));
+        // A perspective depth gap is proportional to 1/blocker - 1/receiver.
+        // Gather raw taps before comparison to retain sub-texel blockers.
+        // Keep this near plane in sync with ReserveLocalShadows.
+        float4 gaps = max(0,z-LocalShadowMap.GatherRed(PostSampler,float3(uv,slice)));
+        float nPlane = min(.05,source.PositionRange.w*.01);
+        float cone = max(0,source.AxisOuter.w);
+        float projection = source.AxisOuter.w < -1 ? 1 : cone*rsqrt(max(.0001,1-cone*cone));
+        float emitter = source.Shadow.w>0 ? source.Shadow.w : min(.1,.009*source.PositionRange.w);
+        float penumbra = dot(gaps,.25)*(.5*emitter*projection/max(.0001,nPlane));
+        float radius = .88*source.Shadow.y + min(2.8*source.Shadow.y,penumbra);
         float2 disk=float2(1,0);
         float filtered=0;
-        [unroll] for (int j=0;j<8;j++)
+        [unroll] for (int j=0;j<6;j++)
         {
             filtered+=LocalShadowMap.SampleCmpLevelZero(ShadowSampler,
-                float3(uv+disk*radius*sqrt((j+.5)/8),slice),z);
+                float3(uv+disk*radius*sqrt((j+.5)/6),slice),z);
             disk=float2(-.73737*disk.x-.67549*disk.y,.67549*disk.x-.73737*disk.y);
         }
-        return filtered/8;
+        return filtered/6;
     }
     return .5 * (LocalShadowMap.SampleCmpLevelZero(ShadowSampler,float3(uv+stepUV,slice),z) +
                  LocalShadowMap.SampleCmpLevelZero(ShadowSampler,float3(uv-stepUV,slice),z));
@@ -957,6 +978,10 @@ struct SurfaceMaterial
     float3 Transmission;
     float Emission;
     float3 IndependentGlow;
+    float4 Finish;
+    float3 Tangent;
+    float Fibers;
+    bool LocalContact;
     float Kind;
     bool Selected;
 };
@@ -987,12 +1012,17 @@ float3 sampleCookie(uint id, float2 uv)
     return cookie.rgb*cookie.a;
 }
 
+#if SAMPLES == 1
+float lampContact(float3 p,float3 n,float3 l,float distance2);
+#endif
+
 float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
 {
     float3 n = m.Normal;
     float3 diffuse = m.Base*(1-m.Metallic), f0 = lerp(.04,m.Base,m.Metallic);
     bool cel = PipelineStyle.z > .5 && m.Kind != MODEL_WATER;
     float3 sum = 0;
+    bool canTrace=m.LocalContact;
     bool tiled = TileScale.z > 0 && WaterMirror.y >= 0;
     uint2 bits=uint2(0,0);
     uint count=(uint)SceneFlags.y;
@@ -1016,7 +1046,8 @@ float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
         float3 d = source.PositionRange.xyz - p;
         float d2 = dot(d,d);
         float range2 = source.PositionRange.w * source.PositionRange.w;
-        if (d2 < range2 && d2 > .000001 && dot(d,n) > 0)
+        bool back = dot(d,n) < 0;
+        if (d2 < range2 && d2 > .000001 && (!back || any(m.Transmission > 0)))
         {
             float3 l = d * rsqrt(d2);
             float fade = saturate(1 - d2/range2);
@@ -1031,9 +1062,51 @@ float3 localLighting(SurfaceMaterial m, float3 p, float3 v, float2 pixel)
                 source.RadianceInner.rgb*=sampleCookie((uint)source.Shadow.z,uv);
             }
             [branch] if (source.Shadow.x > 0 && att > 0)
-                att *= localVisibility(source,p,d,dot(l,n));
+                att *= localVisibility(source,p,d,abs(dot(l,n)));
+            if (att<=0) continue;
+#if SAMPLES == 1
+            // One short ray per receiving pixel at most. The local list is
+            // already priority-sorted. Skip dim or distant fill lights.
+            [branch] if (canTrace && !back && d2<36 && dot(source.RadianceInner.rgb,float3(.21,.72,.07))*att>.04)
+            {
+                att *= lampContact(p,n,l,d2);
+                canTrace=false;
+            }
+#endif
+            // A diffuse bounce is an extended patch, not a second polished
+            // copy of the lamp. Apply material AO and omit point glints.
+            [branch] if (source.AxisOuter.w == 0)
+            {
+                sum += diffuse * source.RadianceInner.rgb * (att*m.AO*saturate(dot(l,n))*.31831);
+                continue;
+            }
+            // Diffuse backlighting of thin surfaces. Geometry still casts
+            // occlusion between a lamp and the lit side of the sheet.
+            [branch] if (back)
+            {
+                float wrap = saturate(.22-.78*dot(n,l));
+                sum += diffuse * m.Transmission * source.RadianceInner.rgb * (att * wrap * .318309886);
+                continue;
+            }
             // Four-point Gaussian quadrature over the emitting plane. Preserve
             // integrated intensity as the artist changes the rectangle's size.
+            // The broader surface layers are evaluated once at the centre.
+            [branch] if (!cel && m.Finish.x+m.Finish.z+m.Fibers>0)
+            {
+                float3 h=(l+v)*rsqrt(max(1e-8,dot(l+v,l+v)));
+                float nv=saturate(dot(n,v)), nl=saturate(dot(n,l));
+                float grazing=1-saturate(dot(h,v));
+                float3 dye=sqrt(saturate(m.Base));
+                float3 extra=m.Finish.z*dye*(grazing*grazing*grazing*grazing*nl);
+                [branch] if (m.Fibers>0)
+                    extra+=lerp(m.Base,dye,.72)*m.Fibers*fiberLobe(nv,nl,saturate(dot(n,h)));
+                [branch] if (m.Finish.x>0)
+                {
+                    float D=coatDistribution(n,h,m.Tangent,max(.23,m.Finish.y),m.Finish.w);
+                    extra+=m.Finish.x*(.04+.96*pow5(grazing))*(.25*nl*D);
+                }
+                sum+=extra*source.RadianceInner.rgb*att;
+            }
             [branch] if (source.Shadow.w>0 && !cel)
             {
                 float4 right=LightAxes[2*i], up=LightAxes[2*i+1];
@@ -1187,7 +1260,12 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
             float3 dx = ddx(n), dy = ddy(n);
             float variance = dot(dx,dx) + dot(dy,dy);
             float a = rough * rough;
-            float kernel = min(.008, .16 * variance);
+            // A smooth normal can still have a subpixel gloss pattern.
+            // For a one-pixel box the second-order term of E[rough^4]
+            // is 6*rough^2*|grad(rough)|^2 / 12. Keep the same broadening cap.
+            float2 dr = float2(ddx(rough),ddy(rough));
+            float gloss = MaterialOptions.z > .5 && PipelineStyle.y > .5 ? .5*a*dot(dr,dr) : 0;
+            float kernel = min(.008, .16 * variance + gloss);
             rough = kernel > 1e-8 ? sqrt(sqrt(saturate(a*a + kernel))) : rough;
         }
     }
@@ -1197,6 +1275,9 @@ SurfaceMaterial readMaterial(Surface s, float3 v, out float alpha, out float nl)
     result.Metallic = metal;
     result.AO = materialAO;
     result.Transmission = Transmission.rgb;
+    result.Finish = CoatParams;
+    result.Fibers = LayerMaps.z;
+    [branch] if (CoatParams.x>0) result.Tangent=finishTangent(n,p,s.UV);
     result.Emission = Material.z * SurfaceGlow.z;
     [branch] if (SurfaceGlow.w > .5)
     {
@@ -1426,9 +1507,10 @@ SceneOutput shadeForward(Surface s, SurfaceMaterial m, float3 v, float alpha, fl
     float3 color = shadeMaterial(m,p,v,s.Position.xy,vis,sunVis,water,Grain.w,-1,0);
     float4 refraction=0;
     [branch] if (layered())
-        color = layerLighting(color,m.Base,m.Normal,v,p,s.UV,s.Position.xy*WaterMirror.zw,sunVis,refraction);
+        color = layerLighting(color,m.Base,m.Normal,v,p,s.UV,s.Position.xy*WaterMirror.zw,sunVis,m.Tangent,refraction);
     // The refracted background was already drawn through the cloud layer.
     color = cloudsToSurface(color,p,v,s.Position.xy,1-refraction.a)+refraction.rgb;
+    [branch] if (WaterMirror.y < -1.5 && QualityOptions.z > 0) color = composeMirrorMist(color,p);
     output.Color = float4(color, RenderFlags.x > .5 ? alpha : 1.0);
     float cover = RenderFlags.x > .5 ? alpha : 1;
     output.Mask = float4(m.Selected ? 1.0 : 0.0, saturate(surfaceReflection(m.Roughness,m.Metallic)),
@@ -1448,6 +1530,77 @@ SceneOutput PSMain(Surface s, out uint mask : SV_Coverage)
 #ifndef SAMPLES
 #define SAMPLES 1
 #endif
+Texture2D<float2> AmbientOcclusion : register(t34);
+
+float rangeOcclusion(float2 pixel, float2 texel, float range, float slope)
+{
+    // Only integer and half-integer positions occur. Duplicating each
+    // coincident tap keeps the bilateral weights normalized at odd edges.
+    int2 pos = int2(pixel);
+    int2 lo = pos >> 1;
+    int2 hi = min((pos+1) >> 1,(int2(round(1/texel))-1) >> 1);
+    float2 a = AmbientOcclusion.Load(int3(lo,0));
+    float2 b = AmbientOcclusion.Load(int3(hi.x,lo.y,0));
+    float2 c = AmbientOcclusion.Load(int3(lo.x,hi.y,0));
+    float2 d = AmbientOcclusion.Load(int3(hi,0));
+    // Adjacent rows on grazing surfaces can be much farther apart than a
+    // front-facing pixel. Cap the extra tolerance at depth discontinuities.
+    float invRadius = rcp(max(.01,range*texel.y*4 + min(range*.025,2*slope)));
+    float4 w = saturate(1-abs(float4(a.y,b.y,c.y,d.y)-range)*invRadius);
+    w *= w;
+    return dot(w,float4(a.x,b.x,c.x,d.x))/max(dot(w,1),.04);
+}
+
+// The deferred path samples the opaque depth attachment. Other paths use
+// resolved depth, which can include the front surface of displaced water.
+float contactVisibility(Texture2D<float> depthMap, float2 texel, float3 p, float3 normal, float range)
+{
+    float facing=saturate(dot(normal,SunIntensity.xyz));
+    [branch] if (facing<=0) return 1;
+    float block=0;
+    float3 origin=p+normal*.012;
+    float3 stepWorld=SunIntensity.xyz*.038;
+    float4 start=mul(float4(origin,1),ViewProjection);
+    float4 stepClip=mul(float4(stepWorld,0),ViewProjection);
+    // In a perspective view with clip.w = -view.z, comparing
+    // eye depths gives the same gap as reconstructing both XYZs.
+    // Expose the independent loads together instead of waiting for
+    // each depth before issuing the next one. Preserve all 8 taps.
+    [branch] if (MaterialOptions.z > .5 && all(ViewProjection._14_24_34 == -EyeAxis.xyz))
+    {
+        bool inside=true;
+        [unroll] for (int j=1;j<=8;++j)
+        {
+            float4 c=start+stepClip*j;
+            float2 ndc=c.xy/max(c.w,1e-6);
+            inside = inside && all(abs(ndc)<1) && c.w>0;
+            float2 at=ndc*float2(.5,-.5)+.5;
+            float depth=depthMap.Load(int3(clamp(at/texel,.5,1/texel-.5),0));
+            float invW=dot(float4(ndc,depth,1),InverseViewProjection._14_24_34_44);
+            float delta=c.w-rcp(invW);
+            float hit=smoothstep(.012,.024,delta)*(1-smoothstep(.082,.115,delta));
+            block=max(block,inside ? hit*(1-j*.1) : 0);
+        }
+    }
+    else
+    {
+        [loop] for (int j=1;j<=8;++j)
+        {
+            float4 c=start+stepClip*j;
+            float2 at=c.xy/c.w*float2(.5,-.5)+.5;
+            if (any(at<=0) || any(at>=1) || c.w<=0) break;
+            float2 pixel=clamp(at/texel,.5,1/texel-.5);
+            float depth=depthMap.Load(int3(pixel,0));
+            float4 q=mul(float4(pixel*texel*float2(2,-2)+float2(-1,1),depth,1),InverseViewProjection);
+            float delta=dot(q.xyz/q.w-(origin+stepWorld*j),EyeAxis.xyz);
+            float hit=smoothstep(.012,.024,delta)*(1-smoothstep(.082,.115,delta));
+            block=max(block,hit*(1-j*.1));
+            if (block>=.9-j*.1) break;
+        }
+    }
+    return 1-.42*block*facing*(1-smoothstep(20,32,range));
+}
+
 // CG_DEFERRED_FUNCTIONS
 
 // Optional screen-space pass. The first sample represents depth in MSAA mode;
@@ -1520,7 +1673,6 @@ cbuffer PostSettings : register(b8)
 };
 Texture2D<float> PostExposure : register(t30);
 Texture2D<float4> PostBloom : register(t33);
-Texture2D<float2> AmbientOcclusion : register(t34);
 Texture2D<float4> ColorLut : register(t35);
 Texture2D<float4> PreviousColorLut : register(t36);
 
@@ -1535,29 +1687,6 @@ float2 PSAmbientOcclusion(float4 position : SV_POSITION) : SV_TARGET
     if (range >= lerp(20,84,saturate(SunColor.w))) return 0;
     // High60 stores range next to obscurance. R16 targets ignore channel 1.
     return float2(occlusion(pixel,texel,p,max(range,.01),surfaceNormal(pixel,texel,p)),range);
-}
-
-float rangeOcclusion(float2 pixel, float2 texel, float range, float slope)
-{
-    float2 at = (pixel-.5)*.5;
-    float2 f = frac(at);
-    int2 last = int2(round(1/texel)-1)/2;
-    // Adjacent rows on grazing surfaces can be much farther apart than a
-    // front-facing pixel. Cap the extra tolerance at depth discontinuities.
-    float invRadius = rcp(max(.01,range*texel.y*4 + min(range*.025,2*slope)));
-    float weighted = 0, total = 0;
-    [unroll] for (int i=0;i<4;i++)
-    {
-        int2 offset = int2(i&1,i>>1);
-        int2 q = min(int2(at)+offset,last);
-        float2 blend = lerp(1-f,f,float2(offset));
-        float2 sample = AmbientOcclusion.Load(int3(q,0));
-        float depthWeight = saturate(1-abs(sample.y-range)*invRadius);
-        float weight = blend.x*blend.y*depthWeight*depthWeight;
-        weighted += weight*sample.x;
-        total += weight;
-    }
-    return weighted/max(total,.01);
 }
 
 float upsampleOcclusion(float2 pixel, float2 texel, float3 p, float3 normal, float range)
@@ -1618,39 +1747,84 @@ float3 applyColorLut(Texture2D<float4> lut, float3 color)
 
 float3 traceReflection(float3 color, float3 p, float3 normal, float3 view, float2 texel, float amount)
 {
-    float3 dir = reflect(-view,normal);
-    float3 pointOnRay = p + normal*.055;
-    float stride = .09;
-    [loop] for (int i=0; i<24; ++i)
+    float roughness = 0;
+#if SAMPLES == 1
+    [branch] if (MaterialOptions.z > 1.5)
     {
-        float3 previous = pointOnRay;
-        pointOnRay += dir*stride;
-        stride *= 1.19;
-        float4 clip = mul(float4(pointOnRay,1),ViewProjection);
+        float4 receiver = mul(float4(p,1),ViewProjection);
+        float2 uv = receiver.xy/receiver.w*float2(.5,-.5)+.5;
+        int3 pixel = int3(clamp(uv/texel,.5,1/texel-.5),0);
+        roughness = abs(GBase.Load(pixel).w);
+        if (roughness>0)
+        {
+            float3 mapped = deferredNormal(GNormal.Load(pixel).xy);
+            normal=normalize(lerp(normal,mapped,.22));
+        }
+    }
+#endif
+    float3 dir = reflect(-view,normal);
+    float nv = saturate(dot(view,normal));
+    float fresnel = .26+.74*pow5(1-nv);
+    if (amount*fresnel<.025 || nv<=0) return color;
+    // Project once per ray. Both clip position and distance along the
+    // camera axis are affine in ray distance, including orthographic views.
+    float3 start = p + normal*.032;
+    float4 origin = mul(float4(start,1),ViewProjection);
+    float4 stepClip = mul(float4(dir,0),ViewProjection);
+    float z0 = dot(CameraTime.xyz-start,EyeAxis.xyz);
+    float dz = -dot(dir,EyeAxis.xyz);
+    bool perspective = all(ViewProjection._14_24_34 == -EyeAxis.xyz);
+    float travel = 0;
+    bool fast = MaterialOptions.z > .5 && perspective;
+    float stride = fast ? .155 : .1;
+    int steps = fast ? 11 : 24;
+    [loop] for (int i=0; i<steps; ++i)
+    {
+        float previous = travel;
+        travel += stride;
+        stride *= fast ? 1.51 : 1.19;
+        float4 clip = origin + travel*stepClip;
         if (clip.w <= 0 || clip.z < 0 || clip.z > clip.w) break;
         float2 uv = clip.xy / clip.w * float2(.5,-.5) + .5;
         float2 border = min(uv,1-uv);
         if (min(border.x,border.y) <= 0) break;
-        float3 hit = reconstruct(uv/texel,texel);
-        float gap = dot(hit-pointOnRay,EyeAxis.xyz);
+        float z = PostDepth.Load(int3(uv/texel,0));
+        float4 hit = mul(float4(clip.xy/clip.w,z,1),InverseViewProjection);
+        float depth = perspective ? rcp(hit.w) : dot(CameraTime.xyz-hit.xyz/hit.w,EyeAxis.xyz);
+        float gap = z0 + travel*dz - depth;
         if (gap > .012 && gap < .07 + stride*.88)
         {
             // Refine the crossing before reading colour. This avoids jumps of
             // a whole march step in moving reflections at grazing angles.
-            [unroll] for(int k=0;k<4;k++)
+            [loop] for(int k=0;k<(fast ? 3 : 4);k++)
             {
-                float3 mid = (previous+pointOnRay)*.5;
-                float4 projected = mul(float4(mid,1),ViewProjection);
+                float mid = (previous+travel)*.5;
+                float4 projected = origin + mid*stepClip;
                 float2 at = projected.xy/projected.w*float2(.5,-.5)+.5;
-                float diff = dot(reconstruct(at/texel,texel)-mid,EyeAxis.xyz);
-                if (diff > 0) { pointOnRay = mid; uv = at; gap = diff; }
+                float zHit = PostDepth.Load(int3(saturate(at)/texel,0));
+                float diff = projected.z/projected.w-zHit;
+                if (diff > 0) { travel = mid; uv = at; }
                 else previous = mid;
             }
+            gap = z0+travel*dz-dot(CameraTime.xyz-reconstruct(uv/texel,texel),EyeAxis.xyz);
             border = min(uv,1-uv);
-            float fade = smoothstep(0,.14,min(border.x,border.y)) * (1-i/24.0);
-            fade *= 1-smoothstep(.04,.15+stride*.2,gap);
-            float fresnel = .26+.74*pow5(1-saturate(dot(view,normal)));
+            float fade = smoothstep(0,.1,min(border.x,border.y)) * (1-smoothstep(5,29,travel));
+            fade *= 1-smoothstep(.045,.15+stride*.16,abs(gap));
             float3 reflection = PostColor.SampleLevel(PostSampler,uv,0).rgb;
+            // Fixed footprint in screen space. Avoid stochastic glints in
+            // highlights and widen the reflected lobe with distance.
+            float cone = min(6,roughness*roughness*travel*3);
+            [branch] if (cone>.45)
+            {
+                float2 r = texel*cone;
+                float2 d = r*float2(1,-1);
+                reflection = .28*reflection+.18*(
+                    PostColor.SampleLevel(PostSampler,uv+r,0).rgb+
+                    PostColor.SampleLevel(PostSampler,uv-r,0).rgb+
+                    PostColor.SampleLevel(PostSampler,uv+d,0).rgb+
+                    PostColor.SampleLevel(PostSampler,uv-d,0).rgb);
+                fade*=1-.6*roughness;
+            }
             return lerp(color,reflection,saturate(amount*fade*fresnel));
         }
     }
@@ -1659,26 +1833,36 @@ float3 traceReflection(float3 color, float3 p, float3 normal, float3 view, float
 
 float3 lensBlur(float3 color, float2 uv, float2 texel, float depth)
 {
-    float radius = saturate(abs(depth-Lens.x)/max(depth,.01)) * Lens.y;
+    float coc = (Lens.x-depth)/max(depth,.01);
+    float radius = saturate(abs(coc)) * Lens.y;
+#if !defined(CG_STUDIO) && !defined(CG_STILL)
+    // Reserve a sharp band around focus. Preserve distant texture at
+    // moderate apertures, while the near circle can grow to the lens limit.
+    radius *= coc<0 ? .46 : 1;
+#endif
 #ifdef CG_STUDIO
     radius = min(12, radius*radius / max(Lens.y*.45, .1));
 #endif
-    if (radius < .55) return color;
+    [branch] if (radius < .6) return color;
     float2 dir = float2(1,0);
     float3 sum = color;
     float weight = 1;
-    [unroll] for (int i=0; i<12; ++i)
+    int taps = MaterialOptions.z > .5 ? (radius<1.55 ? 4 : 8) : 12;
+    [loop] for (int i=0; i<taps; ++i)
     {
-        float2 tap = uv + dir*texel*radius*sqrt((i+.5)/12);
+        float2 tap = uv + dir*texel*radius*sqrt((i+.5)/taps);
         float3 neighbor = reconstruct(tap/texel,texel);
         float z = dot(CameraTime.xyz-neighbor,EyeAxis.xyz);
         // Do not let the sharp foreground bleed into defocused background pixels.
-        float w = smoothstep(-.4,0,z-depth);
-        sum += w * PostColor.SampleLevel(PostSampler,tap,0).rgb;
+        float dz = max(.04,.06*depth);
+        float w = coc>0 ? 1-smoothstep(dz,3*dz,z-depth) : smoothstep(-dz,0,z-depth);
+        float3 c = max(0,PostColor.SampleLevel(PostSampler,tap,0).rgb);
+        w *= 1+1.2*saturate(dot(c,float3(.2126,.7152,.0722))-.4);
+        sum += w*c;
         weight += w;
         dir = float2(-.73737*dir.x-.67549*dir.y,.67549*dir.x-.73737*dir.y);
     }
-    return sum/weight;
+    return lerp(color,sum/weight,smoothstep(.6,1.45,radius));
 }
 
 float outline(float2 uv, float2 texel, float sel)
@@ -1778,7 +1962,7 @@ float3 celContact(float3 color, float2 at, float2 texel, float3 p, float2 masks)
     return color;
 }
 
-float4 PSPost(SkyVertex s) : SV_TARGET
+float4 postScene(SkyVertex s, bool fullyLit)
 {
     uint width,height;
     PostColor.GetDimensions(width,height);
@@ -1807,43 +1991,31 @@ float4 PSPost(SkyVertex s) : SV_TARGET
     float exposure = Effects.x;
     [branch] if (PostMeter.w > 0) exposure *= exp2(PostExposure.Load(int3(0,0,0))*PostMeter.w);
     float3 p = reconstruct(s.Position.xy,texel);
+    // Gather scene colour before adding in-scattering, contact and
+    // reflections. Reading raw neighbours after these erased all three.
+    [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
     float range = length(p-CameraTime.xyz);
     float slope = abs(ddx(range))+abs(ddy(range));
-    bool contact = QualityOptions.y>0 && PipelineStyle.z<.5 && range<32;
+    bool postOcclusion = !fullyLit;
+#if SAMPLES == 1
+    // A zero roughness denotes a forward result stored in the G-buffer.
+    // Its lighting could not sample opaque depth while the DSV was bound.
+    [branch] if (!fullyLit && MaterialOptions.z > 1.5)
+        postOcclusion = GBase.Load(int3(s.Position.xy,0)).w == 0;
+#endif
+    bool contact = postOcclusion && QualityOptions.y>0 && PipelineStyle.z<.5 && range<32;
     float3 normal = 0;
     [branch] if (contact)
     {
         normal=surfaceNormal(s.Position.xy,texel,p);
-        float facing=saturate(dot(normal,SunIntensity.xyz));
-        [branch] if (facing>0)
-        {
-            float block=0;
-            float3 origin=p+normal*.012;
-            float3 stepWorld=SunIntensity.xyz*.038;
-            float4 start=mul(float4(origin,1),ViewProjection);
-            float4 stepClip=mul(float4(stepWorld,0),ViewProjection);
-            [loop] for (int j=1;j<=8;++j)
-            {
-                float4 c=start+stepClip*j;
-                float2 at=c.xy/c.w*float2(.5,-.5)+.5;
-                if (any(at<=0) || any(at>=1) || c.w<=0) break;
-                float delta=dot(reconstruct(at/texel,texel)-(origin+stepWorld*j),EyeAxis.xyz);
-                // Fade through the thickness limits instead of toggling an
-                // entire contact shadow on the first marginal depth crossing.
-                float hit=smoothstep(.012,.024,delta)*(1-smoothstep(.082,.115,delta));
-                block=max(block,hit*(1-j*.1));
-                if (block>=.9-j*.1) break;
-            }
-            color*=1-.42*block*facing*(1-smoothstep(20,32,range));
-        }
+        color*=contactVisibility(PostDepth,texel,p,normal,range);
     }
-    [branch] if (QualityOptions.z+QualityOptions.w>0) color=composeAtmosphere(color,p,uv);
-    [branch] if (PipelineStyle.z > .5)
+    [branch] if (!fullyLit && PipelineStyle.z > .5)
         color = celContact(color,s.Position.xy,texel,p,maskSample.ba);
     float reflection = maskSample.g * Grade.w;
     float lum = dot(color, float3(.2126,.7152,.0722));
     float aoRange = lerp(20,84,saturate(SunColor.w));
-    bool useAO = Effects.z > 0 && range < aoRange && lum < 2.0;
+    bool useAO = postOcclusion && Effects.z > 0 && range < aoRange && lum < 2.0;
     [branch] if (useAO || reflection > .08)
     {
         bool rangeAO = MaterialOptions.z > .5;
@@ -1868,7 +2040,8 @@ float4 PSPost(SkyVertex s) : SV_TARGET
         [branch] if (reflection > .08)
             color = traceReflection(color,p,normal,EyeAxis.w > .5 ? EyeAxis.xyz : normalize(CameraTime.xyz-p),texel,reflection);
     }
-    [branch] if (Lens.y > 0) color = lensBlur(color,uv,texel,dot(CameraTime.xyz-p,EyeAxis.xyz));
+    // Occluders affect the surface, not the air between it and the lens.
+    [branch] if (QualityOptions.z+QualityOptions.w>0) color=composeAtmosphere(color,p,uv);
     [branch] if (Effects.y > 0)
     {
         // Project the emissive centers into the camera's viewing ray. Attenuate
@@ -1939,8 +2112,20 @@ float4 PSPost(SkyVertex s) : SV_TARGET
         color += (applyColorLut(ColorLut,beforeLut)-beforeLut)*PostFilter.w;
     [branch] if (PostPreviousLook.x > 0)
         color += (applyColorLut(PreviousColorLut,beforeLut)-beforeLut)*PostPreviousLook.x;
-    [branch] if (PipelineStyle.z > .5)
+    [branch] if (!fullyLit && PipelineStyle.z > .5)
         color = lerp(color,color*float3(.21,.14,.25)+float3(.022,.014,.04),
                      celOutline(int2(s.Position.xy),int2(width,height),coverage));
     return float4(lerp(saturate(color),selectionColor,edge),coverage);
+}
+
+float4 PSPost(SkyVertex s) : SV_TARGET
+{
+    return postScene(s,false);
+}
+
+// High60 HDRP with no forward overrides. Compile out the G-buffer lookup,
+// contact march, ambient occlusion resolve and toon-only paths entirely.
+float4 PSPostLit(SkyVertex s) : SV_TARGET
+{
+    return postScene(s,true);
 }

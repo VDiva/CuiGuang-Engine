@@ -14,6 +14,7 @@ static class FrameBudgetBench
 
     public static void Check()
     {
+        CheckCameraOrder();
         var (scene, scroll, labels) = ListScene(40);
         var owner = new GameObject("switch");
         var graph = new BlueprintAsset
@@ -185,7 +186,84 @@ static class FrameBudgetBench
             });
     }
 
-    public static void Crowd()
+    static void CheckCameraOrder()
+    {
+        var scene = new Scene();
+        using var play = new PlaySession(scene);
+        play.Start();
+        Require(World.FindMainCamera(scene) == null, "Unexpected empty camera");
+        var rig = new GameObject("rig") { Persistent = true };
+        var child = new GameObject("persistent") { Parent = rig };
+        var lens = child.Add(new CameraComponent { Depth = 100 });
+        var level = new GameObject("level");
+        var secondary = level.Add(new CameraComponent { IsMain = false });
+        var legacy = new GameObject("legacy") { Source = World.Camera };
+        scene.AddObject(rig);
+        scene.AddObject(child);
+        scene.AddObject(level);
+        Require(World.FindMainCamera(scene) == level, "Persistent rig overrode level");
+        scene.AddObject(legacy);
+        Require(World.FindMainCamera(scene) == legacy, "Legacy camera lost priority over secondary");
+        secondary.IsMain = true;
+        Require(World.FindMainCamera(scene) == level, "Main camera lost priority over legacy");
+        var equal = new GameObject("equal");
+        equal.Add(new CameraComponent { Depth = secondary.Depth });
+        scene.AddObject(equal);
+        Require(World.FindMainCamera(scene) == equal, "Camera depth tie order changed");
+        equal.Enabled = legacy.Enabled = secondary.Enabled = false;
+        Require(World.FindMainCamera(scene) == child, "Persistent camera not selected");
+        lens.Enabled = false;
+        Require(World.FindMainCamera(scene) == level, "Expected first disabled level camera");
+        level.Components.Clear();
+        Require(World.FindMainCamera(scene) == legacy, "Camera removal not visible");
+    }
+
+    public static void ColdCrowd(bool prewarm, bool dynamics)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var scene = new Scene();
+        for (int i = 0; i < 1024; i++)
+        {
+            var agent = new GameObject("agent") { Position = new((i%32-16)*2,0,i/32*2) };
+            agent.Add(new NavAgentComponent { Target="goal" });
+            scene.AddObject(agent);
+        }
+        scene.AddObject(new GameObject("goal") { Position = new(0,0,200) });
+        using var play = new PlaySession(scene) { ProfileStep = true };
+        play.Start();
+        double setup = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        double prepare = 0;
+        if (prewarm || dynamics)
+        {
+            start = Stopwatch.GetTimestamp();
+            Require(play.Physics.PrewarmBepu3D(dynamics), "Bepu disabled");
+            prepare = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        var results = new (double ms, double physics, double update, double jit)[63];
+        for (int i = 0; i < results.Length; i++)
+        {
+            if (i == 61)
+                scene.AddObject(new GameObject("late") { Position = new(500,0,0),
+                    Components = { new ColliderComponent { Static = true } } });
+            if (i == 62)
+                scene.AddObject(new GameObject("dynamic") { Position = new(500,.99f,0),
+                    Components = { new ColliderComponent(), new RigidBodyComponent() } });
+            var jit = System.Runtime.JitInfo.GetCompilationTime(currentThread:true);
+            start = Stopwatch.GetTimestamp();
+            play.Step(Step);
+            var t = play.LastStepTimes;
+            results[i] = (Stopwatch.GetElapsedTime(start).TotalMilliseconds,t.fixedPhysics,t.components,
+                (System.Runtime.JitInfo.GetCompilationTime(currentThread:true)-jit).TotalMilliseconds);
+            if (i == 0) Require(t.navPlans == 1024, "Missing initial plans");
+            if (i == 61) Require(play.Physics.BepuBackend?.BodyCount == 1, "Missing late collider");
+        }
+        Require(play.Physics.BepuBackend is { BodyCount: 2, LastStepContacts.Count: > 0 }, "Missing dynamic contact");
+        var early = results[1..61].Select(r => r.ms).Order().ToArray();
+        Console.WriteLine(FormattableString.Invariant(
+            $"CrowdCold 1024 setup={setup:F3}ms first={results[0].ms:F3}ms fixed={results[0].physics:F3}ms components={results[0].update:F3}ms mainJit={results[0].jit:F3}ms next60p95={early[56]:F3}ms firstCollider={results[61].ms:F3}ms firstContact={results[62].ms:F3}ms prewarm={prepare:F3}ms"));
+    }
+
+    public static void Crowd(bool stages = false)
     {
         // Keep the original short avoidance test separate. Here each case
         // crosses several expiry intervals and includes a target-last variant.
@@ -218,14 +296,16 @@ static class FrameBudgetBench
                 var info = play.LastStepTimes;
                 if (i >= Warm) replans += info.navPlans;
                 return (info.navPlans, info.navMs, info.navExpanded);
-            });
+            }, stages ? play : null);
             Require(replans >= n*6 && agents.All(a => a.CurrentPath.Count != 0), "Missing periodic plans");
         }
     }
 
-    internal static void Measure(string name, Func<int,(int count,double work,int expanded)> tick)
+    internal static void Measure(string name, Func<int,(int count,double work,int expanded)> tick,
+        PlaySession? profile = null)
     {
         var samples = new double[Frames];
+        var stages = profile == null ? null : new PlaySession.StepTimes[Frames];
         var active = new List<double>(Frames);
         int calls = 0, visited = 0;
         long bytes = 0;
@@ -238,10 +318,20 @@ static class FrameBudgetBench
             if (i < Warm) continue;
             bytes += GC.GetAllocatedBytesForCurrentThread() - allocated;
             samples[i-Warm] = ms;
+            if (stages != null) stages[i-Warm] = profile!.LastStepTimes;
             if (result.count > 0) active.Add(ms);
             calls += result.count;
             total += result.work;
             visited += result.expanded;
+        }
+        if (stages != null)
+        {
+            // Select the same slow frames for all stages before sorting the timings.
+            var slow = Enumerable.Range(0, Frames).OrderByDescending(i => samples[i]).Take((Frames+99)/100).ToArray();
+            Console.WriteLine($"Slowest 1% {name} n={slow.Length} mean={slow.Average(i=>samples[i]):F3}ms " +
+                $"fixed={slow.Average(i=>stages[i].fixedPhysics):F3}ms components={slow.Average(i=>stages[i].components):F3}ms " +
+                $"animation={slow.Average(i=>stages[i].animation):F3}ms scripts={slow.Average(i=>stages[i].scripts):F3}ms " +
+                $"nav={slow.Average(i=>stages[i].navMs):F3}ms plans={slow.Sum(i=>stages[i].navPlans)}");
         }
         Array.Sort(samples);
         active.Sort();

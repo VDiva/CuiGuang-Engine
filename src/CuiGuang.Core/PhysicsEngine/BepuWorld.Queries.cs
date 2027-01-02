@@ -152,7 +152,7 @@ public sealed partial class BepuWorld
         ObjectDisposedException.ThrowIf(disposed, this);
         hit = default;
         float len = direction.Length();
-        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
+        if (solver == null || !float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
         var dir = direction / len;
         var handler = new SingleRayHandler(state, layerMask, hitTriggers);
         sim.RayCast(origin, dir, float.IsInfinity(maxDistance) ? 1e6f : maxDistance, ref handler);
@@ -169,7 +169,7 @@ public sealed partial class BepuWorld
         ArgumentNullException.ThrowIfNull(results);
         int startCount = results.Count;
         float len = direction.Length();
-        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return 0;
+        if (solver == null || !float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return 0;
         var dir = direction / len;
         var handler = new MultiRayHandler(state, origin, dir, layerMask, hitTriggers, results);
         sim.RayCast(origin, dir, float.IsInfinity(maxDistance) ? 1e6f : maxDistance, ref handler);
@@ -185,7 +185,7 @@ public sealed partial class BepuWorld
         ObjectDisposedException.ThrowIf(disposed, this);
         hit = default;
         float len = direction.Length();
-        if (!float.IsFinite(len) || len <= 1e-9f || !(radius > 0f) || !(maxDistance >= 0f)) return false;
+        if (solver == null || !float.IsFinite(len) || len <= 1e-9f || !(radius > 0f) || !(maxDistance >= 0f)) return false;
         var dir = direction / len;
         var shape = new Sphere(radius);
         var pose = new RigidPose(origin, Quaternion.Identity);
@@ -204,7 +204,7 @@ public sealed partial class BepuWorld
         ObjectDisposedException.ThrowIf(disposed, this);
         hit = default;
         float len = direction.Length();
-        if (!float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
+        if (solver == null || !float.IsFinite(len) || len <= 1e-9f || !(maxDistance >= 0f)) return false;
         var half = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.001f));
         var rot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
         var dir = direction / len;
@@ -224,7 +224,7 @@ public sealed partial class BepuWorld
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(results);
-        if (!(radius >= 0f)) return 0;
+        if (solver == null || !(radius >= 0f)) return 0;
         var min = center - new Vector3(radius);
         var max = center + new Vector3(radius);
         var candidates = new List<Entry>();
@@ -251,6 +251,7 @@ public sealed partial class BepuWorld
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(results);
+        if (solver == null) return 0;
         var half = Vector3.Max(Vector3.Abs(halfExtents), new Vector3(0.0001f));
         var rot = orientation.LengthSquared() > 1e-12f ? Quaternion.Normalize(orientation) : Quaternion.Identity;
         var worldHalf = WorldHalfExtents(half, rot);

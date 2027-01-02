@@ -365,7 +365,7 @@ public static class LightBaker
                 var mesh = o.Meshes[j]; var slot = o.MaterialSlots.GetValueOrDefault(j);
                 var tint = slot?.Tint ?? o.Tint;
                 if (mesh.Material.Kind == (int)SurfaceModel.Water || slot?.Surface?.Model == SurfaceModel.Water ||
-                    slot?.AlphaMode == MaterialAlphaMode.Blend || tint.W < .99f) continue;
+                    slot?.AlphaMode is MaterialAlphaMode.Blend or MaterialAlphaMode.Overlay || tint.W < .99f) continue;
                 var v = mesh.Vertices;
                 TextureMap? albedo = slot?.Albedo;
                 if (albedo == null && mesh.BaseColorBgra is { } raw)

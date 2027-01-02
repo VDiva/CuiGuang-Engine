@@ -19,6 +19,7 @@ public sealed partial class Renderer
         ID3D11Texture2D? shoreTexture;
         ID3D11ShaderResourceView? shoreView;
         int uploadedVersion, outerVersion;
+        int sampleVersion, outerSampleVersion;
         internal bool Uses(ID3D11ShaderResourceView resource) => resource == view;
 
         // One array per field keeps both scales in the same batch and in
@@ -38,8 +39,18 @@ public sealed partial class Renderer
                     WaterPatch.Size,WaterPatch.Size,arraySize:2,mipLevels:1,bindFlags:BindFlags.ShaderResource));
                 view=device.CreateShaderResourceView(texture);
             }
-            UploadSlice(context,texture,0,Patch.Samples);
-            if (Wide) UploadSlice(context,texture,1,Outer!.Samples);
+            // Keep the last simulation step resident when the editor is paused
+            // or the display refresh rate exceeds the fixed water step.
+            if (sampleVersion!=Patch.SampleVersion)
+            {
+                UploadSlice(context,texture,0,Patch.Samples);
+                sampleVersion=Patch.SampleVersion;
+            }
+            if (Wide && outerSampleVersion!=Outer!.SampleVersion)
+            {
+                UploadSlice(context,texture,1,Outer.Samples);
+                outerSampleVersion=Outer.SampleVersion;
+            }
             return view!;
         }
 
@@ -73,8 +84,10 @@ public sealed partial class Renderer
         }
     }
 
-    readonly Dictionary<GameObject,PatchResource> _waterPatches = [];
-    readonly List<GameObject> _lostPatches = [];
+    // Render buffers alternate object copies. Preserve the wake across those
+    // copies while still retiring history when an actual water entity disappears.
+    readonly Dictionary<long,PatchResource> _waterPatches = [];
+    readonly List<long> _lostPatches = [];
 
     readonly ID3D11VertexShader _impactVS;
     readonly ID3D11PixelShader _impactPS;
@@ -134,11 +147,11 @@ public sealed partial class Renderer
         var world=data.World;
         if (world.M22<=0 || Math.Abs(world.M12)+Math.Abs(world.M32)+Math.Abs(world.M21)+Math.Abs(world.M23)>.0001f)
             return draw;
-        if (!_waterPatches.TryGetValue(owner,out var entry))
+        if (!_waterPatches.TryGetValue(owner.RenderIdentity,out var entry))
         {
             // Bound working memory even if a scene contains thousands of pools.
             if (_waterPatches.Count>=6) return draw;
-            _waterPatches.Add(owner,entry=new PatchResource());
+            _waterPatches.Add(owner.RenderIdentity,entry=new PatchResource());
         }
         entry.Frame=_frameNumber;
         bool local=entry.Patch.Advance(scene,owner,flow,input);

@@ -8,28 +8,51 @@ public partial class Scene
     sealed class NavigationBatch
     {
         readonly Dictionary<string, GameObject?> targets = new(StringComparer.Ordinal);
+        string? lastName;
+        GameObject? lastTarget;
         readonly NavAgentComponent.ObstacleIndex colliders = new();
-        bool collected;
+        bool collected, indexedNames;
 
         public GameObject? Target(PlaySession game, string name)
         {
             if (name == null) return game.Find(name!);
-            if (!targets.TryGetValue(name, out var target))
-                targets.Add(name, target = game.Find(name));
-            return target;
+            if (name == lastName) return lastTarget;
+            if (!targets.TryGetValue(name, out var target) && !indexedNames)
+            {
+                if (targets.Count >= 3 && game.Scene.Objects.Count >= 32)
+                {
+                    // Many independent destinations would otherwise scan the
+                    // scene once per agent. Find returns the first exact name.
+                    foreach (var obj in game.Scene.Objects)
+                        if (obj.Name is { } key) targets.TryAdd(key, obj);
+                    indexedNames = true;
+                    targets.TryGetValue(name, out target);
+                }
+                else targets.Add(name, target = game.Find(name));
+            }
+            lastName = name;
+            return lastTarget = target;
         }
 
         public NavAgentComponent.ObstacleIndex Colliders(Scene scene, bool share)
         {
             if (share && collected) return colliders;
-            colliders.Build(scene);
+            colliders.Build(scene, share);
             collected = share;
             return colliders;
+        }
+
+        public void Moved(GameObject owner)
+        {
+            if (collected) colliders.Moved(owner);
         }
 
         public void Clear()
         {
             targets.Clear();
+            indexedNames = false;
+            lastName = null;
+            lastTarget = null;
             colliders.Clear();
             collected = false;
         }
@@ -41,6 +64,7 @@ public partial class Scene
         shareNavigation ? (navigation ??= new()).Target(game, name) : game.Find(name);
     internal NavAgentComponent.ObstacleIndex NavigationCandidates() =>
         (navigation ??= new()).Colliders(this, shareNavigation);
+    internal void NavigationMoved(GameObject owner) => navigation?.Moved(owner);
     internal NavAgentComponent.GridSearch? NavigationSearch;
 
     /// <summary>Soft limit on expanded grid nodes per Update for periodic

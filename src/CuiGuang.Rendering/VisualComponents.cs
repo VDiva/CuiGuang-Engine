@@ -26,7 +26,14 @@ public sealed partial class Renderer
 
     ID3D11Buffer? _visualBuffer;
     ID3D11SamplerState? _spriteSampler;
-    bool _hasMasks, _hasGroups;
+    bool _hasGroups;
+    enum SpriteNormals { None, WhenLit, Always }
+    SpriteNormals _spriteNormals;
+    readonly Vector3[] _spriteLights = new Vector3[MaxLights2D];
+    int _directLights;
+    bool _mixSpriteNormals;
+    int _spriteMaskCount;
+    readonly Vector2[] _spriteMaskRanges = new Vector2[MaxMasks2D];
     readonly List<(GameObject Owner, VisualComponent Visual, int Index)> _visuals = [];
     readonly List<(GameObject Owner, DecalProjectorComponent Decal, int Order)> _decals = [];
     readonly List<(Vector3 Position, Vector3 Direction, WindZoneComponent Zone)> _winds = [];
@@ -62,7 +69,14 @@ public sealed partial class Renderer
         // Release any residual maps after an aborted frame. Without a bound buffer
         // D3D11 reads zeros, preserving the usual fast path for legacy scenes.
         UnbindVisualMaps();
-        _hasMasks = _hasGroups = false;
+        _spriteMaskCount = 0;
+        _hasGroups = false;
+        // A view with no visual components can return early. Diagnostic modes
+        // such as WorldNormal and ProbeInfluence still need the mapped normal.
+        _spriteNormals = frame.ViewMode is SceneViewMode.Lit or SceneViewMode.Unlit
+            ? SpriteNormals.None : SpriteNormals.Always;
+        _directLights = 0;
+        _mixSpriteNormals = false;
         _decals.Clear();
         _winds.Clear();
         if (_visuals.Count == 0 && !_pointSprites)
@@ -92,10 +106,13 @@ public sealed partial class Renderer
                         _winds.Add((world.Translation, Vector3.Normalize(direction), wind));
                     break;
                 case Light2DComponent light when lightCount < MaxLights2D && light.Radius > 0:
+                    var power = FromSrgb(light.Color)*Math.Clamp(light.Intensity,0,1000);
+                    // Even a dark lamp contributes ambient and occupies a slot.
+                    if (power != Vector3.Zero) _spriteLights[_directLights++] = new(world.M41,world.M42,light.Radius);
                     data.Lights[lightCount++] = new()
                     {
                         Position = new(world.M41,world.M42,Math.Max(.001f,light.Height),light.Radius),
-                        Power = new(FromSrgb(light.Color)*Math.Clamp(light.Intensity,0,1000),light.CastShadows ? 1 : 0)
+                        Power = new(power,light.CastShadows ? 1 : 0)
                     };
                     data.Ambient = Vector4.Max(data.Ambient,new(new Vector3(Math.Clamp(light.Ambient,0,10)),0));
                     break;
@@ -110,12 +127,15 @@ public sealed partial class Renderer
                     if (image != null) BindVisualMap(16+maskCount,image);
                     bounds.U.W = Math.Min(mask.MinOrder,mask.MaxOrder);
                     bounds.V.W = Math.Max(mask.MinOrder,mask.MaxOrder);
+                    // Use exactly the inclusive float bounds uploaded to shadeSprite.
+                    _spriteMaskRanges[maskCount] = new(bounds.U.W,bounds.V.W);
                     bounds.Shape = new(mask.Ellipse ? 1 : 0, mask.Invert ? 1 : 0, Math.Clamp(mask.Feather,0,.5f), image != null ? 1 : 0);
                     data.Masks[maskCount++] = bounds;
                     break;
             }
         }
-        _hasMasks = maskCount != 0;
+        _spriteMaskCount = maskCount;
+        if (_directLights != 0 && frame.ViewMode == SceneViewMode.Lit) _spriteNormals = SpriteNormals.WhenLit;
         // High priority and later scene entries paint last. Clip excess projectors from the low end.
         _decals.Sort(static (a,b) => a.Decal.Priority == b.Decal.Priority ?
             a.Order.CompareTo(b.Order) : a.Decal.Priority.CompareTo(b.Decal.Priority));

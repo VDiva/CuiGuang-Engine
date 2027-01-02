@@ -20,7 +20,7 @@ public sealed partial class Renderer
         public Vector4 LensFX, ShadowsTint, MidtonesTint, HighlightsTint;
         public Matrix4x4 CameraMotion;
         // Optional suffix consumed only by the standalone post shader.
-        public Vector4 Shutter, Temporal;
+        public Vector4 Shutter, Temporal, MotionBounds, RasterOffset;
     }
 
     sealed record PostTarget(int Width, int Height, ID3D11RenderTargetView Target, ID3D11ShaderResourceView Input);
@@ -32,13 +32,14 @@ public sealed partial class Renderer
     public int OcclusionHeight { get; private set; }
     ID3D11Buffer? _postBuffer;
     ID3D11PixelShader? _meterShader, _bloomShader, _reduceShader, _upsampleShader, _finishShader, _taaShader, _aoShader;
-    ID3D11PixelShader? _displayTaaShader;
+    ID3D11PixelShader? _displayTaaShader, _displayFinishShader;
+    readonly ID3D11RenderTargetView[] _displayTargets = new ID3D11RenderTargetView[2];
     ID3D11ShaderResourceView? _lookLut, _previousLut;
     PostSettings _post;
     bool _finishPost, _canUsePost, _temporal, _wasTemporal, _wasMetering;
     bool _fallbackFxaa;
     bool _displayTaa;
-    int _historyAge;
+    int _historyAge, _stillFrames;
     public int BloomLevels { get; private set; }
     float _previousTime, _frameDelta;
     object? _viewKey;
@@ -164,7 +165,8 @@ public sealed partial class Renderer
         if (!_canUsePost) _wasMetering = false;
         if (!_temporal) { _wasTemporal = false; return vp; }
         _post.Controls.W = _wasTemporal ? temporal : 0;
-        _historyAge = _wasTemporal ? Math.Min(12,_historyAge+1) : 0;
+        _historyAge = _wasTemporal ? Math.Min(31,_historyAge+1) : 0;
+        _stillFrames = !_wasTemporal || _cameraMoved ? 0 : Math.Min(24,_stillFrames+1);
         // Post-multiplication works for orthographic
         // and perspective projections. A camera cut gets an unjittered first frame.
         if (_wasTemporal)
@@ -312,6 +314,26 @@ public sealed partial class Renderer
         return result;
     }
 
+    // AO reads depth alone. Compute it once, either before deferred lighting
+    // or after the final depth resolve for paths that still change depth.
+    void DrawOcclusion()
+    {
+        var ao = _performanceMode switch
+        {
+            RenderPerformance.Quality => _aoSource ??= NewPostTarget(_width,_height,Format.R16_Float),
+            RenderPerformance.High60 => _rangeAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16G16_Float),
+            _ => _halfAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16_Float)
+        };
+        OcclusionWidth = ao.Width;
+        OcclusionHeight = ao.Height;
+        _context.OMSetRenderTargets(ao.Target);
+        _context.RSSetViewport(0,0,ao.Width,ao.Height);
+        _context.PSSetShader(_aoShader ??= PostShader("PSAmbientOcclusion","Scene"));
+        _context.Draw(3,0);
+        _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
+        _context.PSSetShaderResource(34,ao.Input);
+    }
+
     ID3D11ShaderResourceView PreparePostEffects(in FrameData constants, bool effects)
     {
         _finishPost = false;
@@ -320,7 +342,14 @@ public sealed partial class Renderer
         // RGB in the High60 history is on the unjittered display grid.
         // Alpha still stores the depth at the actual raster sample.
         if (_displayTaa)
-            _post.Temporal = new(_currentJitter-_lastJitter, _historyAge/(1f+_historyAge), _cameraMoved ? 1 : 2);
+        {
+            // Refresh detail over a jitter cycle after motion stops, then
+            // accumulate longer on a fixed view without resetting depth.
+            int age = _cameraMoved ? _historyAge : Math.Min(_historyAge,5+_stillFrames);
+            _post.Temporal = new(_currentJitter-_lastJitter, age/(1f+age), _cameraMoved ? 1 : 2);
+            bool changingMedia = ActiveFogVolumes>0 || constants.WaterMirror.Y>0 || _transparent.Count>0;
+            _post.RasterOffset = new(_currentJitter.X*_width, _currentJitter.Y*_height, changingMedia ? 1 : 0, 0);
+        }
         DrawRigidMotion(constants.ViewProjection);
         _postBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<PostSettings>(), BindFlags.ConstantBuffer));
         _post.Reprojection = constants.InverseViewProjection * _previousVp;
@@ -351,16 +380,11 @@ public sealed partial class Renderer
         }
         if (constants.Effects.Z > 0)
         {
-            var ao = _performanceMode switch
+            if (constants.MaterialOptions.Z == DeferredOcclusion)
             {
-                RenderPerformance.Quality => _aoSource ??= NewPostTarget(_width,_height,Format.R16_Float),
-                RenderPerformance.High60 => _rangeAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16G16_Float),
-                _ => _halfAoSource ??= NewPostTarget((_width+1)/2,(_height+1)/2,Format.R16_Float)
-            };
-            OcclusionWidth = ao.Width;
-            OcclusionHeight = ao.Height;
-            RunPost(ao,_aoShader ??= PostShader("PSAmbientOcclusion","Scene"),source);
-            _context.PSSetShaderResource(34,ao.Input);
+                if (_hasForwardSurfaces) _context.PSSetShaderResource(34,_rangeAoSource!.Input);
+            }
+            else DrawOcclusion();
         }
         if (constants.Effects.Y > 0) _context.PSSetShaderResource(33,BloomPyramid(source));
         if (_lookLut != null) _context.PSSetShaderResource(35,_lookLut);
@@ -378,28 +402,49 @@ public sealed partial class Renderer
         return source;
     }
 
-    void FinishPostEffects()
+    void FinishPostEffects(ID3D11RenderTargetView output)
     {
         if (!_canUsePost) return;
         if (_finishPost)
         {
             var source = _finishSource!.Input;
+            // Neighbourhood effects on the resolved image need the two-pass
+            // path. Cut frames also retain the native spatial AA fallback.
+            bool combined = _displayTaa && _post.Controls.W > 0 && _post.Controls.Y == 0 &&
+                _post.LensFX.X == 0 && _post.LensFX.Z == 0 && _post.Shutter.W == 0 &&
+                (_post.Controls.Z == 0 || _post.Shutter.Z > 0);
             if (_displayTaa)
             {
                 // Include contact shadows, AO, fog and reflections in the
                 // resolve. Grain, shutter blur and sharpening stay outside.
                 _context.PSSetShaderResource(3,_postDepthView);
-                RunPost(_nextHistory!,_displayTaaShader ??= PostShader("PSDisplayTemporal"),source,_history!.Input);
+                if (combined)
+                {
+                    _displayTargets[0] = _nextHistory!.Target;
+                    _displayTargets[1] = output;
+                    _context.OMSetRenderTargets(_displayTargets, null);
+                    Array.Clear(_displayTargets);
+                    _context.PSSetShaderResource(31,source);
+                    _context.PSSetShaderResource(32,_history!.Input);
+                    _context.PSSetShader(_displayFinishShader ??= PostShader("PSDisplayFinish"));
+                    _context.Draw(3,0);
+                    _context.PSSetShaderResource(32,null!);
+                }
+                else
+                    RunPost(_nextHistory!,_displayTaaShader ??= PostShader("PSDisplayTemporal"),source,_history!.Input);
                 (_history,_nextHistory) = (_nextHistory,_history);
                 source = _history!.Input;
                 _context.PSSetShaderResource(3,null!);
             }
-            _context.OMSetRenderTargets(_postTarget);
-            if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,_postDepthView);
-            _context.PSSetShaderResource(31,source);
-            _context.PSSetShader(_finishShader ??= PostShader("PSFinish"));
-            _context.Draw(3,0);
-            if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,null!);
+            if (!combined)
+            {
+                _context.OMSetRenderTargets(output);
+                if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,_postDepthView);
+                _context.PSSetShaderResource(31,source);
+                _context.PSSetShader(_finishShader ??= PostShader("PSFinish"));
+                _context.Draw(3,0);
+                if (_post.LensFX.X > 0) _context.PSSetShaderResource(3,null!);
+            }
             _context.PSSetShaderResource(31,null!);
         }
         _context.PSSetShaderResource(30,null!);

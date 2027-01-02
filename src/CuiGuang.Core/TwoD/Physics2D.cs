@@ -114,7 +114,7 @@ public sealed partial class Physics2D
         }
     }
 
-    internal void Step(PlaySession session, float dt)
+    internal void Step(PlaySession session, float dt, bool knownEmpty = false)
     {
         shapes.Clear();
         moving.Clear();
@@ -122,7 +122,9 @@ public sealed partial class Physics2D
         int runCount = 0;
         LastTileChunksSkipped = 0;
         var objects = session.Scene.Objects;
-        for (int i = 0; i < objects.Count; i++)
+        // An empty input still has to release terrain and send contact exits.
+        int count = knownEmpty ? 0 : objects.Count;
+        for (int i = 0; i < count; i++)
         {
             var obj = objects[i];
             // The public list can change in a 3D contact callback, even without a

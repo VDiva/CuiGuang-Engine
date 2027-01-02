@@ -19,7 +19,11 @@ namespace CuiGuang.StudioBridge;
 internal sealed class ThumbnailWorker : IDisposable
 {
     const int Size = 176;
-    readonly Dictionary<(string Root, string Id), string> parents = [];
+    // The worker handles one request at a time. Keep a single project and
+    // resume its lazy directory walk instead of rereading every earlier ID.
+    readonly Dictionary<string,string> parents = [];
+    string? parentRoot;
+    IEnumerator<string>? remainingParents;
     Renderer? renderer;
     int uploads;
 
@@ -53,29 +57,65 @@ internal sealed class ThumbnailWorker : IDisposable
         return 0;
     }
 
-    string Parent(string root, string id)
+    void EndParentScan()
+    {
+        remainingParents?.Dispose();
+        remainingParents = null;
+    }
+
+    internal string Parent(string root, string id)
     {
         id = Guid.Parse(id).ToString("N");
-        if (parents.TryGetValue((root, id), out string? existing)
-            && File.Exists(existing) && ResourceFiles.ReadId(existing) == id) return existing;
-        var options = new EnumerationOptions
+        if (parentRoot != root)
         {
-            RecurseSubdirectories = true, IgnoreInaccessible = true,
-            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
-        };
-        foreach (var sidecar in Directory.EnumerateFiles(root, "*.cgmat.meta", options))
+            EndParentScan();
+            parents.Clear();
+            parentRoot = root;
+        }
+        try
         {
-            string parent = sidecar[..^5];
+            if (parents.TryGetValue(id,out string? existing))
+            {
+                // Validate the actual sidecar even if an editor restored its
+                // timestamp. A corrupt previously linked sidecar still throws.
+                if (File.Exists(existing) && ResourceFiles.ReadId(existing) == id) return existing;
+                parents.Remove(id);
+                EndParentScan();
+            }
+            if (remainingParents != null && ScanParents(id) is {} next) return next;
+            // A move or a new file can land before the previous cursor. Check
+            // the entire tree afresh before reporting any resumed miss.
+            var options = new EnumerationOptions
+            {
+                RecurseSubdirectories = true, IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden | FileAttributes.System
+            };
+            remainingParents = Directory.EnumerateFiles(root,"*.cgmat.meta",options).GetEnumerator();
+            return ScanParents(id) ?? throw new InvalidDataException("找不到实例的父材质。");
+        }
+        catch
+        {
+            EndParentScan();
+            throw;
+        }
+    }
+
+    string? ScanParents(string id)
+    {
+        while (remainingParents!.MoveNext())
+        {
+            string parent = remainingParents.Current[..^5];
             if (!File.Exists(parent)) continue;
             try
             {
                 if (ResourceFiles.ReadId(parent) is not { } guid) continue;
-                parents[(root, guid)] = parent;
+                parents[guid] = parent;
                 if (guid == id) return parent;
             }
             catch (InvalidDataException) { continue; }
         }
-        throw new InvalidDataException("找不到实例的父材质。");
+        EndParentScan();
+        return null;
     }
 
     static string Digest(string path)
@@ -307,5 +347,9 @@ internal sealed class ThumbnailWorker : IDisposable
         });
     }
 
-    public void Dispose() => renderer?.Dispose();
+    public void Dispose()
+    {
+        EndParentScan();
+        renderer?.Dispose();
+    }
 }

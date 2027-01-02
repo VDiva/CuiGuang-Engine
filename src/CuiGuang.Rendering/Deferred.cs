@@ -9,7 +9,9 @@ public sealed partial class Renderer
     private ID3D11PixelShader? _geometryPS, _deferredPS, _deferredSinglePS, _deferredSplitPS, _interiorPS;
     private ID3D11PixelShader? _materialPS, _opaqueMaterialPS, _boundGeometryPS;
     private ID3D11PixelShader? _halfBouncePS, _deferredBouncePS;
-    private bool _litGeometry;
+    private bool _litGeometry, _hasForwardSurfaces;
+    // MaterialOptions.z == 1 is the ordinary High60 path.
+    private const float DeferredOcclusion = 2;
     private ID3D11DepthStencilState? _markInterior, _testEdge;
     private ID3D11DepthStencilView? _interiorMask;
     private bool? _supportsInteriorMask;
@@ -107,6 +109,15 @@ public sealed partial class Renderer
         if (_gBuffer == null) _gBuffer = new GBuffer(this, compact);
         else _gBuffer.PrepareTransmission(this, compact);
         frame.MaterialOptions.X = _gBuffer.Compact ? 1 : 0;
+        // In this path depth is final after the G-buffer. Displaced water and
+        // custom draws can still change it, so keep their post resolve intact.
+        if (_performanceMode == RenderPerformance.High60 && Samples == 1 && _canUsePost &&
+            profile == RenderProfile.Standard && _graph!.Asset.Preset == RenderPipelinePreset.HDRP &&
+            _stillSample == 0 && !_captureOnly && (frame.Effects.Z > 0 ||
+            (_graph.Asset.ContactShadows && frame.Flags.Y > 0)) &&
+            !Array.Exists(_graph.Steps, static s => s.Op == RenderGraph.Operation.Custom) &&
+            !_transparent.Exists(static d => DisplacedWater(d)))
+            frame.MaterialOptions.Z = DeferredOcclusion;
     }
 
     private void ReleaseDeferred()
@@ -120,6 +131,7 @@ public sealed partial class Renderer
     private void BeginDeferred(bool lit)
     {
         writingGBuffer = true;
+        _hasForwardSurfaces = false;
         _litGeometry = lit;
         _geometryPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene", "PSGBuffer", profile, Samples).Span));
         _context.OMSetRenderTargets(_gBuffer!.Targets, _depth);
@@ -146,6 +158,7 @@ public sealed partial class Renderer
                 ? _opaqueMaterialPS ??= PostShader("PSOpaqueMaterial","Scene")
                 : _materialPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSMaterial",profile).Span));
         }
+        else _hasForwardSurfaces = true;
         if (shader == _boundGeometryPS) return;
         _context.PSSetShader(_boundGeometryPS = shader);
     }
@@ -171,9 +184,10 @@ public sealed partial class Renderer
         _interiorMask = _device.CreateDepthStencilView(texture);
     }
 
-    private void ShadeDeferred(bool adaptive, bool hasBounce)
+    private void ShadeDeferred(bool adaptive, in FrameData frame)
     {
         writingGBuffer = false;
+        bool hasBounce = frame.SunColor.W > 0;
         // Adaptive shading already handles interiors once. Preserve full
         // per-sample lighting on its edges, on secondary cameras and in exports.
         bool split = hasBounce && Samples == 4 && !adaptive && _litGeometry &&
@@ -194,6 +208,13 @@ public sealed partial class Renderer
         _context.VSSetShader(_skyVS);
         for (uint i = 0; i < 3; ++i) _context.PSSetShaderResource(21 + i, _gBuffer!.Inputs[i]);
         _context.PSSetShaderResource(24, _depthView);
+        bool earlyAO = frame.MaterialOptions.Z == DeferredOcclusion && frame.Effects.Z > 0;
+        if (earlyAO)
+        {
+            _context.PSSetShaderResource(3, _depthView);
+            DrawOcclusion();
+            _context.PSSetShaderResource(3, null!);
+        }
         if (halfBounce)
         {
             _gBuffer!.PrepareBounce(this);
@@ -201,9 +222,12 @@ public sealed partial class Renderer
             _context.RSSetViewport(0,0,(_width+1)/2,(_height+1)/2);
             _context.PSSetShader(_halfBouncePS ??= PostShader("PSHalfBounce","Scene"));
             _context.Draw(3,0);
+        }
+        if (halfBounce || earlyAO)
+        {
             _context.OMSetRenderTargets(_target);
             _context.RSSetViewport(0,0,_width,_height);
-            _context.PSSetShaderResource(46,_gBuffer.BounceInput!);
+            if (halfBounce) _context.PSSetShaderResource(46,_gBuffer!.BounceInput!);
         }
         if (_interiorMask != null)
         {
@@ -217,6 +241,7 @@ public sealed partial class Renderer
         }
         _context.PSSetShader(lighting);
         _context.Draw(3, 0);
+        if (earlyAO) _context.PSSetShaderResource(34,null!);
         if (halfBounce) _context.PSSetShaderResource(46,null!);
         if (_interiorMask != null) _context.OMSetDepthStencilState(_normalDepth);
         for (uint i = 21; i <= 24; ++i) _context.PSSetShaderResource(i, null!);

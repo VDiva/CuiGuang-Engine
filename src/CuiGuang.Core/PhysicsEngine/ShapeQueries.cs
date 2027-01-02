@@ -108,6 +108,17 @@ public sealed partial class Physics
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static Cylinder RayCylinder(Vector3 half) =>
+        new(Math.Max(.001f, Math.Max(half.X, half.Z)), half.Y * 2);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static Capsule RayCapsule(Vector3 half)
+    {
+        float radius = Math.Min(half.Y, Math.Max(.001f, Math.Max(half.X, half.Z)));
+        return new(radius, Math.Max(.002f, 2 * (half.Y - radius)));
+    }
+
     static bool RayHitShape(GameObject obj, ColliderComponent col, Vector3 origin, Vector3 direction,
         out float distance, out Vector3 normal)
     {
@@ -115,12 +126,9 @@ public sealed partial class Physics
         if (col.Shape is CollisionShape.Capsule or CollisionShape.Cylinder)
         {
             var pose = new BepuPhysics.RigidPose(center, obj.WorldRotation);
-            float radius = Math.Max(.001f, Math.Max(half.X, half.Z));
             if (col.Shape == CollisionShape.Cylinder)
-                return new Cylinder(radius, half.Y * 2).RayTest(pose, origin, direction, out distance, out normal);
-            radius = Math.Min(half.Y, radius);
-            return new Capsule(radius, Math.Max(.002f, 2 * (half.Y - radius)))
-                .RayTest(pose, origin, direction, out distance, out normal);
+                return RayCylinder(half).RayTest(pose, origin, direction, out distance, out normal);
+            return RayCapsule(half).RayTest(pose, origin, direction, out distance, out normal);
         }
         if (col.Shape is CollisionShape.StaticMesh or CollisionShape.ConvexHull &&
             Matrix4x4.Invert(obj.World, out var inverse))

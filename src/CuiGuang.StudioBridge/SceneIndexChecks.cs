@@ -241,6 +241,35 @@ static partial class Program
         page=doc.Diagnostics(scene,"textures",8,null,[]);
         if(page.page!=1 || page.pages!=2 || page.rows[^1].address!=second.Address)
             throw new InvalidDataException("Stale atlas after removal.");
+        scene=new Scene();
+        var a=new GameObject("A");
+        var sprite=a.Add(new SpriteRendererComponent { Texture=@"Assets\tiles.png", NormalTexture="Assets/tiles.png" });
+        var b=new GameObject("B") { Enabled=false };
+        b.Add(new SpriteRendererComponent { Texture=@"assets\TILES.png" });
+        scene.AddObject(a);
+        scene.AddObject(b);
+        first=first with { Address="Assets/tiles.png" };
+        page=doc.Diagnostics(scene,"textures",0,null,[first]);
+        if(page.rows.Length!=1 || page.rows[0].address!=first.Address || !page.rows[0].title.Contains("2 个引用对象"))
+            throw new InvalidDataException("Atlas aliases split the cache entry or counted one owner twice.");
+        foreach(var path in new[]{first.Address,@"Assets\tiles.png"})
+        {
+            refs=doc.Diagnostics(scene,"references",0,path,[]);
+            if(!refs.rows.Select(r=>r.id).SequenceEqual([0,1]) || sprite.Texture!=@"Assets\tiles.png")
+                throw new InvalidDataException("Mixed atlas separators lost an owner or rewrote its texture.");
+        }
+        sprite.Texture = "tiles.png";
+        b.Get<SpriteRendererComponent>()!.Texture = "tiles";
+        first=first with { Aliases=["tiles","tiles.png"] };
+        page=doc.Diagnostics(scene,"textures",0,null,[first]);
+        if(page.rows.Length!=1 || !page.rows[0].title.Contains("2 个引用对象"))
+            throw new InvalidDataException("Resolved byte aliases counted one owner twice.");
+        foreach(var path in new[]{first.Address,"TILES.png","tiles"})
+            if(!doc.Diagnostics(scene,"references",0,path,[]).rows.Select(r=>r.id).SequenceEqual([0,1]))
+                throw new InvalidDataException("Lost an inactive short-name owner.");
+        page=doc.Diagnostics(scene,"textures",0,null,[first with { Aliases=null }]);
+        if(page.rows.Length!=3 || doc.Diagnostics(scene,"references",0,first.Address,[]).rows.Length!=1)
+            throw new InvalidDataException("A stale alias remained after remapping.");
         doc.EndDiagnostics();
         Console.WriteLine("PASS  Atlas page order, live frame details, direct script edits, references and removals");
     }

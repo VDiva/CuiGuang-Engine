@@ -122,7 +122,7 @@ public sealed class KeepAcrossScenes : Behaviour
 
 - `CuiGuang.Core.SceneManager` 支持单场景替换、`LoadSceneMode.Additive` 叠加加载、卸载、切换活动场景和异步进度。主摄像机和主灯优先使用活动场景中的对象，缺少时才使用常驻场景中的对象。Windows 导出时启动场景索引为 0，其他场景按项目相对路径排序。重名场景使用路径。
 - UI 支持 Image、RawImage、Button、Toggle、Slider、InputField、三种布局组及部分持久事件。Rust 预览支持基础键盘输入，完整编辑器可使用中文输入法。未使用 RectTransform 的旧 HUD 保留百分比布局。
-- `CuiGuang.Core.Physics` 提供 `Raycast`、`RaycastAll`、`SphereCast`、`OverlapSphere` 和 `OverlapBox`。可按图层和触发器筛选。频繁做球形重叠检测时，可向 `OverlapSphere` 传入可复用的 `Span<PhysicsHit>`。
+- `CuiGuang.Core.Physics` 提供 `Raycast`、`RaycastAll`、`SphereCast`、`OverlapSphere` 和 `OverlapBox`。可按图层和触发器筛选。球形和盒形重叠检测都支持复用 `Span<PhysicsHit>`。每帧需要查询多个盒体时，可使用[批量扫掠或重叠查询](runtime-optimization.md#盒体扫掠与重叠)。
 - `AnimatorComponent` 使用 glTF 动画片段。可配置 `Transitions`、`Markers`、一维混合树、遮罩层、双骨 IK 和挂点。带法线的模型使用 GPU 变形，缺少法线时回退到 CPU。详见[渲染、材质与动画](rendering.md)。
 - Rust Studio 按 F8 查看最近 120 帧的 CPU 帧间隔、模拟时间、渲染提交与呈现等待。面板还显示最近一次完成的 [GPU 分阶段耗时与显存统计](rendering.md#gpu-耗时与资源统计)。
 - 按 Ctrl+Shift+B 选择启动场景与输出目录，或按 Ctrl+B 构建并运行。独立播放器使用 Windows 原生窗口和 DXGI 交换链。分发游戏时保留 `Game.exe` 所在的整个输出目录。

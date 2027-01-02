@@ -232,13 +232,7 @@ public sealed partial class Renderer
             var foot = Vector3.Transform(original[i].Position,world);
             Vector3 wind = default;
             foreach (var (center,axis,zone) in _winds)
-            {
-                float gain = zone.Radius <= 0 ? 1 : Math.Max(0,1-Vector3.Distance(foot,center)/zone.Radius);
-                if (gain == 0) continue;
-                float phase = time * zone.Speed - 1.7f * Vector3.Dot(foot,axis);
-                float gust = MathF.Sin(phase)+.32f*MathF.Sin(phase*2.3f+foot.X+foot.Z);
-                wind += gain*zone.Strength*(1+zone.Turbulence*gust)*axis;
-            }
+                wind += WindField.Evaluate(foot,time,center,axis,zone);
             var offset = Vector3.TransformNormal(wind,inverse)*original[i+4].Position.Y;
             for (int j = 0; j < 5; ++j)
             {

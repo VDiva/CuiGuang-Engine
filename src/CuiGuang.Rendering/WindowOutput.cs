@@ -111,19 +111,21 @@ public sealed partial class Renderer
             displayedView = showUi ? uiView ?? new UiView(scene,w,h,data.View,data.Projection,false) : default;
             bool hdr = !owner.ParticleOverdraw && particles is { Items.Count: > 0 } && (data.Pipeline ?? owner.Pipeline.Asset).HdrParticles &&
                 data.ViewMode == SceneViewMode.Lit;
-            var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true,
-                particles:particles,gameView:hud != null && !Auxiliary,
-                backgroundReload:hud != null && CaptureNextFrame == null);
             // D3D11 flip-model swap chains retain buffer 0 across presents until ResizeBuffers.
             var target = backBuffer ??= chain.GetBuffer<ID3D11Texture2D>(0);
-            owner._cachedTargetRtv = backView ??= owner._device.CreateRenderTargetView(target);
-            owner._cachedTarget = target;
+            var view = backView ??= owner._device.CreateRenderTargetView(target);
             try
             {
-                owner._context.CopyResource(target,image);
+                var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true,
+                    particles:particles,gameView:hud != null && !Auxiliary,
+                    backgroundReload:hud != null && CaptureNextFrame == null,window:(target,view));
+                owner._cachedTargetRtv = view;
+                owner._cachedTarget = target;
+                if (!ReferenceEquals(target,image)) owner._context.CopyResource(target,image);
                 if (particles is { Items.Count: > 0 })
                 {
-                    if (!hdr && !owner.IsScaled) DrawParticles(target,data,particles);
+                    if (!hdr && !owner.IsScaled && (owner._meshOverlays.Count == 0 || owner.ParticleOverdraw))
+                        DrawParticles(target,data,particles);
                 }
                 else
                 {
@@ -151,6 +153,12 @@ public sealed partial class Renderer
                     CaptureNextFrame = null;
                     capture(owner.ReadPixels(target));
                 }
+            }
+            catch
+            {
+                // A failed post or overlay can leave the swap chain bound across a resize.
+                owner._context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
+                throw;
             }
             finally
             {

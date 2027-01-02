@@ -43,19 +43,7 @@ public sealed partial class SceneParticles
         var origin=Vector3.Transform(p.Origin,world);
         Vector3 velocity=default;
         if(motion.WindInfluence>0)
-        {
-            foreach(var owner in scene.Objects)
-            {
-                if(!owner.ActiveInHierarchy || owner.Get<WindZoneComponent>() is not {Enabled:true} zone)continue;
-                float weight=zone.Radius>0?1-Vector3.Distance(origin,owner.WorldPosition)/zone.Radius:1;
-                if(weight<=0)continue;
-                var axis=Vector3.TransformNormal(Vector3.UnitX,owner.World);
-                if(axis.LengthSquared()<1e-10f)continue;
-                float phase=birth*zone.Speed+origin.X*.7f+origin.Z*1.3f;
-                float speed=zone.Strength*(1+zone.Turbulence*MathF.Sin(phase));
-                velocity+=Vector3.Normalize(axis)*(weight*speed*motion.WindInfluence);
-            }
-        }
+            velocity+=WindField.Sample(scene,origin,birth)*motion.WindInfluence;
         if(motion.CurrentInfluence>0 && WaterFlow.TrySample(scene,origin,birth,out var water))
             velocity+=water.Velocity*motion.CurrentInfluence;
         return p with {Velocity=p.Velocity+Vector3.TransformNormal(velocity,inverse)};

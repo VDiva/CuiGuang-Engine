@@ -78,27 +78,72 @@ static partial class Program
         Change("create",new {shape="cube"});
         int b = d.Selected;
         int[] ids = [a,b];
-        void Delta(string op,int active,bool extraHints = false)
+        void Delta(string op,int active,bool extraHints = false,bool layers = false,string? state = null)
         {
             var delta = d.TryTakeIncrementalIds(op,default) ?? throw new InvalidDataException("Missing "+op);
             if (d.Selected != active || delta.Selection?.SequenceEqual(ids) != true ||
                 !ids.All(delta.Updated.Contains) || !extraHints && delta.Updated.Length != ids.Length)
                 throw new InvalidDataException("Wrong batch selection for "+op);
-            var reply = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(delta.Updated,
-                selectionIds:delta.Selection,resetSelection:op is "undo" or "redo"));
+            var reply = JsonSerializer.SerializeToElement(d.EditReply(delta,op,acceptLayers:false));
             if (reply.GetProperty("id").GetInt32() != active || reply.GetProperty("ids").GetArrayLength()!=2 ||
-                reply.GetProperty("updates").GetArrayLength()!=delta.Updated.Length)
+                reply.GetProperty("updates").GetArrayLength()!=delta.Updated.Length || reply.TryGetProperty("layers",out _))
                 throw new InvalidDataException("Wrong batch response for "+op);
+            if (reply.TryGetProperty("states",out _) || state != null &&
+                !JsonElement.DeepEquals(reply,JsonSerializer.SerializeToElement(d.EditReply(delta,op,acceptLayers:true))))
+                throw new InvalidDataException("Legacy client received unsupported fields");
+            using var wire = JsonDocument.Parse(EncodeReply(d.EditReply(delta,op,acceptLayers:true,acceptStates:true,acceptFlags:true),ulong.MaxValue));
+            var compact = wire.RootElement;
+            if (compact.GetProperty("reqId").GetUInt64() != ulong.MaxValue ||
+                compact.TryGetProperty("layers",out var changes) != layers ||
+                compact.TryGetProperty("states",out var states) != (state != null) ||
+                compact.GetProperty("updates").GetArrayLength() !=
+                    (layers ? 0 : delta.Updated.Length - (state == null ? 0 : ids.Length)))
+                throw new InvalidDataException("Wrong incremental payload for "+op);
+            if (compact.TryGetProperty("ortho",out var ortho) == (layers || state == "values") ||
+                state == "enabled" && !JsonElement.DeepEquals(ortho,reply.GetProperty("ortho")))
+                throw new InvalidDataException("Unexpected camera projection");
+            foreach (string name in new[]{"kind","id","ids","resetSelection","canRedo","canUndo","dirty"})
+                if (!JsonElement.DeepEquals(compact.GetProperty(name),reply.GetProperty(name)))
+                    throw new InvalidDataException("Incremental metadata changed: "+name);
+            if (state != null)
+            {
+                var fullNodes = reply.GetProperty("updates");
+                if (states.GetArrayLength()!=ids.Length) throw new InvalidDataException("Missing object state");
+                for (int i=0; i<ids.Length; ++i)
+                {
+                    var item = states[i];
+                    var node = fullNodes[i].GetProperty("node");
+                    if (item.GetProperty("id").GetInt32()!=ids[i] ||
+                        !JsonElement.DeepEquals(item.GetProperty("viewKey"),node.GetProperty("viewKey")) ||
+                        !JsonElement.DeepEquals(item.GetProperty(state),node.GetProperty(state)) ||
+                        item.EnumerateObject().Count()!=3)
+                        throw new InvalidDataException("State delta differs from full node");
+                }
+                for (int i=ids.Length; i<delta.Updated.Length; ++i)
+                    if (!JsonElement.DeepEquals(fullNodes[i],compact.GetProperty("updates")[i-ids.Length]))
+                        throw new InvalidDataException("Environment hints missing");
+            }
+            if (!layers) return;
+            if (changes.GetArrayLength()!=delta.Updated.Length) throw new InvalidDataException("Layer count");
+            for (int i=0; i<changes.GetArrayLength(); ++i)
+            {
+                var full = reply.GetProperty("updates")[i];
+                var item = changes[i];
+                if (item.GetProperty("id").GetInt32()!=delta.Updated[i] ||
+                    item.GetProperty("viewKey").GetInt64()!=full.GetProperty("node").GetProperty("viewKey").GetInt64() ||
+                    item.GetProperty("layer").GetInt32()!=full.GetProperty("node").GetProperty("layer").GetInt32())
+                    throw new InvalidDataException("Layer delta differs from full node");
+            }
         }
         var nodes = d.Scene.Objects;
         nodes[a].Layer = 4;
         var keys = JsonSerializer.SerializeToElement(d.NodeUpdatedMessage(ids))
             .GetProperty("updates").EnumerateArray().Select(v=>v.GetProperty("node").GetProperty("viewKey").GetInt64()).ToArray();
         Change("layer",new {id=a,ids,value=7,viewKeys=keys});
-        Delta("layer",a);
+        Delta("layer",a,layers:true);
         d.Selected = 0;
         d.History(false);
-        Delta("undo",b);
+        Delta("undo",b,layers:true);
         if (nodes[a].Layer!=4 || nodes[b].Layer!=0) throw new InvalidDataException("Layer inverse");
         var revision = d.EditRevision;
         try { Change("layer",new {id=a,ids,value=9,viewKeys=new[]{-1,-2}}); throw new Exception("stale keys accepted"); }
@@ -107,11 +152,17 @@ static partial class Program
         catch(InvalidOperationException) {}
         if (!d.CanRedo || d.EditRevision!=revision || nodes[a].Layer!=4) throw new InvalidDataException("Failed batch changed history.");
         d.History(true);
-        Delta("redo",a);
+        Delta("redo",a,layers:true);
+        var sky = d.Sun.Add(new EnvironmentComponent());
         Change("enabled",new {id=a,ids,value=false});
-        Delta("enabled",a,true);
+        Delta("enabled",a,true,state:"enabled");
         d.History(false);
-        Delta("undo",a,true);
+        Delta("undo",a,true,state:"enabled");
+        d.History(true);
+        Delta("redo",a,true,state:"enabled");
+        d.History(false);
+        Delta("undo",a,true,state:"enabled");
+        d.Sun.Components.Remove(sky);
         if (ids.Any(i=>!nodes[i].Enabled)) throw new InvalidDataException("Enabled inverse");
 
         nodes[a].Position = new(2,3,4);
@@ -122,15 +173,15 @@ static partial class Program
         Sample(7,true);
         Sample(9,false);
         d.History(false);
-        Delta("undo",a);
+        Delta("undo",a,state:"values");
         if (nodes[a].Position.X!=2) throw new InvalidDataException("Continuous transform split.");
         d.History(true);
-        Delta("redo",a);
+        Delta("redo",a,state:"values");
         Change("reset",new {id=a,ids});
-        Delta("reset",a);
+        Delta("reset",a,state:"values");
         if (nodes[a].Position.X!=0 || nodes[b].Scale.X!=1) throw new InvalidDataException("Transform reset");
         d.History(false);
-        Delta("undo",a);
+        Delta("undo",a,state:"values");
         if (nodes[a].Position.X!=9 || nodes[b].Scale.X!=3 || nodes[b].Position.X!=9)
             throw new InvalidDataException("Transform reset inverse");
 
@@ -145,6 +196,48 @@ static partial class Program
         float Current(int i) => ((ColliderComponent)nodes[i].Components[^1]).Bounce;
         if (d.EditRevision!=revision || Current(a)!=.1f || Current(b)!=.2f)
             throw new InvalidDataException("Failed property batch changed values.");
+        // Edit the second collider. The preceding rotate component makes the
+        // slot on b different, and undo must restore two different values.
+        ((ColliderComponent)nodes[b].Components[^1]).Trigger = true;
+        void VerifyFlags(string op)
+        {
+            var edit = d.TryTakeIncrementalIds(op,default) ?? throw new InvalidDataException("Missing bool edit");
+            var full = JsonSerializer.SerializeToElement(d.EditReply(edit,op,true,true));
+            using var result = JsonDocument.Parse(EncodeReply(d.EditReply(edit,op,false,false,true),42));
+            var body = result.RootElement;
+            var field = body.GetProperty("flags");
+            var changes = field.GetProperty("changes");
+            if (full.TryGetProperty("flags",out _) || body.GetProperty("updates").GetArrayLength()!=0 ||
+                field.GetProperty("component").GetString()!=nameof(ColliderComponent) ||
+                field.GetProperty("field").GetString()!="Trigger" || changes.GetArrayLength()!=2 ||
+                body.GetProperty("reqId").GetInt32()!=42 || body.TryGetProperty("ortho",out _))
+                throw new InvalidDataException("Invalid component flag reply");
+            foreach (string key in new[]{"kind","id","ids","resetSelection","canRedo","canUndo","dirty"})
+                if (!JsonElement.DeepEquals(body.GetProperty(key),full.GetProperty(key)))
+                    throw new InvalidDataException("Invalid bool selection or history");
+            for (int i=0;i<ids.Length;i++)
+            {
+                var item = changes[i];
+                var node = full.GetProperty("updates")[i].GetProperty("node");
+                int index = nodes[ids[i]].Components.Count-1;
+                var row = node.GetProperty("properties")[index].GetProperty("fields").EnumerateArray()
+                    .Single(f => f.GetProperty("name").GetString()=="Trigger");
+                if (item.GetProperty("id").GetInt32()!=ids[i] || item.GetProperty("slot").GetInt32()!=index ||
+                    !JsonElement.DeepEquals(item.GetProperty("viewKey"),node.GetProperty("viewKey")) ||
+                    item.GetProperty("value").GetBoolean().ToString()!=row.GetProperty("value").GetString())
+                    throw new InvalidDataException("Bool field or occurrence differs from full node");
+            }
+        }
+        Change("property",new {id=a,ids,index=slot,name="Trigger",value="True"});
+        VerifyFlags("property");
+        d.History(false);
+        VerifyFlags("undo");
+        if (((ColliderComponent)nodes[a].Components[^1]).Trigger || !((ColliderComponent)nodes[b].Components[^1]).Trigger)
+            throw new InvalidDataException("Lost mixed booleans");
+        d.History(true);
+        VerifyFlags("redo");
+        d.History(false);
+        VerifyFlags("undo");
         Bounce("0.7");
         Delta("property",a);
         var last = nodes[b].Components[^1];
@@ -231,6 +324,14 @@ static partial class Program
                     throw new InvalidDataException("Batch renderer fields differ");
             }
         }
+        d.Selected = a;
+        foreach (int id in ids) nodes[id].Add(new CameraComponent { Orthographic=false });
+        Change("property",new {id=a,ids,index=nodes[a].Components.Count-1,name="Orthographic",value="True"});
+        Delta("property",a);
+        d.History(false);
+        Delta("undo",a);
+        if (ids.Any(id=>nodes[id].Get<CameraComponent>()!.Orthographic))
+            throw new InvalidDataException("Camera projection restore");
         Console.WriteLine("PASS batch fields, ordinals, transform coalescing, atomic selection and local LOD history");
     }
 

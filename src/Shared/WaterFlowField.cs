@@ -7,6 +7,7 @@ internal readonly record struct WaterFlowField(string Caption, string Hint, (flo
 {
     public static WaterFlowField? Describe(string name) => name switch
     {
+        nameof(WaterFlowComponent.ReflectFog) => new("倒影局部雾", "在主要水位的平面反射中计算雾气。"),
         nameof(WaterFlowComponent.Speed) => new("流速 (m/s)", "正值沿局部 +Z 或河流节点顺序，负值反向，0 为无水流。海浪传播速度独立于流速。", (-50, 50)),
         nameof(WaterFlowComponent.Depth) => new("水深 (m)", "从水面向下作用 0.01 至 1000 米。缩放物体不会改变水深。"),
         nameof(WaterFlowComponent.Drag) => new("水阻", "越大，浸水刚体的速度越快接近水流速度。", (0, 100)),

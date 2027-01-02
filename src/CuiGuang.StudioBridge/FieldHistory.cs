@@ -16,7 +16,7 @@ internal sealed partial class StudioDocument
         : HistoryEntry(Selection, Revision);
     sealed record FieldState(int Index, object Identity, int Slot, PropertyInfo Property, object Value,
         int Selection, long Revision) : HistoryEntry(Selection, Revision);
-    readonly record struct BatchItem(int Index, object Identity, int Slot, object Value);
+    internal readonly record struct BatchItem(int Index, object Identity, int Slot, object Value);
     // A null property denotes an object layer. Slots are recorded separately
     // because repeated colliders can occupy different slots on each object.
     sealed record BatchState(BatchItem[] Items, PropertyInfo? Property, int ActiveAfter, int Selection, long Revision)
@@ -26,6 +26,19 @@ internal sealed partial class StudioDocument
 
     int[]? restoredGroup;
     bool localFields;
+    internal readonly record struct FlagEdit(BatchItem[] Items, PropertyInfo Property);
+    FlagEdit? localFlags;
+
+    // Only booleans already accepted by TryEditField are independent. Camera
+    // projection changes also require a viewport update, even on undo.
+    void TrackFlags(BatchState batch)
+    {
+        if (batch.Property is { } field && field.PropertyType == typeof(bool) &&
+            field.Name is "CastShadows" or "ReceiveShadows" or "Gravity" or "Trigger" or "Static" or "VirtualGeometry")
+            localFlags = new(batch.Items, field);
+        else if (batch.Property is { Name: "Enabled" } enabled && enabled.ReflectedType == typeof(MeshRendererComponent))
+            localFlags = new(batch.Items, enabled);
+    }
 
     void ValidateLocalIds(int[] ids,int active,JsonElement data)
     {
@@ -141,6 +154,7 @@ internal sealed partial class StudioDocument
             try { SetProperty(owner,group,data); }
             catch { ApplyBatch(batch); throw; }
             Commit(batch);
+            TrackFlags(batch);
             Selected = index;
             affected = ids;
             localFields = true;
@@ -270,6 +284,7 @@ internal sealed partial class StudioDocument
                     batch.Property.GetValue(node.Components[item.Slot])! };
             }
             ApplyBatch(batch);
+            TrackFlags(batch);
             affected = Array.ConvertAll(batch.Items,item => item.Index);
             if (affected.Contains(batch.Selection)) restoredGroup = affected;
             return new BatchState(inverse,batch.Property,batch.Selection,batch.ActiveAfter,revision);
@@ -304,19 +319,26 @@ internal sealed partial class StudioDocument
         var transform = (TransformState)entry;
         var values = transform.Values;
         var current = new LocalValues[values.Length];
-        bool toggled = false;
+        bool toggled = false, moved = false, anchored = false;
         for (int i = 0; i < values.Length; i++)
         {
             ref readonly var item = ref values[i];
             HistoryNode(item.Index, item.Identity);
             current[i] = ReadLocal(item.Index, item.Anchor.HasValue);
             toggled |= item.Enabled != current[i].Enabled;
+            moved |= item.Position != current[i].Position || item.Rotation != current[i].Rotation ||
+                item.Orientation != current[i].Orientation || item.Scale != current[i].Scale;
+            anchored |= item.Anchor.HasValue;
         }
         foreach (ref readonly var item in values.AsSpan()) item.Apply(Scene.Objects[item.Index]);
         var ids = Array.ConvertAll(values,item => item.Index);
         if (ids.Length > 1 && ids.Contains(transform.Selection)) restoredGroup = ids;
         // Extra environment inspectors need fresh hints, not selection.
         affected = toggled ? ids.Union(EnvironmentIds()).ToArray() : ids;
+        // UI anchors are component fields. A continuous edit may also have
+        // changed both the transform and the enabled flag in one transaction.
+        if (!anchored && !(toggled && moved))
+            restoredFields = toggled ? EditFields.Enabled : EditFields.Transform;
         return new TransformState(current, transform.ActiveAfter ?? Selected, revision,
             ActiveAfter:transform.ActiveAfter == null ? null : transform.Selection);
     }

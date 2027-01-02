@@ -131,9 +131,12 @@ public sealed partial class NavAgentComponent
         const int BudgetSide = 64, Budget = BudgetSide * BudgetSide, Mask = 2 * Budget - 1;
         struct Node
         {
-            public int X, Z, Parent;
+            // A move changes either coordinate by at most one. Even the
+            // longest chain is bounded by Budget, and Parent by Mask.
+            public short X, Z;
             public float Cost;
             public uint Stamp;
+            public ushort Parent;
             public bool Closed;
         }
         Node[] nodes = [];
@@ -142,9 +145,11 @@ public sealed partial class NavAgentComponent
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         int Slot(int x, int z)
         {
-            int index = unchecked(x * 101 + z * 3271) & Mask;
+            // Adjacent X coordinates share cache lines. Step by an odd
+            // number on collisions to avoid walking along a populated row.
+            int index = (x + z * 91) & Mask;
             while (nodes[index].Stamp == stamp && (nodes[index].X != x || nodes[index].Z != z))
-                index = (index + 1) & Mask;
+                index = (index + 257) & Mask;
             return index;
         }
 
@@ -154,12 +159,15 @@ public sealed partial class NavAgentComponent
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         void Push(int slot, float priority)
         {
+            // Costs and distances are nonnegative. Match Single.CompareTo
+            // for a malformed input once, before the heap comparisons.
+            if (float.IsNaN(priority)) priority = float.NegativeInfinity;
             if (pending == open.Length) Array.Resize(ref open, Math.Max(128, pending*2));
             int i = pending++;
             while (i > 0)
             {
                 int parent = (i - 1) >> 2;
-                if (priority.CompareTo(open[parent].Priority) >= 0) break;
+                if (priority >= open[parent].Priority) break;
                 open[i] = open[parent];
                 i = parent;
             }
@@ -178,8 +186,8 @@ public sealed partial class NavAgentComponent
                 if (best >= pending) break;
                 int limit = Math.Min(pending, best + 4);
                 for (int child = best + 1; child < limit; child++)
-                    if (open[child].Priority.CompareTo(open[best].Priority) < 0) best = child;
-                if (tail.Priority.CompareTo(open[best].Priority) <= 0) break;
+                    if (open[child].Priority < open[best].Priority) best = child;
+                if (tail.Priority <= open[best].Priority) break;
                 open[i] = open[best];
                 i = best;
             }
@@ -196,10 +204,10 @@ public sealed partial class NavAgentComponent
 
         // A wall separates the start and goal. Can A* even reach
         // either end before exhausting its discovery budget? On the start
-        // side take 64 rows away from the wall and 64 columns centered on
-        // the start. Every one of those 4096 cells has a clear axial path
-        // of at most 63 + 32 steps. Along such a path the next frontier
-        // priority g+h increases by at most 2 per step (cost 1 and change
+        // side count cells reachable by walking sideways on the start row
+        // and then away from the wall, at most 63 + 32 steps. With no other
+        // blockers even the central 64x64 cells suffice. Along such a path
+        // frontier priority g+h increases by at most 2 per step (cost 1 and change
         // in distance <= 1). Until the budget is reached, some such cell
         // must still be open, even if A* explores outside that rectangle.
         // Walking around an end costs at least the transverse displacement.
@@ -240,11 +248,56 @@ public sealed partial class NavAgentComponent
                     blocks = startRegion ??= [];
                     candidates.CollectWindow(line, low, high, blocks);
                 }
-                foreach (var other in blocks)
-                    if (other != wall && !(other.Right < low.X || other.Left > high.X ||
-                        other.Front < low.Z || other.Back > high.Z)) return false;
-                return true;
+                if (blocks.Count == 0 || (blocks.Count == 1 && blocks[0] == wall)) return true;
+                return HasStartSpace(blocks, wall, start, cell, acrossZ);
             }
+            return false;
+        }
+
+        // Each column ends before its nearest blocker. Columns behind a
+        // blocked start-row cell are disconnected from this one-turn path.
+        // Overestimating a blocker only falls back to the regular search.
+        static bool HasStartSpace(List<Block> blocks, in Block wall, Vector3 start, float cell, bool acrossZ)
+        {
+            const int center = BudgetSide - 1;
+            const int steps = center + BudgetSide / 2;
+            Span<int> heights = stackalloc int[2 * center + 1];
+            heights.Fill(BudgetSide);
+            float lateral = acrossZ ? start.X : start.Z;
+            float origin = acrossZ ? start.Z : start.X;
+            bool negative = origin < (acrossZ ? wall.Back : wall.Left);
+            foreach (var block in blocks)
+            {
+                if (block == wall) continue;
+                float a = acrossZ ? block.Left : block.Back;
+                float b = acrossZ ? block.Right : block.Front;
+                float lo = acrossZ ? block.Back : block.Left;
+                float hi = acrossZ ? block.Front : block.Right;
+                if (!(a <= b && lo <= hi)) return false;
+                // Round outwards with room for position rounding at the
+                // world coordinate and cell size limits of BeyondBudget.
+                float pad = .1f * cell;
+                if (negative ? lo > origin + pad : hi < origin - pad) continue;
+                float distance = negative ? origin - hi : lo - origin;
+                if (distance > center * cell + pad) continue;
+                int count = (int)Math.Clamp((distance - pad) / cell, 0, BudgetSide);
+                // Mark both endpoints of a crossed horizontal edge. A thin
+                // obstacle can cut the start row between two grid points.
+                int first = (int)Math.Clamp(MathF.Floor((a - lateral - pad) / cell), -center, center + 1);
+                int last = (int)Math.Clamp(MathF.Ceiling((b - lateral + pad) / cell), -center - 1, center);
+                for (int x = first; x <= last; ++x)
+                    heights[center + x] = Math.Min(heights[center + x], count);
+            }
+            int free = heights[center];
+            if (free == 0) return false;
+            for (int sign = -1; sign <= 1; sign += 2)
+                for (int x = 1; x <= center; ++x)
+                {
+                    int count = heights[center + sign * x];
+                    if (count == 0) break;
+                    free += Math.Min(count, steps + 1 - x);
+                    if (free >= Budget) return true;
+                }
             return false;
         }
 
@@ -325,10 +378,10 @@ public sealed partial class NavAgentComponent
                     }
                     if (next.Stamp != stamp)
                     {
-                        next = new Node { X = x, Z = z, Stamp = stamp };
+                        next = new Node { X = (short)x, Z = (short)z, Stamp = stamp };
                         count++;
                     }
-                    next.Parent = current;
+                    next.Parent = (ushort)current;
                     next.Cost = tentative;
                     Push(index, tentative + Vector3.Distance(point, goal) / cell);
                 }

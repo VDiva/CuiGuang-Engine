@@ -998,6 +998,7 @@ static partial class Program
                     handlesDirty = true;
                     Reply(doc.Message("loaded",Device), reqId);
                     return;
+                case "refreshDocument": Reply(doc.Message("changed",Device),reqId); return;
                 case "undo": case "redo": doc.History(op == "redo"); break;
                 case "inspectedLod":
                     if (session!=null) throw new InvalidOperationException("请停止运行后添加 LOD。");
@@ -1026,8 +1027,7 @@ static partial class Program
             if (op == "create") FrameUi(true);
             else if (op == "property" && data.GetProperty("name").GetString() == "RenderMode") FrameUi(false);
             if (doc.TryTakeIncrementalIds(op, data) is { } incremental)
-                Reply(doc.NodeUpdatedMessage(incremental.Updated, selectionIds: incremental.Selection,
-                    resetSelection: op is "undo" or "redo" or "addComponent"), reqId);
+                Reply(doc.EditReply(incremental, op, Bool("layerUpdates"), Bool("stateUpdates"), Bool("flagUpdates")), reqId);
             else
                 Reply(doc.Message("changed", Device, skySettings: op == "skySettings"), reqId);
         }

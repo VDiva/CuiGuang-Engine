@@ -174,14 +174,16 @@ public sealed class RenderSnapshot
                 next = graphic.RenderCopy(cached);
             else if (component is VisualComponent { Enabled: true } visual)
                 next = visual.RenderCopy();
+            else if (component is WaterFloatComponent { Enabled: true } floater)
+                next = floater.RenderCopy();
             // Resolve additive ownership before leaving the play session.
             else if (component is ClimateComponent { Enabled: true } climate && ClimateComponent.InActiveScene(scene, owner))
                 next = climate.RenderCopy();
             else if (component is BakedSurfaceComponent or BakedProbesComponent or EnvironmentComponent or LocalLightComponent
                 or PostProcessVolumeComponent or ReflectionProbeComponent or LightProbeVolumeComponent
-                or LayeredMaterialComponent or LocalFogVolumeComponent or LensFlareComponent or SkyAtmosphereComponent
+                or RadianceComponent or LayeredMaterialComponent or LocalFogVolumeComponent or LensFlareComponent or SkyAtmosphereComponent
                 or SceneCaptureComponent or CaptureDisplayComponent or HighlightComponent
-                or RopeComponent or CameraProjectionComponent or WaterFlowComponent)
+                or RopeComponent or CameraProjectionComponent or WaterFlowComponent or WaterReflectionComponent)
                 next = component.Clone();
             else if (component is AnimatorComponent { Enabled: true, Data.Length: > 0 } active)
             {

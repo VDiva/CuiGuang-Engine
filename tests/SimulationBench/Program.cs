@@ -8,6 +8,13 @@ Console.WriteLine($"Simulation backend = {NativeEngine.Backend}");
 Console.WriteLine($"Simulation runtime = {Environment.Version}");
 if (args.Contains("--require-native") && !NativeEngine.Enabled)
     throw new InvalidOperationException("Missing native library");
+// The regression suite itself creates several physics worlds. Run this
+// explicit startup probe before the suite has warmed the compiler and solver.
+if (args.Contains("--crowd-cold"))
+{
+    FrameBudgetBench.ColdCrowd(args.Contains("--prewarm-3d"), args.Contains("--prewarm-dynamics"));
+    return;
+}
 PhysicsTests.Run();
 CrowdTests.Run();
 SpatialBench.Check();
@@ -21,6 +28,12 @@ if (args.Contains("--check")) return;
 if (args.Contains("--ui-virtual"))
 {
     VirtualListChecks.Measure();
+    return;
+}
+if (args.Contains("--crowd-stages"))
+{
+    FrameBudgetBench.Crowd(stages: true);
+    NavigationRefreshBench.Run(stages: true);
     return;
 }
 if (args.Contains("--replan"))
@@ -58,6 +71,17 @@ if (args.Contains("--obstacles"))
 if (args.Contains("--tiles-long"))
 {
     SpatialBench.TilesLong();
+    return;
+}
+if (args.Contains("--crowd-repeat"))
+{
+    // Recreate every scene, but keep the process and runtime compilation
+    // state alive. Keep the first round visible alongside the warmed rounds.
+    for (int round = 1; round <= 3; round++)
+    {
+        Console.WriteLine($"Round {round}");
+        FrameBudgetBench.Crowd();
+    }
     return;
 }
 if (args.Contains("--crowd-long"))

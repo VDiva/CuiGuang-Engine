@@ -71,7 +71,7 @@ public sealed partial class Renderer : IDisposable
     private readonly ID3D11VertexShader _shadowBatchVS, _farShadowBatchVS;
     private readonly ID3D11VertexShader _skinVS, _skinShadowVS, _skinFarShadowVS;
     private readonly ID3D11PixelShader _mainPS, _shadowMaskPS, _reflectorPS, _skyPS, _postPS;
-    private ID3D11PixelShader? _singlePostPS;
+    private ID3D11PixelShader? _singlePostPS, _litPostPS;
     private readonly ID3D11VertexShader _weatherVS, _sprayVS;
     private readonly ID3D11PixelShader _weatherPS, _sprayPS;
     private readonly ID3D11InputLayout _layout;
@@ -641,9 +641,9 @@ public sealed partial class Renderer : IDisposable
             if (mesh.VertexCount == 0 || mesh.Indices.Length < 3) continue;
             var lod = actor.Get<LodGroupComponent>();
             var material = actor.MaterialSlots.GetValueOrDefault(i);
-            bool paged = CanCluster(actor, mesh, lod, animated, material, ResolveSurface(mesh.Material, material));
+            bool paged = CanCluster(actor, mesh, lod, animated || mesh.IsDeformed, material, ResolveSurface(mesh.Material, material));
             if (paged) _ = VirtualGeometry.PrepareAsync(mesh);
-            var gpu = PrepareMesh(actor, i, mesh, animated || mesh.Skin != null, paged);
+            var gpu = PrepareMesh(actor, i, mesh, animated || mesh.Skin != null || mesh.IsDeformed, paged);
             _ = gpu.BaseColor;
             if (!paged) gpu.Geometry(0);
             if (!paged && lod != null)
@@ -665,8 +665,11 @@ public sealed partial class Renderer : IDisposable
         _frameNumber++;
         _poseUploads = _instanceUploads = _localShadowTests = 0;
         _poseUploadBytes = 0;
+        _radiantOwners.Clear();
+        ActiveBounceLights = ActiveEmissionLights = 0;
         _surfaceTime = MathF.Max(0, input.Time);
         BeginClusterFrame();
+        _meshOverlays.Clear();
         _transparent.Clear();
         // Empty scenes and disabled shadows must release the previous frame's
         // batch keys too, or a retired GPU mesh keeps the entire source rig alive.
@@ -683,11 +686,21 @@ public sealed partial class Renderer : IDisposable
         _pointSprites = input.Projection.M44 == 1 &&
             _frameCamera?.Get<PixelPerfectCameraComponent>() is { PointFiltering:true };
         var visibilityStart = StartMeasure();
-        if (ReuseStaticView(input, passes, reflectors, ref frame))
+        if (ReuseStaticItems(input, passes, reflectors, ref frame))
         {
+            if (!staticViewReused) BeginDrawCollection(asset, reflectors, frame);
             PrepareVisuals(input, frame.ViewProjection, passes);
             QueueParticleLights(input);
             FinalizeLights(ref frame, lit && input.Shadows);
+            if (!staticViewReused)
+            {
+                // Poses changed in an otherwise identical opaque queue. Cull
+                // again and rebuild shadows, material groups and depth order.
+                CollectDraws(scene, input, false, ref frame);
+                staticSelection = frame.SceneFlags.Z;
+                staticCandidateCount = shadowCandidates;
+                if (_opaqueOrder.Count < 128 || _transparent.Count != 0) staticViewCount = 0;
+            }
         }
         else
         {
@@ -698,16 +711,21 @@ public sealed partial class Renderer : IDisposable
         RetireDrawResources();
     }
 
-    private void CollectScene(Scene scene, RenderFrame input, RenderPipelineAsset asset,
-        bool lit, uint passes, bool reflectors, ref FrameData frame)
+    private void BeginDrawCollection(RenderPipelineAsset asset, bool reflectors, in FrameData frame)
     {
+        VisibleTriangleCount = 0;
         _draws.Clear();
         bool trackMotion = asset.PerformanceMode == RenderPerformance.High60 && profile == RenderProfile.Standard && !_captureOnly;
         _near.Begin(frame.Flags.Y != 0, reflectors, trackMotion);
         _far.Begin(frame.Flags.Y != 0 && frame.SceneFlags.W > 0, reflectors && frame.SceneFlags.W > 0, trackMotion);
+    }
+
+    private void CollectScene(Scene scene, RenderFrame input, RenderPipelineAsset asset,
+        bool lit, uint passes, bool reflectors, ref FrameData frame)
+    {
+        BeginDrawCollection(asset, reflectors, frame);
         int previousCount = _itemCount;
         _itemCount = 0;
-        VisibleTriangleCount = 0;
         TriangleCount = 0;
         int activeAnimated = 0;
         _ropeCount = 0;
@@ -727,7 +745,9 @@ public sealed partial class Renderer : IDisposable
             int graphicIndex = 0;
             foreach (var component in renderWorld.Extras(in entity))
             {
-                if (component is LocalLightComponent light)
+                if (component is RadianceComponent radiance)
+                    QueueRadiance(obj,radiance,input.CameraPosition);
+                else if (component is LocalLightComponent light)
                 {
                     var spot = light as SpotLightComponent;
                     AddLight(obj, input.CameraPosition, light.Color, light.Intensity, light.Range,
@@ -755,8 +775,19 @@ public sealed partial class Renderer : IDisposable
             {
                 var mesh = obj.Meshes[index];
                 if (mesh.VertexCount == 0 || mesh.Indices.Length < 3) continue;
-                bool stream = entity.Animated || mesh.Skin != null || ReferenceEquals(obj, StreamedModel);
+                bool stream = entity.Animated || mesh.Skin != null || mesh.IsDeformed || ReferenceEquals(obj, StreamedModel);
                 var slot = obj.MaterialSlots.GetValueOrDefault(index);
+                if (slot?.AlphaMode == MaterialAlphaMode.Overlay)
+                {
+                    if (!_captureOnly)
+                    {
+                        var display = PrepareMesh(obj, index, mesh, stream);
+                        _meshOverlays.Add((display, new ObjectData { World = world, Tint = slot.Tint ?? obj.Tint,
+                            Material = new(slot.Tiling.X, slot.Tiling.Y, slot.Offset.X, slot.Offset.Y) },
+                            MapTexture(slot.Albedo) ?? display.BaseColor ?? _white));
+                    }
+                    continue;
+                }
                 float alpha = (slot?.Tint ?? obj.Tint).W;
                 var model = ResolveSurface(mesh.Material, slot);
                 float swell = 0;
@@ -776,7 +807,8 @@ public sealed partial class Renderer : IDisposable
                 if (stream) activeAnimated++;
                 if (mesh.Skin != null) GpuSkinnedMeshCount++;
                 TriangleCount += mesh.Indices.Length / 3;
-                uint meshPasses = !entity.CastShadows || model == SurfaceModel.Distant || Blended(slot, alpha, model)
+                uint meshPasses = !entity.CastShadows || model == SurfaceModel.Distant ||
+                    (Blended(slot, alpha, model) && !WovenShadow(slot))
                     ? 1u : passes | LocalCaster;
                 QueueMesh(obj, index, gpu, selected, world, transform.Normal, lod, meshPasses, slot, model, swell: swell, clusters: clusters);
                 if (swell > 0) _bounds[_itemCount-1].Extents.Y = swell / world.M22;
@@ -784,6 +816,7 @@ public sealed partial class Renderer : IDisposable
         }
         AnimatedMeshCount = activeAnimated;
         PrepareVisuals(input, frame.ViewProjection, passes);
+        if (lit) CollectIndirectLights(input.CameraPosition);
         QueueParticleLights(input);
         FinalizeLights(ref frame, lit && input.Shadows);
         if (_itemCount < previousCount) Array.Clear(_items, _itemCount, previousCount - _itemCount);
@@ -978,6 +1011,7 @@ public sealed partial class Renderer : IDisposable
         writingGBuffer = false;
         if (_cloudsEnabled) DrawCloudLayer();
         _context.OMSetRenderTargets(_sceneTargets, _depth);
+        if (_mistMask != 0) DrawMistFields();
         if (_cloudsEnabled) _context.PSSetShaderResource(75, _cloudLayer!);
         _context.ClearRenderTargetView(_target, new Color4(0f, 0f, 0f, 1f));
         _context.ClearRenderTargetView(_maskTarget, new Color4(0f, 0f, 0f, 0f));
@@ -1029,7 +1063,8 @@ public sealed partial class Renderer : IDisposable
             _context.OMSetBlendState(_alphaBlend);
             _context.VSSetShader(_mainVS);
             _context.PSSetShader(_mainPS);
-            DrawTransparentBatches(frame.Wireframe, waves);
+            DrawTransparentBatches(frame.Wireframe, waves, plainGlass: capturedDepth && !_captureOnly &&
+                profile == RenderProfile.Standard && _performanceMode == RenderPerformance.High60);
             // Spray behind the front crest is occluded. All other transparent
             // geometry and weather continue to test the opaque scene depth.
             if (waves != null)
@@ -1089,7 +1124,7 @@ public sealed partial class Renderer : IDisposable
         }
     }
 
-    private void PostProcess(ref FrameData constants, bool effects)
+    private void PostProcess(ref FrameData constants, bool effects, ID3D11RenderTargetView output)
     {
         // Keep exposure, display encoding and the editor selection outline. Set the
         // fast path only now, since water refraction also checks the wireframe flag.
@@ -1099,7 +1134,7 @@ public sealed partial class Renderer : IDisposable
             _context.UpdateSubresource(constants, _frameBuffer);
         }
         var postSource = PreparePostEffects(in constants, effects);
-        _context.OMSetRenderTargets(_finishPost ? _finishSource!.Target : _postTarget);
+        _context.OMSetRenderTargets(_finishPost ? _finishSource!.Target : output);
         _context.PSSetShaderResource(2, postSource);
         _context.PSSetShaderResource(3, _postDepthView);
         // Cel ink resolves coverage per opaque sample. With a single sample
@@ -1107,21 +1142,32 @@ public sealed partial class Renderer : IDisposable
         bool inkDepth = effects && constants.PipelineStyle.Z > 0 && (Samples > 1 || constants.PipelineStyle.W > 0);
         if (inkDepth) _context.PSSetShaderResource(9, _depthView);
         _context.PSSetShaderResource(10, _maskView);
+        // Reflections on the deferred path can use the actual mapped normal
+        // and roughness. Zero roughness still marks a forward fallback.
+        bool deferredOcclusion = constants.MaterialOptions.Z == DeferredOcclusion;
+        bool mixed = deferredOcclusion && _hasForwardSurfaces;
+        bool reflectMaterials = deferredOcclusion && constants.Grade.W > .08f;
+        if (mixed || reflectMaterials) _context.PSSetShaderResource(21, _gBuffer!.Inputs[0]);
+        if (reflectMaterials) _context.PSSetShaderResource(22, _gBuffer!.Inputs[1]);
         bool postShadow = profile != RenderProfile.Standard || (ActiveFogVolumes > 0 && constants.Flags.Y > 0);
         bool fogFarShadow = ActiveFogVolumes > 0 && constants.Flags.Y > 0 && constants.SceneFlags.W > 0;
         if (postShadow) _context.PSSetShaderResource(0, _near.Resource);
         if (fogFarShadow) _context.PSSetShaderResource(7, _far.Resource);
-        var post = Samples == MaxSamples ? _postPS :
+        var post = deferredOcclusion && !mixed ? _litPostPS ??= PostShader("PSPostLit","Scene") :
+            Samples == MaxSamples ? _postPS :
             _singlePostPS ??= Own(_device.CreatePixelShader(ShaderLibrary.Get("Scene","PSPost",profile,1).Span));
         _context.PSSetShader(post);
         _context.Draw(3, 0);
+        if (_mistMask != 0) _context.PSSetShaderResource(77, null!);
         if (postShadow) _context.PSSetShaderResource(0, null!);
         if (fogFarShadow) _context.PSSetShaderResource(7, null!);
         _context.PSSetShaderResource(2, null!);
         _context.PSSetShaderResource(3, null!);
         if (inkDepth) _context.PSSetShaderResource(9, null!);
         _context.PSSetShaderResource(10, null!);
-        FinishPostEffects();
+        if (mixed || reflectMaterials) _context.PSSetShaderResource(21, null!);
+        if (reflectMaterials) _context.PSSetShaderResource(22, null!);
+        FinishPostEffects(output);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
     }
 

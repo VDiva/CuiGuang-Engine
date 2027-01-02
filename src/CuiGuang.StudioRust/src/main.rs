@@ -986,6 +986,19 @@ impl Studio {
                     self.scrub = None;
                     self.entry = None;
                 }
+                let compact = if message.get("flags").is_some() {
+                    Some(self.doc.apply_flags(message["flags"].take()))
+                } else if message.get("states").is_some() {
+                    Some(self.doc.apply_states(message["states"].take()))
+                } else if message.get("layers").is_some() {
+                    Some(self.doc.apply_layers(message["layers"].take()))
+                } else {
+                    None
+                };
+                if compact == Some(false) {
+                    self.request(json!({"op":"refreshDocument"}));
+                    return;
+                }
                 if let Some(ortho) = message["ortho"].as_bool() {
                     self.doc.ortho = ortho;
                 }
@@ -996,7 +1009,7 @@ impl Studio {
                 {
                     self.doc.references.extend(refs);
                 }
-                let mut applied = false;
+                let mut applied = compact.is_some();
                 if let Some(updates) = message["updates"].as_array_mut() {
                     for mut entry in updates.drain(..) {
                         let Some(idx) = entry["id"].as_u64().map(|n| n as usize) else {
@@ -1506,6 +1519,15 @@ impl Studio {
     }
 
     fn request(&mut self, mut data: Value) {
+        if !self.session.playing && matches!(data["op"].as_str(), Some("layer" | "undo" | "redo")) {
+            data["layerUpdates"] = json!(true);
+        }
+        if !self.session.playing && matches!(data["op"].as_str(), Some("enabled" | "reset" | "undo" | "redo")) {
+            data["stateUpdates"] = json!(true);
+        }
+        if !self.session.playing && matches!(data["op"].as_str(), Some("property" | "undo" | "redo")) {
+            data["flagUpdates"] = json!(true);
+        }
         if (matches!(data["op"].as_str(), Some("property" | "attachScript")) ||
             (data["op"] == "createAsset" && data["type"] == "scriptAttach"))
             && !self.doc.group.is_empty() && data.get("ids").is_none() {
@@ -1617,6 +1639,7 @@ fn main() {
             stage: 0,
             since: std::time::Instant::now(),
             original_count: 0,
+            layer_pair: [0; 2],
             original_path: path.clone(),
             tested_assets: false,
             expected: None,

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
 
@@ -6,7 +7,10 @@ namespace CuiGuang.Rendering;
 public sealed partial class Renderer
 {
     public readonly record struct AtlasStats(string Address, int Width, int Height, long Bytes,
-        int LastUsedFrame, bool Visible, bool Pending, string? Error);
+        int LastUsedFrame, bool Visible, bool Pending, string? Error)
+    {
+        public string[]? Aliases { get; init; }
+    }
 
     /// <summary>Render-thread snapshot, most recently used first. Visibility includes
     /// requests by secondary views that share the same decoded image.</summary>
@@ -37,6 +41,40 @@ public sealed partial class Renderer
     sealed class AtlasCache
     {
         const int MaxReads = 4;
+        // ImageDecoder holds its own GDI+ token while decoding. Holding one
+        // extra token per active cache amortizes final shutdown across images.
+        // A read still in flight at disposal has its own independent lifetime.
+        sealed class DecoderSession : SafeHandle
+        {
+            [StructLayout(LayoutKind.Sequential)]
+            struct Startup { public uint Version; public nint Callback; public int Background, External; }
+
+            [DllImport("gdiplus.dll", ExactSpelling=true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            static extern int GdiplusStartup(out nint token, ref Startup options, nint output);
+
+            [DllImport("gdiplus.dll", ExactSpelling=true)]
+            [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+            static extern void GdiplusShutdown(nint token);
+
+            public DecoderSession() : base(0,true)
+            {
+                Startup options = new() { Version=1, External=1 };
+                try
+                {
+                    if (GdiplusStartup(out var token,ref options,0)==0) SetHandle(token);
+                }
+                catch (DllNotFoundException) { } // HDR-only hosts can still use the managed decoder.
+            }
+
+            public override bool IsInvalid => handle == 0;
+            protected override bool ReleaseHandle()
+            {
+                GdiplusShutdown(handle);
+                return true;
+            }
+        }
+        DecoderSession? decoder;
         sealed class Entry(string address)
         {
             public readonly LinkedListNode<string> Node = new(address);
@@ -48,12 +86,54 @@ public sealed partial class Renderer
 
         readonly record struct Result(TextureMap? Map, long Stamp, string? Error = null, bool Missing = false);
         readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string,string> aliases = new(StringComparer.OrdinalIgnoreCase);
+        // Two spellings of each length (e.g. both separators) usually cover a
+        // sprite run. Always compare the whole address. Cache entries, never
+        // pixels: Get still owns first-use recency and reload checks each frame.
+        readonly (string? Address, Entry? Entry)[] recent = new (string?, Entry?)[32];
+        // Numbered frames frequently have equal-length names. Once both
+        // slots fill, keep the first two hot and index only the overflow.
+        Dictionary<string,Entry>? overflow;
+
+        void ResetRecent()
+        {
+            Array.Clear(recent);
+            overflow?.Clear();
+        }
+
+        Entry? Recent(string address)
+        {
+            int i = (address.Length & 15) * 2;
+            if (address == recent[i].Address) return recent[i].Entry;
+            if (address == recent[i+1].Address) return recent[i+1].Entry;
+            return recent[i+1].Entry != null && overflow != null && overflow.TryGetValue(address,out var entry)
+                ? entry : null;
+        }
+
+        void Remember(string address, Entry entry)
+        {
+            int i = (address.Length & 15) * 2;
+            if (recent[i+1].Entry != null)
+            {
+                overflow ??= new(StringComparer.Ordinal);
+                if (overflow.Count < 128) overflow[address] = entry;
+                return;
+            }
+            recent[i+1] = recent[i];
+            recent[i] = (address,entry);
+        }
+        GameArchive? mount;
+        FileSystemWatcher? watcher;
+        int refreshIndex;
+        Task? aliasWarmup;
         readonly Dictionary<string, Task<Result>> reads = new(StringComparer.OrdinalIgnoreCase);
         readonly Queue<string> queue = new();
         readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
         readonly LinkedList<string> recency = new();
         public readonly List<TextureMap> Retired = [];
         Lazy<AssetIndex>? index;
+        AssetIndex.ByteAliases? byteAliases;
+        string? looseRoot;
         string? root;
         long version, frame, now, retryIndexAt;
         bool background;
@@ -64,44 +144,84 @@ public sealed partial class Renderer
         public AtlasStats[] Snapshot()
         {
             var result = new AtlasStats[entries.Count];
+            var names = aliases.Count == 0 ? null : aliases.Where(a => a.Key != a.Value)
+                .ToLookup(a => a.Value, a => a.Key, StringComparer.OrdinalIgnoreCase);
             int index = 0;
             for (var node = recency.Last; node != null; node = node.Previous)
             {
                 var e = entries[node.Value];
                 result[index++] = new(node.Value, e.Map?.Width ?? 0, e.Map?.Height ?? 0, e.Map?.StoredByteCount ?? 0,
-                    (int)e.LastFrame, e.LastFrame == frame, reads.ContainsKey(node.Value), e.Error);
+                    (int)e.LastFrame, e.LastFrame == frame, reads.ContainsKey(node.Value), e.Error)
+                    { Aliases = names != null && names.Contains(node.Value) ? names[node.Value].ToArray() : null };
             }
             return result;
         }
 
         public void Clear(bool retire = false)
         {
+            ResetRecent();
             if (retire)
             {
                 foreach (var entry in entries.Values)
                     if (entry.Map != null) Retired.Add(entry.Map);
             }
-            else Retired.Clear();
+            else
+            {
+                Retired.Clear();
+                decoder?.Dispose();
+                decoder = null;
+            }
             entries.Clear();
+            aliases.Clear();
+            watcher?.Dispose();
+            watcher = null;
+            Interlocked.Exchange(ref refreshIndex,0);
             reads.Clear();
             queue.Clear();
             queued.Clear();
             recency.Clear();
             index = null;
+            byteAliases = null;
+            looseRoot = null;
+            aliasWarmup = null;
             Bytes = retryIndexAt = 0;
         }
 
         public void Begin(string? project, bool backgroundReload)
         {
+            ResetRecent();
             frame++;
             now = Environment.TickCount64;
             background = backgroundReload;
             replacements = 0;
             long current = Resources.IndexVersion;
-            if (project == root && version == current) return;
+            var archive = string.IsNullOrWhiteSpace(project) ? null : GameFiles.At(project);
+            if (project == root && version == current && ReferenceEquals(mount,archive))
+            {
+                if (Interlocked.Exchange(ref refreshIndex,0) != 0)
+                {
+                    aliases.Clear();
+                    RefreshIndex();
+                }
+                return;
+            }
+            bool remounted = project == root && !ReferenceEquals(mount,archive);
             Clear(retire: true);
+            mount = archive;
             root = project;
             version = current;
+            if (remounted) RefreshIndex();
+        }
+
+        void RefreshIndex()
+        {
+            if (string.IsNullOrWhiteSpace(root)) return;
+            string folder = root;
+            WatchNames();
+            index = new(() => new AssetIndex(folder));
+            looseRoot = mount == null && Path.IsPathFullyQualified(folder) ? folder : null;
+            byteAliases = null;
+            aliasWarmup = null;
         }
 
         Lazy<AssetIndex>? Index()
@@ -109,11 +229,16 @@ public sealed partial class Renderer
             if (string.IsNullOrWhiteSpace(root)) return null;
             if (index == null)
             {
+                // Observe structural changes from the first read, even when a
+                // full path precedes the first short name by several frames.
+                WatchNames();
                 string folder = root;
                 var shared = Resources.CurrentIndex;
-                index = new(() => shared != null && string.Equals(folder, shared.Root, StringComparison.OrdinalIgnoreCase)
-                    ? shared : new AssetIndex(folder));
+                bool bound = shared != null && string.Equals(folder,shared.Root,StringComparison.OrdinalIgnoreCase);
+                looseRoot = !bound && mount == null && Path.IsPathFullyQualified(folder) ? folder : null;
+                index = new(() => bound ? shared! : new AssetIndex(folder));
             }
+            if (OperatingSystem.IsWindows()) decoder ??= new();
             return index;
         }
 
@@ -131,11 +256,123 @@ public sealed partial class Renderer
             }
         }
 
+        // AssetIndex treats both separators as '/'. Resolve the cache key before
+        // prefetch as well as binding, without allocating per sprite on a hit.
+        string Normalize(string address)
+        {
+            if (!address.Contains('\\')) return address;
+            if (address.Length > 512) return address.Replace('\\', '/');
+            Span<char> path = stackalloc char[address.Length];
+            address.AsSpan().Replace(path, '\\', '/');
+            if (entries.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path, out var key, out _) ||
+                aliases.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path, out key, out _) ||
+                reads.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path, out key, out _) ||
+                queued.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(path, out key)) return key;
+            return new string(path);
+        }
+
+        // Resolve aliases using the same byte-asset ranking as Read. Full project
+        // paths stay on the asynchronous fast path. Never guess from a basename.
+        string? AtlasKey(string address, bool prefetch = false)
+        {
+            address = Normalize(address);
+            if (address.StartsWith(AssetIndex.Prefix,StringComparison.OrdinalIgnoreCase) && Path.HasExtension(address))
+                return address;
+            if (aliases.TryGetValue(address,out var key)) return key;
+            try
+            {
+                var source = Index();
+                // Only the owner thread mutates the per-name lookup. File names
+                // and extensionless relatives use byte candidates. Metadata IDs,
+                // play-session indexes and mounted archives require the full index.
+                if (looseRoot != null && source != null && !Guid.TryParseExact(address,"N",out _))
+                    source = (byteAliases ??= new(looseRoot,source,null,null)).For(address);
+                // A loose project can have thousands of assets. Warm both
+                // lazy lookups off-thread, then resolve from that exact index
+                // on the owner thread. Only Get must wait for cold pixels.
+                if (aliasWarmup != null)
+                {
+                    if (prefetch && !aliasWarmup.IsCompleted) return null;
+                    aliasWarmup.GetAwaiter().GetResult();
+                    aliasWarmup = null;
+                }
+                if (prefetch && source is { IsValueCreated:false })
+                {
+                    aliasWarmup = WarmAliases(source,address);
+                    return null;
+                }
+                var assets = source?.Value ?? Resources.CurrentIndex;
+                var file = assets?.Find(typeof(byte[]),address);
+                key = file != null && assets!.Find(typeof(byte[]),file.Relative) == file ? file.Relative : address;
+                if (key != address && entries.TryGetValue(address,out var failed) && failed.Map == null)
+                {
+                    recency.Remove(failed.Node);
+                    entries.Remove(address);
+                }
+                aliases[address] = key;
+                return key;
+            }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
+                or UnauthorizedAccessException or InvalidDataException or OperationCanceledException)
+            {
+                return address; // Read publishes diagnostics and preserves the last good pixels.
+            }
+        }
+
+        static Task WarmAliases(Lazy<AssetIndex> source, string address) => Task.Run(() =>
+        {
+            try { source.Value.Find(typeof(byte[]),address); }
+            catch (Exception e) when (e is IOException or InvalidOperationException or ArgumentException
+                or UnauthorizedAccessException or InvalidDataException or OperationCanceledException)
+            {
+                // An offscreen request may never be consumed. Read handles
+                // the same cached exception if the asset is actually used.
+            }
+        });
+
+        // Loose projects can gain a second file with the same short name.
+        // Rebuild only after a structural edit, outside the watcher callback.
+        void WatchNames()
+        {
+            if (watcher != null || mount != null || string.IsNullOrWhiteSpace(root)) return;
+            string folder = Path.Combine(root,"Assets");
+            if (!Directory.Exists(folder)) return;
+            try
+            {
+                watcher = new(folder) { IncludeSubdirectories=true,
+                    NotifyFilter=NotifyFilters.FileName | NotifyFilters.DirectoryName };
+                watcher.Created += Changed;
+                watcher.Deleted += Changed;
+                watcher.Renamed += Changed;
+                watcher.Error += Changed;
+                watcher.EnableRaisingEvents = true;
+            }
+            catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException)
+            {
+                watcher?.Dispose();
+                watcher = null;
+            }
+            void Changed(object sender, EventArgs args) => Interlocked.Exchange(ref refreshIndex,1);
+        }
+
         public void Start(string? address)
         {
-            if (string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(root) ||
-                entries.ContainsKey(address) || reads.ContainsKey(address) || !queued.Add(address)) return;
-            queue.Enqueue(address);
+            if (string.IsNullOrEmpty(address) || Recent(address) != null ||
+                string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(root)) return;
+            if (entries.TryGetValue(address,out var entry))
+            {
+                if (entry.Map != null) Remember(address,entry);
+                return;
+            }
+            var key = AtlasKey(address, prefetch:true);
+            if (key == null) return;
+            if (entries.TryGetValue(key,out entry))
+            {
+                if (entry.Map != null) Remember(address,entry);
+                return;
+            }
+            if (reads.ContainsKey(key) || !queued.Add(key)) return;
+            queue.Enqueue(key);
             Pump();
         }
 
@@ -146,19 +383,36 @@ public sealed partial class Renderer
                 queued.Remove(address);
                 if (entries.ContainsKey(address)) continue;
                 var source = Index();
-                reads.Add(address, ReadAsync(source, address, null, 0));
+                reads.Add(address, ReadAsync(source,looseRoot,address,null,0));
             }
         }
 
         // Isolate the worker closure. Creating it in Get allocates even for
         // an empty address or the same cached atlas on the very next sprite.
-        static Task<Result> ReadAsync(Lazy<AssetIndex>? source, string address, TextureMap? old, long stamp)
-            => Task.Run(() => Read(source, address, old, stamp));
+        static Task<Result> ReadAsync(Lazy<AssetIndex>? source, string? folder, string address, TextureMap? old, long stamp)
+            => Task.Run(() => Read(source,folder,address,old,stamp));
 
         public TextureMap? Get(string? address)
         {
-            if (string.IsNullOrWhiteSpace(address)) return null;
-            if (entries.TryGetValue(address, out var entry))
+            if (string.IsNullOrEmpty(address)) return null;
+            var entry = Recent(address);
+            if (entry != null)
+            {
+                if (entry.LastFrame == frame) return entry.Map;
+                address = entry.Node.Value;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(address)) return null;
+                string requested = address;
+                if (!entries.TryGetValue(address, out entry) || entry.Map == null)
+                {
+                    address = AtlasKey(address)!;
+                    entries.TryGetValue(address,out entry);
+                }
+                if (entry?.Map != null) Remember(requested,entry);
+            }
+            if (entry != null)
             {
                 if (entry.LastFrame == frame) return entry.Map;
                 entry.LastFrame = frame;
@@ -175,12 +429,12 @@ public sealed partial class Renderer
             {
                 // Keep drawing the old image until the replacement has decoded.
                 if (reads.Count < MaxReads)
-                    reads.Add(address, ReadAsync(source, address, old, stamp));
+                    reads.Add(address, ReadAsync(source,looseRoot,address,old,stamp));
                 return old;
             }
             if (defer && (!pending!.IsCompleted || replacements >= 2)) return old;
 
-            var result = pending == null ? Read(source, address, old, stamp) : pending.GetAwaiter().GetResult();
+            var result = pending == null ? Read(source,looseRoot,address,old,stamp) : pending.GetAwaiter().GetResult();
             reads.Remove(address);
             if (queue.Count > 0) Pump();
             if (result.Error != null)
@@ -193,8 +447,7 @@ public sealed partial class Renderer
                 // must not each cause another full project scan on the same frame.
                 if (source != null && result.Missing && now >= retryIndexAt)
                 {
-                    string folder = root!;
-                    index = new(() => new AssetIndex(folder));
+                    Interlocked.Exchange(ref refreshIndex,1);
                     retryIndexAt = now + 1000;
                 }
             }
@@ -218,8 +471,10 @@ public sealed partial class Renderer
 
         public void Trim()
         {
+            ResetRecent();
             queue.Clear();
             queued.Clear();
+            if (aliases.Count > 4096) { aliases.Clear(); byteAliases = null; }
             while ((Bytes > Budget || entries.Count > 4096) && recency.First is { } head)
             {
                 var entry = entries[head.Value];
@@ -236,7 +491,7 @@ public sealed partial class Renderer
                     reads.Remove(key);
         }
 
-        static Result Read(Lazy<AssetIndex>? source, string address, TextureMap? old, long stamp)
+        static Result Read(Lazy<AssetIndex>? source, string? folder, string address, TextureMap? old, long stamp)
         {
             try
             {
@@ -247,12 +502,19 @@ public sealed partial class Renderer
                 }
                 else
                 {
-                    var assets = source.Value;
-                    var file = assets.Find(typeof(byte[]), address, true)!;
-                    long modified = GameFiles.IsPacked(file.FullName) ? 0 : File.GetLastWriteTimeUtc(file.FullName).Ticks;
+                    // Exact loose paths outrank every alias. OpenLooseStream still
+                    // checks runtime visibility, directory links and local roots.
+                    // A miss can denote an extensionless alias or a packed asset.
+                    using var direct = folder != null && address.StartsWith(AssetIndex.Prefix,StringComparison.Ordinal)
+                        && AssetIndex.KindOf(Path.GetExtension(address)) == typeof(byte[])
+                        ? RuntimeAssets.OpenLooseStream(folder,address) : null;
+                    var file = direct == null ? source.Value.Find(typeof(byte[]),address,true)! : null;
+                    string path = file?.FullName ?? Path.Combine(folder!,address);
+                    long modified = GameFiles.IsPacked(path) ? 0 : File.GetLastWriteTimeUtc(path).Ticks;
                     if (old != null && modified == stamp) return new(old, stamp);
                     stamp = modified;
-                    using var stream = RuntimeAssets.OpenStream(assets.Root!, file.Relative);
+                    using var indexed = file == null ? null : RuntimeAssets.OpenStream(source.Value.Root!,file.Relative);
+                    var stream = direct ?? indexed!;
                     if (stream.Length > 32 * 1024 * 1024) throw new InvalidDataException("图集文件超过 32 MiB。");
                     bytes = new byte[checked((int)stream.Length)];
                     stream.ReadExactly(bytes);

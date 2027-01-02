@@ -179,11 +179,11 @@ public sealed partial class Renderer
             }
             var data = new ObjectData { World = world, NormalMatrix = item.Normal };
             if (item.Graphic is { } graphic)
-                data.Swell = new(_hasMasks ? graphic.SortingOrder : 0, graphic.Unlit ? 1 : 0,
+                data.Swell = new(_spriteMaskCount != 0 ? graphic.SortingOrder : 0, graphic.Unlit ? 1 : 0,
                     graphic is WorldGraphic ? 1 : 0, 0);
             if (item.Selected) data.ObjectFlags.X = 1;
             var draw = item.Graphic is SpriteRendererComponent sprite
-                ? MakeSpriteDraw(item, sprite, geometry, data, depth)
+                ? MakeSpriteDraw(i, item, sprite, geometry, data, depth)
                 : MakeDraw(item, geometry, data, depth);
             // The command now holds GPU views. Never keep decoded arrays alive
             // through the style of an inactive sprite after cache eviction.
@@ -198,7 +198,7 @@ public sealed partial class Renderer
                 if (input.Time >= -5 && item.Index==0 &&
                     item.Owner.Get<WaterFlowComponent>() is { Interaction: > 0 } flow)
                     draw = BindWaterPatch(scene, input, item.Owner, flow, draw);
-                if (waterReflections) SelectWaterMirror(ref frame, draw, worldCenter, ref mirrorPriority);
+                if (waterReflections) SelectWaterMirror(ref frame, draw, item.Owner, worldCenter, ref mirrorPriority);
             }
             VisibleTriangleCount += (int)(draw.Geometry.Count / 3);
             if (draw.Data.RenderFlags.X > .5f)

@@ -46,7 +46,9 @@ public static class PhysicsTests
         Triggers();
         Navigation();
         ManyStatics();
+        Prewarm();
         StaticSync();
+        StaticContactEdit();
         Add2DInContact();
         TilemapRuns();
         OrderedContacts();
@@ -55,10 +57,47 @@ public static class PhysicsTests
         BatchRays();
         BatchSweeps();
         BatchBoxCasts();
+        OverlapBoxTests.Run();
+        OverlapSphereTests.Run();
+        RaycastAllTests.Run();
         SweepTrajectory();
         NonFiniteNeighbor(bepu: false);
         NonFiniteNeighbor(bepu: true);
         Input.Sample([]); Input.Sample([]);
+    }
+
+    static void Prewarm()
+    {
+        var scene = new Scene();
+        var floor = Box(scene, Vector3.Zero, new(10, 1, 10));
+        using var game = Begin(scene);
+        var physics = game.Physics;
+        Check(!physics.PrewarmBepu3D() && physics.BepuBackend == null, "Prewarm enabled disabled backend");
+        physics.UseBepu3D = true;
+        physics.SetLayerCollision(3, 5, false);
+        physics.Gravity = new(0, -8, 0);
+        int frame = Time.frameCount;
+        Check(physics.PrewarmBepu3D(includeDynamics:true), "Prewarm unavailable");
+        var world = physics.BepuBackend!;
+        Check(world.SolverInitialized && world.BodyCount == 0 && world.Gravity == physics.Gravity &&
+              !world.GetLayerCollision(3,5) && Time.frameCount == frame && game.Elapsed == 0, "Prewarm changed session");
+        game.Step(Step);
+        Check(world.BodyCount == 1 && world.Raycast(new(0,3,0), -Vector3.UnitY, 5, out _) &&
+            physics.TryGetBepuBody(floor, out _), "Static body missing after prewarm");
+        var body = Box(scene, new(0,3,0), Vector3.One, fixedBody:false);
+        game.Step(Step);
+        Check(body.Position.Y < 3 && physics.TryGetBepuBody(body, out var id) &&
+            physics.PrewarmBepu3D(includeDynamics:true) && physics.BepuBackend == world && world.BodyCount == 2 &&
+            physics.TryGetBepuBody(body, out var after) && id == after, "Repeated prewarm reset a live body");
+        for (int i=0; i<80; i++) game.Step(Step);
+        Check(body.Position.Y > .8f, "Late dynamic missed static collision");
+        body.Components.Clear();
+        game.Step(Step);
+        Check(world.BodyCount == 1 && world.LastStepContacts.Count == 0, "Stale body or contact");
+        physics.UseBepu3D = false;
+        physics.UseBepu3D = true;
+        Check(physics.PrewarmBepu3D() && physics.BepuBackend != world &&
+            !physics.BepuBackend!.GetLayerCollision(3,5), "Prewarm after backend switch");
     }
 
     static void MeshRayBlocks()
@@ -604,6 +643,38 @@ public static class PhysicsTests
         scene.Objects[1] = new GameObject("replacement");
         game.Step(Step);
         Check(world.BodyCount == 0, "Replaced object retained a static body");
+    }
+
+    static void StaticContactEdit()
+    {
+        var scene = new Scene();
+        var area = Box(scene, Vector3.Zero, Vector3.One);
+        area.Get<ColliderComponent>()!.Trigger = true;
+        var mover = Box(scene, Vector3.Zero, Vector3.One, false);
+        mover.Get<RigidBodyComponent>()!.Gravity = false;
+        var moved = Box(scene, new(10, 0, 0), Vector3.One);
+        var removed = Box(scene, new(20, 0, 0), Vector3.One);
+        using var game = Begin(scene, bepu: true);
+        PhysicsBodyHandle old = default;
+        bool edited = false;
+        game.ContactEntered += (a, b, _) =>
+        {
+            if (a != area || b != mover) return;
+            var backend = game.Physics.BepuBackend!;
+            Check(game.Physics.TryGetBepuBody(moved, out var handle), "Missing static in contact");
+            backend.SetPose(handle, new(50, 0, 0), Quaternion.Identity);
+            Check(game.Physics.TryGetBepuBody(removed, out old) && backend.RemoveBody(old), "Remove in contact");
+            edited = true;
+        };
+        game.Step(Step);
+        Check(edited, "Missing trigger callback for static sync");
+        game.Step(Step);
+        var world = game.Physics.BepuBackend!;
+        Check(game.Physics.TryGetBepuBody(moved, out var restored) &&
+            world.TryGetPose(restored, out var pos, out _) && pos == moved.Position &&
+            game.Physics.TryGetBepuBody(removed, out var next) && next != old &&
+            world.TryGetPose(next, out var newPos, out _) && newPos == removed.Position,
+            "Static edits in contact callback were not reconciled");
     }
 
     static void Add2DInContact()

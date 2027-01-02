@@ -13,7 +13,9 @@ static partial class Program
             if (!result) throw new InvalidDataException(label);
             Console.WriteLine("PASS " + label);
         }
-        Directory.CreateDirectory(output);
+        // Keep CLI paths consistent with DirectoryInfo.FullName in the checks,
+        // including relative paths and mixed Windows separators.
+        output = Directory.CreateDirectory(output).FullName;
         if (OperatingSystem.IsWindows())
         {
             string file = Path.Combine(output,"sharing.prefab"), temp = file + ".tmp";

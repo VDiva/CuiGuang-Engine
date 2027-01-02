@@ -84,37 +84,125 @@ public sealed partial class Renderer
             null, 1u, slot, SurfaceModel.Standard, graphic, spriteOwner:owner);
     }
 
-    // Sprites use blended rendering and cast no shadows. Each camera requests its
-    // own visible parts, preserving the exact native/managed culling decision.
+    // shadeSprite uses the transformed quad's XY coordinates, not depth.
+    // Clamp each light center to a conservative box around all four corners.
+    // Treat uncertain/non-finite cases and the radius boundary as lit.
+    bool InSpriteLight(in Matrix4x4 world)
+    {
+        float width = .5f*(MathF.Abs(world.M11)+MathF.Abs(world.M21));
+        float height = .5f*(MathF.Abs(world.M12)+MathF.Abs(world.M22));
+        for (int i=0; i<_directLights; ++i)
+        {
+            var light = _spriteLights[i];
+            float dx = MathF.Max(0,MathF.Abs(light.X-world.M41)-width);
+            float dy = MathF.Max(0,MathF.Abs(light.Y-world.M42)-height);
+            float scale = MathF.Abs(world.M41)+MathF.Abs(world.M42)+width+height+light.Z+1;
+            float radius = light.Z + .0001f*scale;
+            if (!(dx*dx+dy*dy > radius*radius)) return true;
+        }
+        return false;
+    }
+
+    // Per visible item, not per component. Capture cameras may see different
+    // lights, and a sprite's transform can change between submissions.
+    bool[] _mappedSprites = [];
+    string? _sharedSpriteNormal;
+
+    // Each camera requests only its visible parts. Keep prefetch and actual
+    // binding on exactly the same transform and lighting decision.
     void BindVisibleGraphics()
     {
+        bool whenLit = _spriteNormals == SpriteNormals.WhenLit;
+        if (whenLit && _mappedSprites.Length < _itemCount)
+            _mappedSprites = new bool[_items.Length];
+        bool canShare = false, multipleMaps = false, hasFlatOrUnlit = false;
+        string? commonMap = null, receiver = null, otherReceiver = null;
         foreach (var (i, address) in graphicRequests)
         {
             if ((_masks[i] & 1) == 0) continue;
+            var graphic = _items[i].Graphic!;
             _atlasCache.Start(address);
-            _atlasCache.Start(_items[i].Graphic!.NormalTexture);
+            if (graphic is SpriteRendererComponent)
+            {
+                if (_spriteNormals == SpriteNormals.None) continue;
+                if (whenLit)
+                {
+                    string? normal = graphic.NormalTexture;
+                    if (graphic.Unlit || string.IsNullOrWhiteSpace(normal))
+                    {
+                        _mappedSprites[i] = false;
+                        hasFlatOrUnlit = canShare = true;
+                        continue;
+                    }
+                    // A single normal map needs only one positive intersection.
+                    // Keep it bound across the light edge, even for sprites that
+                    // receive ambient alone. No per-draw fixup is then needed.
+                    if (!multipleMaps)
+                    {
+                        commonMap ??= normal;
+                        if (normal == commonMap)
+                        {
+                            _mappedSprites[i] = true;
+                            if (receiver == null && InSpriteLight(_bounds[i].World))
+                            {
+                                receiver = normal;
+                                _atlasCache.Start(normal);
+                            }
+                            continue;
+                        }
+                        // A second address can fragment the batch. Restore exact
+                        // receiver flags once for the prefix, then test as we go.
+                        multipleMaps = true;
+                        foreach (var prior in graphicRequests)
+                        {
+                            int j = prior.Item;
+                            if (j == i) break;
+                            if ((_masks[j] & 1) == 0 || !_mappedSprites[j] ||
+                                _items[j].Graphic is not SpriteRendererComponent) continue;
+                            _mappedSprites[j] = receiver != null && InSpriteLight(_bounds[j].World);
+                            canShare |= !_mappedSprites[j];
+                        }
+                    }
+                    bool needsMap = InSpriteLight(_bounds[i].World);
+                    _mappedSprites[i] = needsMap;
+                    canShare |= !needsMap;
+                    // Two alternating addresses are common. Avoid a repeated
+                    // cache lookup for each receiver of an already queued map.
+                    if (!needsMap || normal == receiver || normal == otherReceiver) continue;
+                    if (receiver == null) receiver = normal;
+                    else otherReceiver = normal;
+                }
+            }
+            _atlasCache.Start(graphic.NormalTexture);
         }
+        if (whenLit && receiver == null) _spriteNormals = SpriteNormals.None;
+        // Even with multiple authored maps there may be only one in the
+        // light. Ambient-only mapped sprites can bind it from the start.
+        // Keep per-draw handling for flat, unlit or mixed active receivers.
+        _sharedSpriteNormal = multipleMaps && otherReceiver == null && !hasFlatOrUnlit ? receiver : null;
+        _mixSpriteNormals = receiver != null && canShare && _sharedSpriteNormal == null;
         foreach (var (i, address) in graphicRequests)
         {
             if ((_masks[i] & 1) == 0 || _items[i].Slot is not { } slot) continue;
-            BindGraphicTexture(_items[i].Graphic!, address, slot);
+            var graphic = _items[i].Graphic!;
+            BindGraphicTexture(graphic, address, graphic.NormalTexture, slot);
         }
     }
 
-    void BindGraphicTexture(Graphic2DComponent graphic, string address, MaterialSlot slot)
+    void BindGraphicTexture(Graphic2DComponent graphic, string address, string? normal, MaterialSlot slot)
     {
         var texture = _atlasCache.Get(address);
         // Point sampling already isolates adjacent frames. ApplyUV uses this
         // distinction to avoid stretching first/last pixels at integer zoom.
         slot.Albedo = _pointSprites ? null : texture;
-        slot.Normal = _atlasCache.Get(graphic.NormalTexture);
+        slot.Normal = _atlasCache.Get(normal);
         graphic.ApplyUV(slot);
         slot.Albedo = texture;
     }
 
     // Only visible quads need material state. MakeDraw copies its inputs to
     // constants and GPU views, so the next sprite can reuse this scratch slot.
-    DrawCommand MakeSpriteDraw(in Item item, SpriteRendererComponent sprite, IndexSet geometry,
+    DrawCommand MakeSpriteDraw(int index, in Item item, SpriteRendererComponent sprite, IndexSet geometry,
         ObjectData data, float depth)
     {
         var proxy = spriteStyle ??= new GameObject("2D")
@@ -126,7 +214,9 @@ public sealed partial class Renderer
         slot.Tint = item.Owner.Tint * sprite.Tint;
         try
         {
-            BindGraphicTexture(sprite, sprite.Texture, slot);
+            bool mapped = _spriteNormals == SpriteNormals.Always ||
+                (_spriteNormals == SpriteNormals.WhenLit && _mappedSprites[index]);
+            BindGraphicTexture(sprite, sprite.Texture, _sharedSpriteNormal ?? (mapped ? sprite.NormalTexture : null), slot);
             return MakeDraw(item with { Owner = proxy, Slot = slot }, geometry, data, depth);
         }
         finally { slot.Albedo = slot.Normal = null; }

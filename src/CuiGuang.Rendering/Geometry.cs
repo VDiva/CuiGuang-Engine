@@ -192,12 +192,16 @@ public sealed partial class Renderer
     }
 
     // Ordinary opaque surfaces (including alpha masks) consume RGBA in the
-    // vertex shader. Keep the original grouping for blended, 2D and water passes.
-    private static BatchKey KeyFor(in DrawCommand draw) => new(
-        draw.Mesh, draw.Geometry, draw.Data.Material,
+    // vertex shader. Keep the original grouping for other non-sprite passes.
+    private static BatchKey KeyFor(in DrawCommand draw) => KeyFor(draw,
         draw.Data.RenderFlags.X == 0 && draw.Data.RenderFlags.Z == 0 &&
             draw.Data.Material.W != (float)SurfaceModel.Water ? default : draw.Data.Tint,
-        draw.Data.ObjectFlags, draw.Data.Uv, draw.Data.RenderFlags, draw.Data.Grain, draw.Data.Transmission, draw.Data.Swell, draw.DoubleSided,
+        draw.Data.Uv, draw.Data.Swell);
+
+    // Build the large key just once, including when sprites have per-instance data.
+    private static BatchKey KeyFor(in DrawCommand draw, Vector4 tint, Vector4 uv, Vector4 swell) => new(
+        draw.Mesh, draw.Geometry, draw.Data.Material, tint,
+        draw.Data.ObjectFlags, uv, draw.Data.RenderFlags, draw.Data.Grain, draw.Data.Transmission, swell, draw.DoubleSided,
         draw.Albedo, draw.Normal, draw.Orm, draw.Disturbance, draw.NearShore, draw.Lightmap,
         draw.Data.BakeOrigin, draw.Data.BakeScale, draw.Data.ProbeAmbient,
         draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade, draw.Data.Motion, draw.Data.Glow, draw.EmissionMap, draw.Data.Layer,
@@ -303,15 +307,19 @@ public sealed partial class Renderer
         Draw(draw with { Data = data, Depth = entry.Depth });
     }
 
+    ID3D11PixelShader? _rainGlassPS;
+
     // Preserve strict back-to-front order for transparent draws; batch only consecutive identical keys.
-    private void DrawTransparentBatches(bool wireframe, ID3D11DepthStencilView? waves = null, bool depthOnly = false)
+    private void DrawTransparentBatches(bool wireframe, ID3D11DepthStencilView? waves = null, bool depthOnly = false,
+        bool mirror = false, bool plainGlass = false)
     {
         var activeShader = _mainVS;
         bool testingWaves = false;
         bool? doubleSided = null;
         ID3D11ShaderResourceView? albedo = null, normal = null, orm = null;
-        var commands = CollectionsMarshal.AsSpan(_transparent);
-        int i = 0;
+        var commands = CollectionsMarshal.AsSpan(mirror ? _mirrorOverlays : _transparent);
+        int i = 0, spriteEnd = 0, spriteRun = 0;
+        uint spriteOffset = 0;
         while (i < commands.Length)
         {
             ref readonly var draw = ref commands[i];
@@ -330,20 +338,36 @@ public sealed partial class Renderer
             }
             int count = 1;
             bool sprite = _instancing && IsAtlasSprite(draw);
-            if (_instancing)
+            uint first = 0;
+            if (sprite)
             {
-                var key = TransparentKey(draw, sprite);
+                if (i >= spriteEnd)
+                {
+                    spriteEnd = i + PrepareSpritePage(commands[i..]);
+                    spriteRun = 0;
+                    spriteOffset = 0;
+                }
+                count = _spriteRuns[spriteRun++];
+                if (count > 1)
+                {
+                    first = spriteOffset;
+                    spriteOffset += (uint)count;
+                }
+            }
+            else if (_instancing)
+            {
+                var key = KeyFor(draw);
                 while (i + count < commands.Length && count < BatchSize)
                 {
                     ref readonly var next = ref commands[i + count];
-                    if (IsAtlasSprite(next) != sprite || TransparentKey(next, sprite) != key) break;
+                    if (IsAtlasSprite(next) || KeyFor(next) != key) break;
                     count++;
                 }
             }
             if (!wireframe && doubleSided != draw.DoubleSided)
             {
                 doubleSided = draw.DoubleSided;
-                _context.RSSetState(draw.DoubleSided ? _doubleSided : _solid);
+                _context.RSSetState(draw.DoubleSided ? _doubleSided : mirror ? _mirrorSolid! : _solid);
             }
             var shader = count == 1 ? _mainVS : sprite ? SpriteBatchShader() : _batchVS;
             if (activeShader != shader)
@@ -353,7 +377,7 @@ public sealed partial class Renderer
             }
             if (count > 1)
             {
-                UploadConsecutiveInstances(commands, i, count, sprite);
+                if (!sprite) UploadConsecutiveInstances(commands[i..], count);
                 if (!depthOnly) InstancedObjects += count;
             }
             if (!depthOnly)
@@ -362,13 +386,29 @@ public sealed partial class Renderer
                 if (normal != (draw.Normal ?? _white)) _context.PSSetShaderResource(4, normal = draw.Normal ?? _white);
                 if (orm != (draw.Orm ?? _white)) _context.PSSetShaderResource(5, orm = draw.Orm ?? _white);
             }
-            Draw(draw, count);
+            // Single layer of bare, wet glass. Keep graphs, mapped panes,
+            // water, special finishes and auxiliary views on the full shader.
+            bool rain = plainGlass && draw.Data.Layer.Maps.W > 0 && draw.Data.Layer.Glass.W > 0 &&
+                draw.Graph == null && draw.Albedo == null && draw.Normal == null && draw.Orm == null &&
+                draw.Data.Material.W != (float)SurfaceModel.Water && draw.Data.Material.Y == 0 &&
+                draw.Data.Material.Z <= 0 && draw.Data.Layer.Display.X == 0 && draw.Data.Layer.Coat.Z == 0 &&
+                draw.Data.Layer.Highlight.W == 0 && draw.Data.Layer.Scatter.W == 0 &&
+                draw.Data.Layer.Detail.Y == 0 && draw.Data.Layer.Detail.Z == 0 && draw.Data.Layer.Detail.W == 0 &&
+                draw.Data.Layer.Coat.W == 0 && draw.Data.Layer.Maps.Z == 0 && draw.Data.Layer.Display.W == 0 &&
+                draw.Data.Layer.Display.Z == 0 && draw.Data.Glow.X == 0 && draw.Data.Glow.W == 0 &&
+                draw.Data.RenderFlags.Z == 0 && draw.Data.Motion.W == 0 && draw.Data.Toon.X == 0 &&
+                draw.Data.Transmission.X == 0 && draw.Data.Transmission.Y == 0 && draw.Data.Transmission.Z == 0;
+            if (rain) _context.PSSetShader(_rainGlassPS ??=
+                Own(_device.CreatePixelShader(ShaderLibrary.Get("RainGlass","PSRainGlass").Span)));
+            Draw(draw, count, firstInstance: first);
+            if (rain) _context.PSSetShader(_mainPS);
             DrawCalls++;
             i += count;
         }
     }
 
-    private unsafe void UploadConsecutiveInstances(ReadOnlySpan<DrawCommand> draws, int start, int count, bool sprite)
+    private unsafe void UploadConsecutiveInstances(ReadOnlySpan<DrawCommand> draws, int count,
+        ReadOnlySpan<ushort> spriteRuns = default)
     {
         var clock = StartMeasure();
         _instanceUploads++;
@@ -376,12 +416,18 @@ public sealed partial class Renderer
         try
         {
             var poses = new Span<Pose>(mapped.DataPointer.ToPointer(), count);
-            for (int i = 0; i < count; i++)
+            int source = 0, target = 0, run = 0;
+            while (target < count)
             {
-                ref readonly var draw = ref draws[start + i];
-                var normal = draw.Data.NormalMatrix;
-                if (sprite) PackSpriteUV(ref normal, draw.Data.Uv);
-                poses[i] = new Pose { World = draw.Data.World, Normal = normal, Tint = draw.Data.Tint };
+                int length = spriteRuns.IsEmpty ? count : spriteRuns[run++];
+                if (length == 1) { ++source; continue; }
+                for (int i = 0; i < length; ++i)
+                {
+                    ref readonly var draw = ref draws[source++];
+                    var normal = draw.Data.NormalMatrix;
+                    if (!spriteRuns.IsEmpty) PackSpriteData(ref normal, draw.Data.Uv, draw.Data.Swell.Y);
+                    poses[target++] = new Pose { World = draw.Data.World, Normal = normal, Tint = draw.Data.Tint };
+                }
             }
         }
         finally { _context.Unmap(_instanceBuffer, 0); }
@@ -395,6 +441,7 @@ public sealed partial class Renderer
     private unsafe int UploadPage(ReadOnlySpan<DrawCommand> draws, int start, ReadOnlySpan<OpaqueEntry> order,
         InstancePage? page, int capacity, ShadowCascade? shadow = null)
     {
+        if (page != null && !order.IsEmpty && page.TryReplay(this, start, capacity, out int next)) return next;
         var clock = StartMeasure();
         int used = 0;
         var casters = shadow == null ? default : CollectionsMarshal.AsSpan(shadow.Draws);
@@ -437,7 +484,7 @@ public sealed partial class Renderer
             }
         }
         finally { if (page == null) _context.Unmap(_instanceBuffer, 0); }
-        if (page != null) page.Flush(this);
+        if (page != null) page.Flush(this, start, head);
         else
         {
             _instanceUploads++;

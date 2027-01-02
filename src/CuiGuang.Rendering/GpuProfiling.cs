@@ -235,7 +235,7 @@ public sealed partial class Renderer
         // HDR + selection/SSR + depth, their optional resolves, BGRA output, and shadow arrays.
         long sceneBytes = _maskFormat == ToonMaskFormat ? 16 : 14;
         long targets = (long)_width * _height * (sceneBytes * (Samples + (Samples > 1 ? 1 : 0)) + 4);
-        targets += _clusterDepthBytes + DeferredTargetBytes + PostTargetBytes;
+        targets += _clusterDepthBytes + DeferredTargetBytes + PostTargetBytes + _mistGridBytes;
         if (_scaledColor != null) targets += (long)_outputWidth * _outputHeight * 4;
         targets += _near.TargetBytes + _farDepth.TargetBytes + (_farReflective?.TargetBytes ?? 0);
         if (_localShadowView != null) targets += 4L * MaxLocalShadowFaces * LocalShadowSize * LocalShadowSize;

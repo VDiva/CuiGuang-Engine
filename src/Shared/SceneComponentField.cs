@@ -7,13 +7,19 @@ namespace CuiGuang;
 /// <summary>Only these native strings refer to project files. Other strings (including script fields) stay editable.</summary>
 internal readonly record struct SceneAssetField(string Name, string Caption, string Kind, IReadOnlyList<string> Extensions)
 {
+    internal const string Missing = "引用已丢失";
     static readonly IReadOnlyList<string> Textures = [".png", ".jpg", ".jpeg", ".bmp", ".hdr", ".gif", ".tif", ".tiff"];
     static readonly IReadOnlyList<string> Profiles = [".cgvolume"], Luts = [".cube"], Stages = [".cg2d"], Rigs = [".cgrig2d"];
+    static readonly HashSet<string> AliasExtensions = new([.. Textures, .. Stages, .. Rigs],StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> PickerExtensions = new(
-        [.. Textures, .. Profiles, .. Luts, .. Stages, .. Rigs, .. RuntimeAssets.AudioExtensions, .. RuntimeAssets.VideoExtensions],
+        [.. AliasExtensions, .. Profiles, .. Luts, .. RuntimeAssets.AudioExtensions, .. RuntimeAssets.VideoExtensions],
         StringComparer.OrdinalIgnoreCase);
 
-    internal static IEnumerable<string> PickerFiles(string assets) => RuntimeAssets.PickerFiles(assets,PickerExtensions);
+    internal static bool AliasTarget(string path) =>
+        AliasExtensions.GetAlternateLookup<ReadOnlySpan<char>>().Contains(Path.GetExtension(path.AsSpan()));
+
+    internal static string[] PickerPaths(string root,bool aliases,out string[]? otherBytes) =>
+        RuntimeAssets.PickerPaths(root,PickerExtensions,aliases,out otherBytes);
 
     public static SceneAssetField? Describe(Component component, string name) => (component, name) switch
     {
@@ -36,7 +42,8 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
     public bool Accepts(string path) => Extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase);
 
     // A legacy name must resolve to the same file in the inspector and at runtime.
-    public string Resolve(string value, string root, Lazy<AssetIndex> index)
+    public string Resolve(string value, string root, Lazy<AssetIndex> index,
+        IReadOnlyDictionary<string,string?>? mediaNames = null)
     {
         string path = value.Replace('\\','/');
         if (path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) return path;
@@ -46,14 +53,14 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
         {
             if (!isId && Kind is "AudioClip" or "VideoClip")
             {
-                string? file = Kind == "AudioClip" ? RuntimeAssets.AudioPath(root,path) : RuntimeAssets.VideoPath(root,path);
+                string? file = RuntimeAssets.Media(root,path,Kind == "VideoClip",mediaNames);
                 return file == null ? path : Path.GetRelativePath(root,file).Replace('\\','/');
             }
             if (index.Value.Find(typeof(byte[]),isId ? guid.ToString("N") : path) is { } entry &&
                 Accepts(entry.Relative)) return entry.Relative;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        return isId ? "引用已丢失" : path;
+        return isId ? Missing : path;
     }
 
     public string ImportMedia(ProjectDatabase db, string path)
@@ -151,6 +158,67 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
 
     public static SceneComponentField? Describe(Component component, string name) => (component, name) switch
     {
+        (LayeredMaterialComponent, "Backlight") => new("背光透射率", "与散射颜色、厚度和吸收系数共同决定薄材质透光量。", Range: (0f, 1f)),
+        (LayeredMaterialComponent, "RainFilm") => new("玻璃雨膜", "混合材质的厚度大于零时，雨滴沿纹理 V 轴正方向汇流。", Range: (0f, 1f)),
+        (FabricComponent, "MeshIndex") => new("网格槽"),
+        (FabricComponent, "FollowMeshes") => new("跟随网格槽", "用英文逗号分隔，适合缝合到布边的流苏。"),
+        (FabricComponent, "Gravity") => new("重力加速度"),
+        (FabricComponent, "Damping") => new("阻尼", Range: (0f, 30f)),
+        (FabricComponent, "WindInfluence") => new("风场影响", Range: (0f, 20f)),
+        (FabricComponent, "WaterInfluence") => new("水流影响", Range: (0f, 4f)),
+        (FabricComponent, "StretchStiffness") => new("抗拉刚度", Range: (0f, 1f)),
+        (FabricComponent, "BendStiffness") => new("弯曲刚度", Range: (0f, 1f)),
+        (FabricComponent, "Iterations") => new("每步迭代次数"),
+        (FabricComponent, "Collision") => new("场景碰撞"),
+        (FabricComponent, "SelfCollision") => new("自碰撞"),
+        (FabricComponent, "Thickness") => new("碰撞厚度 (m)", Range: (0.001f, 1f)),
+        (FabricComponent, "Columns") => new("控制网格列数"),
+        (FabricComponent, "Rows") => new("控制网格行数"),
+        (FabricComponent, "PinTop") => new("固定顶边"),
+        (FabricComponent, "ShearStiffness") => new("剪切刚度", Range: (0f, 1f)),
+        (FabricComponent, "PinStart") => new("固定起点"),
+        (FabricComponent, "PinEnd") => new("固定终点"),
+        (FabricComponent, "StartAnchor") => new("起点对象名"),
+        (FabricComponent, "EndAnchor") => new("终点对象名"),
+        (FabricComponent, "StartOffset") => new("起点局部偏移"),
+        (FabricComponent, "EndOffset") => new("终点局部偏移"),
+        (FabricComponent, "Segments") => new("绳索段数"),
+        (SuspendedMotionComponent, "Length") => new("悬挂长度 (m)", Range: (0.1f, 500f)),
+        (SuspendedMotionComponent, "Damping") => new("摆动阻尼", Range: (0f, 20f)),
+        (SuspendedMotionComponent, "WindInfluence") => new("风场影响", Range: (0f, 20f)),
+        (SuspendedMotionComponent, "InitialAngle") => new("初始角度 (°)", Range: (-75f, 75f)),
+        (SuspendedMotionComponent, "MaxAngle") => new("摆角上限 (°)", Range: (0f, 75f)),
+        (WaterFloatComponent, "HeightOffset") => new("离水高度 (m)", Range: (-100f, 100f)),
+        (WaterFloatComponent, "Radius") => new("采样半径 (m)", Range: (0.01f, 50f)),
+        (WaterFloatComponent, "Drift") => new("随流漂移", Range: (0f, 2f)),
+        (WaterFloatComponent, "Tilt") => new("随波倾斜", Range: (0f, 1f)),
+        (WaterFloatComponent, "Response") => new("响应速度", Range: (0.1f, 100f)),
+        (WaterFloatComponent, "AnchorRadius") => new("漂移范围 (m)", "设为 0 不限制漂移距离。"),
+        (WaterFloatComponent, "Wake") => new("尾迹强度"),
+        (WaterReflectionComponent, "Opacity") => new("倒影不透明度", Range: (0f, 1f)),
+        (RadianceComponent, "EmissionSlot") => new("发光材质槽", "设为 -1 时，仅对已有点光或聚光灯计算反弹。"),
+        (RadianceComponent, "Offset") => new("光心偏移"),
+        (RadianceComponent, "Color") => new("辐射颜色"),
+        (RadianceComponent, "Flux") => new("自发光照明强度", Range: (0f, 100f)),
+        (RadianceComponent, "Range") => new("照亮范围 (m)", Range: (0f, 100f)),
+        (RadianceComponent, "BounceStrength") => new("漫反射强度", Range: (0f, 4f)),
+        (RadianceComponent, "BounceSamples") => new("反弹采样数", "每盏灯最多 12 条，设为 0 关闭。"),
+        (RadianceComponent, "BounceRadius") => new("反弹照明半径 (m)", Range: (0.05f, 40f)),
+        (LocalFogVolumeComponent, "LocalLightScattering") => new("局部光散射", Range: (0f, 8f)),
+        (LocalFogVolumeComponent, "Anisotropy") => new("散射方向", Range: (-.8f, .8f)),
+        (LocalFogVolumeComponent, "FineLighting") => new("精细光照网格"),
+        (LocalFogVolumeComponent, "RaySamples") => new("体积光采样（0 自动）", Range: (0f, 32f)),
+        (LocalFogVolumeComponent, "SimulateSmoke") => new("模拟三维烟雾"),
+        (LocalFogVolumeComponent, "Wind") => new("额外风速 (m/s)"),
+        (LocalFogVolumeComponent, "WindInfluence") => new("风场影响", Range: (0f, 8f)),
+        (LocalFogVolumeComponent, "Turbulence") => new("湍流"),
+        (LocalFogVolumeComponent, "Buoyancy") => new("浮升加速度"),
+        (LocalFogVolumeComponent, "Dissipation") => new("密度衰减"),
+        (LocalFogVolumeComponent, "SelfShadow") => new("烟雾自阴影", Range: (0f, 1f)),
+        (LocalFogVolumeComponent, "SourcePosition") => new("烟源相对位置", "盒中心为零，各轴范围为 -0.5 到 0.5。"),
+        (LocalFogVolumeComponent, "SourceRadius") => new("烟源半径比例"),
+        (LocalFogVolumeComponent, "EmissionRate") => new("烟雾注入速率"),
+        (LocalFogVolumeComponent, "Collide") => new("阻挡烟雾"),
         (MeshRendererComponent, "ReceiveShadows") => new("接收主光阴影"),
         (CameraComponent, "CullingMask") => new("可见层遮罩","按位选择可见层，-1 表示全部。"),
         (Graphic2DComponent, "Unlit") => new("忽略灯光"),
@@ -259,7 +327,7 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "Absorption" => new("吸收系数"),
                 "Density" => new("密度"),
                 "Noise" => new("噪声"),
-                "LightScattering" => new("光线散射"),
+                "LightScattering" => new("主光散射", Range: (0f, 16f)),
                 "Haze" => new("大气薄雾", Range: (0, 1)),
                 "SunDisk" => new("日轮亮度", Range: (0, 10)),
                 "CloudCoverage" => new("云量", "设为 0 关闭体积云。", (0, 1)),

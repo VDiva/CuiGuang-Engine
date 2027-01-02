@@ -48,7 +48,7 @@ public sealed partial class Renderer
         var target = DrawScene(scene, frame, uiDepth: true, overlay: true, particles:particles);
         try
         {
-            if (!IsScaled) DrawParticleLayer(target, frame, particles);
+            if (!IsScaled && (_meshOverlays.Count == 0 || ParticleOverdraw)) DrawParticleLayer(target, frame, particles);
         }
         finally { EndGpuFrame(); }
         return target;

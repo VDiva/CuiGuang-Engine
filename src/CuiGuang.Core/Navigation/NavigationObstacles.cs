@@ -62,6 +62,11 @@ public sealed partial class NavAgentComponent
         readonly Dictionary<(int X,int Z), int> buckets = [];
         readonly List<(int Index,int Next)> links = [];
         readonly List<int> unbounded = [];
+        readonly Dictionary<GameObject, int> moving = new(ReferenceEqualityComparer.Instance);
+        readonly List<(int Index, int Next, (int x,int z) Lo, (int x,int z) Hi)> carried = [];
+        bool trackAgents;
+        (int x,int z) firstCell, lastCell;
+        bool hasExtent, indexed;
         uint[] seen = [];
         uint query;
         public int Count => entries.Count;
@@ -72,6 +77,10 @@ public sealed partial class NavAgentComponent
             buckets.Clear();
             links.Clear();
             unbounded.Clear();
+            moving.Clear();
+            carried.Clear();
+            trackAgents = false;
+            hasExtent = indexed = false;
         }
 
         static bool CanMove(GameObject owner)
@@ -93,33 +102,129 @@ public sealed partial class NavAgentComponent
             return (long)(hi.x-lo.x+1)*(hi.z-lo.z+1) <= limit;
         }
 
-        public void Build(Scene scene)
+        // One mover may carry several independent colliders, including its own.
+        // Nested agents have multiple possible writers. Keep them on the live scan.
+        static GameObject? SingleMover(GameObject owner)
+        {
+            if (owner.Parent == null) return owner;
+            GameObject? mover = null;
+            for (GameObject? p = owner; p != null; p = p.Parent)
+            {
+                if (p.Get<NavAgentComponent>() == null) continue;
+                if (mover != null) return null;
+                mover = p;
+            }
+            return mover;
+        }
+
+        public void Build(Scene scene) => Build(scene, false);
+
+        public void Build(Scene scene, bool trackAgents)
         {
             Clear();
+            this.trackAgents = trackAgents;
+            var min = new Vector3(float.PositiveInfinity);
+            var max = new Vector3(float.NegativeInfinity);
+            bool fixedBounds = true;
             foreach (var obj in scene.Objects)
             {
+                if (obj.Components.Count == 1 && obj.Components[0] is not ColliderComponent) continue;
                 if (obj.Get<ColliderComponent>() is not { Trigger: false } collider || !obj.ActiveInHierarchy ||
                     (!collider.Static && obj.Get<RigidBodyComponent>() != null)) continue;
                 // Earlier agents can change the position of their children.
-                entries.Add(CanMove(obj) ? new(obj, default, collider) : new(obj, Physics.Bounds.From(obj, collider), null));
+                if (CanMove(obj))
+                {
+                    entries.Add(new(obj, default, collider));
+                    fixedBounds = false;
+                    continue;
+                }
+                var bounds = Physics.Bounds.From(obj, collider);
+                entries.Add(new(obj, bounds, null));
+                var low = bounds.Center - bounds.Half;
+                var high = bounds.Center + bounds.Half;
+                // Min/Max can hide a NaN. Only reject entire groups when
+                // every horizontal extent satisfies the grid's limits.
+                fixedBounds &= low.X > -1_000_000 && low.Z > -1_000_000 &&
+                    high.X < 1_000_000 && high.Z < 1_000_000;
+                min = Vector3.Min(min, low);
+                max = Vector3.Max(max, high);
             }
-            if (entries.Count < GridThreshold) return;
+            hasExtent = entries.Count >= GridThreshold && fixedBounds &&
+                Cells(min, max, int.MaxValue, out firstCell, out lastCell);
+        }
+
+        // A distant group may never intersect a route during this update.
+        // Keep the original index and unbounded list for local searches.
+        void EnsureBuckets()
+        {
+            if (indexed) return;
+            indexed = true;
             for (int i = 0; i < entries.Count; i++)
             {
                 var obstacle = entries[i];
                 var b = obstacle.Bounds;
-                if (obstacle.Movable != null || !Cells(b.Center-b.Half, b.Center+b.Half, 16, out var lo, out var hi))
+                GameObject? mover = null;
+                if (obstacle.Movable is { } collider)
+                {
+                    // Only the shared agent loop reports every movement.
+                    if (!trackAgents || (mover = SingleMover(obstacle.Owner)) == null)
+                    {
+                        unbounded.Add(i);
+                        continue;
+                    }
+                    b = Physics.Bounds.From(obstacle.Owner, collider);
+                }
+                if (!Cells(b.Center-b.Half, b.Center+b.Half, 16, out var lo, out var hi))
                 {
                     unbounded.Add(i);
                     continue;
                 }
-                for (int x = lo.x; x <= hi.x; x++)
-                for (int z = lo.z; z <= hi.z; z++)
+                if (mover != null)
                 {
-                    ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(buckets, (x,z), out _);
-                    links.Add((i, head));
-                    head = links.Count;
+                    ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(moving, mover, out _);
+                    carried.Add((i, head, lo, hi));
+                    head = carried.Count;
                 }
+                Link(i, lo, hi);
+            }
+        }
+
+        void Link(int i, (int x,int z) lo, (int x,int z) hi)
+        {
+            for (int x = lo.x; x <= hi.x; x++)
+            for (int z = lo.z; z <= hi.z; z++)
+            {
+                ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(buckets, (x,z), out _);
+                links.Add((i, head));
+                head = links.Count;
+            }
+        }
+
+        public void Moved(GameObject owner)
+        {
+            if (moving.Count == 0 || !moving.TryGetValue(owner, out int head)) return;
+            var slots = CollectionsMarshal.AsSpan(carried);
+            while (head != 0)
+            {
+                ref var previous = ref slots[head - 1];
+                head = previous.Next;
+                int i = previous.Index;
+                if (i < 0) continue;
+                var obstacle = entries[i];
+                var b = Physics.Bounds.From(obstacle.Owner, obstacle.Movable!);
+                if (!Cells(b.Center-b.Half, b.Center+b.Half, 16, out var lo, out var hi))
+                {
+                    previous.Index = -1;
+                    unbounded.Add(i);
+                    continue;
+                }
+                if (lo.x >= previous.Lo.x && lo.z >= previous.Lo.z &&
+                    hi.x <= previous.Hi.x && hi.z <= previous.Hi.z) continue;
+                // Links live for one run only. Old cells remain conservative:
+                // TryBlock reads live geometry, and window queries deduplicate.
+                previous.Lo = lo;
+                previous.Hi = hi;
+                Link(i, lo, hi);
             }
         }
 
@@ -135,6 +240,9 @@ public sealed partial class NavAgentComponent
                     if (line.TryBlock(item,out var block) && block.Cuts(line.Start,end)) return true;
                 return false;
             }
+            if (hasExtent && (hi.x < firstCell.x || hi.z < firstCell.z ||
+                lo.x > lastCell.x || lo.z > lastCell.z)) return false;
+            EnsureBuckets();
             foreach (int i in unbounded)
                 if (line.TryBlock(entries[i],out var block) && block.Cuts(line.Start,end)) return true;
             for (int x = lo.x; x <= hi.x; x++)
@@ -173,10 +281,14 @@ public sealed partial class NavAgentComponent
                 return false;
             }
             blocks.Clear();
-            foreach (int i in unbounded)
-                if (line.TryBlock(entries[i], out var block)) blocks.Add(block);
+            EnsureBuckets();
             if (seen.Length < entries.Count) seen = new uint[entries.Capacity];
             if (++query == 0) { Array.Clear(seen); query = 1; }
+            foreach (int i in unbounded)
+            {
+                seen[i] = query;
+                if (line.TryBlock(entries[i], out var block)) blocks.Add(block);
+            }
             for (int x = lo.x; x <= hi.x; x++)
             for (int z = lo.z; z <= hi.z; z++)
             {

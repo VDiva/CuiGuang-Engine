@@ -195,6 +195,42 @@ internal static class IndirectLightChecks
         SetFloor(false);
         if (!gpu.Render(scene, dark).SequenceEqual(night))
             throw new InvalidOperationException("The floor reflected sunlight with the sun off.");
+        if (pipeline.PerformanceMode == RenderPerformance.High60)
+        {
+            // Keep the same receiver and change just the offscreen reflector.
+            // Compare an entire jitter cycle with the full-disk cut frame.
+            scene.Objects[1].Add(new PostProcessVolumeComponent
+            {
+                TemporalAA = true, Bloom = 0, AmbientOcclusion = 0, Vignette = 0, FogDensity = 0
+            });
+            Vector3 AverageCycle(int start)
+            {
+                Vector3 sum = default;
+                Vector3 min = new(255), max = default;
+                for (int i=0; i<32; i++)
+                {
+                    var rgb = WallRgb(gpu.Render(scene,frame with { Time = (start+i)/60f }));
+                    if (i < 24) continue;
+                    min = Vector3.Min(min,rgb);
+                    max = Vector3.Max(max,rgb);
+                    sum += rgb;
+                }
+                if (Vector3.Distance(min,max) > 2)
+                    throw new InvalidOperationException($"Unstable temporal bounce: {min} to {max}.");
+                return sum/8;
+            }
+            var greenCut = gpu.Render(scene, frame with { Time = 1 }).ToArray();
+            var greenMean = AverageCycle(61);
+            SetFloor(true);
+            var redMean = AverageCycle(93);
+            SetFloor(false);
+            if (!gpu.Render(scene, frame with { Time = 4 }).SequenceEqual(greenCut) ||
+                Vector3.Distance(WallRgb(greenCut),greenMean) > 3 ||
+                greenMean.Y < redMean.Y+5 || redMean.X < greenMean.X+5)
+                throw new InvalidOperationException($"Temporal GI changed energy, retained a stale reflector or missed a cut: " +
+                    $"cut={WallRgb(greenCut)}, green={greenMean}, red={redMean}.");
+            Console.WriteLine($"PASS  {gpu.DeviceName} High60 TAA indirect light, cut={WallRgb(greenCut)}, mean={greenMean}");
+        }
         Console.WriteLine($"PASS  {gpu.DeviceName} {gpu.Samples}x {pipeline.PerformanceMode} {pipeline.Path} adaptive={pipeline.AdaptiveShading} " +
             $"{distance} m GI, offscreen floor, cache and reset. Wall RGB red {a}, green {b}");
         return (a, b);
