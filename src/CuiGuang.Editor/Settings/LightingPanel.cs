@@ -67,7 +67,7 @@ internal sealed partial class StudioSettingsWindow
             { status.Text="时间上限需在 1 到 3600 秒之间。"; return; }
             var settings=new BakeSettings((BakeQuality)quality.SelectedIndex,shadows.IsChecked==true,
                 count.SelectedIndex,seconds,strict.IsChecked==true,anchor.SelectedIndex-1)
-                { DiffuseBounces=bounces.SelectedIndex+1 };
+                { DiffuseBounces=bounces.SelectedIndex+1, AssetRoot=root, Incremental=true };
             try
             {
                 building=true;
@@ -82,6 +82,8 @@ internal sealed partial class StudioSettingsWindow
                 ready=copy;
                 apply.IsEnabled=true;
                 var extra=settings.DiffuseBounces>1 ? $"  额外追踪 {stats.SecondaryRays:N0} 条光线。" : "";
+                if (stats.ReusedReceivers+stats.ReusedProbes>0)
+                    extra+=$"  复用了 {stats.ReusedReceivers} 张光照贴图和 {stats.ReusedProbes} 个探针。";
                 status.Text=$"{stats.Receivers} 个物体    {stats.Probes} 个探针    {stats.Bytes/1048576d:F2} MiB    {stats.Seconds:F2} 秒。{extra}点击应用结果写回。";
             }
             catch (OperationCanceledException) { status.Text="已取消或达到时间上限，场景未改变。"; }

@@ -1,5 +1,16 @@
 # 场景性能体检与回归测试
 
+## 核对增量构建
+
+复制文件时如果保留了较早的修改时间，增量构建可能沿用旧程序集。在复用基准程序之前，可以用 PowerShell 7 验证程序集与旁边的便携式 PDB 是否匹配，并逐项核对 PDB 记录的 C# 和 XAML 源文件。
+
+~~~powershell
+$bin = 'work/perf/bin/RenderBench/release'
+./tools/Test-CompiledSources.ps1 -AssemblyPath "$bin/RenderBench.dll","$bin/CuiGuang.Core.dll","$bin/CuiGuang.Rendering.dll"
+~~~
+
+按实际构建目录替换示例路径。默认源目录为仓库根目录，隔离构建可用 `-SourceRoot` 指向编译时的源码副本。符号不匹配、源码缺失或内容变化都会使检查失败。此时用新输出目录重新构建。该检查跳过 obj 生成文件，无法发现未列入旧 PDB 的新增源文件，也不比较嵌入资源、原生库和编译选项。
+
 想找到场景里最值得改的对象，先打开「窗口 → 场景性能体检」。想知道刚才为什么卡，按 F8 抓取连续帧。想知道代码改动后变快还是变慢，用同一台机器跑两次性能脚本。
 
 ## 定位场景里的开销
@@ -50,7 +61,12 @@ dotnet run --project src/CuiGuang.StudioBridge -c Release -- --scene-performance
 ~~~powershell
 .\tools\Measure-Performance.ps1 -Rounds 3 -OutputDirectory work\before
 .\tools\Measure-Performance.ps1 -Rounds 3 -Baseline work\before\summary.json -FailOnRegression
+.\tools\Measure-Performance.ps1 -Rounds 3 -IncludeGpu -CheckGpuOnce -OutputDirectory work\gpu-quick
 ~~~
+
+日常迭代可将 `-CheckGpuOnce` 与 `-IncludeGpu` 一起使用。所有模拟、编辑器和渲染耗时仍每轮测量。只有精灵与实例两组功能检查只在首轮运行，涉及图集、实例、阴影和混合材质的 13 项计数。单次检查无法发现后续轮次才出现的间歇性错误，完整回归请保留默认的每轮检查。与基线对比时两次都要启用 GPU，原有阈值不变。
+
+汇总中的 `samples` 按实际轮次排列，`sampleCount` 是采集次数。单次检查只保留一个值。计算中位数只对样本副本排序。早期报告的 `samples` 曾按数值排序，排查旧结果请看对应的原始日志。`runs` 保存每项任务的轮次、名称、日志文件名和进程耗时（毫秒，包含进程启动与测试准备）。CPU、核心数或 GPU 测试选项与基线不符时，脚本在构建前停止。每次检测到运行时、模拟后端或显卡变化都会报错。
 
 每轮覆盖人群重规划、远景障碍、千行界面、千行与五千行滚动投影、大瓦片地图、层级、物理、粒子和撤销。5000 对象场景另测双选和 100 选。启用 `-IncludeGpu` 后还会检查画外图集、热更新保留、删除、4096 个静止实例及仅移动一个实例。动态障碍穿墙、点击投影、碰撞顺序等由基准中的断言检查，错误会让命令直接失败。
 

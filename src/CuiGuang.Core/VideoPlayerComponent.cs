@@ -13,6 +13,11 @@ public sealed class VideoPlayerComponent : GameComponent
     float volume = 1, rate = 1;
     public float Volume { get => volume; set => volume = float.IsFinite(value) ? Math.Clamp(value,0,1) : 0; }
     public float PlaybackRate { get => rate; set => rate = float.IsFinite(value) ? Math.Clamp(value,.25f,4) : 1; }
+    /// <summary>Named render texture shared by RawImage and CaptureDisplay. Blank draws the screen overlay.</summary>
+    public string TargetTexture { get; set => field = value?.Trim() ?? ""; } = "";
+    /// <summary>Limit the longer edge of the next playback's output in pixels. Zero keeps the source resolution.</summary>
+    [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)]
+    public int MaxTextureSize { get; set => field = value <= 0 ? 0 : Math.Clamp(value,16,16384); }
     public float X { get; set; }
     public float Y { get; set; }
     public float WidthPercent { get; set; } = 100;
@@ -67,7 +72,8 @@ public sealed class VideoPlayerComponent : GameComponent
     public override Component Clone() => new VideoPlayerComponent
     {
         Enabled=Enabled, File=File, PlayOnStart=PlayOnStart, Loop=Loop, Mute=Mute, Volume=Volume,
-        PlaybackRate=PlaybackRate, X=X, Y=Y, WidthPercent=WidthPercent, HeightPercent=HeightPercent
+        PlaybackRate=PlaybackRate, TargetTexture=TargetTexture, MaxTextureSize=MaxTextureSize,
+        X=X, Y=Y, WidthPercent=WidthPercent, HeightPercent=HeightPercent
     };
 
     public void Play() => Play(File,Loop);
@@ -155,8 +161,10 @@ public sealed class VideoPlayerComponent : GameComponent
         internal VideoPlayback(VideoPlayerComponent player, string source, byte[]? data = null, Stream? stream = null)
         {
             this.player=player; Source=source; Data=data; streamOwner=stream;
+            MaxTextureSize=player.MaxTextureSize;
         }
         public string Source { get; }
+        public int MaxTextureSize { get; }
         [JsonIgnore] public byte[]? Data { get; }
         public bool HasStream => streamOwner != null;
         // Before the first frame the request owns the stream. Once bound, the

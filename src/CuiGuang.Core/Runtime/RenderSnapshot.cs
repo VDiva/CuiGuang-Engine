@@ -206,6 +206,8 @@ public sealed class RenderSnapshot
         switch (source, cached)
         {
             case (MeshRendererComponent renderer, MeshRendererComponent dst):
+                dst.LightingChannels = renderer.LightingChannels;
+                dst.BakeMode = renderer.BakeMode;
                 dst.CastShadows = renderer.CastShadows;
                 dst.ReceiveShadows = renderer.ReceiveShadows;
                 break;
@@ -225,6 +227,12 @@ public sealed class RenderSnapshot
                 dst.CullDistance = lod.CullDistance;
                 break;
             case (LightComponent light, LightComponent dst):
+                dst.LightingChannels = light.LightingChannels;
+                dst.AffectTranslucent = light.AffectTranslucent;
+                dst.VolumetricScattering = light.VolumetricScattering;
+                dst.CastVolumetricShadow = light.CastVolumetricShadow;
+                dst.CookieRotationSpeed = light.CookieRotationSpeed;
+                dst.CookieScale = light.CookieScale;
                 dst.Kind = light.Kind;
                 dst.CookiePath = light.CookiePath;
                 dst.Cookie = light.Cookie;
@@ -236,6 +244,24 @@ public sealed class RenderSnapshot
                 dst.CastShadows = light.CastShadows;
                 break;
             case (LocalLightComponent light, LocalLightComponent dst) when light.GetType() == dst.GetType():
+                dst.LightingChannels = light.LightingChannels;
+                dst.AffectTranslucent = light.AffectTranslucent;
+                dst.VolumetricScattering = light.VolumetricScattering;
+                dst.CastVolumetricShadow = light.CastVolumetricShadow;
+                dst.TemperatureKelvin = light.TemperatureKelvin;
+                dst.IntensityUnit = light.IntensityUnit;
+                dst.SourceRadius = light.SourceRadius;
+                dst.ShadowPriority = light.ShadowPriority;
+                dst.BakeMode = light.BakeMode;
+                dst.IesPath = light.IesPath;
+                dst.LightGroup = light.LightGroup;
+                if (light is RectLightComponent rect && dst is RectLightComponent targetRect)
+                {
+                    targetRect.Width=rect.Width;
+                    targetRect.Height=rect.Height;
+                    targetRect.BarnDoorAngle=rect.BarnDoorAngle;
+                    targetRect.BarnDoorLength=rect.BarnDoorLength;
+                }
                 dst.Color = light.Color;
                 dst.Intensity = light.Intensity;
                 dst.Range = light.Range;
@@ -243,6 +269,8 @@ public sealed class RenderSnapshot
                 if (light is SpotLightComponent spot && dst is SpotLightComponent cone)
                 {
                     cone.CookiePath = spot.CookiePath;
+                    cone.CookieRotationSpeed = spot.CookieRotationSpeed;
+                    cone.CookieScale = spot.CookieScale;
                     cone.Cookie = spot.Cookie;
                     cone.InnerAngle = spot.InnerAngle;
                     cone.OuterAngle = spot.OuterAngle;

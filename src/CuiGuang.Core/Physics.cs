@@ -103,6 +103,9 @@ public sealed partial class Physics : IDisposable
         public Vector3 Velocity;
         public StaticShape? Static;
         public ulong LastSeen;
+
+        public bool MatchesStatic(GameObject obj, ColliderComponent col, bool character, StaticShape shape) =>
+            Config.Collider == col && Config.Layer == obj.Layer && Config.Character == character && Static == shape;
     }
     readonly Dictionary<GameObject, BepuBinding> bepuHandles = [];
     ulong syncStep, syncedStaticRevision;
@@ -242,10 +245,16 @@ public sealed partial class Physics : IDisposable
                 // Only share this negative result within the fixed step. A 3D
                 // exit or an externally populated backend can still run user
                 // callbacks that insert 2D components before Physics2D.Step.
-                bool empty2D = PrepareMotion(session.Scene, Time.fixedDeltaTime, SampleTime(session.Elapsed))
-                    && previous.Count == 0 && bepuHandles.Count == 0 && BepuBackend is not { BodyCount: > 0 };
-                if (UseBepu3D) TickBepu3D(session, Time.fixedDeltaTime);
-                else Tick(session, Time.fixedDeltaTime);
+                bool simple = PrepareMotion(session.Scene, Time.fixedDeltaTime, SampleTime(session.Elapsed));
+                bool empty2D = simple && previous.Count == 0 && BepuBackend is not { HasMovingBodies: true };
+                if (UseBepu3D) TickBepu3D(session, Time.fixedDeltaTime, simple);
+                else
+                {
+                    // The lightweight solver has no persistent query world.
+                    // Without a body or trigger it only needs to finish exits.
+                    if (simple) stepOwners.Clear();
+                    Tick(session, Time.fixedDeltaTime);
+                }
                 foreach (var (actor, body) in characters) actor.EndMotion(body);
                 session.Physics2D.Step(session, Time.fixedDeltaTime, empty2D);
                 session.Scripts.Jobs("Fixed");
@@ -399,13 +408,25 @@ public sealed partial class Physics : IDisposable
             var components = CollectionsMarshal.AsSpan(obj.Components);
             if (components.Length == 0 || (components.Length == 1 &&
                 components[0] is MeshRendererComponent or NavAgentComponent)) continue;
-            simpleScene = false;
             bool bodyInput = false, motionInput = false;
             foreach (var component in components)
             {
-                if (component is RigidBodyComponent) { bodyInput = motionInput = true; break; }
-                if (component is ColliderComponent) bodyInput = true;
-                if (component is WaterFlowComponent) motionInput = true;
+                if (component is RigidBodyComponent)
+                {
+                    simpleScene = false;
+                    bodyInput = motionInput = true;
+                    break;
+                }
+                if (component is ColliderComponent col)
+                {
+                    bodyInput = true;
+                    // Mesh construction can report invalid geometry through a user log callback.
+                    if (col.Trigger || col.Shape is CollisionShape.ConvexHull or CollisionShape.StaticMesh)
+                        simpleScene = false;
+                }
+                else if (component is WaterFlowComponent) { motionInput = true; simpleScene = false; }
+                else if (component is Rigidbody2DComponent or Collider2DComponent or TilemapComponent)
+                    simpleScene = false;
             }
             if ((!bodyInput && !motionInput) || !obj.ActiveInHierarchy) continue;
             if (bodyInput) stepOwners.Add(obj);
@@ -467,14 +488,72 @@ public sealed partial class Physics : IDisposable
         return BepuBackend;
     }
 
-    void TickBepu3D(PlaySession session, float step)
+    // Compare in lockstep only while the dictionary happens to have scene order.
+    // Reorders, replacements and removed backend handles fall back to normal sync.
+    bool UnchangedStatics()
+    {
+        if (stepOwners.Count != bepuHandles.Count) return false;
+        int i = 0;
+        foreach (var (obj, cached) in bepuHandles)
+        {
+            if (stepOwners[i++] != obj || obj.Components.Count != 1 ||
+                obj.Components[0] is not ColliderComponent { Enabled: true, Static: true, Trigger: false } col ||
+                !cached.MatchesStatic(obj, col, false, new(obj.WorldRevision, col.Shape, col.Center, col.Size, col.Bounce)))
+                return false;
+        }
+        return true;
+    }
+
+    void TickBepu3D(PlaySession session, float step, bool simple)
     {
         var world = EnsureBepuWorld();
         world.Gravity = Gravity;
-
-        ulong stepId = ++syncStep;
         bool verifyStatics = syncedStaticRevision != world.StaticRevision;
         actors.Clear();
+        bool moved = false;
+        if (!simple || verifyStatics || !UnchangedStatics())
+            moved = SyncBepuBodies(world, step, verifyStatics);
+        world.Step(step);
+
+        // Sync transforms & velocities back to scene GameObjects.
+        foreach (var (obj, rb, binding) in actors)
+        {
+            var handle = binding.Handle;
+            if (world.TryGetPose(handle, out var pos, out var rot))
+            {
+                if (!binding.Config.Character) obj.WorldRotation = rot;
+                var col = binding.Config.Collider;
+                obj.TrySetWorldPosition(pos - Vector3.TransformNormal(col.Center, obj.World));
+            }
+            if (world.TryGetVelocity(handle, out var linVel, out _))
+                rb.Velocity = binding.Velocity = linVel;
+        }
+
+        contacts.Clear();
+        var stepContacts = world.LastStepContacts;
+        for (int i = 0; i < stepContacts.Count; i++)
+        {
+            var ev = stepContacts[i];
+            if (ev.ObjectA == null || ev.ObjectB == null) continue;
+            if (Ignored(ev.ObjectA, ev.ObjectB)) continue;
+            var key = (ev.ObjectA, ev.ObjectB, ev.IsTrigger);
+            if (!ev.IsTrigger)
+            {
+                if (MovableBody(ev.ObjectA) is { } rbA)
+                    CheckSupport(ev.ObjectA, rbA, ev.ObjectB, ev.Normal, .15f);
+                if (MovableBody(ev.ObjectB) is { } rbB)
+                    CheckSupport(ev.ObjectB, rbB, ev.ObjectA, -ev.Normal, .15f);
+            }
+            if (contacts.Add(key)) DispatchContact(session, key, true);
+        }
+
+        if (moved || actors.Count != 0) WorldKitComponent.SupportTerrain(session.Scene);
+        FinishContacts(session);
+    }
+
+    bool SyncBepuBodies(BepuWorld world, float step, bool verifyStatics)
+    {
+        ulong stepId = ++syncStep;
         bool moved = false;
 
         foreach (var obj in stepOwners)
@@ -497,8 +576,7 @@ public sealed partial class Physics : IDisposable
             if (!multiple && col.Static && !col.Trigger && col.Shape is not (CollisionShape.StaticMesh or CollisionShape.ConvexHull))
             {
                 simple = new(obj.WorldRevision, col.Shape, col.Center, col.Size, col.Bounce);
-                if (cached != null && cached.Config.Collider == col && cached.Config.Layer == obj.Layer &&
-                    cached.Config.Character == (actor != null) && cached.Static == simple)
+                if (cached != null && cached.MatchesStatic(obj, col, actor != null, simple.Value))
                 {
                     if (!verifyStatics)
                     {
@@ -557,42 +635,7 @@ public sealed partial class Physics : IDisposable
         // Record this before stepping. Attachment updates and game callbacks
         // are allowed to mutate the backend before the next fixed step.
         syncedStaticRevision = world.StaticRevision;
-        world.Step(step);
-
-        // Sync transforms & velocities back to scene GameObjects.
-        foreach (var (obj, rb, binding) in actors)
-        {
-            var handle = binding.Handle;
-            if (world.TryGetPose(handle, out var pos, out var rot))
-            {
-                if (!binding.Config.Character) obj.WorldRotation = rot;
-                var col = binding.Config.Collider;
-                obj.TrySetWorldPosition(pos - Vector3.TransformNormal(col.Center, obj.World));
-            }
-            if (world.TryGetVelocity(handle, out var linVel, out _))
-                rb.Velocity = binding.Velocity = linVel;
-        }
-
-        contacts.Clear();
-        var stepContacts = world.LastStepContacts;
-        for (int i = 0; i < stepContacts.Count; i++)
-        {
-            var ev = stepContacts[i];
-            if (ev.ObjectA == null || ev.ObjectB == null) continue;
-            if (Ignored(ev.ObjectA, ev.ObjectB)) continue;
-            var key = (ev.ObjectA, ev.ObjectB, ev.IsTrigger);
-            if (!ev.IsTrigger)
-            {
-                if (MovableBody(ev.ObjectA) is { } rbA)
-                    CheckSupport(ev.ObjectA, rbA, ev.ObjectB, ev.Normal, .15f);
-                if (MovableBody(ev.ObjectB) is { } rbB)
-                    CheckSupport(ev.ObjectB, rbB, ev.ObjectA, -ev.Normal, .15f);
-            }
-            if (contacts.Add(key)) DispatchContact(session, key, true);
-        }
-
-        if (moved || actors.Count != 0) WorldKitComponent.SupportTerrain(session.Scene);
-        FinishContacts(session);
+        return moved;
 
         void SyncPose(PhysicsBodyHandle handle, Vector3 center, Quaternion rotation, Vector3 oldPosition, Quaternion oldRotation)
         {

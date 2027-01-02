@@ -11,7 +11,21 @@ public sealed partial class Renderer
     public readonly record struct GpuTiming(int Frame, double Shadows, double Opaque, double Transparent,
         double Post, double Overlay)
     {
-        public double Total => Captures + Shadows + Opaque + Transparent + Post + Overlay;
+        // Air precedes mark 0. All other details subdivide existing regions.
+        public double LegacyTotal => Captures + Shadows + Opaque + Transparent + Post + Overlay;
+        public double Total => LegacyTotal + Air;
+        public double Air { get; init; }
+        public double AirReadCpu { get; init; }
+        public double FogAndSmoke { get; init; }
+        public double Smoke { get; init; }
+        public double Scale { get; init; }
+        public double Temporal { get; init; }
+        public double Meter { get; init; }
+        public double FinalCopy { get; init; }
+        public double Interface { get; init; }
+        public double Resolve { get; init; }
+        public double PostEffects { get; init; }
+        public double? ParticleDraw { get; init; }
         public double Captures { get; init; }
         // Breakdown of Opaque. Preserve the original totals and deconstruction.
         public double SceneSetupAndReflections { get; init; }
@@ -47,12 +61,36 @@ public sealed partial class Renderer
         return frame>0 && value.Frame==frame ? value : null;
     }
 
+    enum GpuSection { Air, Fog, Scale, Temporal, Meter, Copy, Interface, Resolve, Effects, Smoke0, Count=Smoke0+8 }
+    // Optional boundaries. A fresh mask prevents disabled passes from inheriting
+    // timings from the last use of this query slot. Never wait for the GPU.
+    void BeginDetail(GpuSection section)
+    {
+        if (_recording is not {} q || (!EnableGpuProfiling && section!=GpuSection.Air)) return;
+        int i=(int)section;
+        var pair=q.Detail[i]??=new QueryPair(
+            Own(_device.CreateQuery(QueryType.Timestamp,QueryFlags.None)),
+            Own(_device.CreateQuery(QueryType.Timestamp,QueryFlags.None)));
+        _context.End(pair.Start);
+        q.Begun|=1<<i;
+    }
+    void EndDetail(GpuSection section)
+    {
+        int i=(int)section;
+        if (_recording is not {} q || (q.Begun&(1<<i))==0) return;
+        _context.End(q.Detail[i]!.End);
+        q.Finished|=1<<i;
+    }
+    sealed record QueryPair(ID3D11Query Start,ID3D11Query End);
     private sealed class TimestampSet
     {
         public readonly ID3D11Query Frequency;
         public readonly ID3D11Query ParticleStart,ParticleEnd;
         public readonly ID3D11Query CaptureStart, CaptureEnd;
         public bool Captured;
+        public readonly QueryPair?[] Detail=new QueryPair?[(int)GpuSection.Count];
+        public int Begun,Finished;
+        public double AirReadCpu;
         public bool Particles;
         public readonly ID3D11Query[] Marks = new ID3D11Query[9];
         public int Frame;
@@ -85,6 +123,7 @@ public sealed partial class Renderer
     private void PollGpuTimings()
     {
         Span<ulong> ticks = stackalloc ulong[9];
+        Span<double> detail=stackalloc double[(int)GpuSection.Count];
         while (_queryCount > 0)
         {
             var q = _querySlots[_queryHead]!;
@@ -98,6 +137,17 @@ public sealed partial class Renderer
                     if (i > 0 && ticks[i] < ticks[i - 1]) ordered = false;
                 }
                 double scale = 1000d / clock.Frequency;
+                detail.Clear();
+                double smoke=0;
+                for(int i=0;i<detail.Length;i++)
+                {
+                    if((q.Finished&(1<<i))==0)continue;
+                    var pair=q.Detail[i]!;
+                    if(!TryReadQuery(pair.Start,out ulong a)||!TryReadQuery(pair.End,out ulong b))return;
+                    if(b<a) { ordered=false;break; }
+                    detail[i]=(b-a)*scale;
+                    if (i>=(int)GpuSection.Smoke0) smoke+=detail[i];
+                }
                 double captures = 0;
                 if (q.Captured)
                 {
@@ -114,6 +164,13 @@ public sealed partial class Renderer
                         (ticks[7] - ticks[6]) * scale, (ticks[8] - ticks[7]) * scale)
                     {
                         Captures = captures,
+                        Air=detail[(int)GpuSection.Air], AirReadCpu=q.AirReadCpu,
+                        FogAndSmoke=detail[(int)GpuSection.Fog], Smoke=smoke,
+                        Scale=detail[(int)GpuSection.Scale], Temporal=detail[(int)GpuSection.Temporal],
+                        Meter=detail[(int)GpuSection.Meter], FinalCopy=detail[(int)GpuSection.Copy],
+                        Interface=detail[(int)GpuSection.Interface], Resolve=detail[(int)GpuSection.Resolve],
+                        PostEffects=detail[(int)GpuSection.Effects],
+                        ParticleDraw=LastParticleGpuMs,
                         SceneSetupAndReflections = (ticks[2] - ticks[1]) * scale,
                         Geometry = (ticks[3] - ticks[2]) * scale,
                         DeferredLighting = (ticks[4] - ticks[3]) * scale,
@@ -155,6 +212,8 @@ public sealed partial class Renderer
         // Secondary views are drawn before the main PrepareDraws increments the ID.
         _recording.Frame = _frameNumber + 1;
         _recording.Captured = false;
+        _recording.Begun=_recording.Finished=0;
+        _recording.AirReadCpu=0;
         _recording.Particles=false;
         _context.Begin(_recording.Frequency);
     }
@@ -229,9 +288,15 @@ public sealed partial class Renderer
         if (_cloudNoise != null)
             for (int side = CloudSize; side > 0; side >>= 1) textures += side * side * side * CloudTexelBytes;
         foreach (var map in _allBaseColors) textures += MipBytes(map.Width, map.Height, 4);
-        foreach (var (map, _) in _maps.Keys)
-            textures += map.Compression == TextureCompression.None
-                ? MipBytes(map.Width, map.Height, map.Radiance ? 8 : 4) : map.StoredByteCount;
+        foreach (var map in _maps.Values) textures+=map.Bytes;
+        return new(_uploaded.Count + _streams.Count, _allBaseColors.Count + _maps.Count,
+            geometry, textures, EstimatedTargetBytes, usage, budget);
+    }
+
+    /// <summary>Current view target estimate without walking meshes or querying adapter memory.</summary>
+    public long EstimatedTargetBytes => EstimateTargets();
+    long EstimateTargets()
+    {
         // HDR + selection/SSR + depth, their optional resolves, BGRA output, and shadow arrays.
         long sceneBytes = _maskFormat == ToonMaskFormat ? 16 : 14;
         long targets = (long)_width * _height * (sceneBytes * (Samples + (Samples > 1 ? 1 : 0)) + 4);
@@ -243,7 +308,6 @@ public sealed partial class Renderer
         if (_cloudTarget != null) targets += 8L * ((_width + 1) / 2) * ((_height + 1) / 2);
         if (_cloudSunTarget != null) targets += MipBytes(CloudSunSize, CloudSunSize, 1);
         if (_waterCopy != null) targets += 8L * _width * _height;
-        return new(_uploaded.Count + _streams.Count, _allBaseColors.Count + _maps.Count,
-            geometry, textures, targets, usage, budget);
+        return targets;
     }
 }

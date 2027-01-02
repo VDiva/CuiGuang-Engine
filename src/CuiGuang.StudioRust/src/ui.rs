@@ -15,6 +15,7 @@ mod sky;
 mod toolbar;
 mod view_panels;
 mod world_panel;
+pub(crate) mod director;
 use gpui::{
     AnyElement, CursorStyle, Div, FontWeight, Image, ImageFormat, MouseDownEvent, ScrollEvent,
     canvas, div, img, rgb, svg,
@@ -731,6 +732,8 @@ fn action_id(action: Action) -> usize {
         Action::RevealSource => 44,
         Action::Profiler => 45,
         Action::ScenePerformance => 810,
+        Action::SceneDirector => 891,
+        Action::SurfaceTools(tool) => match tool { "fabric"=>895, "distance"=>896, _=>897 },
         Action::KeepTransforms(true) => 46,
         Action::KeepTransforms(false) => 47,
         Action::Hub => 48,
@@ -1853,6 +1856,9 @@ impl Studio {
         if let Some(mode) = self.session.world.mode {
             return self.world_tools(mode, cx);
         }
+        if self.session.director.open && !self.session.playing {
+            return self.director_panel(cx);
+        }
         let pinned = self.session.pinned_inspector.and_then(|key| self.doc.nodes.iter().position(|n| n.view_key == key));
         if let Some(index) = pinned && (index != self.doc.id || !self.doc.group.is_empty()) {
             return self.pinned_details(index, cx);
@@ -2237,6 +2243,10 @@ impl Studio {
                 "SkyAtmosphereComponent" => "天空大气与云",
                 "LensFlareComponent" => "镜头光晕",
                 "WindZoneComponent" => "风场",
+                "AirFlowComponent" => "三维气流域",
+                "CineCameraComponent" => "电影镜头",
+                "WeatherDirectorComponent" => "天气联动",
+                "MeshDistanceFieldComponent" => "网格距离场",
                 "FoliagePatchComponent" => "草地植被",
                 "TerrainRendererComponent" => "地形渲染器",
                 "SceneCaptureComponent" => "场景捕获",
@@ -2718,6 +2728,25 @@ fn property_caption<'a>(component: &str, prop: &'a document::Property) -> &'a st
 
 // Script and custom captions are supplied by the project and remain unchanged.
 fn inspector_field<'a>(component: &str, name: &'a str) -> &'a str {
+    match (component,name) {
+        ("ClothComponent","WarpBend")=>return "经向弯曲倍率",
+        ("ClothComponent","WeftBend")=>return "纬向弯曲倍率",
+        ("ClothComponent","DiagonalBend")=>return "斜向弯曲倍率",
+        (_,"LightingChannels")=>return "受光通道掩码",
+        (_,"CastVolumetricShadow")=>return "体积雾投影",
+        (_,"AffectTranslucent")=>return "影响半透明",
+        (_,"VolumetricScattering")=>return "体积散射强度",
+        (_,"CookieRotationSpeed")=>return "投影转速（度/秒）",
+        (_,"CookieScale")=>return "投影缩放",
+        (_,"CoatNormalMap")=>return "清漆法线贴图",
+        (_,"CoatMaskMap")=>return "清漆磨损蒙版",
+        (_,"CoatNormalStrength")=>return "清漆法线强度",
+        (_,"CoatMaskStrength")=>return "清漆蒙版强度",
+        ("MeshDistanceFieldComponent","FillInterior")=>return "填充封闭内部",
+        ("MeshDistanceFieldComponent","Resolution")=>return "距离场分辨率",
+        ("MeshDistanceFieldComponent","Margin")=>return "边界余量",
+        _=>{}
+    }
     match (component, name) {
         ("CanvasComponent", "ReferenceResolution") => "参考分辨率",
         ("CameraComponent", "FieldOfView") => "视野",

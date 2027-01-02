@@ -5,8 +5,33 @@ using CuiGuang.Runtime;
 
 internal static class SpriteChecks
 {
+    static void CheckAtlasPng()
+    {
+        // Call the narrow path directly so falling back to a general codec
+        // cannot hide a broken decoder or an accepted corrupt input.
+        var decode = typeof(Renderer).Assembly.GetType("CuiGuang.Rendering.AtlasPng",true)!
+            .GetMethod("TryDecode")!.CreateDelegate<Func<byte[],string,TextureMap?>>();
+        // 5x2 RGBA with two IDATs. First row 1..20, Up residuals 255..236
+        // reconstruct an all-zero row. The fifth pixel exercises the SIMD tail.
+        var encoded = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAUAAAACCAYAAACQahZdAAAABElEQVR4nAEqcgHWdwAAADFJREFUANX/AAECAwQFBgcICQoLDA0ODxAREhMUAv/+/fz7+vn49/b19PPy8fDv7u3s444UA7g8sUAAAAAASUVORK5CYII=");
+        var pixels = decode(encoded,"test");
+        byte[] expected = [3,2,1,4,7,6,5,8,11,10,9,12,15,14,13,16,19,18,17,20];
+        if (pixels is not { Width:5, Height:2, Name:"test" } ||
+            !pixels.Bgra.AsSpan(0,20).SequenceEqual(expected) || pixels.Bgra.AsSpan(20).ContainsAnyExcept((byte)0))
+            throw new InvalidDataException("Atlas PNG channels or predictor");
+        encoded[43] ^= 1;
+        // Second image has valid chunk CRCs but is missing the zlib trailer.
+        var truncated = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAUAAAACCAYAAACQahZdAAAABElEQVR4nAEqcgHWdwAAAC5JREFUANX/AAECAwQFBgcICQoLDA0ODxAREhMUAv/+/fz7+vn49/b19PPy8fDv7u3s4w9kRp4AAAAASUVORK5CYII=");
+        if (decode(encoded,"bad CRC") != null || decode(truncated,"short data") != null)
+            throw new InvalidDataException("Atlas PNG accepted damaged data");
+        Console.WriteLine("PASS atlas PNG channels, alpha, split chunks, Up, CRC and truncation");
+    }
+
     public static void Run()
     {
+        CheckAtlasPng();
         var folder = Directory.CreateTempSubdirectory("cg-atlas-");
         try
         {
@@ -427,6 +452,32 @@ internal static class SpriteChecks
             foreach (var item in repeated) item.Texture = "Assets/"+item.Texture;
             if (!hot.AsSpan().SequenceEqual(gpu.Render(aliases,frame)))
                 throw new InvalidOperationException("Equal-length alias cache changed pixels");
+            // More unique names than read slots. Repeated short names, bare
+            // stems and explicit paths must converge on the first frame, even
+            // across roots with the same addresses but different pixels.
+            for (int i=0; i<6; ++i)
+                File.WriteAllBytes(Path.Combine(output.FullName,"Assets",$"icon{i}.bmp"),(i&1)==0 ? green : red);
+            var otherFrame = frame with { AssetRoot=output.FullName };
+            var other = gpu.Render(aliases,otherFrame).ToArray();
+            if (hot.AsSpan().SequenceEqual(other)) throw new InvalidOperationException("Identical project fixtures");
+            for (int i=0; i<repeated.Count; ++i)
+            {
+                string name = $"icon{i%6}";
+                repeated[i].Texture = (i/6) switch
+                {
+                    0 => name+".bmp", 1 => name, 2 => "Assets/"+name+".bmp", _ => name+".bmp"
+                };
+            }
+            for (int i=0; i<4; ++i)
+            {
+                bool second = (i&1)!=0;
+                var image = gpu.Render(aliases,second ? otherFrame : frame);
+                var stats = gpu.GetAtlasStats();
+                if (!image.AsSpan().SequenceEqual(second ? other : hot) || stats.Length!=6 ||
+                    stats.Any(a => !a.Visible || a.Pending || a.Error!=null || a.Aliases?.Length!=2))
+                    throw new InvalidOperationException("Cold alias queue lost or reused a project texture");
+            }
+            Console.WriteLine("PASS WARP first-frame atlas alias batches across alternating projects");
             Console.WriteLine("PASS WARP root ambiguity, nested relative path and six equal-length aliases");
             Console.WriteLine("PASS WARP short, extensionless and project atlas paths, asset ID, ambiguity, reload, mount and unmount");
         }
@@ -745,6 +796,8 @@ internal static class SpriteChecks
         if (!UsingNormal()) throw new InvalidOperationException("Moving a lamp failed to restore a receiver's map");
         box.Position = Vector3.Zero;
         pageLight.Radius = 4;
+        Compare("4096 lit sprites alternating two active normal maps",4096);
+        CheckUploads(gpu,0,0);
         foreach (var obj in scene.Objects)
             if (obj.Get<SpriteRendererComponent>() is { } receiver)
             {

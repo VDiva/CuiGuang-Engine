@@ -35,7 +35,7 @@ public sealed partial class Renderer
                 (input.CullingMask & (1 << obj.Layer)) == 0 || obj.Meshes.Count != 1 ||
                 obj.Meshes[0] != item.Mesh.Source || obj.MaterialSlots.Count != 0 || obj == StreamedModel ||
                 obj.Components.Count > 1 || (obj.Components.Count == 1 &&
-                    obj.Components[0] is not MeshRendererComponent { Enabled: true, ReceiveShadows: true }))
+                    obj.Components[0] is not MeshRendererComponent { Enabled: true, ReceiveShadows: true, LightingChannels: 1 }))
                 return false;
             // Sync resolves world revisions, including parent changes. Compare
             // the recorded owner version instead of loading two full matrices.
@@ -60,6 +60,8 @@ public sealed partial class Renderer
                     if (transformUpdates == 0 || style != (staticStyles[i] with { Revision = style.Revision })) return false;
                     ref readonly var transform = ref _activeWorld.Transform(i);
                     if (!transform.Invertible) return false;
+                    if (movedCount < movedSlots.Length) movedSlots[movedCount] = i;
+                    movedCount++;
                     _bounds[i].World = transform.World;
                     _items[i] = item with { Normal = transform.Normal };
                     staticStyles[i] = style;
@@ -95,6 +97,7 @@ public sealed partial class Renderer
         int count = staticViewCount;
         staticViewCount = 0;
         staticViewReused = false;
+        movedCount = 0;
         if (count == 0 || transformUpdates >= count / 2 || count != _activeWorld.Entities.Length ||
             passes != staticPasses || reflectors != staticReflectors || _far != staticFarCascade ||
             staticView != input.View || staticProjection != frame.ViewProjection ||

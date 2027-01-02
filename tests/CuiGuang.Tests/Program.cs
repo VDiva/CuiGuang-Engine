@@ -184,6 +184,28 @@ static void CheckDevice(bool forceWarp)
     renderer.TrySubmit(scene, frame);
     Check(renderer.Render(scene, frame).SequenceEqual(reference) && !renderer.HasPendingFrame,
         "Blocking thumbnails cancel pending editor readback");
+    // A bad caller-owned target must not cancel a pending frame, even on resize.
+    Check(renderer.TrySubmit(scene, small), "Queue before direct capture");
+    int exact = (height - 1) * stride + width * 4;
+    foreach (var (length, pitch) in new[] { (exact - 1, stride), (exact, width * 4 - 1), (exact, int.MaxValue) })
+    {
+        try
+        {
+            renderer.RenderInto(scene, frame, destination.AsSpan(0, length), pitch);
+            throw new Exception("Invalid direct capture destination accepted");
+        }
+        catch (ArgumentException e) when (e.ParamName == "destination") { }
+        Check(renderer.HasPendingFrame, "Invalid capture changed the queue");
+    }
+    Array.Fill(destination, (byte)0x53);
+    renderer.RenderInto(scene, frame, destination.AsSpan(0, exact), stride);
+    Check(!renderer.HasPendingFrame, "Direct capture retained old frame");
+    for (int row = 0; row < height; row++)
+        Check(destination.AsSpan(row * stride, width * 4).SequenceEqual(reference.AsSpan(row * width * 4, width * 4))
+            && !destination.AsSpan(row * stride + width * 4, stride - width * 4).ContainsAnyExcept((byte)0x53),
+            "Direct BGRA capture preserves row padding");
+    renderer.RenderInto(scene, selectedFrame, destination, width * 4);
+    Check(destination.AsSpan(0, highlighted.Length).SequenceEqual(highlighted), "Packed direct capture");
     Vector3 offset = new(100, 0, -120);
     foreach (var obj in scene.Objects) obj.Position += offset;
     frame = frame with

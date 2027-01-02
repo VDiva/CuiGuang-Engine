@@ -7,8 +7,21 @@ using Vortice.DXGI;
 
 namespace CuiGuang.Rendering;
 
+public enum TemporalDebugView { None, Motion, History, Reactive }
+
+[Flags]
+public enum PostEffectBypass { None=0, ScreenReflections=1, DepthOfField=2, Bloom=4, LocalExposure=8, TemporalAA=16 }
+
 public sealed partial class Renderer
 {
+    public TemporalDebugView TemporalDebug { get; set; }
+    /// <summary>View-local A/B switches. Never modify a scene profile to isolate a pass.</summary>
+    public PostEffectBypass BypassEffects { get; set; }
+    public bool TemporalUpscaleActive { get; private set; }
+    public int TemporalHistoryWidth => _temporal ? _history?.Width ?? 0 : 0;
+    public bool HistoryRetainedOnResize { get; private set; }
+    public bool ReflectionHistoryActive => _post.Local.W > 0;
+    public bool ParticleCoverageActive => _post.Response.X > 0;
     // Mirrors b8 in Scene.hlsl and PostEffects.hlsl. No GPU readback is needed,
     // including for the adaptation state, which alternates between two 1×1 targets.
     [StructLayout(LayoutKind.Sequential)]
@@ -19,20 +32,24 @@ public sealed partial class Renderer
         public Vector4 PreviousLook;
         public Vector4 LensFX, ShadowsTint, MidtonesTint, HighlightsTint;
         public Matrix4x4 CameraMotion;
+        public Vector4 Percentile, Local;
         // Optional suffix consumed only by the standalone post shader.
-        public Vector4 Shutter, Temporal, MotionBounds, RasterOffset;
+        public Vector4 Shutter, Temporal, MotionBounds, RasterOffset, Response;
     }
 
     sealed record PostTarget(int Width, int Height, ID3D11RenderTargetView Target, ID3D11ShaderResourceView Input);
     readonly List<(PostProcessVolumeComponent Volume,float Weight)> _volumes = [];
     readonly List<PostTarget> _downsample = [], _upsample = [];
     PostTarget? _finishSource, _display10, _display16, _aoSource, _halfAoSource, _previousMeter, _nextMeter, _history, _nextHistory;
-    PostTarget? _rangeAoSource;
+    PostTarget? _rangeAoSource, _localExposure;
+    PostTarget? _oldHit, _newHit, _oldCoverage, _newCoverage;
+    bool _wantReflection, _validReflection, _hadParticles, _wroteCoverage, _carryHistory;
     public int OcclusionWidth { get; private set; }
     public int OcclusionHeight { get; private set; }
     ID3D11Buffer? _postBuffer;
     ID3D11PixelShader? _meterShader, _bloomShader, _reduceShader, _upsampleShader, _finishShader, _taaShader, _aoShader;
     ID3D11PixelShader? _displayTaaShader, _displayFinishShader;
+    ID3D11PixelShader? _histogramShader, _localExposureShader;
     readonly ID3D11RenderTargetView[] _displayTargets = new ID3D11RenderTargetView[2];
     ID3D11ShaderResourceView? _lookLut, _previousLut;
     PostSettings _post;
@@ -54,12 +71,18 @@ public sealed partial class Renderer
         get
         {
             long bytes = (_previousMeter != null ? 4L : 0L) + (long)_width*_height *
-                ((_history != null ? 16 : 0) + (_display16 != null ? 8 : 0) + (_display10 != null ? 4 : 0) +
+                ((_oldHit != null ? 8 : 0) + (_newHit != null ? 8 : 0) +
+                 (_display16 != null ? 8 : 0) + (_display10 != null ? 4 : 0) +
                  (_aoSource != null ? 2 : 0));
+            if (_oldCoverage != null) bytes += (long)_width*_height;
+            if (_newCoverage != null) bytes += (long)_width*_height;
             if (_halfAoSource != null) bytes += 2L*_halfAoSource.Width*_halfAoSource.Height;
             if (_rangeAoSource != null) bytes += 4L*_rangeAoSource.Width*_rangeAoSource.Height;
+            if (_localExposure != null) bytes += 2L*_localExposure.Width*_localExposure.Height;
+            if (_history != null) bytes += 16L*_history.Width*_history.Height;
             foreach (var target in _downsample) bytes += 8L*target.Width*target.Height;
             foreach (var target in _upsample) bytes += 8L*target.Width*target.Height;
+            foreach (var target in _passTargets) bytes += 8L*target.Width*target.Height;
             if (_rigidMotionTarget != null) bytes += 8L*_width*_height*Samples;
             return bytes;
         }
@@ -68,11 +91,30 @@ public sealed partial class Renderer
     void ResetPostTargets()
     {
         _downsample.Clear();
+        _passTargets.Clear();
+        Array.Clear(_passInputs);
         _upsample.Clear();
-        _finishSource = _display10 = _display16 = _aoSource = _halfAoSource = _previousMeter = _nextMeter = _history = _nextHistory = null;
+        _finishSource = _display10 = _display16 = _aoSource = _halfAoSource = null;
         _rigidMotionTarget = null;
-        _rangeAoSource = null;
+        _rangeAoSource = _localExposure = _oldHit = _newHit = _oldCoverage = _newCoverage = null;
+        _validReflection = _hadParticles = _wroteCoverage = false;
+        // A dynamic resize changes only the raster. Colour history is already
+        // on the display grid and the 1×1 meter is resolution independent.
+        _carryHistory = _dynamicTiming && !_resizeOutput && _displayTaa && _wasTemporal &&
+            _history?.Width==_outputWidth && _history.Height==_outputHeight;
+        if (!_carryHistory) { ReleaseHistory(); _viewKey = null; }
+    }
+
+    /// <summary>Begin an unrelated shot without changing the world, cloth or air simulation.</summary>
+    public void ResetShotHistory()
+    {
+        foreach (var mist in _mistFields) if (mist!=null) mist.HistoryFrame=-1;
         _viewKey = null;
+        _wasTemporal = _wasMetering = _validReflection = _hadParticles = _carryHistory = false;
+        _lastPostEnabled = HistoryRetainedOnResize = false;
+        _historyAge = _stillFrames = 0;
+        _focusOwner = 0;
+        _focusDepth = 0;
     }
 
     Matrix4x4 PreparePostVolumes(Scene scene, RenderFrame frame, RenderPipelineAsset asset, Matrix4x4 vp)
@@ -131,6 +173,7 @@ public sealed partial class Renderer
         _post = new()
         {
             Meter = new(-4,4,2,0), Filter = new(1,1,1,0), Glow = new(1,1,1,1),
+            Percentile = new(0,1,0,2),
             Controls = new(.6f,0,0,0), Screen = new(1f/_width,1f/_height,1,0),
             ShadowsTint = Vector4.One, MidtonesTint = Vector4.One, HighlightsTint = Vector4.One,
             LensFX = new(0,0,0,MathF.Floor(frame.Time*60) % 4096), CameraMotion = Matrix4x4.Identity,
@@ -151,10 +194,22 @@ public sealed partial class Renderer
         _lastPostEnabled = _canUsePost;
         bool high60 = asset.PerformanceMode == RenderPerformance.High60;
         bool pixelCamera = _frameCamera?.Get<PixelPerfectCameraComponent>() != null;
-        _temporal = temporal > .001f && !frame.TransparentBackground && _stillSample == 0 && !(high60 && pixelCamera);
+        _temporal = temporal > .001f && !frame.TransparentBackground && _stillSample == 0 && !(high60 && pixelCamera) &&
+            !BypassEffects.HasFlag(PostEffectBypass.TemporalAA);
         bool displayTaa = high60 && _temporal;
-        if (displayTaa != _displayTaa) _wasTemporal = false;
+        // Custom passes and LDR particle layers consume the internal post image.
+        // Lens passes that sample resolved neighbours also retain the two-pass path.
+        bool upscale = displayTaa && IsScaled && asset.TemporalUpscale && asset.HdrParticles &&
+            !Array.Exists(_graph!.Steps, static s => s.Op == RenderGraph.Operation.Custom) &&
+            !_volumes.Exists(static v => v.Volume.Fxaa || v.Volume.MotionBlur > 0 || v.Volume.ChromaticAberration > 0);
+        HistoryRetainedOnResize = _carryHistory && displayTaa && (upscale || !IsScaled) && !cut;
+        _carryHistory = false;
+        if (displayTaa != _displayTaa || (upscale != TemporalUpscaleActive && !HistoryRetainedOnResize)) _wasTemporal = false;
+        TemporalUpscaleActive = upscale;
         _displayTaa = displayTaa;
+        _wantReflection = displayTaa && asset.TemporalReflections;
+        _wroteCoverage = false;
+        if (!displayTaa || cut || !_wasTemporal) _validReflection = _hadParticles = false;
         // A cut has no coverage history yet. Keep the unjittered spatial
         // filter for that frame without feeding sharpening back into TAA.
         _fallbackFxaa = _canUsePost && asset.PerformanceMode != RenderPerformance.Quality &&
@@ -212,6 +267,11 @@ public sealed partial class Renderer
             _post.Meter.X = Blend(_post.Meter.X,Math.Min(p.MinExposure,p.MaxExposure),-10,10);
             _post.Meter.Y = Blend(_post.Meter.Y,Math.Max(p.MinExposure,p.MaxExposure),-10,10);
             _post.Meter.Z = Blend(_post.Meter.Z,p.AdaptationSpeed,.01f,20);
+            _post.Percentile.X = Blend(_post.Percentile.X,p.ExposureLowPercent*.01f,0,.99f);
+            _post.Percentile.Y = Blend(_post.Percentile.Y,p.ExposureHighPercent*.01f,.01f,1);
+            _post.Percentile.Z = Blend(_post.Percentile.Z,p.MeterCenterWeight,0,1);
+            _post.Percentile.W = Blend(_post.Percentile.W,p.AdaptationDownSpeed > 0 ? p.AdaptationDownSpeed : p.AdaptationSpeed,.01f,20);
+            _post.Local.X = Blend(_post.Local.X,p.LocalExposure,0,1);
             _post.Meter.W = Mix(_post.Meter.W,p.AutoExposure ? 1 : 0,weight);
             _post.Filter = Vector4.Lerp(_post.Filter,new Vector4(Rgb(p.ColorFilter),0),weight);
             _post.PreviousLook.X *= 1 - weight;
@@ -251,16 +311,25 @@ public sealed partial class Renderer
         if (_stillSample != 0) _post.LensFX.X = 0;
         BeginRigidMotion();
         _post.Screen.Z = frame.Effects.X;
+        _post.Percentile.Y = Math.Min(1, Math.Max(_post.Percentile.X+.01f,_post.Percentile.Y));
+        _post.Percentile.W = _wasMetering ? 1-MathF.Exp(-Math.Max(0,_frameDelta)*_post.Percentile.W) : 1;
+        if (BypassEffects.HasFlag(PostEffectBypass.LocalExposure)) _post.Local.X = 0;
+        if (_post.Local.X>0)
+        {
+            _localExposure ??= NewPostTarget((_width+15)/16,(_height+15)/16,Format.R16_Float);
+            _post.Local.Y = 1f/_localExposure.Width;
+            _post.Local.Z = 1f/_localExposure.Height;
+        }
         _post.Meter.Z = _wasMetering ? 1-MathF.Exp(-Math.Max(0,_frameDelta)*_post.Meter.Z) : 1;
         _post.Screen.W = _wasMetering ? 1 : 0;
     }
 
-    PostTarget NewPostTarget(int width, int height, Format format = SceneColorFormat)
+    PostTarget NewPostTarget(int width, int height, Format format = SceneColorFormat, bool sizeDependent = true)
     {
         using var texture = _device.CreateTexture2D(new Texture2DDescription(format,(uint)width,(uint)height,
             mipLevels:1,bindFlags:BindFlags.RenderTarget | BindFlags.ShaderResource));
-        return new(width,height,Own(_device.CreateRenderTargetView(texture),true),
-            Own(_device.CreateShaderResourceView(texture),true));
+        return new(width,height,Own(_device.CreateRenderTargetView(texture),sizeDependent),
+            Own(_device.CreateShaderResourceView(texture),sizeDependent));
     }
 
     ID3D11PixelShader PostShader(string name, string asset = "PostEffects") =>
@@ -347,8 +416,12 @@ public sealed partial class Renderer
             // accumulate longer on a fixed view without resetting depth.
             int age = _cameraMoved ? _historyAge : Math.Min(_historyAge,5+_stillFrames);
             _post.Temporal = new(_currentJitter-_lastJitter, age/(1f+age), _cameraMoved ? 1 : 2);
-            bool changingMedia = ActiveFogVolumes>0 || constants.WaterMirror.Y>0 || _transparent.Count>0;
-            _post.RasterOffset = new(_currentJitter.X*_width, _currentJitter.Y*_height, changingMedia ? 1 : 0, 0);
+            bool changingMedia = ActiveFogVolumes>0 || constants.WaterMirror.Y>0 || _transparent.Count>0 ||
+                constants.Grade.W>.08f || LastSubmittedParticles>0;
+            _post.RasterOffset = new(_currentJitter.X*_width, _currentJitter.Y*_height, changingMedia ? 1 : 0, (float)TemporalDebug);
+            _post.Response = new(_wroteCoverage ? 1 : 0,_hadParticles ? 1 : 0,HistoryRetainedOnResize ? 1 : 0,0);
+            if (_wantReflection && constants.Grade.W>.08f && constants.Shot.W<.5f)
+                _post.Local.W = _validReflection ? 2 : 1;
         }
         DrawRigidMotion(constants.ViewProjection);
         _postBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<PostSettings>(), BindFlags.ConstantBuffer));
@@ -358,26 +431,37 @@ public sealed partial class Renderer
         _context.PSSetShaderResource(3,_postDepthView);
         if (_temporal)
         {
-            _history ??= NewPostTarget(_width,_height);
-            _nextHistory ??= NewPostTarget(_width,_height);
+            EnsureHistory(TemporalUpscaleActive ? _outputWidth : _width,TemporalUpscaleActive ? _outputHeight : _height);
             if (!_displayTaa)
             {
-                RunPost(_nextHistory,_taaShader ??= PostShader("PSTemporal"),source,_history.Input);
+                BeginDetail(GpuSection.Temporal);
+                RunPost(_nextHistory!,_taaShader ??= PostShader("PSTemporal"),source,_history!.Input);
+                EndDetail(GpuSection.Temporal);
                 (_history,_nextHistory) = (_nextHistory,_history);
-                source = _history.Input;
+                source = _history!.Input;
             }
             _previousVp = constants.ViewProjection;
         }
         _wasTemporal = _temporal;
         _wasMetering = _post.Meter.W > 0;
+        bool meter = _wasMetering || _post.Local.X>0;
+        if (meter) BeginDetail(GpuSection.Meter);
         if (_wasMetering)
         {
-            _previousMeter ??= NewPostTarget(1,1,Format.R16_Float);
-            _nextMeter ??= NewPostTarget(1,1,Format.R16_Float);
-            RunPost(_nextMeter,_meterShader ??= PostShader("PSMeter"),source,_previousMeter.Input);
+            _previousMeter ??= NewPostTarget(1,1,Format.R16_Float,false);
+            _nextMeter ??= NewPostTarget(1,1,Format.R16_Float,false);
+            bool histogram = _post.Percentile.X>0 || _post.Percentile.Y<1 || _post.Percentile.Z>0;
+            var shader = histogram ? _histogramShader ??= PostShader("PSMeterHistogram") : _meterShader ??= PostShader("PSMeter");
+            RunPost(_nextMeter,shader,source,_previousMeter.Input);
             (_previousMeter,_nextMeter) = (_nextMeter,_previousMeter);
             _context.PSSetShaderResource(30,_previousMeter.Input);
         }
+        if (_post.Local.X>0)
+        {
+            RunPost(_localExposure!,_localExposureShader ??= PostShader("PSLocalExposure"),source);
+            _context.PSSetShaderResource(39,_localExposure!.Input);
+        }
+        if (meter) EndDetail(GpuSection.Meter);
         if (constants.Effects.Z > 0)
         {
             if (constants.MaterialOptions.Z == DeferredOcclusion)
@@ -405,7 +489,7 @@ public sealed partial class Renderer
     void FinishPostEffects(ID3D11RenderTargetView output)
     {
         if (!_canUsePost) return;
-        if (_finishPost)
+        if (_finishPost && !TemporalUpscaleActive)
         {
             var source = _finishSource!.Input;
             // Neighbourhood effects on the resolved image need the two-pass
@@ -413,10 +497,13 @@ public sealed partial class Renderer
             bool combined = _displayTaa && _post.Controls.W > 0 && _post.Controls.Y == 0 &&
                 _post.LensFX.X == 0 && _post.LensFX.Z == 0 && _post.Shutter.W == 0 &&
                 (_post.Controls.Z == 0 || _post.Shutter.Z > 0);
+            combined |= _displayTaa && TemporalDebug!=TemporalDebugView.None;
             if (_displayTaa)
             {
+                BeginDetail(GpuSection.Temporal);
                 // Include contact shadows, AO, fog and reflections in the
                 // resolve. Grain, shutter blur and sharpening stay outside.
+                BindReactiveCoverage();
                 _context.PSSetShaderResource(3,_postDepthView);
                 if (combined)
                 {
@@ -434,6 +521,8 @@ public sealed partial class Renderer
                     RunPost(_nextHistory!,_displayTaaShader ??= PostShader("PSDisplayTemporal"),source,_history!.Input);
                 (_history,_nextHistory) = (_nextHistory,_history);
                 source = _history!.Input;
+                EndReactiveCoverage();
+                EndDetail(GpuSection.Temporal);
                 _context.PSSetShaderResource(3,null!);
             }
             if (!combined)
@@ -452,6 +541,7 @@ public sealed partial class Renderer
         _context.PSSetShaderResource(34,null!);
         _context.PSSetShaderResource(35,null!);
         _context.PSSetShaderResource(36,null!);
+        if (_post.Local.X>0) _context.PSSetShaderResource(39,null!);
         if (_post.PreviousLook.Y > 0) _context.PSSetShaderResource(Samples > 1 ? 38u : 37u,null!);
         _context.PSSetConstantBuffer(8,null!);
     }

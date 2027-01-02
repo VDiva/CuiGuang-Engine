@@ -81,7 +81,8 @@ public sealed partial class Renderer
         Vector4 BakeOrigin, Vector4 BakeScale, Vector4 ProbeAmbient,
         Vector4 Toon, Vector4 Shade, Vector4 DeepShade, Vector4 Motion, Vector4 Glow,
         ID3D11ShaderResourceView? EmissionMap, LayerData Layer, Vector4 UvFlags, Vector2[]? SecondaryUV,
-        ID3D11ShaderResourceView? HeightMap, ID3D11ShaderResourceView? DetailMap, SurfaceShaderProgram? Graph);
+        ID3D11ShaderResourceView? HeightMap, ID3D11ShaderResourceView? DetailMap, SurfaceShaderProgram? Graph,
+        ID3D11ShaderResourceView? CoatNormal, ID3D11ShaderResourceView? CoatMask);
 
     private readonly Dictionary<BatchKey, int> _heads = new();
     private readonly Dictionary<(GpuMesh, IndexSet, float, ShadowMask), int> _shadowHeads = new();
@@ -205,7 +206,7 @@ public sealed partial class Renderer
         draw.Albedo, draw.Normal, draw.Orm, draw.Disturbance, draw.NearShore, draw.Lightmap,
         draw.Data.BakeOrigin, draw.Data.BakeScale, draw.Data.ProbeAmbient,
         draw.Data.Toon, draw.Data.Shade, draw.Data.DeepShade, draw.Data.Motion, draw.Data.Glow, draw.EmissionMap, draw.Data.Layer,
-        draw.Data.UvFlags,draw.SecondaryUV,draw.HeightMap,draw.DetailMap,draw.Graph);
+        draw.Data.UvFlags,draw.SecondaryUV,draw.HeightMap,draw.DetailMap,draw.Graph,draw.CoatNormal,draw.CoatMask);
 
     // Mirror and shadow passes use their original command order. The main pass
     // addresses links by sorted position, including repeated command indices.
@@ -389,6 +390,7 @@ public sealed partial class Renderer
             // Single layer of bare, wet glass. Keep graphs, mapped panes,
             // water, special finishes and auxiliary views on the full shader.
             bool rain = plainGlass && draw.Data.Layer.Maps.W > 0 && draw.Data.Layer.Glass.W > 0 &&
+                draw.CoatNormal == null && draw.CoatMask == null &&
                 draw.Graph == null && draw.Albedo == null && draw.Normal == null && draw.Orm == null &&
                 draw.Data.Material.W != (float)SurfaceModel.Water && draw.Data.Material.Y == 0 &&
                 draw.Data.Material.Z <= 0 && draw.Data.Layer.Display.X == 0 && draw.Data.Layer.Coat.Z == 0 &&

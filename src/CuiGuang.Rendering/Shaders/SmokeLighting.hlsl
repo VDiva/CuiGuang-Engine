@@ -4,8 +4,10 @@ cbuffer MistDispatch : register(b10)
 {
     row_major float4x4 MistToWorld;
     float4 MistTick;
+    row_major float4x4 PreviousMistInverse;
 };
 Texture3D<float4> SmokeField : register(t78);
+Texture3D<float4> PreviousMistGrid : register(t79);
 RWTexture3D<float4> LitGrid : register(u0);
 
 float smokeTransmission(MistBox fog,float3 local,float3 toward,float distanceLimit)
@@ -69,22 +71,44 @@ void CSFogLight(uint3 id:SV_DispatchThreadID)
         [loop] for(uint i=0;i<(uint)SceneFlags.y;i++)
         {
             LocalLight lamp=LocalLights[i];
+            if (lamp.Filter.y==0) continue;
             float3 d=lamp.PositionRange.xyz-q;
             float dist2=dot(d,d), range2=lamp.PositionRange.w*lamp.PositionRange.w;
             if (dist2>=range2) continue;
             float distanceToLight=sqrt(max(1e-7,dist2));
             float3 toward=d/distanceToLight;
             float fade=1-dist2/range2;
-            float strength=fade*fade/max(.12,dist2);
+            float strength=abs(lamp.Filter.y)*fade*fade/max(.12,dist2);
             if (lamp.AxisOuter.w>-1)
                 strength*=smoothstep(lamp.AxisOuter.w,lamp.RadianceInner.w,dot(-toward,lamp.AxisOuter.xyz));
+            [branch] if (lamp.Shadow.z>=8) strength*=fixtureFilter(i,lamp,-toward);
             if (strength<=0) continue;
-            if (lamp.Shadow.x>0) strength*=localVisibility(lamp,q,d,1);
+            if (lamp.Shadow.x>0 && lamp.Filter.y>0) strength*=localVisibility(lamp,q,d,1);
+            [branch] if (((uint)lamp.Shadow.z&7u)!=0) lamp.RadianceInner.rgb*=projectedCookie(i,lamp,d);
             float phase=.08+.16*pow(saturate(dot(ray,toward)),4);
             phase*=mistPhase(dot(ray,toward),fog.phaseGrid.x);
             strength*=smokeTransmission(fog,local,toward,distanceToLight);
             radiance+=fog.transport.x*lamp.RadianceInner.rgb*(phase*strength);
         }
     }
-    LitGrid[dest]=min(60000,float4(radiance*fog.tintDensity.rgb*density,density));
+    float3 light=radiance*fog.tintDensity.rgb;
+    [branch] if (MistTick.w<0)
+    {
+        float3 uvw=mul(float4(q-fog.windSteps.xyz*MistTick.y,1),PreviousMistInverse).xyz+.5;
+        float3 margin=.5/float3(fog.phaseGrid.yy,32);
+        if (all(uvw>=margin) && all(uvw<=1-margin))
+        {
+            uvw.xy*=fog.phaseGrid.z;
+            uvw.z=(box+uvw.z)/8;
+            float4 prev=PreviousMistGrid.SampleLevel(PostSampler,uvw,0);
+            // Integrate illumination only. Keep current density and discard sudden
+            // light, occupancy and shadow changes before they can form trails.
+            float3 history=prev.rgb/max(prev.a,1e-5);
+            float change=length(history-light)/max(.04,length(light));
+            float confidence=1-smoothstep(.055,.32,change);
+            confidence*=1-smoothstep(.1,.45,abs(prev.a-density)/max(density,1e-5));
+            light=lerp(light,history,confidence*(-MistTick.w));
+        }
+    }
+    LitGrid[dest]=min(60000,float4(light*density,density));
 }

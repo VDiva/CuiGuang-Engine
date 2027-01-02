@@ -35,14 +35,14 @@ public sealed partial class SceneParticles
 
     // Sample the environmental velocity at birth. Convert it back to the
     // emitter frame so rotation and nonuniform scale do not distort the flow.
-    static FxParticle EnvironmentVelocity(FxParticle p,Matrix4x4 world,Scene? scene,float birth)
+    static FxParticle EnvironmentVelocity(FxParticle p,Matrix4x4 world,Scene? scene,float birth,bool sampleWind=true)
     {
         var motion=p.Motion;
         if(scene==null || motion.WindInfluence==0 && motion.CurrentInfluence==0 ||
             !Matrix4x4.Invert(world,out var inverse))return p;
         var origin=Vector3.Transform(p.Origin,world);
         Vector3 velocity=default;
-        if(motion.WindInfluence>0)
+        if(sampleWind && motion.WindInfluence>0)
             velocity+=WindField.Sample(scene,origin,birth)*motion.WindInfluence;
         if(motion.CurrentInfluence>0 && WaterFlow.TrySample(scene,origin,birth,out var water))
             velocity+=water.Velocity*motion.CurrentInfluence;

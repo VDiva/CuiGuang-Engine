@@ -131,7 +131,9 @@ Windows x64。单文件版运行 `CuiGuang.exe`。目录版解压后运行 `cuig
 
 挂载 C# 脚本后，检视面板会用 Roslyn 读取源码中的公开字段和标有 `[Serialize]` 的字段，跳过静态、常量、只读、隐藏与不参与序列化的字段。支持 float、int、bool、string、常见 Vector3 构造及同文件内简单枚举。字面量默认值可直接显示，动态表达式不会求值。编辑值随场景保存，不会改写源码。检视脚本时不执行代码。运行和导出可信项目时会编译脚本。
 
-「组件」中的视频播放器使用内置 LibVLC。File 填写 `Assets/StreamingAssets/片段.mp4` 等本地资源路径，勾选启动播放，在运行时切换到游戏视口观看。脚本可调用 `player.Play(CuiGuang.Runtime.Resources.OpenStream("Assets/Video/片头.mp4"))`，也可以传入本地项目路径或 `byte[]`。传入的流由 `VideoPlayerComponent` 接管，播放期间应保持原字节数组不变。切回场景视口时视频暂停。
+「组件」中的视频播放器在 Windows 游戏视口优先用 Media Foundation 将 MP4 画面写入 D3D11 纹理，不支持时自动使用 LibVLC。File 填写 `Assets/StreamingAssets/片段.mp4` 等本地资源路径，勾选启动播放，在运行时切换到游戏视口观看。脚本推荐调用 `player.Play("Assets/Video/片头.mp4")`，加密游戏包也支持该写法。也可以传入 `byte[]` 或可定位的流，传流时使用 LibVLC。流由 `VideoPlayerComponent` 接管，播放期间应保持原字节数组不变。切回场景视口时视频暂停。
+
+要把视频放进 UI 窗口或场景里的屏幕，在视频播放器的「目标渲染纹理」填入名称，例如 `LobbyTV`。在「原始图像 → 渲染纹理」或模型的「渲染纹理显示 → 纹理通道名称」填入相同的名称。多个控件和模型可以共享一段视频。清空播放器的目标名称可恢复屏幕覆盖。详见[视频显示位置和脚本设置](../../docs/player.md#将视频显示在-ui-或模型上)。
 
 ## 画布文字
 

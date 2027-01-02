@@ -16,6 +16,9 @@ public sealed partial class Renderer
     [InlineArray(8*3)] struct BoxData { Vector4 first; }
     [InlineArray(4*3)] struct VolumeData { Vector4 first; }
     [InlineArray(4*125*3)] struct VolumeSH { Vector4 first; }
+    [InlineArray(4*125*2)] struct ProbeClearance { Vector4 first; }
+    [InlineArray(64)] struct BarnDoors { Vector4 first; }
+    [InlineArray(4*16*8)] struct IesTables { Vector4 first; }
     // Mirrored by LightQuality in Scene.hlsl. No per-object state or extra draw calls.
     struct LightQualityData
     {
@@ -26,10 +29,13 @@ public sealed partial class Renderer
         public BoxData Boxes;
         public VolumeData Volumes;
         public VolumeSH Samples;
+        public ProbeClearance Clearance;
+        public BarnDoors Doors;
+        public IesTables Ies;
     }
     LightQualityData _lightQuality;
     int _boundCookies;
-    readonly List<(Vector3 Position, LightVolumeComponent Region, int Order)> _lightRegions = new();
+    readonly List<(Vector3 Position, LightVolumeComponent Region, int Order,GameObject Owner)> _lightRegions = new();
     TextureMap? _skySource;
     string? _lightAssetRoot;
     readonly (TextureMap? Texture,bool Captured)[] _probeLayers = new (TextureMap?,bool)[ProbeLayers];
@@ -37,6 +43,45 @@ public sealed partial class Renderer
     ID3D11Texture2D? _probeAtlas;
     ID3D11ShaderResourceView? _probeView, _brdfView;
     ID3D11SamplerState? _probeSampler;
+    readonly Dictionary<(string Root,string Path),IesDistribution?> _distributions=new();
+    readonly IesDistribution?[] _boundIes=new IesDistribution?[4];
+    public int ActiveIesProfiles { get; private set; }
+    public int MissingIesProfiles { get; private set; }
+    public void InvalidateIesProfiles() => _distributions.Clear();
+
+    IesDistribution? Distribution(LocalLightComponent? fixture)
+    {
+        if(string.IsNullOrWhiteSpace(fixture?.IesPath) || string.IsNullOrWhiteSpace(_lightAssetRoot)) return null;
+        var key=(_lightAssetRoot,fixture.IesPath);
+        if (_distributions.TryGetValue(key,out var profile)) return profile;
+        try { profile=IesDistribution.Load(key.Item1,key.Item2); }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+        { profile=null; }
+        if(_distributions.Count>=128) _distributions.Clear();
+        return _distributions[key]=profile;
+    }
+    int UploadDistribution(LocalLightComponent? fixture)
+    {
+        if(string.IsNullOrWhiteSpace(fixture?.IesPath)) return 0;
+        var profile=Distribution(fixture);
+        if(profile!=null)
+        {
+            for(int i=0;i<ActiveIesProfiles;i++) if(ReferenceEquals(profile,_boundIes[i])) return i+1;
+            if(ActiveIesProfiles<_boundIes.Length)
+            {
+                int index=ActiveIesProfiles++;
+                if(!ReferenceEquals(_boundIes[index],profile))
+                {
+                    _boundIes[index]=profile;
+                    var table=System.Runtime.InteropServices.MemoryMarshal.Cast<float,Vector4>(profile.Gains.AsSpan());
+                    table.CopyTo(((Span<Vector4>)_lightQuality.Ies).Slice(index*table.Length,table.Length));
+                }
+                return index+1;
+            }
+        }
+        MissingIesProfiles++;
+        return 0;
+    }
 
     void CreateProbeAtlas()
     {
@@ -70,8 +115,9 @@ public sealed partial class Renderer
         old=(texture,captured);
     }
 
-    void UploadLightQuality(bool extended)
+    void UploadLightQuality(bool extended,in FrameData frame)
     {
+        DynamicProbeRays=DynamicProbeUpdates=DynamicProbeShadowRays=0;
         int grid=0, boxes=0, volumes=0;
         if (_skySource != null) UploadProbe(0,_skySource,false);
         else _probeLayers[0]=default;
@@ -89,31 +135,56 @@ public sealed partial class Renderer
         if (_lightRegions.Count>1)
             _lightRegions.Sort(static (a,b) => a.Region.Priority==b.Region.Priority ?
                 a.Order.CompareTo(b.Order) : b.Region.Priority.CompareTo(a.Region.Priority));
-        foreach (var (position,region,_) in _lightRegions)
+        int limit=_captureOnly || _stillSample>1 ? 0 : Math.Clamp(DynamicProbeRayBudget,0,2048);
+        int budget=limit;
+        int live=0;
+        foreach (var r in _lightRegions)
+            if (r.Region.DynamicRaysPerFrame>0) live++;
+        foreach (var (position,region,_,owner) in _lightRegions)
         {
+            int rays=0;
+            if (region.DynamicRaysPerFrame>0)
+            {
+                rays=Math.Min(region.DynamicRaysPerFrame,(budget+live-1)/live);
+                live--;
+            }
             Vector4 center = new(position,Math.Clamp(region.Strength,0,1));
             Vector4 extents = new(.5f*region.Size,Math.Max(.0001f,region.BlendDistance));
             if (region is ReflectionProbeComponent probe && boxes<8)
             {
                 var capture = probe.Capture;
                 var panorama=Atlas(_lightAssetRoot,probe.PanoramaPath) ?? probe.Panorama;
-                if (panorama == null && capture?.Position != position) continue;
-                if ((panorama ?? capture?.Reflection) is not {Valid:true} map) continue;
+                TextureMap? current=null;
+                if (panorama==null && region.DynamicRaysPerFrame>0)
+                    current=RefreshReflection(frame,owner,probe,position,rays);
+                budget=limit-DynamicProbeRays;
+                if ((panorama ?? current ?? (capture?.Position==position ? capture.Reflection : null)) is not {Valid:true} map)
+                    continue;
                 UploadProbe(17+boxes,map,panorama==null);
                 _lightQuality.Boxes[3*boxes]=center;
                 _lightQuality.Boxes[3*boxes+1]=extents;
                 _lightQuality.Boxes[3*boxes+2]=new(probe.BoxProjection ? 1 : 0,region.Priority,0,0);
                 boxes++;
             }
-            else if (region is LightProbeVolumeComponent { Capture:{ Samples:not null } data } volume &&
-                volumes<4 && data.Grid==volume.Grid && data.Size==region.Size && data.Center==position &&
-                data.Samples.Length==data.Grid*data.Grid*data.Grid)
+            else if (region is LightProbeVolumeComponent volume && volumes<4)
             {
+                var data=volume.Capture;
+                if (region.DynamicRaysPerFrame>0)
+                    data=RefreshVolume(frame,owner,volume,position,rays) ?? data;
+                budget=limit-DynamicProbeRays;
+                if (data?.Samples==null || data.Grid!=volume.Grid || data.Size!=region.Size || data.Center!=position ||
+                    data.Samples.Length!=data.Grid*data.Grid*data.Grid) continue;
                 _lightQuality.Volumes[3*volumes]=center;
                 _lightQuality.Volumes[3*volumes+1]=extents;
-                _lightQuality.Volumes[3*volumes+2]=new(data.Grid,region.Priority,0,0);
+                float bias=data.Clearance?.Length==2*data.Samples.Length ? Bounded(volume.VisibilityBias,0,2) : 0;
+                _lightQuality.Volumes[3*volumes+2]=new(data.Grid,region.Priority,bias,0);
                 for (int k=0;k<data.Samples.Length;k++)
                 {
+                    if (bias>0)
+                    {
+                        _lightQuality.Clearance[2*(125*volumes+k)]=new(data.Clearance![2*k],0);
+                        _lightQuality.Clearance[2*(125*volumes+k)+1]=new(data.Clearance[2*k+1],0);
+                    }
                     var sample=data.Samples[k];
                     for (int c=0;c<3;c++)
                         _lightQuality.Samples[3*(125*volumes+k)+c]=new(sample.X[c],sample.Y[c],sample.Z[c],sample.Average[c]);

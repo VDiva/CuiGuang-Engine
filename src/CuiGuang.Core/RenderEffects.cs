@@ -10,6 +10,15 @@ public sealed class LayeredMaterialComponent : GameComponent
     public int Slot { get; set; } = -1;
     public float ClearCoat { get; set; } = .5f;
     public float CoatRoughness { get; set; } = .17f;
+    public string CoatNormalMap { get; set; } = "";
+    public float CoatNormalStrength { get; set; } = 1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TextureMap? CoatNormalTexture { get; set; }
+    /// <summary>Linear red coverage of the top coat. White is intact and black exposes the base.</summary>
+    public string CoatMaskMap { get; set; } = "";
+    public float CoatMaskStrength { get; set; } = 1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TextureMap? CoatMaskTexture { get; set; }
     public float Sheen { get; set; }
     public float Anisotropy { get; set; }
     public float Subsurface { get; set; }
@@ -51,6 +60,8 @@ public sealed class LocalFogVolumeComponent : GameComponent
     /// <summary>Resolve local lighting on a 64 x 64 x 32 grid. Simulation stays on its own grid.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool FineLighting { get; set; }
+    // Weight of reprojected lighting in slowly drifting local fog. Simulated smoke stays instantaneous.
+    public float LightingHistory { get; set; }
     /// <summary>Samples along a ray through a lit volume. Zero follows the pipeline budget.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int RaySamples { get; set; }

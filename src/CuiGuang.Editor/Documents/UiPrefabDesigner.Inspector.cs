@@ -305,9 +305,10 @@ internal sealed partial class UiPrefabDesigner
             foreach (string name in SceneObjectFactory.WidgetProperties(widget.Kind))
             {
                 var prop = typeof(UiWidget).GetProperty(name)!;
+                var field = SceneComponentField.DescribeWidget(name);
                 if (name == "Direction")
                     Field("方向",Choice(["左至右","右至左","下至上","上至下"],widget.Direction,n => Edit(() => widget.Direction = n)));
-                else ValueField(Describe(name),prop.GetValue(widget)!,v =>
+                else ValueField(field?.Caption ?? Describe(name),prop.GetValue(widget)!,v =>
                 {
                     prop.SetValue(widget,v);
                     widget.Fill = Math.Clamp(widget.Fill,0,1);
@@ -315,6 +316,7 @@ internal sealed partial class UiPrefabDesigner
                     widget.Max = Math.Max(widget.Min,widget.Max);
                     widget.Value = Math.Clamp(widget.WholeNumbers ? MathF.Round(widget.Value) : widget.Value,widget.Min,widget.Max);
                 });
+                if (field?.Hint is { } hint) Hint(hint);
             }
         }
         if (hud.Kind == HudKind.Button)

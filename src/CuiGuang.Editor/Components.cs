@@ -44,6 +44,10 @@ partial class Studio
         ("渲染/大气", "天空大气与云", typeof(SkyAtmosphereComponent)),
         ("渲染/灯光", "镜头光晕", typeof(LensFlareComponent)),
         ("渲染/自然", "风场", typeof(WindZoneComponent)),
+        ("渲染/自然", "三维气流域", typeof(AirFlowComponent)),
+        ("渲染/自然", "天气联动", typeof(WeatherDirectorComponent)),
+        ("渲染/自然", "网格距离场", typeof(MeshDistanceFieldComponent)),
+        ("渲染/摄影机", "电影镜头", typeof(CineCameraComponent)),
         ("渲染/自然", "草地植被", typeof(FoliagePatchComponent)),
         ("渲染/自然", "地形渲染器", typeof(TerrainRendererComponent)),
         ("渲染", "场景捕获", typeof(SceneCaptureComponent)),
@@ -100,6 +104,7 @@ partial class Studio
             nameof(ClimateComponent) => "Weather Rain Snow Thunderstorm Fog 雨 雪 雷 雾",
             nameof(LodGroupComponent) => "VirtualGeometry Virtualized Geometry Nanite 高面数 分簇 像素误差",
             nameof(WaterFlowComponent) => "Waves 海浪 浪花",
+            nameof(AirFlowComponent) => "Airflow Wind 风场 空气 气流模拟",
             "Text" => "TMPText 文本",
             "ScrollView" => "滚动视图 滚动框",
             "ContentSizeFitter" => "自适应大小",
@@ -319,6 +324,8 @@ partial class Studio
         if (component is LodGroupComponent && owner.Meshes.Count == 0) { Log("请选择带网格的对象"); return; }
         if (component is ClimateComponent { Enabled:true } climate && SceneComponentField.WeatherConflict(scene, climate) is { } conflict)
         { Log(conflict); return; }
+        if (component is AirFlowComponent { Enabled:true } air && SceneComponentField.AirConflict(scene,air) is { } airConflict)
+        { Log(airConflict); return; }
         if (component is not (ScriptComponent or HudComponent or UiControllerComponent or VisualLogicComponent or ColliderComponent or Collider2DComponent) &&
             owner.Components.Any(c => c.GetType() == component.GetType()))
         { Log("此对象已挂载同类型组件"); return; }
@@ -420,7 +427,7 @@ partial class Studio
         if (value is bool enabled) { Property(body,label,Tick(enabled,()=>Apply(!enabled))); return; }
         if (value is Enum option)
         {
-            string Title(object v) => v is CollisionShape or CollisionShape2D or Core.Navigation.NavLinkKind or SkyWeather
+            string Title(object v) => v is CollisionShape or CollisionShape2D or Core.Navigation.NavLinkKind or SkyWeather or LightBakeMode or LightIntensityUnit
                 ? v is CollisionShape.Box ? "盒体" : SceneComponentField.Option(v.ToString()!)
                 : v is UiFitMode or UiGridAxis or UiGridCorner ? SceneComponentField.LayoutOption(v.ToString()!)
                 : v is UiTextAlignment or UiTextOverflow
@@ -579,6 +586,7 @@ partial class Studio
                 if (owner.Source != "world.climate") fresh = ClimateComponent.CreateWeather();
                 fresh.Enabled = climate.Enabled;
             }
+            if (component is AirFlowComponent) fresh.Enabled = component.Enabled;
             owner.Components[owner.Components.IndexOf(component)] = fresh;
             if (component is PostProcessVolumeComponent) owner.AssetLinks.Remove(".cgvolume");
             RebuildInspector();
@@ -617,6 +625,8 @@ partial class Studio
         {
             if (component is ClimateComponent { Enabled:false } climate && SceneComponentField.WeatherConflict(scene, climate) is { } conflict)
             { Log(conflict); RebuildInspector(); return; }
+            if (component is AirFlowComponent { Enabled:false } air && SceneComponentField.AirConflict(scene,air) is { } airConflict)
+            { Log(airConflict); RebuildInspector(); return; }
             Remember(); component.Enabled = !component.Enabled; RebuildInspector();
         })));
         if (component is ScriptComponent spec)
@@ -781,7 +791,8 @@ partial class Studio
                 continue;
             }
             var info = typeof(UiWidget).GetProperty(property)!;
-            Field(body, property, info.GetValue(widget)!, value =>
+            var field = SceneComponentField.DescribeWidget(property);
+            Field(body, field?.Caption ?? property, info.GetValue(widget)!, value =>
             {
                 info.SetValue(widget, value);
                 if (property == "Fill") widget.Fill = Math.Clamp(widget.Fill, 0, 1);
@@ -792,6 +803,7 @@ partial class Studio
                     widget.Value = Math.Clamp(widget.WholeNumbers ? MathF.Round(widget.Value) : widget.Value, widget.Min, widget.Max);
                 }
             });
+            if (field?.Hint is { } hint) ((FrameworkElement)body.Children[^1]).ToolTip = hint;
         }
     }
 

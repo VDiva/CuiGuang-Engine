@@ -276,9 +276,22 @@ public partial class GameObject
 
 public abstract class LocalLightComponent : Component
 {
+    /// <summary>Direct local lighting affects receivers with at least one shared bit (1, 2, 4).</summary>
+    public int LightingChannels { get; set; } = 1;
+    public bool AffectTranslucent { get; set; } = true;
+    public float VolumetricScattering { get; set; } = 1;
+    /// <summary>Use an allocated surface shadow map for volumetric scattering.</summary>
+    public bool CastVolumetricShadow { get; set; } = true;
     public Vector3 Color { get; set; } = new(1, .81f, .57f);
     public float Intensity { get; set; } = 12;
     public float Range { get; set; } = 8;
+    public LightIntensityUnit IntensityUnit { get; set; }
+    public float TemperatureKelvin { get; set; }
+    public float SourceRadius { get; set; }
+    public string IesPath { get; set; } = "";
+    public int ShadowPriority { get; set; }
+    public LightBakeMode BakeMode { get; set; }
+    public string LightGroup { get; set; } = "";
     /// <summary>Opt in to dynamic local shadows. Existing lights keep their original cost.</summary>
     public bool CastShadows { get; set; }
     public override void Update(GameObject owner, float dt) { }
@@ -288,6 +301,8 @@ public sealed class PointLightComponent : LocalLightComponent { }
 
 public sealed class SpotLightComponent : LocalLightComponent
 {
+    public float CookieRotationSpeed { get; set; } // degrees per second
+    public float CookieScale { get; set; } = 1;
     public string CookiePath { get; set; } = "";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public TextureMap? Cookie { get; set; }
@@ -360,6 +375,8 @@ public sealed class EnvironmentComponent : Component
     public float Reflections { get; set; }
     public bool Cascades { get; set; } = true;
     public bool Instancing { get; set; } = true;
+    /// <summary>Zero keeps the legacy limit of 12 secondary sources with no global ray cap.</summary>
+    public int BounceRayBudget { get; set; }
     public override void Update(GameObject owner, float dt) { }
 }
 

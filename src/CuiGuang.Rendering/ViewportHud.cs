@@ -121,11 +121,17 @@ public sealed partial class Renderer
             foreach (var item in visible) item.Visible = false;
             visible.Clear();
             var projector = new UiView.HudProjector(displayedView);
-            foreach (var obj in scene.Objects)
-            foreach (var component in obj.Components)
+            // DrawScene has already synchronized the exact (possibly filtered) scene.
+            var world = owner.renderWorlds.GetValue(scene,static _ => new RenderWorld());
+            foreach (var (obj,spec) in world.HudItems)
             {
-                if (component is not HudComponent spec || !IsVisible(session,obj,spec)) continue;
-                if (session != null && spec.Widget is {Kind:UiKind.RawImage,Picture:null}) continue;
+                if (!IsVisible(session,obj,spec)) continue;
+                VideoFrame? video = null;
+                if (session != null && spec.Widget is { Kind:UiKind.RawImage } raw)
+                {
+                    if (raw.RenderTexture.Length != 0) renderTextures.TryGetValue(raw.RenderTexture,out video);
+                    if (video == null && raw.Picture == null) continue;
+                }
                 var rect = obj.Get<RectTransformComponent>();
                 bool anchored = rect != null;
                 UiQuad quad = default;
@@ -138,6 +144,7 @@ public sealed partial class Renderer
                     labels.Add(spec,label);
                 }
                 label.Visible = true;
+                label.Video = video;
                 label.Owner = obj;
                 label.WindowOrder = session == null ? 0 : UiManager.GetLayer(obj);
                 label.Layer = UiLayout.SortingLayer(obj);
@@ -218,7 +225,10 @@ public sealed partial class Renderer
                     int size = float.IsFinite(spec.FontSize)
                         ? (int)MathF.Round(Math.Clamp(spec.FontSize * label.Scale,10,140)) : 18;
                     bool canvasText = label.BoxWidth > 0 && spec.HasCanvasText();
-                    if (!canvasText) label.Update(owner,session,size,Math.Clamp(Math.Max(label.BoxWidth,w),64,4096));
+                    if (!canvasText && label.Video == null)
+                        label.Update(owner,session,size,Math.Clamp(Math.Max(label.BoxWidth,w),64,4096));
+                    var view = label.Video?.View ?? label.View;
+                    var scale = label.Video?.DisplayScale ?? Vector2.One;
                     float progress = spec.Widget is {Kind:UiKind.Slider} range ? range.Progress : spec.Kind == HudKind.Progress
                         ? Math.Clamp((session?.Score ?? 0) / (float)Math.Max(1,session?.Goal ?? 0),0,1) : -1;
                     // Resize the control without reallocating or stretching its text texture.
@@ -227,12 +237,12 @@ public sealed partial class Renderer
                     var picture = spec.Widget?.Kind is UiKind.Image or UiKind.RawImage;
                     var data = new HudData
                     {
-                        Rect = new(width,height,label.Overlay ? 0 : 1,maskCount),
+                        Rect = new(width*scale.X,height*scale.Y,label.Overlay ? 0 : 1,maskCount),
                         DepthScale = depthScale,
                         Ink = UiRichText.SceneColor(spec.Color),
                         UV = spec.Widget?.UV ?? default,
                         Params = new(UiLayout.Opacity(label.Owner),spec.Widget?.Fill??1,spec.Widget?.PreserveAspect==true?1:0,spec.Widget?.Direction??0),
-                        Style = new(canvasText ? 1.5f : picture ? label.View==null?2:3 : spec.Widget?.Kind==UiKind.Slider ? 4 : spec.Kind == HudKind.Button ? 1 : plain ? -1 : 0,progress,
+                        Style = new(canvasText ? 1.5f : picture ? view==null?2:3 : spec.Widget?.Kind==UiKind.Slider ? 4 : spec.Kind == HudKind.Button ? 1 : plain ? -1 : 0,progress,
                             spec.Kind == HudKind.Button ? Math.Max(0,(width-label.Width)/2) : plain ? -15 : 0,
                             (height-label.Height)/2)
                     };
@@ -262,7 +272,7 @@ public sealed partial class Renderer
                     context.UpdateSubresource(data,hudBuffer);
                     if (!canvasText || spec.Kind == HudKind.Button)
                     {
-                        context.PSSetShaderResource(2,label.View!);
+                        context.PSSetShaderResource(2,view!);
                         context.Draw(6,0);
                     }
                     if (canvasText) DrawText(label,session);
@@ -291,8 +301,9 @@ public sealed partial class Renderer
             public int BoxWidth, BoxHeight;
             public UiQuad Quad;
             public bool Overlay => BoxWidth == 0 || Quad.Overlay;
-            public int DrawWidth => BoxWidth > 0 ? BoxWidth : Width;
-            public int DrawHeight => BoxHeight > 0 ? BoxHeight : Height;
+            public int DrawWidth => BoxWidth > 0 ? BoxWidth : Video?.Width ?? Width;
+            public int DrawHeight => BoxHeight > 0 ? BoxHeight : Video?.Height ?? Height;
+            public VideoFrame? Video;
             public float Scale;
             public UiTextLayout? Layout;
             public bool Visible;
@@ -305,6 +316,7 @@ public sealed partial class Renderer
             {
                 Spec = null!;
                 Owner = null!;
+                Video = null;
                 Layout = null;
                 picture = null;
                 previous = default;

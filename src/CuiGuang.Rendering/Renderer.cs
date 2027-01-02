@@ -47,7 +47,7 @@ public sealed partial class Renderer : IDisposable
         public Vector4 Background, WaterMirror, Weather, Atmosphere;
         public Vector4 TileScale;
         public TileMasks TileLights;
-        public Vector4 PipelineStyle, ViewMode, MaterialOptions;
+        public Vector4 PipelineStyle, ViewMode, MaterialOptions, Shot;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -107,7 +107,8 @@ public sealed partial class Renderer : IDisposable
         ID3D11ShaderResourceView? Lightmap = null,
         ID3D11ShaderResourceView? EmissionMap = null, Vector2[]? SecondaryUV = null,
         ID3D11ShaderResourceView? HeightMap = null, ID3D11ShaderResourceView? DetailMap = null,
-        SurfaceShaderProgram? Graph = null);
+        SurfaceShaderProgram? Graph = null, ID3D11ShaderResourceView? CoatNormal = null,
+        ID3D11ShaderResourceView? CoatMask = null);
     private readonly List<DrawCommand> _draws = new(), _transparent = new();
     private readonly Dictionary<Mesh, GpuMesh> _uploaded = new();
     private readonly List<Mesh> _unused = new();
@@ -141,8 +142,12 @@ public sealed partial class Renderer : IDisposable
         {
             FeatureLevel[] levels = [FeatureLevel.Level_11_0];
             var flags = DeviceCreationFlags.BgraSupport;
-            if (forceSoftware || D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels,
-                    out _device!, out _context!).Failure)
+            // Drivers without video support should still render the scene in hardware.
+            if (!forceSoftware && D3D11.D3D11CreateDevice(null, DriverType.Hardware,
+                    flags | DeviceCreationFlags.VideoSupport, levels, out _device!, out _context!).Success)
+                _videoSupport = true;
+            else if (forceSoftware || D3D11.D3D11CreateDevice(null, DriverType.Hardware, flags, levels,
+                         out _device!, out _context!).Failure)
             {
                 D3D11.D3D11CreateDevice(null, DriverType.Warp, flags, levels,
                     out _device!, out _context!).CheckError();
@@ -663,6 +668,7 @@ public sealed partial class Renderer : IDisposable
     private void PrepareDraws(Scene scene, RenderFrame input, RenderPipelineAsset asset, ref FrameData frame)
     {
         _frameNumber++;
+        BeginTextureFrame(asset);
         _poseUploads = _instanceUploads = _localShadowTests = 0;
         _poseUploadBytes = 0;
         _radiantOwners.Clear();
@@ -676,6 +682,12 @@ public sealed partial class Renderer : IDisposable
         _heads.Clear();
         _shadowHeads.Clear();
         BeginLighting(scene, input, asset.Preset, ref frame);
+        BeginLocalShadowQuality(asset.AdaptiveLocalShadows);
+        SetShot(scene,input,asset,ref frame);
+        if (BypassEffects.HasFlag(PostEffectBypass.ScreenReflections)) frame.Grade.W=0;
+        if (BypassEffects.HasFlag(PostEffectBypass.DepthOfField)) frame.Lens.Y=0;
+        if (BypassEffects.HasFlag(PostEffectBypass.Bloom)) frame.Effects.Y=0;
+        PrepareAir(scene,input);
         PrepareQuality(scene, input, asset, ref frame);
         bool lit = input.ViewMode == SceneViewMode.Lit;
         if (lit && asset.Weather) PrepareWeather(scene, input, ref frame);
@@ -688,11 +700,12 @@ public sealed partial class Renderer : IDisposable
         var visibilityStart = StartMeasure();
         if (ReuseStaticItems(input, passes, reflectors, ref frame))
         {
-            if (!staticViewReused) BeginDrawCollection(asset, reflectors, frame);
-            PrepareVisuals(input, frame.ViewProjection, passes);
+            bool recollect = !staticViewReused && !TryPatchStaticView(asset, ref frame);
+            if (recollect) BeginDrawCollection(asset, reflectors, frame);
+            PrepareVisuals(scene, input, frame.ViewProjection, passes);
             QueueParticleLights(input);
             FinalizeLights(ref frame, lit && input.Shadows);
-            if (!staticViewReused)
+            if (recollect)
             {
                 // Poses changed in an otherwise identical opaque queue. Cull
                 // again and rebuild shadows, material groups and depth order.
@@ -750,16 +763,16 @@ public sealed partial class Renderer : IDisposable
                 else if (component is LocalLightComponent light)
                 {
                     var spot = light as SpotLightComponent;
-                    AddLight(obj, input.CameraPosition, light.Color, light.Intensity, light.Range,
+                    AddLight(obj, input.CameraPosition, light.Color*Photometry.Tint(light.TemperatureKelvin), Photometry.Candela(light), light.Range,
                         spot?.InnerAngle ?? 0, spot?.OuterAngle ?? 0, light.CastShadows, light as RectLightComponent,
-                        spot == null ? null : Atlas(input.AssetRoot,spot.CookiePath) ?? spot.Cookie);
+                        spot == null ? null : Atlas(input.AssetRoot,spot.CookiePath) ?? spot.Cookie, light);
                 }
                 else if (component is LightComponent { Kind: LightKind.Point or LightKind.Spot } local)
                     AddLight(obj, input.CameraPosition, local.Color, local.Intensity, local.Range,
                         local.InnerAngle, local.Kind == LightKind.Spot ? local.OuterAngle : 0, local.CastShadows, null,
-                        local.Kind == LightKind.Spot ? Atlas(input.AssetRoot,local.CookiePath) ?? local.Cookie : null);
+                        local.Kind == LightKind.Spot ? Atlas(input.AssetRoot,local.CookiePath) ?? local.Cookie : null,legacy:local);
                 else if (component is LightVolumeComponent region && region.ValidSize && region.Strength > 0)
-                    _lightRegions.Add((obj.WorldPosition,region,_lightRegions.Count));
+                    _lightRegions.Add((obj.WorldPosition,region,_lightRegions.Count,obj));
                 if (component is RopeComponent rope)
                     QueueRope(scene, obj, rope);
                 if (component is Graphic2DComponent graphic)
@@ -815,7 +828,7 @@ public sealed partial class Renderer : IDisposable
             }
         }
         AnimatedMeshCount = activeAnimated;
-        PrepareVisuals(input, frame.ViewProjection, passes);
+        PrepareVisuals(scene, input, frame.ViewProjection, passes);
         if (lit) CollectIndirectLights(input.CameraPosition);
         QueueParticleLights(input);
         FinalizeLights(ref frame, lit && input.Shadows);
@@ -884,10 +897,12 @@ public sealed partial class Renderer : IDisposable
         if (draw.EmissionMap != null) _context.PSSetShaderResource(28, draw.EmissionMap);
         if (draw.HeightMap != null) _context.PSSetShaderResource(72, draw.HeightMap);
         if (draw.DetailMap != null) _context.PSSetShaderResource(73, draw.DetailMap);
+        if (draw.CoatNormal != null) _context.PSSetShaderResource(88, draw.CoatNormal);
+        if (draw.CoatMask != null) _context.PSSetShaderResource(89, draw.CoatMask);
         if (shadow == null && draw.SecondaryUV != null)
             _context.VSSetShaderResource(71,draw.Mesh.SecondaryView(draw.SecondaryUV));
         if (draw.Data.Layer.Display.X > 0 && shadow == null)
-            _context.PSSetShaderResource(70, _captureTargets[(int)draw.Data.Layer.Display.X - 1].View!);
+            _context.PSSetShaderResource(70, _displayViews[(int)draw.Data.Layer.Display.X - 1].View);
         if (shadow == null && draw.Data.Toon.X == (float)ToonMaterialKind.Skin)
             _context.VSSetShaderResource(27, draw.Mesh.HeadWeights!);
         var constants = draw.Data;
@@ -941,7 +956,8 @@ public sealed partial class Renderer : IDisposable
             // Depth clears to 1. Empty texels are rejected before decoding the reflector.
         }
         else _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), cascade.Depth);
-        _context.RSSetViewport(0, 0, cascade.Size, cascade.Size);
+        float inset=cascade.Reduced ? cascade.Size*.25f : 0;
+        _context.RSSetViewport(inset,inset,cascade.Size-2*inset,cascade.Size-2*inset);
         _context.RSSetState(cascade.Region.Valid ? _shadowClip! : _shadowRasterizer);
         _context.VSSetShader(shader);
         _context.PSSetShader(cascade.Reflective ? _reflectorPS : null);
@@ -1057,6 +1073,7 @@ public sealed partial class Renderer : IDisposable
             PrepareWaterBackground(out waves);
         if (_transparent.Count > 0)
         {
+            OrderTextiles(frame);
             _context.IASetInputLayout(_layout);
             if (frame.Wireframe) _context.RSSetState(_wireframe);
             _context.OMSetDepthStencilState(_transparentDepth);
@@ -1100,6 +1117,8 @@ public sealed partial class Renderer : IDisposable
         _context.PSSetShaderResource(70, null!);
         _context.PSSetShaderResource(72, null!);
         _context.PSSetShaderResource(73, null!);
+        _context.PSSetShaderResource(88, null!);
+        _context.PSSetShaderResource(89, null!);
         if (_cloudsEnabled)
         {
             _context.PSSetShaderResource(74, null!);
@@ -1134,7 +1153,7 @@ public sealed partial class Renderer : IDisposable
             _context.UpdateSubresource(constants, _frameBuffer);
         }
         var postSource = PreparePostEffects(in constants, effects);
-        _context.OMSetRenderTargets(_finishPost ? _finishSource!.Target : output);
+        BindReflectionPost(_finishPost ? _finishSource!.Target : output);
         _context.PSSetShaderResource(2, postSource);
         _context.PSSetShaderResource(3, _postDepthView);
         // Cel ink resolves coverage per opaque sample. With a single sample
@@ -1167,6 +1186,7 @@ public sealed partial class Renderer : IDisposable
         _context.PSSetShaderResource(10, null!);
         if (mixed || reflectMaterials) _context.PSSetShaderResource(21, null!);
         if (reflectMaterials) _context.PSSetShaderResource(22, null!);
+        EndReflectionPost();
         FinishPostEffects(output);
         _context.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>());
     }
@@ -1176,6 +1196,8 @@ public sealed partial class Renderer : IDisposable
         if (_disposed) return;
         if (_drawing) throw new InvalidOperationException("不能在绘制过程中释放渲染器。");
         _disposed = true;
+        _airSolver?.Detach();
+        videoInputs?.Release();
         foreach (var target in _captureTargets) target.Dispose();
         foreach (var shader in graphCache.Values) shader.Dispose();
         graphCache.Clear();
@@ -1212,6 +1234,7 @@ public sealed partial class Renderer : IDisposable
         _allBaseColors.Clear();
         _baseColorByRef.Clear();
         _baseColorByHash.Clear();
+        ReleaseHistory();
         while (_sizeResources.TryPop(out var item)) item.Dispose();
         while (_resources.TryPop(out var item)) item.Dispose();
     }

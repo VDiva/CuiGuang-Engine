@@ -150,6 +150,8 @@ pub enum Action {
     ToggleDrawer(bool),
     AnimationController,
     SkySettings,
+    SceneDirector,
+    SurfaceTools(&'static str),
     Diagnose,
     Profiler,
     ScenePerformance,
@@ -412,6 +414,10 @@ impl Studio {
                     item("场景性能体检", ScenePerformance),
                     item("动画控制器", AnimationController),
                     item("天空与环境", SkySettings),
+                    item("布景与灯光", SceneDirector),
+                    item("布料权重笔刷…", SurfaceTools("fabric")),
+                    item("烘焙所选网格距离场", SurfaceTools("distance")),
+                    item("贴图驻留与上传…", SurfaceTools("maps")),
                     Separator,
                     item("属性对照窗口", Desk(team::Panel::Compare)),
                     item("浮动日志与帧详情", Desk(team::Panel::Trace)),
@@ -454,6 +460,7 @@ impl Studio {
                     view_options()
                 };
                 entries.push(item("天空与环境", SkySettings));
+                entries.push(item("布景与灯光", SceneDirector));
                 if s.can_preview_camera() {
                     entries.push(Separator);
                     if s.can_edit_views() {
@@ -909,7 +916,7 @@ impl Studio {
             self.cancel_world_pointer();
             let exit = matches!(action, Tool(_) | Axis(_) | Place(_) | Palette | View(true) | PlaneView | Tiles(_)
                 | Play | New | Open | Project | NewProject | Hub | Workspace(_) | Dialog(_)
-                | AnimationController | SkySettings | Create(_) | CreateChild(_) | SelectAll | Delete | Duplicate
+                | AnimationController | SkySettings | SceneDirector | Create(_) | CreateChild(_) | SelectAll | Delete | Duplicate
                 | Menu(super::Menu::Components) | Import | Paste | OpenAsset | ApplyAsset);
             if (exit || matches!(action,World(mode) if Some(mode)!=self.session.world.mode))
                 && !self.confirm_world_change(w) {return;}
@@ -1319,7 +1326,16 @@ impl Studio {
                 self.session.assets.tree.focus = false;
             }
             AnimationController => self.animation_controller(cx),
-            SkySettings => self.request(json!({"op":"skySettings"})),
+            SceneDirector => self.toggle_director(),
+            SurfaceTools(tool) => {
+                if self.session.playing && tool != "maps" { self.error("请先退出运行模式。"); return; }
+                let owner=viewport::native_id(w) as isize;
+                self.request(json!({"op":"surfaceTools","tool":tool,"owner":owner}));
+            }
+            SkySettings => {
+                self.session.director.open=false;
+                self.request(json!({"op":"skySettings"}));
+            }
             Diagnose=>{
                 self.wide=false;
                 self.display_bottom(true);

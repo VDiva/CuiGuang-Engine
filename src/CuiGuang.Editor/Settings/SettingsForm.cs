@@ -185,6 +185,9 @@ internal sealed partial class StudioSettingsWindow
                 ItemsSource = new[] { "关闭", "30 FPS", "60 FPS", "90 FPS", "120 FPS" },
                 SelectedIndex = Array.IndexOf(budgets,pipeline.DynamicResolution?.TargetFps ?? 0)
             }, "Studio 游戏视图和 Windows 播放器根据 GPU 耗时自动调整三维渲染比例。此选项不改变帧率上限。");
+            var adaptiveBudget = Field("帧预算调节",Toggle(pipeline.DynamicResolution?.AdaptiveBudget == true,
+                "根据近期 GPU 耗时的第 90 百分位数预留余量，加入 80% 等中间档。关闭时沿用原调档策略。"));
+            adaptiveBudget.IsEnabled = resolutionBudget.SelectedIndex > 0;
             float minimum = pipeline.DynamicResolution?.MinimumScale ?? Math.Min(.75f, pipeline.RenderScale);
             float[] minimums = scales.Append(minimum).Distinct().OrderDescending().ToArray();
             var lowerScale = Field("最低渲染比例", new ComboBox
@@ -196,6 +199,7 @@ internal sealed partial class StudioSettingsWindow
             void UpdateMinimum()
             {
                 lowerScale.IsEnabled = resolutionBudget.SelectedIndex > 0;
+                adaptiveBudget.IsEnabled = lowerScale.IsEnabled;
                 if (scale.SelectedIndex >= 0 && lowerScale.SelectedIndex >= 0 &&
                     minimums[lowerScale.SelectedIndex] > scales[scale.SelectedIndex])
                     lowerScale.SelectedIndex = Array.IndexOf(minimums, scales[scale.SelectedIndex]);
@@ -213,6 +217,10 @@ internal sealed partial class StudioSettingsWindow
             }, "倾斜视角下保留更多纹理细节。不影响精灵和界面。");
             var cutouts = Field("平滑裁剪",Toggle(pipeline.SmoothCutouts,"在 4× MSAA 下平滑树叶、围栏等裁剪边缘"));
             var hdrFx = Field("HDR 粒子",Toggle(pipeline.HdrParticles,"世界粒子参与曝光、泛光和调色"));
+            var temporalScale = Field("时序超分辨率",Toggle(pipeline.TemporalUpscale,"在 High60 缩放时用输出分辨率累积历史。需要 HDR 粒子和时域抗锯齿。"));
+            var mapStreaming = Field("材质贴图分级上传",Toggle(pipeline.StreamMaterialMips,"先显示低精度贴图，再按物体屏幕尺寸分帧上传。高清静帧使用原图。"));
+            var adaptiveShadows = Field("局部阴影自适应",Toggle(pipeline.AdaptiveLocalShadows,"远处小光源以较低分辨率更新阴影，靠近后恢复。"));
+            var temporalReflections = Field("时序反射",Toggle(pipeline.TemporalReflections,"在 High60 时域抗锯齿下稳定湿润表面的屏幕空间反射。会增加显存和带宽开销。"));
             var contact = Field("接触阴影",Toggle(pipeline.ContactShadows,"对近处表面沿主光方向检查遮挡"));
             var adaptive = Field("自适应光照",Toggle(pipeline.AdaptiveShading,"延迟渲染 4× MSAA 时，同一表面共享光照，边缘保留逐采样光照"));
             var specular = Field("高光抗锯齿",Toggle(pipeline.SpecularAA,"减轻曲面、法线贴图和细小金属高光随镜头移动时的闪烁"));
@@ -228,6 +236,10 @@ internal sealed partial class StudioSettingsWindow
                 filtering.SelectedIndex = (int)pipeline.Filtering;
                 cutouts.IsChecked = pipeline.SmoothCutouts;
                 hdrFx.IsChecked = pipeline.HdrParticles;
+                temporalScale.IsChecked = pipeline.TemporalUpscale;
+                mapStreaming.IsChecked = pipeline.StreamMaterialMips;
+                adaptiveShadows.IsChecked = pipeline.AdaptiveLocalShadows;
+                temporalReflections.IsChecked = pipeline.TemporalReflections;
                 contact.IsChecked = pipeline.ContactShadows;
                 adaptive.IsChecked = pipeline.AdaptiveShading;
                 specular.IsChecked = pipeline.SpecularAA;
@@ -297,8 +309,13 @@ internal sealed partial class StudioSettingsWindow
                         Path = (RenderPath)path.SelectedIndex, WaterReflections = reflections.IsChecked == true,
                         PerformanceMode = (RenderPerformance)performance.SelectedIndex,
                         RenderScale = scales[scale.SelectedIndex],
+                        TemporalUpscale = temporalScale.IsChecked == true,
+                        StreamMaterialMips = mapStreaming.IsChecked == true,
+                        AdaptiveLocalShadows = adaptiveShadows.IsChecked == true,
+                        TemporalReflections = temporalReflections.IsChecked == true,
                         DynamicResolution = resolutionBudget.SelectedIndex > 0
-                            ? new(budgets[resolutionBudget.SelectedIndex],minimums[lowerScale.SelectedIndex]) : null,
+                            ? new(budgets[resolutionBudget.SelectedIndex],minimums[lowerScale.SelectedIndex])
+                                { AdaptiveBudget = adaptiveBudget.IsChecked == true } : null,
                         Weather = weather.IsChecked == true, PostProcessing = post.IsChecked == true,
                         LightTiles = tiles.IsChecked == true,
                         Filtering = (MaterialFiltering)filtering.SelectedIndex, SmoothCutouts = cutouts.IsChecked == true,

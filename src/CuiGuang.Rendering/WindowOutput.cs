@@ -82,6 +82,15 @@ public sealed partial class Renderer
         }
 
         public double PresentMilliseconds { get; private set; }
+        /// <summary>Enable the player resolution controller in a benchmark without a live HUD.</summary>
+        public bool EnableGameResolution { get; init; }
+        /// <summary>Request optional DXGI events. A displayed event may refer to an earlier submission.</summary>
+        public bool TrackPresentation { get; set; }
+        public uint? SubmittedPresentId { get; private set; }
+        public FrameStatistics? LatestDisplayEvent { get; private set; }
+        public long PresentStartedQpc { get; private set; }
+        public long PresentEndedQpc { get; private set; }
+        bool statisticsUnavailable;
         // Companion orthographic panes share a clock with the main viewport.
         // Only that viewport should wait for vertical blank.
         public bool Auxiliary { get; init; }
@@ -107,7 +116,6 @@ public sealed partial class Renderer
                 w=data.Width;h=data.Height;
             }
             bool showUi = previewUi || hud != null;
-            if (videoFrames.Count != 0 || hud != null) PrepareVideos(scene,hud);
             displayedView = showUi ? uiView ?? new UiView(scene,w,h,data.View,data.Projection,false) : default;
             bool hdr = !owner.ParticleOverdraw && particles is { Items.Count: > 0 } && (data.Pipeline ?? owner.Pipeline.Asset).HdrParticles &&
                 data.ViewMode == SceneViewMode.Lit;
@@ -117,11 +125,18 @@ public sealed partial class Renderer
             try
             {
                 var image=owner.DrawScene(scene,data,showUi || particles is { Items.Count: > 0 },overlay:true,
-                    particles:particles,gameView:hud != null && !Auxiliary,
-                    backgroundReload:hud != null && CaptureNextFrame == null,window:(target,view));
+                    particles:particles,gameView:EnableGameResolution || hud != null && !Auxiliary,
+                    backgroundReload:hud != null && CaptureNextFrame == null,window:(target,view),
+                    videoSource:videoFrames.Count != 0 || hud != null ? this : null,session:hud);
                 owner._cachedTargetRtv = view;
                 owner._cachedTarget = target;
-                if (!ReferenceEquals(target,image)) owner._context.CopyResource(target,image);
+                if (!ReferenceEquals(target,image))
+                {
+                    owner.BeginDetail(GpuSection.Copy);
+                    owner._context.CopyResource(target,image);
+                    owner.EndDetail(GpuSection.Copy);
+                }
+                owner.BeginDetail(GpuSection.Interface);
                 if (particles is { Items.Count: > 0 })
                 {
                     if (!hdr && !owner.IsScaled && (owner._meshOverlays.Count == 0 || owner.ParticleOverdraw))
@@ -147,6 +162,7 @@ public sealed partial class Renderer
                     // gameplay. Use the same set for HUD drawing and picking.
                     DrawUi(target,hud == null ? null : scene,hud);
                 }
+                owner.EndDetail(GpuSection.Interface);
                 owner.EndGpuFrame();
                 if (CaptureNextFrame is { } capture)
                 {
@@ -165,10 +181,23 @@ public sealed partial class Renderer
                 owner._cachedTarget = null;
                 owner._cachedTargetRtv = null;
             }
-            var presentStart = owner.EnableGpuProfiling ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            PresentStartedQpc = owner.EnableGpuProfiling || TrackPresentation ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var result = chain.Present(screen!=null || Auxiliary ? 0u : 1u, PresentFlags.None);
-            PresentMilliseconds = presentStart == 0 ? 0 : System.Diagnostics.Stopwatch.GetElapsedTime(presentStart).TotalMilliseconds;
+            PresentEndedQpc = PresentStartedQpc==0 ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+            PresentMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(PresentStartedQpc,PresentEndedQpc).TotalMilliseconds;
             result.CheckError();
+            SubmittedPresentId = null;
+            LatestDisplayEvent = null;
+            if (TrackPresentation && !statisticsUnavailable && result.Code==0)
+            {
+                try
+                {
+                    SubmittedPresentId = chain.LastPresentCount;
+                    if (chain.GetFrameStatistics(out var info).Success && info.PresentCount!=0)
+                        LatestDisplayEvent = info;
+                }
+                catch (SharpGen.Runtime.SharpGenException) { statisticsUnavailable = true; }
+            }
             // Remote or disconnected displays may not expose a vertical
             // blank signal. Fall back to the regular synchronized swap chain.
             if (screen != null)

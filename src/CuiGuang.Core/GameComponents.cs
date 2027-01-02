@@ -55,6 +55,9 @@ public abstract class GameComponent : Component
 [DisallowMultipleComponent]
 public sealed class MeshRendererComponent : GameComponent
 {
+    /// <summary>Mask of local lighting channels received by the mesh. Zero disables direct local lights.</summary>
+    public int LightingChannels { get; set; } = 1;
+    public LightBakeMode BakeMode { get; set; }
     public bool ReceiveShadows { get; set; } = true;
     /// <summary>Allow surfaces eligible for shadow casting to enter the directional shadow passes.</summary>
     public bool CastShadows { get; set; } = true;
@@ -151,6 +154,13 @@ public sealed class LightComponent : GameComponent
     float outerAngle = 50f;
 
     public LightKind Kind { get; set; } = LightKind.Directional;
+    // Used by local lights only. Directional sunlight always illuminates the whole scene.
+    public int LightingChannels { get; set; } = 1;
+    public bool AffectTranslucent { get; set; } = true;
+    public float VolumetricScattering { get; set; } = 1;
+    public bool CastVolumetricShadow { get; set; } = true;
+    public float CookieRotationSpeed { get; set; }
+    public float CookieScale { get; set; } = 1;
     public string CookiePath { get; set; } = "";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public TextureMap? Cookie { get; set; }

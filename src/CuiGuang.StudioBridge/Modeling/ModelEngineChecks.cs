@@ -52,8 +52,21 @@ internal sealed partial class ModelStudio
         PreviewMaterial(current with { Metallic=.95f, MetallicRoughness=orm, Occlusion=orm });
         var mapped=CenterPixel();
         Verify(bare!=mapped,"ORM");
+        var displayed=view.EngineBitmap!;
         view.Shading=SceneViewMode.WorldNormal;
+        view.RequestFrame();
+        limit.Restart();
+        Color AsyncCenter() => SamplePixel(displayed,displayed.PixelWidth/2,displayed.PixelHeight/2);
+        while(view.EngineActive && AsyncCenter()==mapped && limit.Elapsed.TotalSeconds<10)
+        {
+            Thread.Sleep(5);
+            Dispatcher.Invoke(()=>{},System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+        var asyncNormal=AsyncCenter();
+        Verify(displayed==view.EngineBitmap && asyncNormal!=mapped && SamplePixel(displayed,0,0).A==0,
+            "async bitmap reuse and alpha "+view.RenderError);
         var direct=CenterPixel();
+        Verify(direct==asyncNormal,"async and capture disagree");
         PreviewMaterial(current with { Normal=normal });
         Verify(CenterPixel()!=direct,"tangent normal");
         view.Shading=SceneViewMode.Lit;

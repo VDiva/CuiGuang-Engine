@@ -6,6 +6,7 @@ namespace CuiGuang.Core;
 internal sealed class LightSampling(TextureMap map, bool srgb)
 {
     readonly byte[] pixels = map.Bgra;
+    internal TextureMap Source { get; } = map;
     readonly int width = map.Width, height = map.Height;
     readonly bool radiance = map.Radiance;
     public static Vector3 Linear(Vector3 rgb)

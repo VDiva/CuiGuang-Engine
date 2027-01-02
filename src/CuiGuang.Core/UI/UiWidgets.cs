@@ -18,6 +18,8 @@ public sealed record UiWidget
     public bool PreserveAspect { get; set; }
     public float Fill { get; set; } = 1;
     public byte[]? Picture { get; set; }
+    /// <summary>RawImage samples the named video texture while available, otherwise it shows Picture.</summary>
+    public string RenderTexture { get; set => field = value?.Trim() ?? ""; } = "";
     // Display-only provenance for an embedded copy. Never resolve this from a scene file.
     [JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)]
     public string? PictureName { get; set; }

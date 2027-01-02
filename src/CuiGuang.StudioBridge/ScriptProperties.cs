@@ -443,7 +443,9 @@ internal sealed partial class ScriptProperties
                     "Fill" => new InspectorRange(0,1),
                     _ => null
                 };
-                foreach (var row in Rows(name,prop.PropertyType,prop.GetValue(widget))) yield return row with {range=range};
+                var field = SceneComponentField.DescribeWidget(name);
+                foreach (var row in Rows(name,prop.PropertyType,prop.GetValue(widget)))
+                    yield return row with { range=range, caption=field?.Caption, tooltip=field?.Hint };
             }
         if (c is ScriptComponent script)
         {
@@ -643,6 +645,9 @@ internal sealed partial class ScriptProperties
             if (c is ClimateComponent climate && property.Name == nameof(Component.Enabled) && next is true &&
                 SceneComponentField.WeatherConflict(scene,climate) is { } conflict)
                 throw new InvalidOperationException(conflict);
+            if (c is AirFlowComponent air && property.Name == nameof(Component.Enabled) && next is true &&
+                SceneComponentField.AirConflict(scene,air) is { } airConflict)
+                throw new InvalidOperationException(airConflict);
             if (c is RectTransformComponent && owner != null && UiLayout.IsWorldRoot(owner) &&
                 property.Name == "SizeDelta" && ((Vector2)next)[axis[0]-'X'] <= 0)
                 throw new InvalidDataException("世界空间画布的宽高必须为正数。");

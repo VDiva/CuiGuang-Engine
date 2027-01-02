@@ -65,6 +65,12 @@ internal static class WindowOutputChecks
         Check(high);
         cube.Position=new(.11f,0,0);
         Check(high);
+        var temporal = high with { TemporalUpscale=true,RenderScale=.85f };
+        Check(temporal);
+        cube.Position=new(.28f,.05f,0);
+        Check(temporal);
+        Check(temporal,129,83);
+        Check(temporal with { TemporalUpscale=false },129,83);
         look.TemporalAA=false;
         Check(high with { RenderScale=.5f });
         Check(high with { RenderScale=.5f },128,81); // Same internal size, different back buffer.

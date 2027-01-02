@@ -27,26 +27,58 @@ public static partial class Resources
         }
     }
 
-    sealed class Pending(Entry entry, Type expected)
+    // Keep queue ownership on the completion source. No closure is needed for
+    // a deferred initialization, and cancellation can unlink a single item.
+    abstract class Work() : TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        public LinkedListNode<Work>? Position;
+        public long Sequence;
+    }
+
+    sealed class Pending(Entry entry, Type expected) : Work
     {
         public readonly Entry Entry = entry;
         public readonly Type Expected = expected;
         // A synchronous request can join the I/O directly, even if Step has not
         // yet pumped the async request's script initialization.
         public readonly Lazy<Payload> Input = new(() => Payload.Decode(entry));
-        public readonly TaskCompletionSource<object?> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Initializing;
         public DataAsset? Provisional;
     }
 
     sealed class Catalog(AssetIndex index)
     {
+        sealed class Notification(Catalog owner, Action callback) : Work
+        {
+            public CancellationTokenRegistration Registration;
+            public void Cancel(CancellationToken token)
+            {
+                lock (owner.gate) owner.Unqueue(this);
+                TrySetCanceled(token);
+            }
+
+            public void Invoke()
+            {
+                try
+                {
+                    var token = Registration.Token;
+                    if (token.IsCancellationRequested) { TrySetCanceled(token); return; }
+                    callback();
+                    TrySetResult(null);
+                }
+                catch (Exception error) { TrySetException(error); }
+                finally { Registration.Unregister(); }
+            }
+        }
+
         sealed record Cached(object Value, long Bytes, LinkedListNode<Entry> Position);
         public readonly AssetIndex Index = index;
         readonly object gate = new();
         readonly Dictionary<Entry,Cached> cache = [];
         readonly LinkedList<Entry> recency = new();
         readonly Dictionary<Entry,Pending> pending = [];
-        readonly Queue<Action<bool>> callbacks = new();
+        readonly LinkedList<Work> callbacks = new();
+        long sequence;
         readonly SemaphoreSlim readers = new(4);
         long bytes, budget = long.MaxValue, epoch;
         int owner = Environment.CurrentManagedThreadId;
@@ -78,12 +110,30 @@ public static partial class Resources
                 Evict(recency.First.Value);
         }
 
+        // Queue mutations and pending request ownership share the same lock.
+        void Enqueue(Work item)
+        {
+            item.Sequence = ++sequence;
+            item.Position = callbacks.AddLast(item);
+        }
+
+        void Unqueue(Work item)
+        {
+            if (item.Position is not {} node) return;
+            callbacks.Remove(node);
+            item.Position = null;
+        }
+
         public bool Remove(Entry entry)
         {
             lock (gate)
             {
                 if (cache.ContainsKey(entry)) Evict(entry);
-                else if (pending.Remove(entry,out var request)) request.Done.TrySetCanceled();
+                else if (pending.Remove(entry,out var request))
+                {
+                    Unqueue(request);
+                    request.TrySetCanceled();
+                }
                 else return false;
                 Interlocked.Increment(ref version);
                 return true;
@@ -105,9 +155,18 @@ public static partial class Resources
             lock (gate)
             {
                 epoch++;
-                foreach (var request in pending.Values) request.Done.TrySetCanceled();
+                foreach (var request in pending.Values) request.TrySetCanceled();
                 pending.Clear();
-                while (callbacks.TryDequeue(out var callback)) callback(false);
+                while (callbacks.First is {} node)
+                {
+                    Unqueue(node.Value);
+                    if (node.Value is Notification item)
+                    {
+                        // Never wait on a cancellation callback while holding gate.
+                        item.Registration.Unregister();
+                        item.TrySetCanceled();
+                    }
+                }
                 if (scriptsOnly)
                 {
                     foreach (var entry in cache.Keys.Where(e => e.ScriptType != null).ToArray()) Evict(entry);
@@ -144,7 +203,7 @@ public static partial class Resources
             }
             if (!background) Decode(request,false);
             else if (start) _ = ReadWorker(request);
-            return new(request.Done.Task);
+            return new(request.Task);
         }
 
         async Task ReadWorker(Pending request)
@@ -152,7 +211,7 @@ public static partial class Resources
             await readers.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (!request.Done.Task.IsCompleted)
+                if (!request.Task.IsCompleted)
                     await Task.Run(() => Decode(request,true)).ConfigureAwait(false);
             }
             finally { readers.Release(); }
@@ -174,9 +233,13 @@ public static partial class Resources
                         if (!Active(request)) return;
                         if (background)
                         {
-                            callbacks.Enqueue(run => { if (run) Decode(request,false); });
+                            if (!request.Initializing) Enqueue(request);
                             return;
                         }
+                        // A synchronous join can win immediately before or
+                        // after the worker queued the initialization.
+                        request.Initializing = true;
+                        Unqueue(request);
                     }
                     value = Asset(this,entry,request.Expected,(JsonElement)value,request);
                 }
@@ -191,7 +254,7 @@ public static partial class Resources
                         cache.Add(entry,new(value,input.Bytes,recency.AddLast(entry)));
                         bytes += input.Bytes;
                     }
-                    request.Done.TrySetResult(value);
+                    request.TrySetResult(value);
                 }
             }
             catch (Exception error)
@@ -200,7 +263,7 @@ public static partial class Resources
                 {
                     if (!Active(request)) return;
                     pending.Remove(request.Entry);
-                    request.Done.TrySetException(error);
+                    request.TrySetException(error);
                 }
             }
         }
@@ -208,27 +271,26 @@ public static partial class Resources
         public Task Dispatch(long generation, Action callback, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (gate)
             {
                 if (Current != this || generation != epoch) throw new OperationCanceledException();
-                callbacks.Enqueue(run =>
-                {
-                    if (!run || token.IsCancellationRequested) { done.TrySetCanceled(); return; }
-                    try { callback(); done.TrySetResult(); }
-                    catch (Exception error) { done.TrySetException(error); }
-                });
+                var item = new Notification(this,callback);
+                Enqueue(item);
+                if (token.CanBeCanceled)
+                    item.Registration = token.UnsafeRegister(static (state,canceled) => ((Notification)state!).Cancel(canceled),item);
+                return item.Task;
             }
-            return done.Task.WaitAsync(token);
         }
 
         public void Pump()
         {
             int count;
+            long lastQueued;
             lock (gate)
             {
                 owner = Environment.CurrentManagedThreadId;
                 count = callbacks.Count;
+                lastQueued = sequence;
             }
             int limit=Volatile.Read(ref CallbackLimit);
             if (limit>0) count=Math.Min(count,limit);
@@ -240,10 +302,17 @@ public static partial class Resources
             // clear the cache, or end the session.
             while (count-- > 0)
             {
-                Action<bool>? callback;
+                Work item;
                 lock (gate)
-                    if (Current != this || !callbacks.TryDequeue(out callback)) return;
-                callback(true);
+                {
+                    // A callback removed during this pump must not let newly
+                    // enqueued work slip into the current frame's snapshot.
+                    if (Current != this || callbacks.First is not {} node || node.Value.Sequence > lastQueued) return;
+                    item = node.Value;
+                    Unqueue(item);
+                }
+                if (item is Pending request) Decode(request,false);
+                else ((Notification)item).Invoke();
                 long now=Stopwatch.GetTimestamp();
                 LongestCallbackMs=Math.Max(LongestCallbackMs,Stopwatch.GetElapsedTime(last,now).TotalMilliseconds);
                 if (ms>0 && Stopwatch.GetElapsedTime(start,now).TotalMilliseconds>=ms) break;

@@ -58,11 +58,13 @@ public sealed partial class Renderer
     // indices are private to this view. Never keep GPU resources in an entity column.
     sealed class RenderWorld
     {
-        enum Role : byte { Ignore, Renderer, Animator, Lod, Extra, Post, Quality, Capture, Display }
+        enum Role : byte { Ignore, Renderer, Animator, Lod, Extra, Post, Quality, Capture, Display, Hud, Video }
 
         // Filled during the one pass that must already check mutable public component
         // lists. View-specific features visit only owners that can contribute.
         public readonly List<GameObject> PostOwners = [], QualityOwners = [], CaptureOwners = [], DisplayOwners = [];
+        public readonly List<(GameObject Owner,HudComponent Hud)> HudItems = [];
+        public readonly List<(GameObject Owner,Component Clip)> VideoItems = [];
 
         struct Source
         {
@@ -107,6 +109,8 @@ public sealed partial class Renderer
             LocalFogVolumeComponent or LensFlareComponent or SkyAtmosphereComponent => Role.Quality,
             SceneCaptureComponent => Role.Capture,
             CaptureDisplayComponent => Role.Display,
+            HudComponent => Role.Hud,
+            VideoPlayerComponent or Stage2DComponent => Role.Video,
             RadianceComponent or LocalLightComponent or LightComponent or LightVolumeComponent or RopeComponent or Graphic2DComponent or VisualComponent => Role.Extra,
             _ => Role.Ignore
         };
@@ -123,6 +127,8 @@ public sealed partial class Renderer
             QualityOwners.Clear();
             CaptureOwners.Clear();
             DisplayOwners.Clear();
+            HudItems.Clear();
+            VideoItems.Clear();
             int componentIndex = 0, extra = 0, index = 0;
             foreach (var owner in CollectionsMarshal.AsSpan(scene.Objects))
             {
@@ -166,6 +172,12 @@ public sealed partial class Renderer
                             break;
                         case Role.Display:
                             if ((added & 8) == 0) { DisplayOwners.Add(owner); added |= 8; }
+                            break;
+                        case Role.Hud:
+                            HudItems.Add((owner,(HudComponent)component));
+                            break;
+                        case Role.Video:
+                            VideoItems.Add((owner,component));
                             break;
                         case Role.Renderer:
                             entity.DrawMesh &= component.Enabled;

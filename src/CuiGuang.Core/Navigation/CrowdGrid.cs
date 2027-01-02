@@ -30,7 +30,10 @@ internal sealed class CrowdGrid
     // scenes or members moving outside the rectangle within this step.
     Member?[] heads = [];
     int left, back, width, depth;
-    readonly List<Member> moved = [];
+    // Single movers are common. Chain pending entries by slot to avoid a
+    // reference-list append and clear on every query. -1 ends the chain.
+    const int Clean = -2;
+    int moved = -1;
     readonly List<int> candidates = [];
     readonly List<Vector3> neighbors = [];
     int count, version, sceneCount;
@@ -39,20 +42,20 @@ internal sealed class CrowdGrid
     int builds;
     public bool Ready { get; private set; }
 
-    internal sealed class Member(int index, List<Member> changes)
+    internal sealed class Member(int index, CrowdGrid grid)
     {
         public readonly int Index = index;
         public GameObject Owner = null!;
         public (int X, int Z) Cell;
         public Vector3 Position;
         public Member? Next, Previous;
-        public bool Dirty;
+        public int NextMoved = Clean;
 
         public void Moved()
         {
-            if (Dirty) return;
-            Dirty = true;
-            changes.Add(this);
+            if (NextMoved != Clean) return;
+            NextMoved = grid.moved;
+            grid.moved = Index;
         }
     }
 
@@ -64,9 +67,9 @@ internal sealed class CrowdGrid
             if (member.Owner.CrowdMember == member) member.Owner.CrowdMember = null;
             member.Owner = null!;
             member.Next = member.Previous = null;
-            member.Dirty = false;
+            member.NextMoved = Clean;
         }
-        moved.Clear();
+        moved = -1;
         cells.Clear();
         if (width != 0) Array.Clear(heads, 0, width * depth);
         width = depth = 0;
@@ -86,15 +89,26 @@ internal sealed class CrowdGrid
         version = scene.StructureVersion;
         sceneCount = scene.Objects.Count;
         hierarchy = GameObject.HierarchyStateVersion;
+        bool mayHaveColliders = false;
         foreach (var obj in scene.Objects)
         {
-            if (obj.Components.Count == 1
-                ? obj.Components[0] is not NavAgentComponent { Enabled: true }
-                : obj.Get<NavAgentComponent>() == null) continue;
+            var components = obj.Components;
+            if (components.Count == 1)
+            {
+                var component = components[0];
+                mayHaveColliders |= component is ColliderComponent;
+                if (component is not NavAgentComponent { Enabled: true }) continue;
+            }
+            else
+            {
+                mayHaveColliders |= components.Count != 0;
+                if (obj.Get<NavAgentComponent>() == null) continue;
+            }
             if (!obj.ActiveInHierarchy) continue;
-            if (slots.Count == count) slots.Add(new Member(count, moved));
+            if (slots.Count == count) slots.Add(new Member(count, this));
             slots[count++].Owner = obj;
         }
+        if (!mayHaveColliders) scene.NoCrowdObstacles();
         Ready = true;
         builds++;
         indexed = count >= GridThreshold;
@@ -127,6 +141,16 @@ internal sealed class CrowdGrid
             width = maxX - minX + 3;
             depth = maxZ - minZ + 3;
             if (heads.Length < area) heads = new Member?[System.Numerics.BitOperations.RoundUpToPowerOf2((uint)area)];
+            // Bounds were determined from these exact cells.
+            for (int i = 0; i < count; i++)
+            {
+                var member = slots[i];
+                ref var head = ref heads[(member.Cell.Z - back) * width + member.Cell.X - left];
+                if (head != null) head.Previous = member;
+                member.Next = head;
+                head = member;
+            }
+            return;
         }
         for (int i = 0; i < count; i++)
         {
@@ -170,9 +194,11 @@ internal sealed class CrowdGrid
 
     void Refresh()
     {
-        foreach (var member in moved)
+        while (moved >= 0)
         {
-            member.Dirty = false;
+            var member = slots[moved];
+            moved = member.NextMoved;
+            member.NextMoved = Clean;
             // Update even on motion inside one cell. Earlier agents and
             // moving parents must be visible to later queries in this tick.
             member.Position = member.Owner.WorldPosition;
@@ -183,7 +209,7 @@ internal sealed class CrowdGrid
             if (member.Next != null) member.Next.Previous = member.Previous;
             Insert(member, cell);
         }
-        moved.Clear();
+        moved = -1;
     }
 
     // A newly spawned group makes hundreds of calls before the runtime
@@ -206,7 +232,7 @@ internal sealed class CrowdGrid
         }
 
         if (!Ready) Build(scene);
-        if (indexed && moved.Count != 0) Refresh();
+        if (indexed && moved >= 0) Refresh();
         // Keep one snapshot for all waypoints consumed by AdvanceTo. Bound the
         // search by this agent's actual step budget, not an assumed crowd speed.
         double reach = 2.0 * Math.Max(0, radius) + travel;
@@ -232,6 +258,11 @@ internal sealed class CrowdGrid
             if (candidates.Count < count / 2)
             {
                 if (candidates.Count == 0) return neighbors;
+                if (candidates.Count == 1)
+                {
+                    neighbors.Add(slots[candidates[0]].Position);
+                    return neighbors;
+                }
                 if (candidates.Count == 2)
                 {
                     int a = candidates[0], b = candidates[1];
@@ -239,7 +270,7 @@ internal sealed class CrowdGrid
                     neighbors.Add(slots[Math.Max(a, b)].Position);
                     return neighbors;
                 }
-                if (candidates.Count > 1) candidates.Sort();
+                candidates.Sort();
                 foreach (int index in candidates) neighbors.Add(slots[index].Position);
                 return neighbors;
             }

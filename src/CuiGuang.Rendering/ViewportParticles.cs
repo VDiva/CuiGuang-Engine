@@ -225,7 +225,7 @@ public sealed partial class Renderer
                 particleBackground ??= Own(new ParticleBackground());
                 _context.PSSetShaderResource(5, particleBackground.Copy(this, target));
             }
-            _context.OMSetRenderTargets(view);
+            BindParticleColor(view,linear);
             if(ParticleOverdraw)_context.ClearRenderTargetView(view,new(0,0,0,1));
             _context.RSSetViewport(0, 0, _width, _height);
             _context.RSSetState(_doubleSided);

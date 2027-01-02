@@ -12,7 +12,7 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
     static readonly IReadOnlyList<string> Profiles = [".cgvolume"], Luts = [".cube"], Stages = [".cg2d"], Rigs = [".cgrig2d"];
     static readonly HashSet<string> AliasExtensions = new([.. Textures, .. Stages, .. Rigs],StringComparer.OrdinalIgnoreCase);
     static readonly HashSet<string> PickerExtensions = new(
-        [.. AliasExtensions, .. Profiles, .. Luts, .. RuntimeAssets.AudioExtensions, .. RuntimeAssets.VideoExtensions],
+        [.. AliasExtensions, .. Profiles, .. Luts, ".ies", .. RuntimeAssets.AudioExtensions, .. RuntimeAssets.VideoExtensions],
         StringComparer.OrdinalIgnoreCase);
 
     internal static bool AliasTarget(string path) =>
@@ -26,11 +26,14 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
         (AudioSourceComponent, "File") => new(name, "音频剪辑", "AudioClip", RuntimeAssets.AudioExtensions),
         (VideoPlayerComponent, "File") => new(name, "视频剪辑", "VideoClip", RuntimeAssets.VideoExtensions),
         (SpotLightComponent or LightComponent, "CookiePath") => new(name, "灯光投影贴图", "Texture", Textures),
+        (LocalLightComponent, "IesPath") => new(name, "IES 配光文件", "LightProfile", [".ies"]),
         (Graphic2DComponent, "Texture") => new(name, "图集", "Texture", Textures),
         (VisualComponent, "Texture") => new(name, "贴图", "Texture", Textures),
         (Graphic2DComponent or VisualComponent, "NormalTexture") => new(name, "法线贴图", "Texture", Textures),
         (VisualComponent or LayeredMaterialComponent, "HeightMap") => new(name, "高度图", "Texture", Textures),
         (LayeredMaterialComponent, "DetailNormalMap") => new(name, "细节法线贴图", "Texture", Textures),
+        (LayeredMaterialComponent, "CoatNormalMap") => new(name, "清漆法线贴图", "Texture", Textures),
+        (LayeredMaterialComponent, "CoatMaskMap") => new(name, "清漆磨损蒙版", "Texture", Textures),
         (ReflectionProbeComponent, "PanoramaPath") => new(name, "全景贴图", "Panorama", Textures),
         (PostProcessVolumeComponent, "ProfilePath") => new(name, "后处理配置", "VolumeProfile", Profiles),
         (PostProcessVolumeComponent, "LutPath") => new(name, "调色 LUT", "ColorLut", Luts),
@@ -47,7 +50,7 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
     {
         string path = value.Replace('\\','/');
         if (path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)) return path;
-        if (Kind is "VolumeProfile" or "ColorLut") return "Assets/" + path;
+        if (Kind is "VolumeProfile" or "ColorLut" or "LightProfile") return "Assets/" + path;
         bool isId = Guid.TryParse(path, out var guid);
         try
         {
@@ -138,6 +141,7 @@ internal readonly record struct SceneAssetField(string Name, string Caption, str
                 else owner.AssetLinks[extension] = id;
             };
         }
+        if (!clear && Kind=="LightProfile") _=IesDistribution.Load(root!,path);
         if (!clear && Kind is "Texture" or "Panorama")
         {
             using var input = RuntimeAssets.OpenStream(root!,path);
@@ -156,8 +160,52 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         return other == null ? null : $"「{other.Name}」已有天气控制器。请先关闭或移除它。";
     }
 
+    public static string? AirConflict(Scene scene, AirFlowComponent volume)
+    {
+        var other = scene.Objects.FirstOrDefault(o => o.Get<AirFlowComponent>() is { } current && current != volume);
+        return other == null ? null : $"「{other.Name}」已有三维气流域。请先关闭或移除它。";
+    }
+
+    public static SceneComponentField? DescribeWidget(string name) => name switch
+    {
+        "RenderTexture" => new("渲染纹理", "填写视频播放器的「目标渲染纹理」名称，区分大小写。没有视频帧时显示上方的图像。"),
+        "PreserveAspect" => new("保持比例"),
+        _ => null
+    };
+
     public static SceneComponentField? Describe(Component component, string name) => (component, name) switch
     {
+        (LocalLightComponent,"IntensityUnit") => new("光强单位","流明按发光立体角换算。配光和遮扉会额外衰减出光。"),
+        (LocalLightComponent,"TemperatureKelvin") => new("灯光色温 (K)","0 关闭，其余按 1667 至 25000 K 计算，并与灯光颜色相乘。", Range:(0,25000)),
+        (LocalLightComponent,"SourceRadius") => new("灯泡半径 (m)","点光和聚光灯的反射和半影宽度。矩形灯使用面光源实际尺寸。", Range:(0,100)),
+        (LocalLightComponent,"ShadowPriority") => new("阴影优先级","优先分配给数值较高的灯。点光占六面，聚光和矩形灯占一面。", Range:(-100,100)),
+        (LocalLightComponent,"LightGroup") => new("灯组"),
+        (MeshRendererComponent or LocalLightComponent or LightComponent,"LightingChannels") =>
+            new("局部灯光通道","将 1、2、4 相加可选择多个通道。灯与物体至少共享一个通道才会产生直接照明。",Range:(0,7)),
+        (LocalLightComponent or LightComponent,"AffectTranslucent") => new("照亮透明材质"),
+        (LocalLightComponent or LightComponent,"VolumetricScattering") =>
+            new("体积雾散射强度","设为 0 可关闭这盏灯的雾散射。",Range:(0,32)),
+        (LocalLightComponent or LightComponent,"CastVolumetricShadow") =>
+            new("雾中投影","需同时打开投射阴影，并分配到局部阴影贴图。"),
+        (SpotLightComponent or LightComponent,"CookieRotationSpeed") => new("投影转速 (°/秒)",Range:(-3600,3600)),
+        (SpotLightComponent or LightComponent,"CookieScale") => new("投影缩放",Range:(.01f,64)),
+        (LightVolumeComponent,"DynamicRaysPerFrame") =>
+            new("动态探针每帧射线数","0 使用烘焙结果。开启后分帧采样刚体几何，多个探针共享视图预算。",Range:(0,2048)),
+        (LightVolumeComponent,"DynamicRange") => new("动态采样距离 (m)",Range:(.1f,1000)),
+        (LayeredMaterialComponent,"CoatNormalStrength") => new("清漆法线强度",Range:(0,8)),
+        (LayeredMaterialComponent,"CoatMaskStrength") => new("磨损蒙版强度","取线性红色通道，白色保留清漆，黑色露出底材。",Range:(0,1)),
+        (LocalLightComponent,"BakeMode") => new("烘焙参与","固定灯只烘焙间接光，可移动灯排除在烘焙之外。"),
+        (MeshRendererComponent,"BakeMode") => new("烘焙参与","固定物体参与遮挡和反射但不接收光照贴图，可移动物体不参与烘焙。"),
+        (RectLightComponent,"BarnDoorAngle") => new("遮扉半角 (°)","设为 0 关闭遮扉。",Range:(0,89)),
+        (RectLightComponent,"BarnDoorLength") => new("遮扉长度 (m)","越长，四周漏出的光越少。设为 0 关闭。",Range:(0,100)),
+        (LightProbeVolumeComponent,"VisibilityBias") => new("遮挡过渡 (m)","设为正数再烘焙，用六个方向的遮挡距离减少穿墙漏光。0 关闭。",Range:(0,2)),
+        (VideoPlayerComponent, "TargetTexture") => new("目标渲染纹理", "留空时直接显示在游戏画面上。填写名称后，在原始图像的「渲染纹理」或渲染纹理显示的「纹理通道名称」中填入同名值，区分大小写。"),
+        (VideoPlayerComponent, "MaxTextureSize") => new("纹理最长边（像素）", "0 保留原分辨率。小屏幕可设为 960 或 1280，等比缩小视频输出，减少帧缓冲和上传开销。下次播放生效。"),
+        (VideoPlayerComponent, "X") => new("左边距 %"),
+        (VideoPlayerComponent, "Y") => new("上边距 %"),
+        (VideoPlayerComponent, "WidthPercent") => new("宽度 %"),
+        (VideoPlayerComponent, "HeightPercent") => new("高度 %"),
+        (CaptureDisplayComponent, "Channel") => new("纹理通道名称", "填写场景捕获的通道名称或视频播放器的「目标渲染纹理」名称，区分大小写。"),
         (LayeredMaterialComponent, "Backlight") => new("背光透射率", "与散射颜色、厚度和吸收系数共同决定薄材质透光量。", Range: (0f, 1f)),
         (LayeredMaterialComponent, "RainFilm") => new("玻璃雨膜", "混合材质的厚度大于零时，雨滴沿纹理 V 轴正方向汇流。", Range: (0f, 1f)),
         (FabricComponent, "MeshIndex") => new("网格槽"),
@@ -170,12 +218,47 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         (FabricComponent, "BendStiffness") => new("弯曲刚度", Range: (0f, 1f)),
         (FabricComponent, "Iterations") => new("每步迭代次数"),
         (FabricComponent, "Collision") => new("场景碰撞"),
+        (FabricComponent, "SweepBoxes") => new("薄板连续碰撞", "检测控制点在子步内是否穿过盒形碰撞体。适合薄玻璃和窗框。"),
         (FabricComponent, "SelfCollision") => new("自碰撞"),
         (FabricComponent, "Thickness") => new("碰撞厚度 (m)", Range: (0.001f, 1f)),
         (FabricComponent, "Columns") => new("控制网格列数"),
         (FabricComponent, "Rows") => new("控制网格行数"),
         (FabricComponent, "PinTop") => new("固定顶边"),
         (FabricComponent, "ShearStiffness") => new("剪切刚度", Range: (0f, 1f)),
+        (ClothComponent, "AerodynamicResponse") => new("迎风面压力", "0 沿用原有风阻，1 按三角形朝向和相对风速计算双面风压。", Range: (0f, 1f)),
+        (ClothComponent, "TangentialDrag") => new("沿面风阻", "气流平行布面时的拖曳比例。", Range: (0f, 1f)),
+        (ClothComponent, "DihedralStiffness") => new("折角刚度", "恢复相邻三角形之间的初始折角。薄纱可以从 0.05 开始。", Range: (0f, 1f)),
+        (WindZoneComponent, "Crosswind") => new("侧向阵风", "相对平均风速的横向和垂直扰动幅度。", Range: (0f, 2f)),
+        (WindZoneComponent, "Opening") => new("风口开度", "0 表示关闭，1 表示完全打开。关闭后域内已有气流会逐渐消散。", Range: (0f, 1f)),
+        (WindZoneComponent, "AirOnly") => new("仅向气流域送风", "开启后只驱动三维气流域，域外物体不再直接受此风场影响。"),
+        (CineCameraComponent, "SensorHeight") => new("感光面高度 (mm)", Range: (1f, 100f)),
+        (CineCameraComponent, "FocalLength") => new("镜头焦距 (mm)", Range: (1f, 2000f)),
+        (CineCameraComponent, "FStop") => new("光圈 f 值", Range: (0.5f, 64f)),
+        (CineCameraComponent, "FocusDistance") => new("对焦距离 (m)", Range: (0.05f, 10000f)),
+        (CineCameraComponent, "FocusTarget") => new("跟焦对象", "填写唯一对象名，找不到、重名或目标位于镜头后方时用对焦距离。"),
+        (CineCameraComponent, "FocusOffset") => new("焦点偏移 (m)", Range: (-1000f, 1000f)),
+        (CineCameraComponent, "FocusResponse") => new("跟焦响应", Range: (0f, 100f)),
+        (CineCameraComponent, "Iso") => new("ISO 感光度", Range: (6f, 204800f)),
+        (CineCameraComponent, "ShutterDenominator") => new("快门速度 (1/s)", Range: (0.01f, 8000f)),
+        (CineCameraComponent, "ManualExposure") => new("使用手动曝光", "开启后使用光圈、快门和 ISO，以 EV 8 为基准并关闭自动测光。"),
+        (CineCameraComponent, "ExposureCompensation") => new("镜头补偿 (EV)", Range: (-12f, 12f)),
+        (CineCameraComponent, "ShowFocusPlane") => new("预览焦平面", "使用场景相机查看。绿色为清晰区域，蓝色为近景，橙色为远景。"),
+        (WeatherDirectorComponent, "Storm") => new("天气强度", Range: (0f, 1f)),
+        (WeatherDirectorComponent, "GustStrength") => new("周期波动", Range: (0f, 1f)),
+        (WeatherDirectorComponent, "CycleSeconds") => new("天气周期 (s)", Range: (0f, 600f)),
+        (WeatherDirectorComponent, "Rain") => new("玻璃雨膜倍率", Range: (0f, 2f)),
+        (WeatherDirectorComponent, "SurfaceWetness") => new("材质湿润倍率", Range: (0f, 2f)),
+        (WeatherDirectorComponent, "FogScale") => new("雾密度倍率", Range: (0f, 4f)),
+        (WeatherDirectorComponent, "WindScale") => new("三维气流倍率", Range: (0f, 4f)),
+        (WeatherDirectorComponent, "SkyDimming") => new("天空和主光衰减", Range: (0f, 1f)),
+        (WeatherDirectorComponent, "FollowClimate") => new("跟随气候组件", "使用活动场景的气候浓度。场景采用首个激活的天气联动组件。"),
+        (AirFlowComponent, "Size") => new("气流域尺寸 (m)", "以对象位置为中心，沿世界坐标轴设置各边长度，每边 2 到 250 米。"),
+        (AirFlowComponent, "Dissipation") => new("风速衰减", "数值越高，风口关闭后空气越快静止。", Range: (0f, 12f)),
+        (AirFlowComponent, "Vorticity") => new("涡量增强", "补偿网格计算中损失的涡旋，0 表示关闭增强。", Range: (0f, 8f)),
+        (AirFlowComponent, "FabricFeedback") => new("布料反馈", "调整布料运动对气流的反作用。设为 0 时只保留风对布料的作用。", Range: (0f, 4f)),
+        (AirFlowComponent, "Drive") => new("风场驱动力", "数值越高，风口附近的空气越快达到风场设定的速度。", Range: (0f, 32f)),
+        (AirFlowComponent, "PressureIterations") => new("压力迭代次数", "较高的迭代次数能减少气流压缩，同时增加显卡开销。", Range: (2f, 20f)),
+        (AirFlowComponent, "Collide") => new("障碍物阻风", "让盒形和球形碰撞体阻挡并改变域内气流。"),
         (FabricComponent, "PinStart") => new("固定起点"),
         (FabricComponent, "PinEnd") => new("固定终点"),
         (FabricComponent, "StartAnchor") => new("起点对象名"),
@@ -203,10 +286,13 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
         (RadianceComponent, "Range") => new("照亮范围 (m)", Range: (0f, 100f)),
         (RadianceComponent, "BounceStrength") => new("漫反射强度", Range: (0f, 4f)),
         (RadianceComponent, "BounceSamples") => new("反弹采样数", "每盏灯最多 12 条，设为 0 关闭。"),
+        (RadianceComponent, "ClipBounce") => new("限制反弹范围","沿命中面法线加测一条遮挡射线，减少隔墙漏光。"),
+        (EnvironmentComponent,"BounceRayBudget") => new("间接光射线预算","为全场景局部灯具分配射线。0 使用原有的每灯采样限制。",Range:(0,768)),
         (RadianceComponent, "BounceRadius") => new("反弹照明半径 (m)", Range: (0.05f, 40f)),
         (LocalFogVolumeComponent, "LocalLightScattering") => new("局部光散射", Range: (0f, 8f)),
         (LocalFogVolumeComponent, "Anisotropy") => new("散射方向", Range: (-.8f, .8f)),
         (LocalFogVolumeComponent, "FineLighting") => new("精细光照网格"),
+        (LocalFogVolumeComponent, "LightingHistory") => new("雾光历史权重","对缓慢飘移的体积雾按风速重投影。需启用局部光散射，三维烟雾单独模拟。",Range:(0f,.92f)),
         (LocalFogVolumeComponent, "RaySamples") => new("体积光采样（0 自动）", Range: (0f, 32f)),
         (LocalFogVolumeComponent, "SimulateSmoke") => new("模拟三维烟雾"),
         (LocalFogVolumeComponent, "Wind") => new("额外风速 (m/s)"),
@@ -238,7 +324,12 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
                 "AutoExposure" => new("自动曝光"),
                 "MinExposure" => new("最低曝光 EV"),
                 "MaxExposure" => new("最高曝光 EV"),
-                "AdaptationSpeed" => new("适应速度"),
+                "AdaptationSpeed" => new("提亮速度", "走进暗室后提高曝光的速度。", Range: (.01f,20f)),
+                "AdaptationDownSpeed" => new("压暗速度", "走向亮窗后降低曝光的速度。设为 0 时沿用提亮速度。", Range: (0f,20f)),
+                "ExposureLowPercent" => new("测光下百分位", "忽略比此百分位更暗的区域。", Range: (0f,99f)),
+                "ExposureHighPercent" => new("测光上百分位", "忽略比此百分位更亮的区域。", Range: (1f,100f)),
+                "MeterCenterWeight" => new("中央测光权重", "提高画面中央在自动测光时的权重。", Range: (0f,1f)),
+                "LocalExposure" => new("局部曝光", "在色调映射之前压低亮区、提亮暗区。0 表示关闭。", Range: (0f,1f)),
                 "Saturation" => new("饱和度"),
                 "Contrast" => new("对比度"),
                 "Temperature" => new("色温偏移"),
@@ -480,6 +571,8 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
 
     public static string Option(string value) => value switch
     {
+        "Legacy" => "原有强度", "Candela" => "坎德拉 (cd)", "Lumen" => "流明 (lm)",
+        "Auto" => "自动", "Static" => "静态", "Stationary" => "固定", "Movable" => "可移动",
         nameof(SkyWeather.Clear) => "晴朗", nameof(SkyWeather.Rain) => "降雨", nameof(SkyWeather.Snow) => "飘雪",
         nameof(SkyWeather.Thunderstorm) => "雷雨", nameof(SkyWeather.Fog) => "雾天",
         "Box" => "矩形", "Circle" => "圆形", "Sphere" => "球体", "Capsule" => "胶囊",
@@ -490,6 +583,16 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
 
     public static object Validate(Component component, System.Reflection.PropertyInfo property, object value)
     {
+        if (component is LocalLightComponent or LightProbeVolumeComponent &&
+            Describe(component,property.Name)?.Range is { } lampRange)
+        {
+            if (value is float scalar)
+            {
+                if (!float.IsFinite(scalar)) throw new InvalidDataException("灯具参数必须是有限数值。");
+                return Math.Clamp(scalar,lampRange.Min,lampRange.Max);
+            }
+            if (value is int number) return Math.Clamp(number,(int)lampRange.Min,(int)lampRange.Max);
+        }
         if (component is UiControllerComponent { Kind:UiControllerKind.GridLayoutGroup })
         {
             if (property.Name is "Columns" or "Rows" && value is < 0)
@@ -510,6 +613,22 @@ internal readonly record struct SceneComponentField(string Caption, string? Hint
             if (Describe(component, property.Name)?.Range is { } range) return Math.Clamp(amount,range.Min,range.Max);
             if (property.Name == nameof(ClimateComponent.DaySeconds) && amount < 0)
                 throw new InvalidDataException("一天时长不能为负。");
+        }
+        if (component is AirFlowComponent or WindZoneComponent)
+        {
+            if (component is AirFlowComponent && value is System.Numerics.Vector3 extent)
+            {
+                if (!float.IsFinite(extent.LengthSquared()))
+                    throw new InvalidDataException("气流域尺寸必须是有限数值。");
+                return System.Numerics.Vector3.Clamp(extent,new(2f),new(250f));
+            }
+            if (value is float scalar && !float.IsFinite(scalar))
+                throw new InvalidDataException("气流参数必须是有限数值。");
+            if (Describe(component,property.Name)?.Range is { } limits)
+            {
+                if (value is float f) return Math.Clamp(f,limits.Min,limits.Max);
+                if (value is int n) return Math.Clamp(n,(int)limits.Min,(int)limits.Max);
+            }
         }
         if (component is WindZoneComponent && property.Name=="Radius" && value is 0f) return value;
         if (property.Name is "Width" or "Height" or "TileSize" or "Radius" or "CostMultiplier" or "Mass"

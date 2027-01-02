@@ -79,6 +79,11 @@ void Curtain()
     Require(other.ParticleCount==0 && copy.Objects[0].Meshes[0]==source,"no live state in clones");
     other.ControlPoints[0]=V.Zero;
     Require(cloth.ControlPoints[0]!=V.Zero,"independent control points");
+    cloth.AerodynamicResponse=.8f;
+    cloth.TangentialDrag=.21f;
+    cloth.DihedralStiffness=.05f;
+    cloth.SweepBoxes=true;
+    wind.Get<WindZoneComponent>()!.Crosswind=.39f;
     foreach(bool binary in new[]{true,false})
     {
         using var stream=new MemoryStream();
@@ -88,6 +93,9 @@ void Curtain()
         var loadedCurtain=loaded.Objects[0];
         Require(loadedCurtain.Meshes[0].Vertices.SequenceEqual(source.Vertices),"rest geometry serialization");
         Require(loadedCurtain.Get<ClothComponent>()!.ControlPoints.SequenceEqual(cloth.ControlPoints),"grid serialization");
+        Require(loadedCurtain.Get<ClothComponent>() is
+            {AerodynamicResponse:.8f,TangentialDrag:.21f,DihedralStiffness:.05f,SweepBoxes:true}
+            && loaded.Objects[1].Get<WindZoneComponent>()?.Crosswind==.39f,"drape and gust settings round trip");
         loaded.Update(1f/60);
         Require(loadedCurtain.Meshes[0].IsDeformed,"loaded scene automatic update");
     }
@@ -146,6 +154,25 @@ void Cable()
 
 void Obstacles()
 {
+    float CrossPane(bool sweep)
+    {
+        var scene=new Scene();
+        var owner=new GameObject("sheer");
+        owner.Meshes.Add(Plane(3,3));
+        var sheet=owner.Add(new ClothComponent
+        {
+            PinTop=false,Gravity=0,WindInfluence=16,Damping=0,Thickness=.005f,SweepBoxes=sweep
+        });
+        scene.AddObject(owner);
+        Wind(scene,30);
+        var window=new GameObject("pane"){Position=new(.5f,.5f,.10f),Rotation=new(0,7,0)};
+        window.Add(new ColliderComponent{Shape=CollisionShape.Box,Size=new(3,3,.02f)});
+        scene.AddObject(window);
+        FabricSimulation.Step(scene,1/120f);
+        return sheet.GetWorldPoint(4).Z;
+    }
+    Require(CrossPane(false)>.2f && CrossPane(true) is >.05f and <.1f,"high-speed oriented pane sweep");
+    Console.WriteLine("PASS fast cloth crossing thin rotated pane");
     foreach(var shape in new[]{CollisionShape.Box,CollisionShape.Sphere,CollisionShape.Capsule})
     {
         var scene=new Scene();
@@ -216,6 +243,41 @@ void Streaming()
     Console.WriteLine($"PASS delayed frame read and 2703-vertex cloth update ({bytes} B/step)");
 }
 
+void AirPressure()
+{
+    V Drift(float yaw,int columns,float skin,bool flip=false)
+    {
+        var scene=new Scene();
+        var owner=new GameObject("gauze");
+        var plane=Plane(columns,4);
+        if (flip) Array.Reverse(plane.Indices);
+        owner.Meshes.Add(plane);
+        var cloth=owner.Add(new ClothComponent
+        {
+            PinTop=false,Gravity=0,AerodynamicResponse=1,TangentialDrag=skin,DihedralStiffness=.05f
+        });
+        scene.AddObject(owner);
+        Wind(scene,3).Rotation=new(0,yaw,0);
+        Simulate(scene,18);
+        Require(cloth.SimulationError==null,"pressure mesh binding");
+        return cloth.GetWorldPoint(0)-V.UnitY;
+    }
+    var front=Drift(-90,3,0);
+    Require(front.Z>.1f && Near(front,-Drift(90,3,0),.001f),"two-sided pressure");
+    Require(Near(front,Drift(-90,3,0,true),.001f) && Near(front,Drift(-90,8,0),.001f),"winding and resolution");
+    Require(Drift(0,3,0).Length()<.0001f && Drift(0,3,.25f).X>.01f,"grazing drag");
+    var world=new Scene();
+    var zone=Wind(world,2).Get<WindZoneComponent>()!;
+    zone.Crosswind=.68f;
+    zone.Radius=2;
+    V sample=WindField.Sample(world,V.Zero,.45f);
+    Require(sample==WindField.Sample(world,V.Zero,.45f) && MathF.Abs(sample.X)+MathF.Abs(sample.Y)>.01f &&
+            WindField.Sample(world,V.UnitX*3,.45f)==V.Zero,"localized crosswind");
+    Console.WriteLine("PASS two-sided pressure, resolution, winding, skin drag and local gusts");
+}
+
+AirPressure();
+HingeChecks.Run();
 Curtain();
 WeldedSheet();
 Cable();

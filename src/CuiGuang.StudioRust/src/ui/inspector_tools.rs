@@ -149,7 +149,7 @@ pub(super) fn relevant(component: &str, fields: &[document::Property], name: &st
         ("CanvasComponent","ScaleFactor") => !is("ScaleMode","1"),
         ("CanvasComponent","MatchWidthOrHeight") => !is("ScaleMode","0") && !matches!(value("ScreenMatchMode"),Some("1"|"2")),
         ("PostProcessVolumeComponent","Size"|"BlendDistance") => !is("IsGlobal","true"),
-        ("PostProcessVolumeComponent","MinExposure"|"MaxExposure"|"AdaptationSpeed") => !is("AutoExposure","false"),
+        ("PostProcessVolumeComponent","MinExposure"|"MaxExposure"|"AdaptationSpeed"|"AdaptationDownSpeed"|"ExposureLowPercent"|"ExposureHighPercent"|"MeterCenterWeight") => !is("AutoExposure","false"),
         _ => true,
     }
 }

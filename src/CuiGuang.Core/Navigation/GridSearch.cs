@@ -35,7 +35,7 @@ public sealed partial class NavAgentComponent
     // No live object or published route is retained by the search.
     internal sealed class GridSearch
     {
-        readonly List<Block> obstacles = [], wide = [];
+        readonly List<Block> obstacles = [], wide = [], nearby = [];
         List<Block>? startRegion;
         readonly Dictionary<int, List<Block>> bands = [];
         readonly Stack<List<Block>> reusableRows = [];
@@ -123,6 +123,30 @@ public sealed partial class NavAgentComponent
                             if (block.Cuts(a, b)) return false;
             }
             return true;
+        }
+
+        // All eight steps and their two corner tests stay inside this 3x3
+        // neighborhood. Filter once per expansion, keeping the original exact
+        // segment test for anything that can touch it, including thin walls.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        void GatherNearby(Vector3 low, Vector3 high)
+        {
+            nearby.Clear();
+            Filter(bands.Count == 0 ? obstacles : wide, low, high);
+            if (bands.Count == 0) return;
+            int last = Band(high.Z);
+            for (int row = Band(low.Z); row <= last; row++)
+                if (bands.TryGetValue(row, out var blocks)) Filter(blocks, low, high);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void Filter(List<Block> blocks, Vector3 low, Vector3 high)
+        {
+            foreach (ref readonly var b in CollectionsMarshal.AsSpan(blocks))
+            {
+                if (high.X <= b.Left || low.X >= b.Right || high.Z <= b.Back || low.Z >= b.Front) continue;
+                nearby.Add(b);
+            }
         }
 
         // One slot replaces separate cost, predecessor and closed dictionaries.
@@ -356,12 +380,21 @@ public sealed partial class NavAgentComponent
 
                 // The full 3x3 neighborhood can often be rejected with one
                 // bounds check before testing its diagonal and corner segments.
-                bool nearObstacle = true;
+                var close = obstacles;
+                var lower = Pos(node.X - 1, node.Z - 1);
+                var upper = Pos(node.X + 1, node.Z + 1);
+                bool nearObstacle;
                 if (obstacles.Count == 1)
                 {
                     var block = obstacles[0];
-                    nearObstacle = start.Z + (node.Z + 1) * cell > block.Back && start.Z + (node.Z - 1) * cell < block.Front &&
-                                   start.X + (node.X + 1) * cell > block.Left && start.X + (node.X - 1) * cell < block.Right;
+                    nearObstacle = upper.Z > block.Back && lower.Z < block.Front &&
+                                   upper.X > block.Left && lower.X < block.Right;
+                }
+                else
+                {
+                    GatherNearby(lower, upper);
+                    close = nearby;
+                    nearObstacle = close.Count != 0;
                 }
                 foreach (var (dx, dz, stepCost) in Offsets)
                 {
@@ -373,8 +406,17 @@ public sealed partial class NavAgentComponent
                     var point = Pos(x, z);
                     if (nearObstacle)
                     {
-                        if (!Clear(here, point)) continue;
-                        if (dx != 0 && dz != 0 && (!Clear(here, Pos(x, node.Z)) || !Clear(here, Pos(node.X, z)))) continue;
+                        bool blocked = false;
+                        foreach (ref readonly var block in CollectionsMarshal.AsSpan(close))
+                        {
+                            if (block.Cuts(here, point) || (dx != 0 && dz != 0 &&
+                                (block.Cuts(here, Pos(x, node.Z)) || block.Cuts(here, Pos(node.X, z)))))
+                            {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if (blocked) continue;
                     }
                     if (next.Stamp != stamp)
                     {

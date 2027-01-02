@@ -12,6 +12,22 @@ static partial class Program
         EditorView? lastPerspective;
         (EditorView View, EditorView? Perspective)? beforeCameraView;
         GameObject? backgroundCamera;
+        GameObject? shotPreview;
+        float shotTime=-1;
+
+        void PreviewShot(float seconds)
+        {
+            if(scene==null || game || session!=null || before2D!=null || brush!=null)
+                throw new InvalidOperationException("请切回三维编辑视口。");
+            var sample=ShotTrack.Evaluate(scene,seconds,shotTime);
+            if(shotTime<0 || sample.HardCut)renderer.ResetShotHistory();
+            beforeCameraView??=(CaptureEditorView(),lastPerspective);
+            shotTime=seconds;
+            backgroundCamera=shotPreview=sample.Camera;
+            camera.Match(sample.Camera);
+            CameraChanged();
+            dirty=auxDirty=framePending=handlesDirty=true;
+        }
 
         bool CanRestoreCamera => beforeCameraView != null;
         float EditorFov => camera.FieldOfView / GameObject.Rad;
@@ -21,7 +37,7 @@ static partial class Program
             get
             {
                 if (scene == null || game || session != null || before2D != null || brush != null) return null;
-                if (backgroundCamera != null && (!scene.Objects.Contains(backgroundCamera) || !World.IsCamera(backgroundCamera)))
+                if (backgroundCamera != null && backgroundCamera!=shotPreview && (!scene.Objects.Contains(backgroundCamera) || !World.IsCamera(backgroundCamera)))
                     backgroundCamera = null;
                 return backgroundCamera;
             }
@@ -29,6 +45,7 @@ static partial class Program
 
         void ResetViewNavigation()
         {
+            shotPreview=null;shotTime=-1;
             lastPerspective = null;
             beforeCameraView = null;
             backgroundCamera = null;
@@ -91,6 +108,7 @@ static partial class Program
 
                 case "backToView":
                     if (beforeCameraView is not { } restore) return;
+                    shotPreview=null;shotTime=-1;
                     RestoreEditorView(restore.View);
                     backgroundCamera = null;
                     lastPerspective = restore.Perspective;

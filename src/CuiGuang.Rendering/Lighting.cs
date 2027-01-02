@@ -16,7 +16,7 @@ public sealed partial class Renderer
     // Keep in sync with LocalLight and the Frame cbuffer in Scene.hlsl.
     private struct LocalLight
     {
-        public Vector4 PositionRange, RadianceInner, AxisOuter, Shadow;
+        public Vector4 PositionRange, RadianceInner, AxisOuter, Shadow, Filter;
     }
 
     [InlineArray(MaxLocalLights)]
@@ -31,12 +31,20 @@ public sealed partial class Renderer
     private readonly EnvironmentComponent _highDefinition = EnvironmentComponent.ForPreset(RenderPipelinePreset.HDRP);
     private readonly EnvironmentComponent _toon = EnvironmentComponent.ForPreset(RenderPipelinePreset.Toon);
     private readonly List<(float Cost, int Order, GameObject Owner, LocalLight Light, bool Cast,
-        Vector4 Right, Vector4 Up, TextureMap? Cookie)> _pendingLights = new();
+        Vector4 Right, Vector4 Up, TextureMap? Cookie, LocalLightComponent? Fixture)> _pendingLights = new();
     private readonly HashSet<GameObject> _shadowOwners = new();
+    private readonly ID3D11ShaderResourceView?[] _cookieViews = new ID3D11ShaderResourceView?[4];
+    private readonly TextureMap?[] _cookieMaps = new TextureMap?[4];
     private ID3D11ShaderResourceView? _panorama;
     private sealed class UploadedMap(ID3D11ShaderResourceView view)
     {
-        public readonly ID3D11ShaderResourceView View = view;
+        public ID3D11ShaderResourceView View = view;
+        public int Resident, Wanted, RequestedFrame=-1, SmallSince, UploadFrame=-1;
+        public long Bytes, Uploaded;
+        public string ObjectName="";
+        public bool Stream;
+        public Task<byte[]>? Pending;
+        public int Preparing;
         public int LastUsed;
     }
 
@@ -52,16 +60,14 @@ public sealed partial class Renderer
     private readonly Dictionary<(TextureMap Texture, bool Srgb), UploadedMap> _maps = new(MapKeyComparer.Instance);
     private readonly List<(TextureMap Texture, bool Srgb)> _unusedMaps = new();
 
-    private ID3D11ShaderResourceView? MapTexture(TextureMap? texture, bool srgb = false)
+    private ID3D11ShaderResourceView? MapTexture(TextureMap? texture, bool srgb = false, bool material=false)
     {
         if (texture is not { Valid: true }) return null;
         bool useSrgb = srgb && !texture.Radiance;
         var key = (texture, useSrgb);
         if (!_maps.TryGetValue(key, out var gpu))
         {
-            gpu = new(texture.Compression != TextureCompression.None ? UploadBlocks(texture, useSrgb) :
-                texture.Radiance ? UploadRadiance(texture) :
-                UploadTexture(_device, _context, texture.Bgra, texture.Width, texture.Height, useSrgb));
+            gpu = FirstMap(texture,useSrgb,material);
             _maps.Add(key, gpu);
         }
         gpu.LastUsed = _frameNumber;
@@ -70,18 +76,22 @@ public sealed partial class Renderer
 
     // D3D11 cannot generate mips into BC textures. The authored chain includes
     // every level through 1×1, with full 4×4 blocks even for the smallest levels.
-    private unsafe ID3D11ShaderResourceView UploadBlocks(TextureMap map, bool srgb)
+    private unsafe ID3D11ShaderResourceView UploadBlocks(TextureMap map, bool srgb,int skip=0)
     {
         Format format = map.Compression == TextureCompression.BC1
             ? srgb ? Format.BC1_UNorm_SRgb : Format.BC1_UNorm
             : srgb ? Format.BC3_UNorm_SRgb : Format.BC3_UNorm;
         int width = map.Width, height = map.Height;
+        int offset=0;
+        for(int i=0;i<skip;i++){
+            offset+=BlockTexture.Pitch(width,map.Compression)*((height+3)/4);
+            width=Math.Max(1,width/2);height=Math.Max(1,height/2);
+        }
         uint levels = 1 + (uint)BitOperations.Log2((uint)Math.Max(width, height));
         using var texture = _device.CreateTexture2D(new Texture2DDescription(format, (uint)width, (uint)height,
             mipLevels: levels, bindFlags: BindFlags.ShaderResource));
         fixed (byte* start = map.Blocks)
         {
-            int offset = 0;
             for (uint mip = 0; mip < levels; mip++)
             {
                 int pitch = BlockTexture.Pitch(width, map.Compression);
@@ -226,6 +236,8 @@ public sealed partial class Renderer
         if (cascades)
             frame.FarLightViewProjection = SunViewProjection(sunDir, input, true);
         _instancing = env.Instancing;
+        _bounceRayBudget=Math.Max(0,env.BounceRayBudget);
+        BounceRaysTraced=0;
         frame.EyeAxis = new(input.View.M13, input.View.M23, input.View.M33, input.Projection.M44 == 1 ? 1 : 0);
         frame.SceneFlags = new(level, 0, 0, cascades ? 1f / _far.Size : 0);
         float rotation = env.SkyRotation * GameObject.Rad;
@@ -240,7 +252,8 @@ public sealed partial class Renderer
     }
 
     private void AddLight(GameObject owner, Vector3 cameraPosition, Vector3 color,
-        float intensity, float range, float innerAngle, float outerAngle, bool cast, RectLightComponent? rect, TextureMap? cookie)
+        float intensity, float range, float innerAngle, float outerAngle, bool cast, RectLightComponent? rect, TextureMap? cookie,
+        LocalLightComponent? fixture=null, LightComponent? legacy=null)
     {
         var world = owner.World;
         if (rect != null) (innerAngle,outerAngle) = (150,170);
@@ -248,14 +261,17 @@ public sealed partial class Renderer
         Vector3 forward = default;
         Vector4 right = default, up = default;
         float inner = 0, outer = -2;
-        if (outerAngle > 0)
+        if (outerAngle > 0 || !string.IsNullOrWhiteSpace(fixture?.IesPath))
         {
             forward = Vector3.TransformNormal(-Vector3.UnitZ, world);
             if (forward.LengthSquared() < 1e-12f) return;
             forward = Vector3.Normalize(forward);
-            float angle = Math.Clamp(outerAngle, 1, 179);
-            outer = MathF.Cos(angle * .5f * GameObject.Rad);
-            inner = MathF.Cos(Math.Clamp(innerAngle, 0, angle - .1f) * .5f * GameObject.Rad);
+            if (outerAngle>0)
+            {
+                float angle = Math.Clamp(outerAngle, 1, 179);
+                outer = MathF.Cos(angle * .5f * GameObject.Rad);
+                inner = MathF.Cos(Math.Clamp(innerAngle, 0, angle - .1f) * .5f * GameObject.Rad);
+            }
             var side = Vector3.Cross(forward,Vector3.TransformNormal(Vector3.UnitY,world));
             if (side.LengthSquared() < 1e-12f) return;
             side = Vector3.Normalize(side);
@@ -266,12 +282,28 @@ public sealed partial class Renderer
         // A previously shadowed light keeps its slice through small camera movements.
         float cost = (.25f + distanceSq) / (range * MathF.Sqrt(Math.Max(.01f,intensity*color.Length())));
         if (cast && _shadowOwners.Contains(owner)) cost *= .80f;
+        int mask=(fixture?.LightingChannels ?? legacy?.LightingChannels ?? 1)&7;
+        bool transparent=fixture?.AffectTranslucent ?? legacy?.AffectTranslucent ?? true;
+        float fog=Bounded(fixture?.VolumetricScattering ?? legacy?.VolumetricScattering ?? 1,0,32,1);
+        if (!(fixture?.CastVolumetricShadow ?? legacy?.CastVolumetricShadow ?? true)) fog=-fog;
+        float x=1, y=0;
+        if (cookie is { Valid:true })
+        {
+            var spot=fixture as SpotLightComponent;
+            float speed=Bounded(spot?.CookieRotationSpeed ?? legacy?.CookieRotationSpeed ?? 0,-3600,3600);
+            float scale=Bounded(spot?.CookieScale ?? legacy?.CookieScale ?? 1,.01f,64,1);
+            (y,x)=MathF.SinCos(speed*GameObject.Rad*_surfaceTime);
+            x/=scale;
+            y/=scale;
+        }
+        if (mask==0 && fog==0) return;
         _pendingLights.Add((cost, _pendingLights.Count, owner, new LocalLight
         {
+            Filter = new(mask | (transparent ? mask<<3 : 0),fog,x,y),
             PositionRange = new(world.Translation, range),
             RadianceInner = new(color * intensity, inner),
             AxisOuter = new(forward, outer)
-        }, cast, right, up, outerAngle > 0 ? cookie : null));
+        }, cast, right, up, outerAngle > 0 ? cookie : null, fixture));
     }
 
     private void FinalizeLights(ref FrameData frame, bool shadows)
@@ -280,26 +312,49 @@ public sealed partial class Renderer
             _pendingLights.Sort(static (a, b) => a.Cost == b.Cost
                 ? a.Order.CompareTo(b.Order) : a.Cost.CompareTo(b.Cost));
         int count = Math.Min(_pendingLights.Count, MaxLocalLights);
-        LocalShadowFaces = ShadowedLightCount = LocalShadowUpdates = 0;
+        LocalShadowFaces = ShadowedLightCount = LocalShadowUpdates = RejectedShadowLights = 0;
+        LocalShadowColdUpdates=LocalShadowProjectionUpdates=LocalShadowCasterUpdates=0;
         _shadowOwners.Clear();
         int cookies = 0;
+        ActiveIesProfiles=MissingIesProfiles=0;
+        bool anyPriority=false;
+        for(int i=0;i<count;i++)
+        {
+            var pending=_pendingLights[i];
+            frame.LocalLights[i]=pending.Light;
+            anyPriority|=pending.Cast && pending.Fixture is { ShadowPriority:not 0 };
+        }
+        // Keep light order (contact filtering and cookie budget) independent of shadow allocation.
+        if(shadows) AllocateShadowFaces(ref frame,count,anyPriority);
         bool extended = false;
         for (int i = 0; i < count; i++)
         {
             var pending = _pendingLights[i];
             ref var light = ref frame.LocalLights[i];
-            light = pending.Light;
-            if (shadows && pending.Cast)
+            // Shared projection images consume a single slot. Rotation and
+            // scale are per light, so the four slots need only be per image.
+            if (pending.Cookie is { Valid:true } map)
             {
-                ReserveLocalShadows(ref frame, i);
-                if (light.Shadow.X > 0) _shadowOwners.Add(pending.Owner);
+                int slot=0;
+                while (slot<cookies && !ReferenceEquals(_cookieMaps[slot],map)) slot++;
+                if (slot<cookies) light.Shadow.Z=slot+1;
+                else if (cookies<_cookieViews.Length && MapTexture(map,true) is { } cookie)
+                {
+                    _cookieMaps[slot]=map;
+                    _cookieViews[slot]=cookie;
+                    _context.PSSetShaderResource((uint)(42+slot),cookie);
+                    light.Shadow.Z=++cookies;
+                }
             }
-            if (cookies < 4 && MapTexture(pending.Cookie, true) is { } cookie)
+            light.Shadow.W = pending.Right.W>0 ? pending.Right.W : -Bounded(pending.Fixture?.SourceRadius??0,0,100);
+            var doors=Photometry.Doors(pending.Fixture as RectLightComponent);
+            int distribution=UploadDistribution(pending.Fixture);
+            if (distribution!=0 || doors.Z>0)
             {
-                _context.PSSetShaderResource((uint)(42+cookies),cookie);
-                light.Shadow.Z = ++cookies;
+                // Low 3 bits are cookie+1. Upper bits select the optional filter.
+                light.Shadow.Z+=8*(1+distribution);
+                _lightQuality.Doors[i]=doors;
             }
-            light.Shadow.W = pending.Right.W;
             if (light.Shadow.Z > 0 || light.Shadow.W > 0)
             {
                 extended = true;
@@ -307,12 +362,17 @@ public sealed partial class Renderer
                 _lightQuality.Axes[2*i+1] = pending.Up;
             }
         }
-        for (int i=cookies;i<_boundCookies;i++) _context.PSSetShaderResource((uint)(42+i),null!);
+        for (int i=cookies;i<_boundCookies;i++)
+        {
+            _cookieMaps[i]=null;
+            _cookieViews[i]=null;
+            _context.PSSetShaderResource((uint)(42+i),null!);
+        }
         _boundCookies=cookies;
-        UploadLightQuality(extended);
+        frame.SceneFlags.Y = count;
+        UploadLightQuality(extended,frame);
         for (int i = LocalShadowFaces; i < _localFaces.Length; i++) _localFaces[i]?.Begin(false);
         ActiveLightCount = count;
-        frame.SceneFlags.Y = count;
     }
 
     private static SurfaceModel ResolveSurface(Material material, MaterialSlot? slot) =>
@@ -387,9 +447,11 @@ public sealed partial class Renderer
             MetalFactor(obj, item.Index, slot),
             slot is { Emission: >= 0 } ? slot.Emission : material.Emission, (float)model);
         var surface = slot?.Surface;
-        ID3D11ShaderResourceView? heightMap=null,detailMap=null;
+        ID3D11ShaderResourceView? heightMap=null, detailMap=null, coatNormal=null, coatMask=null;
         if (item.Graphic == null && model != SurfaceModel.Water)
-            data.Layer = MaterialLayer(obj, item.Index, slot, transparent,out heightMap,out detailMap);
+            data.Layer = MaterialLayer(obj,item.Index,slot,transparent,out heightMap,out detailMap,out coatNormal,out coatMask);
+        else if (obj.Get<MeshRendererComponent>() is { } receiver)
+            data.Layer = default(LayerData) with { Coating = new((receiver.LightingChannels & 7)^1,0,0,0) };
         if (_maskFormat == ToonMaskFormat && model != SurfaceModel.Water && item.Graphic == null)
         {
             var settings = slot?.Toon is { } custom && custom.IsValid() ? custom : ToonSettings.Default;
@@ -465,6 +527,7 @@ public sealed partial class Renderer
         if (model != SurfaceModel.Water && item.Graphic == null)
         {
             if (!transparent && obj.Get<BakedSurfaceComponent>() is { Lightmap: { Valid: true } map } bake &&
+                obj.Get<MeshRendererComponent>()?.BakeMode is not (LightBakeMode.Movable or LightBakeMode.Stationary) &&
                 bake.Transform == data.World && bake.Span.X > 0 && bake.Span.Y > 0 && bake.Span.Z > 0)
             {
                 lightmap = MapTexture(map);
@@ -508,7 +571,7 @@ public sealed partial class Renderer
         }
         return new DrawCommand(gpu, geometry, data, albedo, normal, orm, Depth: depth, DoubleSided: doubleSided,
             SortingOrder: item.Graphic?.SortingOrder ?? 0, Lightmap:lightmap, EmissionMap:emissionMap, SecondaryUV:uv2,
-            HeightMap:heightMap, DetailMap:detailMap, Graph:slot?.Shader);
+            HeightMap:heightMap, DetailMap:detailMap, Graph:slot?.Shader, CoatNormal:coatNormal, CoatMask:coatMask);
     }
 
     private static float MetalFactor(GameObject obj, int index, MaterialSlot? slot) =>
@@ -553,6 +616,7 @@ public sealed partial class Renderer
         int Kind, int Revision, int MaskIndex);
 
     // Each cascade caches its own depth map and caster list. Camera-only movement often reuses both.
+    private enum ShadowChange { None, Cold, Projection, Casters }
     private sealed partial class ShadowCascade
     {
         public readonly uint Size;
@@ -571,6 +635,7 @@ public sealed partial class Renderer
         private int _count, _maskCount;
         private bool _dirty;
         private Matrix4x4 _previous;
+        private readonly bool _local;
 
         public ShadowCascade(Renderer owner, uint size)
         {
@@ -585,7 +650,7 @@ public sealed partial class Renderer
 
         // A local shadow uses one slice of a shared D3D11 depth texture array.
         public ShadowCascade(uint size, ID3D11DepthStencilView depth, ID3D11ShaderResourceView array)
-            => (Size, Depth, Resource) = (size, depth, array);
+            => (Size, Depth, Resource,_local) = (size, depth, array,true);
 
         public void PrepareReflectors(Renderer owner)
         {
@@ -659,9 +724,26 @@ public sealed partial class Renderer
             return new DrawCommand(caster.Mesh, caster.Geometry, data, mask.Texture, null, mask.Orm, caster.Revision);
         }
 
-        public bool Changed(Matrix4x4 projection)
+        public bool Changed(Matrix4x4 projection) => Changed(projection,out _);
+
+        public bool Reduced { get; private set; }
+        public bool Changed(Matrix4x4 projection,out ShadowChange reason,bool reduced=false)
         {
-            if (!_dirty && _previous == projection && _count == Draws.Count) return false;
+            reason=ShadowChange.None;
+            bool resized=Reduced!=reduced;
+            Reduced=reduced;
+            if (!resized && !_dirty && _count == Draws.Count)
+            {
+                if (_previous == projection) return false;
+                // An initialized all-far depth slice is projection independent.
+                if (_count==0 && _previous!=default && _local)
+                {
+                    _previous=projection;
+                    return false;
+                }
+            }
+            reason=_previous==default ? ShadowChange.Cold :
+                resized || _previous!=projection ? ShadowChange.Projection : ShadowChange.Casters;
             if (!_trackRegion || _previous != projection || _count != Draws.Count || _region.Large(Size))
                 _region = default;
             if (_maskCount < _masks.Count) _masks.RemoveRange(_maskCount, _masks.Count - _maskCount);

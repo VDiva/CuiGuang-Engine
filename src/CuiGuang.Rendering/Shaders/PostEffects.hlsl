@@ -9,10 +9,13 @@ cbuffer PostSettings : register(b8)
     float4 PostPreviousLook; // lower LUT weight, velocity samples, motion jitter correction.xy
     float4 PostLensFX, PostShadowsTint, PostMidtonesTint, PostHighlightsTint;
     row_major float4x4 PostCameraMotion;
+    float4 PostPercentile; // lower and upper quantiles, centre weight, dimming fraction
+    float4 PostLocal; // local exposure strength, inverse metering dimensions
     float4 PostShutter; // sample pairs, shutter fraction, native HDRP detail, short directional AA
     float4 PostTemporal; // jitter delta in UV, accumulated weight, display resolve (1 moving, 2 still)
     float4 PostMotionBounds; // conservative pixel bounds of velocity draws
     float4 PostRasterOffset; // XY jitter in pixels, Z enables reactive transparency
+    float4 PostResponse; // X current particle coverage, Y previous, Z scale change
 };
 Texture2D<float> PostExposure : register(t30);
 Texture2D<float4> Source : register(t31);
@@ -20,6 +23,8 @@ Texture2D<float4> Previous : register(t32);
 Texture2D<float4> RigidVelocity : register(t37);
 Texture2DMS<float4,4> RigidVelocityMS : register(t38);
 Texture2D<float> Depth : register(t3);
+Texture2D<float> ParticleCoverage : register(t79);
+Texture2D<float> LastCoverage : register(t80);
 SamplerState ClampSampler : register(s2);
 
 float luminance(float3 c) { return dot(c,float3(.2126,.7152,.0722)); }
@@ -34,9 +39,23 @@ float4 rigidMotion(int2 pixel, float z)
         [branch] if (any(pixel < PostMotionBounds.xy) || any(pixel >= PostMotionBounds.zw)) return 0;
         motion = RigidVelocity.Load(int3(pixel,0));
     }
+    // Thin cloth is depth-tested but doesn't write the opaque depth. Keep
+    // its signed coverage separate from the velocity of the surface behind it.
+    if (motion.w<0) return motion;
     // The post depth can include a crest in front of an opaque mesh.
     if (abs(motion.w-(1-z)) > max(1e-5,.025*motion.w)) return 0;
     return motion;
+}
+
+float adaptExposure(float logMean)
+{
+    float ev = clamp(log2(.18)-logMean,PostMeter.x,PostMeter.y);
+    if(PostScreen.w > .5)
+    {
+        float previous = Previous.Load(int3(0,0,0)).x;
+        ev = lerp(previous,ev,ev<previous ? PostPercentile.w : PostMeter.z);
+    }
+    return clamp(ev,PostMeter.x,PostMeter.y);
 }
 
 float PSMeter(float4 p : SV_POSITION) : SV_TARGET
@@ -49,27 +68,67 @@ float PSMeter(float4 p : SV_POSITION) : SV_TARGET
         float2 uv = (float2(i%16,i/16)+.5)/16;
         logMean += clamp(log2(max(1e-5,luminance(readTap(uv)))),-10,6);
     }
-    float ev = clamp(log2(.18)-logMean/256,PostMeter.x,PostMeter.y);
-    if(PostScreen.w > .5) ev = lerp(Previous.Load(int3(0,0,0)).x,ev,PostMeter.z);
-    return clamp(ev,PostMeter.x,PostMeter.y);
+    return adaptExposure(logMean/256);
+}
+
+float PSMeterHistogram(float4 p : SV_POSITION) : SV_TARGET
+{
+    // One invocation. Store both the weighted count and the log sum so a
+    // flat field retains its exact luminance even at a histogram boundary.
+    float2 bins[32];
+    [unroll] for(int j=0;j<32;j++) bins[j]=0;
+    float total=0;
+    [loop] for(int i=0;i<256;i++)
+    {
+        float2 uv = (float2(i%16,i/16)+.5)/16;
+        float2 off = uv*2-1;
+        float weight = lerp(1,exp2(-4*dot(off,off)),PostPercentile.z);
+        float value = clamp(log2(max(1e-5,luminance(readTap(uv)))),-10,6);
+        int bin = min(31,(int)(2*(value+10)));
+        bins[bin] += float2(weight,value*weight);
+        total += weight;
+    }
+    float2 interval = total*PostPercentile.xy;
+    float prefix = 0, kept = 0, sum = 0;
+    [loop] for(int b=0;b<32;b++)
+    {
+        float2 data = bins[b];
+        float used = max(0,min(prefix+data.x,interval.y)-max(prefix,interval.x));
+        sum += data.y*(used/max(data.x,1e-6));
+        kept += used;
+        prefix += data.x;
+    }
+    return adaptExposure(sum/max(kept,1e-6));
+}
+
+float PSLocalExposure(float4 p : SV_POSITION) : SV_TARGET
+{
+    // One sixteenth of the input extent in each dimension, in log luminance.
+    float sum = 0;
+    [unroll] for(int i=0;i<16;i++)
+    {
+        float2 uv = (p.xy+(float2(i%4,i/4)-1.5)*.25)*PostLocal.yz;
+        sum += clamp(log2(max(1e-5,luminance(readTap(uv)))),-10,6);
+    }
+    return sum/16;
 }
 
 // Repeated bilinear resampling softens brickwork and foliage even with a still
 // camera. Reconstruct the history with a separable cubic kernel, combining
 // its two positive central weights into a single bilinear tap per axis.
-float3 historyColor(float2 uv, bool compact)
+float3 historyColor(float2 uv, bool compact, float2 stepUV)
 {
     float tension=compact ? .63 : .5;
-    float2 pos=uv/PostScreen.xy;
+    float2 pos=uv/stepUV;
     float2 center=floor(pos-.5)+.5;
     float2 t=pos-center, t2=t*t, t3=t2*t;
     float2 left=tension*(2*t2-t-t3);
     float2 right=tension*(t3-t2);
     float2 second=tension*t+(3-2*tension)*t2-(2-tension)*t3;
     float2 main=1-left-right;
-    float2 a=(center-1)*PostScreen.xy;
-    float2 b=(center+second/main)*PostScreen.xy;
-    float2 c=(center+2)*PostScreen.xy;
+    float2 a=(center-1)*stepUV;
+    float2 b=(center+second/main)*stepUV;
+    float2 c=(center+2)*stepUV;
     if (compact)
     {
         // Skip the four products of small negative lobes. Renormalize
@@ -125,7 +184,7 @@ float4 PSTemporal(float4 p : SV_POSITION) : SV_TARGET
         lo = min(lo,v);
         hi = max(hi,v);
     }
-    float3 history = clamp(historyColor(priorUV,false),lo,hi);
+    float3 history = clamp(historyColor(priorUV,false,PostScreen.xy),lo,hi);
     float change = abs(luminance(history-color))/(.05+luminance(history+color));
     float confidence = .80 * (1-smoothstep(.10,.65,change));
     return float4(lerp(color,history,confidence*PostControls.w),1-z);
@@ -133,8 +192,21 @@ float4 PSTemporal(float4 p : SV_POSITION) : SV_TARGET
 
 // High60 integrates the actual coverage of thin silhouettes on a fixed
 // output grid. Depth follows the jittered raster, unlike resolved RGB.
-float4 resolveDisplayTemporal(float4 p, out float3 detail)
+float responsiveLayer(float2 uv, float2 oldUV, float4 motion, float change)
 {
+    float cover = 0;
+    [branch] if (PostResponse.x>0) cover = ParticleCoverage.SampleLevel(ClampSampler,uv,0);
+    [branch] if (PostResponse.y>0) cover = max(cover,LastCoverage.SampleLevel(ClampSampler,oldUV,0));
+    // Old coverage also rejects the fading trail behind a moving drop.
+    float layer = smoothstep(.008,.26,cover);
+    if (motion.w<0)
+        layer=max(layer,.72*smoothstep(.08,1.5,length((motion.xy+PostTemporal.xy)/PostScreen.xy)));
+    return layer*smoothstep(.008,.105,change);
+}
+
+float4 resolveDisplayTemporal(float4 p, out float3 detail, out float3 response)
+{
+    response = float3(0,1,0);
     int2 pixel = int2(p.xy);
     float2 uv = p.xy*PostScreen.xy;
     float3 color = Source.Load(int3(pixel,0)).rgb;
@@ -165,6 +237,7 @@ float4 resolveDisplayTemporal(float4 p, out float3 detail)
         expected = z >= 1 ? 0 : 1-q.z/q.w;
     }
     float2 historyUV = priorUV+PostTemporal.xy;
+    detail.xy = historyUV;
     if (any(historyUV < 0) || any(historyUV > 1)) return current;
     float2 delta = abs(historyUV-uv)/PostScreen.xy;
     float speed = max(delta.x,delta.y);
@@ -188,7 +261,7 @@ float4 resolveDisplayTemporal(float4 p, out float3 detail)
     hi = max(hi,max(max(nw,ne),max(sw,se)));
     float3 history;
     [branch] if (speed < .005) history = Previous.Load(int3(pixel,0)).rgb;
-    else history = historyColor(historyUV,true);
+    else history = historyColor(historyUV,true,PostScreen.xy);
     history = clamp(history,lo,hi);
     // Shift a fraction of this sample back to the display grid in
     // approximate linear light. The two offsets sum to at most 7/8
@@ -219,8 +292,12 @@ float4 resolveDisplayTemporal(float4 p, out float3 detail)
         float shift = abs(centre-luminance(history));
         float coherent = smoothstep(.012,.085,min(change,shift))*(1-smoothstep(.095,.34,span));
         weight *= 1-.62*coherent;
+        reactive = max(reactive,coherent);
     }
-    detail = float3(historyUV,saturate(weight*PostControls.w*1.55));
+    float layer = responsiveLayer(uv,priorUV,motion,change);
+    weight *= 1-.86*layer;
+    response = float3(reactive,mixed ? .5+.5*moving : moving,layer);
+    detail.z = weight*PostControls.w;
     // Blend in approximate linear display light to avoid a dark fringe
     // where a subpixel foreground covers only part of a bright background.
     return float4(sqrt(lerp(energy,history*history,weight*PostControls.w)),1-z);
@@ -229,7 +306,8 @@ float4 resolveDisplayTemporal(float4 p, out float3 detail)
 float4 PSDisplayTemporal(float4 p : SV_POSITION) : SV_TARGET
 {
     float3 detail;
-    return resolveDisplayTemporal(p,detail);
+    float3 reactive;
+    return resolveDisplayTemporal(p,detail,reactive);
 }
 
 float3 downsample(float2 pixel)
@@ -414,18 +492,20 @@ float3 finishColor(float3 c, float2 pixel)
     return c;
 }
 
-// Keep the accumulated colour and raster depth free of detail enhancement
-// and grain. Only the second target goes to the display.
-void PSDisplayFinish(float4 p : SV_POSITION, out float4 history : SV_TARGET0, out float4 display : SV_TARGET1)
+float3 temporalDisplay(float3 c, float2 pixel, float2 stepUV, float3 detail, float3 response)
 {
-    float3 detail;
-    history = resolveDisplayTemporal(p,detail);
-    float3 c = history.rgb;
+    if (PostRasterOffset.w>.5)
+    {
+        if (PostRasterOffset.w>2.5) return response;
+        if (PostRasterOffset.w>1.5) return float3(1-detail.z,detail.z,0);
+        float2 velocity = detail.xy/stepUV-pixel;
+        return all(detail.xy==0) ? 0 : saturate(float3(.5+velocity*.0625,length(velocity)/8));
+    }
     // Estimate local contrast on the stable history grid. Using the
     // jittered neighbourhood for sharpening makes static detail flicker.
     [branch] if (PostControls.z > 0 && detail.z > 0)
     {
-        float2 x = float2(PostScreen.x*1.22,0), y = float2(0,PostScreen.y*1.22);
+        float2 x = float2(stepUV.x*1.22,0), y = float2(0,stepUV.y*1.22);
         float3 a = Previous.SampleLevel(ClampSampler,detail.xy+x,0).rgb;
         float3 b = Previous.SampleLevel(ClampSampler,detail.xy-x,0).rgb;
         float3 d = Previous.SampleLevel(ClampSampler,detail.xy+y,0).rgb;
@@ -433,11 +513,130 @@ void PSDisplayFinish(float4 p : SV_POSITION, out float4 history : SV_TARGET0, ou
         float3 lo = min(c,min(min(a,b),min(d,e))), hi = max(c,max(max(a,b),max(d,e)));
         float span = luminance(hi-lo);
         float gain = smoothstep(.008,.045,span)*(1-smoothstep(.17,.44,span));
-        float delta = luminance(c-.25*(a+b+d+e))*2.65*PostControls.z*gain*detail.z;
+        float delta = luminance(c-.25*(a+b+d+e))*2.65*PostControls.z*gain*saturate(detail.z*1.55);
         float headroom = min(.018,span*.12);
         c = saturate(clamp(c+clamp(delta,-.035,.035),lo-headroom,hi+headroom));
     }
-    display = float4(finishColor(c,p.xy),1);
+    return finishColor(c,pixel);
+}
+
+// Keep the accumulated colour and raster depth free of detail enhancement
+// and grain. Only the second target goes to the display.
+void PSDisplayFinish(float4 p : SV_POSITION, out float4 history : SV_TARGET0, out float4 display : SV_TARGET1)
+{
+    float3 detail;
+    float3 reactive;
+    history = resolveDisplayTemporal(p,detail,reactive);
+    display = float4(temporalDisplay(history.rgb,p.xy,PostScreen.xy,detail,reactive),1);
+}
+
+cbuffer UpscaleSettings : register(b11)
+{
+    float4 Scale; // inverse output size, input size
+};
+
+// Current taps are taken from a jittered, lower-resolution raster. Retain
+// accumulated RGB and the most recent depth on the unjittered display grid.
+void PSTemporalScale(float4 p : SV_POSITION, out float4 history : SV_TARGET0, out float4 display : SV_TARGET1)
+{
+    float2 uv = p.xy*Scale.xy;
+    float2 raster = uv*Scale.zw+PostRasterOffset.xy;
+    int2 pixel = clamp((int2)floor(raster),0,(int2)Scale.zw-1);
+    float2 center = (pixel+.5)*PostScreen.xy;
+    float2 residual = raster-(pixel+.5);
+    // Reproject the closest surface touched by this output sample. Otherwise
+    // a cable crossing a distant wall borrows the wall's camera velocity.
+    float4 dz=Depth.GatherRed(ClampSampler,raster*PostScreen.xy);
+    float z=min(min(dz.x,dz.y),min(dz.z,dz.w));
+    float3 c = Source.Load(int3(pixel,0)).rgb;
+    float3 spatial = readTap(raster*PostScreen.xy);
+    // Always write both targets on a camera cut or disocclusion.
+    history = float4(spatial,1-z);
+    display = float4(temporalDisplay(spatial,p.xy,Scale.xy,0,float3(0,1,0)),1);
+    if (PostControls.w<=0) return;
+    int2 velocityPixel=pixel;
+    [branch] if (PostPreviousLook.y>0 && max(max(dz.x,dz.y),max(dz.z,dz.w))-z>max(1e-5,.035*(1-z)))
+    {
+        // GatherRed order is lower-left, lower-right, upper-right, upper-left.
+        // Fetch motion from the sample that actually provided foreground Z.
+        int2 corner=int2(floor(raster-.5));
+        int2 closest=dz.w==z ? int2(0,0) : dz.z==z ? int2(1,0) : dz.x==z ? int2(0,1) : int2(1,1);
+        velocityPixel=clamp(corner+closest,0,(int2)Scale.zw-1);
+    }
+    float4 motion = rigidMotion(velocityPixel,z);
+    float2 previousUV=uv;
+    float expected=1-z;
+    if (motion.w>0)
+    {
+        if (motion.z<0) return;
+        previousUV += motion.xy+PostTemporal.xy;
+        expected=motion.z;
+    }
+    else if (PostTemporal.w<1.5)
+    {
+        float4 q = mul(float4(center*float2(2,-2)+float2(-1,1),z,1),PostReprojection);
+        if (q.w<=0 || q.z<0 || (z<1 && q.z>q.w)) return;
+        previousUV += q.xy/q.w*float2(.5,-.5)+.5-center+PostTemporal.xy;
+        expected=z>=1 ? 0 : 1-q.z/q.w;
+    }
+    if (any(previousUV<0) || any(previousUV>1)) return;
+    float2 delta=abs(previousUV-uv)/Scale.xy;
+    float speed=max(delta.x,delta.y);
+    float moving=smoothstep(.04,1.6,speed);
+    float4 distanceZ=abs(Previous.GatherAlpha(ClampSampler,previousUV)-expected);
+    float tolerance=max(.00001,expected*.035);
+    bool mixed=any(distanceZ>tolerance);
+    // Reject a moving surface when all four depth samples belong to other
+    // geometry. A static subpixel wire may have no coverage the frame before.
+    if (all(distanceZ>tolerance) && speed>.45) return;
+    float3 w = Source.SampleLevel(ClampSampler,center,0,int2(-1,0)).rgb;
+    float3 e = Source.SampleLevel(ClampSampler,center,0,int2(1,0)).rgb;
+    float3 n = Source.SampleLevel(ClampSampler,center,0,int2(0,-1)).rgb;
+    float3 s = Source.SampleLevel(ClampSampler,center,0,int2(0,1)).rgb;
+    float3 lo = min(min(c,spatial),min(min(w,e),min(n,s)));
+    float3 hi = max(max(c,spatial),max(max(w,e),max(n,s)));
+    float3 nw=Source.SampleLevel(ClampSampler,center,0,int2(-1,-1)).rgb;
+    float3 ne=Source.SampleLevel(ClampSampler,center,0,int2(1,-1)).rgb;
+    float3 sw=Source.SampleLevel(ClampSampler,center,0,int2(-1,1)).rgb;
+    float3 se=Source.SampleLevel(ClampSampler,center,0,int2(1,1)).rgb;
+    lo=min(lo,min(min(nw,ne),min(sw,se)));
+    hi=max(hi,max(max(nw,ne),max(sw,se)));
+    float span = luminance(hi-lo);
+    float3 previous;
+    [branch] if (speed<.005) previous=Previous.Load(int3(p.xy,0)).rgb;
+    else previous=historyColor(previousUV,true,Scale.xy);
+    float change=abs(luminance(previous-spatial));
+    float reactive=smoothstep(.24,.92,change/(.035+span));
+    float weight=min(PostTemporal.z,.965-.084*saturate(speed*40)-.15*moving);
+    // Extend accumulation only after the same pixel has settled for two cycles.
+    weight=min(.987,weight+max(0,weight-.932)*.48*(1-saturate(speed*64)));
+    weight *= 1-reactive*lerp(.01,.66,moving);
+    if (mixed) weight *= 1-.72*smoothstep(.65,4,speed);
+    if (PostRasterOffset.z>0 && !mixed)
+    {
+        // Detect a local light, glass or fog change not explained by camera
+        // motion, without discarding the alternating samples along narrow lines.
+        float shift=abs(luminance(.25*(w+e+n+s)-previous));
+        float coherent=smoothstep(.014,.095,min(change,shift))*(1-smoothstep(.10,.36,span));
+        weight*=1-.70*coherent;
+        reactive=max(reactive,coherent);
+    }
+    // Prefer current samples near the display-pixel centre. Normalize the
+    // contribution instead of feeding a bilinear enlargement back each frame.
+    float coverage=max(.15,1-1.4*dot(residual,residual));
+    weight=weight/(weight+(1-weight)*lerp(coverage,1,moving));
+    float layer=responsiveLayer(raster*PostScreen.xy,previousUV,motion,change);
+    weight*=PostControls.w*(1-.86*layer);
+    if (PostResponse.z>0) weight=min(weight,mixed ? .54 : .82);
+    // Use strict clipping around moving meshes and the areas they just uncovered.
+    // Elsewhere retain some history of wires narrower than a single raster sample.
+    bool animated=PostPreviousLook.y>0 && all(raster>=PostMotionBounds.xy) && all(raster<PostMotionBounds.zw);
+    float margin=animated ? 0 : (speed<.005 ? .19 : .10);
+    previous=clamp(previous,lo-margin,hi+margin);
+    float3 energy=lerp(c*c,spatial*spatial,.06+.55*moving);
+    history.rgb=sqrt(lerp(energy,previous*previous,weight));
+    float3 response=float3(reactive,mixed ? .5+.5*moving : moving,layer);
+    display.rgb=temporalDisplay(history.rgb,p.xy,Scale.xy,float3(previousUV,weight),response);
 }
 
 float4 PSFinish(float4 p : SV_POSITION) : SV_TARGET

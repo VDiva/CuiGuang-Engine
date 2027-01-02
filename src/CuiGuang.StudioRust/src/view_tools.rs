@@ -14,6 +14,12 @@ pub enum Mode {
     Emissive,
     ShadowCascades,
     ProbeInfluence,
+    LightOverlap,
+    TransparentLayers,
+    ReflectionHits,
+    MotionVectors,
+    TemporalHistory,
+    ReactiveMask,
 }
 
 impl Mode {
@@ -29,6 +35,12 @@ impl Mode {
             Self::Emissive => "自发光",
             Self::ShadowCascades => "阴影级联",
             Self::ProbeInfluence => "局部探针光照",
+            Self::LightOverlap => "局部灯光重叠",
+            Self::TransparentLayers => "透明网格叠层",
+            Self::ReflectionHits => "屏幕反射可信度",
+            Self::MotionVectors => "运动矢量",
+            Self::TemporalHistory => "时序历史权重",
+            Self::ReactiveMask => "时间抗锯齿响应",
         }
     }
 }
@@ -194,6 +206,12 @@ impl Studio {
             (Emissive, "自发光"),
             (ShadowCascades, "阴影级联"),
             (ProbeInfluence, "局部探针光照"),
+            (LightOverlap, "局部灯光重叠"),
+            (TransparentLayers, "透明网格叠层"),
+            (ReflectionHits, "屏幕反射可信度"),
+            (MotionVectors, "运动矢量"),
+            (TemporalHistory, "时序历史权重"),
+            (ReactiveMask, "时间抗锯齿响应"),
         ]
         .into_iter()
         .map(|(mode, label)| item(label, Command::Shading(mode), self.display.mode == mode))

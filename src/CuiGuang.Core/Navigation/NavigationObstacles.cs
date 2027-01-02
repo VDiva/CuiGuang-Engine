@@ -37,7 +37,7 @@ public sealed partial class NavAgentComponent
             block = default;
             var owner = entry.Owner;
             if (owner == agent || owner == target) return false;
-            var bounds = entry.Movable == null ? entry.Bounds : Physics.Bounds.From(owner, entry.Movable);
+            var bounds = entry.Movable == null || entry.Tracked ? entry.Bounds : Physics.Bounds.From(owner, entry.Movable);
             float top = bounds.Center.Y + bounds.Half.Y;
             if (top <= feet + .05f || bounds.Center.Y - bounds.Half.Y >= head) return false;
             if (top <= Start.Y + .05f && Math.Abs(Start.X - bounds.Center.X) < bounds.Half.X &&
@@ -49,7 +49,10 @@ public sealed partial class NavAgentComponent
         }
     }
 
-    internal readonly record struct Obstacle(GameObject Owner, Physics.Bounds Bounds, ColliderComponent? Movable);
+    internal record struct Obstacle(GameObject Owner, Physics.Bounds Bounds, ColliderComponent? Movable)
+    {
+        public bool Tracked;
+    }
 
     // Built once for a contiguous group of agents. The scene's public component
     // lists can change without notice, so candidate membership never crosses
@@ -62,8 +65,11 @@ public sealed partial class NavAgentComponent
         readonly Dictionary<(int X,int Z), int> buckets = [];
         readonly List<(int Index,int Next)> links = [];
         readonly List<int> unbounded = [];
-        readonly Dictionary<GameObject, int> moving = new(ReferenceEqualityComparer.Instance);
-        readonly List<(int Index, int Next, (int x,int z) Lo, (int x,int z) Hi)> carried = [];
+        // The common one-box mover stores its slot directly. Only siblings
+        // require extra links. Nested movers share the same slot and bounds.
+        readonly Dictionary<GameObject, (int Slot, int Next)> moving = new(ReferenceEqualityComparer.Instance);
+        readonly List<(int Slot, int Next)> additional = [];
+        readonly List<(int Index, (int x,int z) Lo, (int x,int z) Hi)> carried = [];
         bool trackAgents;
         (int x,int z) firstCell, lastCell;
         bool hasExtent, indexed;
@@ -78,6 +84,7 @@ public sealed partial class NavAgentComponent
             links.Clear();
             unbounded.Clear();
             moving.Clear();
+            additional.Clear();
             carried.Clear();
             trackAgents = false;
             hasExtent = indexed = false;
@@ -102,19 +109,32 @@ public sealed partial class NavAgentComponent
             return (long)(hi.x-lo.x+1)*(hi.z-lo.z+1) <= limit;
         }
 
-        // One mover may carry several independent colliders, including its own.
-        // Nested agents have multiple possible writers. Keep them on the live scan.
-        static GameObject? SingleMover(GameObject owner)
+        void Register(GameObject mover)
         {
-            if (owner.Parent == null) return owner;
-            GameObject? mover = null;
+            ref var head = ref CollectionsMarshal.GetValueRefOrAddDefault(moving, mover, out bool exists);
+            if (exists) additional.Add(head);
+            head = (carried.Count, exists ? additional.Count : 0);
+        }
+
+        // Every agent ancestor can move this collider independently in one
+        // step. Bound the number of links for deeply nested agent chains.
+        bool RegisterMovers(GameObject owner)
+        {
+            if (owner.Parent == null) { Register(owner); return true; }
+            GameObject? first = null;
+            int count = 0;
             for (GameObject? p = owner; p != null; p = p.Parent)
             {
                 if (p.Get<NavAgentComponent>() == null) continue;
-                if (mover != null) return null;
-                mover = p;
+                if (++count > 8) return false;
+                first ??= p;
             }
-            return mover;
+            if (first == null) return false;
+            Register(first);
+            if (count > 1)
+                for (var p = first.Parent; p != null; p = p.Parent)
+                    if (p.Get<NavAgentComponent>() != null) Register(p);
+            return true;
         }
 
         public void Build(Scene scene) => Build(scene, false);
@@ -159,15 +179,15 @@ public sealed partial class NavAgentComponent
         {
             if (indexed) return;
             indexed = true;
-            for (int i = 0; i < entries.Count; i++)
+            var items = CollectionsMarshal.AsSpan(entries);
+            for (int i = 0; i < items.Length; i++)
             {
-                var obstacle = entries[i];
+                ref var obstacle = ref items[i];
                 var b = obstacle.Bounds;
-                GameObject? mover = null;
                 if (obstacle.Movable is { } collider)
                 {
                     // Only the shared agent loop reports every movement.
-                    if (!trackAgents || (mover = SingleMover(obstacle.Owner)) == null)
+                    if (!trackAgents)
                     {
                         unbounded.Add(i);
                         continue;
@@ -179,11 +199,16 @@ public sealed partial class NavAgentComponent
                     unbounded.Add(i);
                     continue;
                 }
-                if (mover != null)
+                if (obstacle.Movable != null)
                 {
-                    ref int head = ref CollectionsMarshal.GetValueRefOrAddDefault(moving, mover, out _);
-                    carried.Add((i, head, lo, hi));
-                    head = carried.Count;
+                    if (!RegisterMovers(obstacle.Owner))
+                    {
+                        unbounded.Add(i);
+                        continue;
+                    }
+                    carried.Add((i, lo, hi));
+                    obstacle.Bounds = b;
+                    obstacle.Tracked = true;
                 }
                 Link(i, lo, hi);
             }
@@ -202,29 +227,35 @@ public sealed partial class NavAgentComponent
 
         public void Moved(GameObject owner)
         {
-            if (moving.Count == 0 || !moving.TryGetValue(owner, out int head)) return;
+            if (moving.Count == 0 || !moving.TryGetValue(owner, out var head)) return;
             var slots = CollectionsMarshal.AsSpan(carried);
-            while (head != 0)
+            var items = CollectionsMarshal.AsSpan(entries);
+            while (true)
             {
-                ref var previous = ref slots[head - 1];
-                head = previous.Next;
-                int i = previous.Index;
-                if (i < 0) continue;
-                var obstacle = entries[i];
-                var b = Physics.Bounds.From(obstacle.Owner, obstacle.Movable!);
-                if (!Cells(b.Center-b.Half, b.Center+b.Half, 16, out var lo, out var hi))
+                ref var previous = ref slots[head.Slot];
+                ref var obstacle = ref items[previous.Index];
+                if (obstacle.Tracked)
                 {
-                    previous.Index = -1;
-                    unbounded.Add(i);
-                    continue;
+                    // Refresh even for motion within the same cells. Multiple
+                    // ancestors can arrive here before another agent queries.
+                    var b = Physics.Bounds.From(obstacle.Owner, obstacle.Movable!);
+                    obstacle.Bounds = b;
+                    if (!Cells(b.Center-b.Half, b.Center+b.Half, 16, out var lo, out var hi))
+                    {
+                        obstacle.Tracked = false;
+                        unbounded.Add(previous.Index);
+                    }
+                    else if (lo.x < previous.Lo.x || lo.z < previous.Lo.z ||
+                        hi.x > previous.Hi.x || hi.z > previous.Hi.z)
+                    {
+                        // Old links are conservative. Window queries deduplicate.
+                        previous.Lo = lo;
+                        previous.Hi = hi;
+                        Link(previous.Index, lo, hi);
+                    }
                 }
-                if (lo.x >= previous.Lo.x && lo.z >= previous.Lo.z &&
-                    hi.x <= previous.Hi.x && hi.z <= previous.Hi.z) continue;
-                // Links live for one run only. Old cells remain conservative:
-                // TryBlock reads live geometry, and window queries deduplicate.
-                previous.Lo = lo;
-                previous.Hi = hi;
-                Link(i, lo, hi);
+                if (head.Next == 0) return;
+                head = additional[head.Next - 1];
             }
         }
 

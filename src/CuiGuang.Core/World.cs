@@ -459,6 +459,7 @@ public sealed class FlyCamera
             Orthographic = true;
             OrthoHeight = lens.OrthographicSize * 2;
         }
+        if(!Orthographic && camera.Get<CineCameraComponent>() is {} cine) FieldOfView=cine.VerticalAngle;
         Position = camera.WorldPosition;
         var orientation = World.ViewRotation(camera);
         var forward = Vector3.Transform(-Vector3.UnitZ, orientation);

@@ -33,7 +33,10 @@ GBuffer writeGeometry(Surface s, bool materialOnly, out uint mask)
     // selection tint without sampling the mask still needed by transparency.
     result.BaseRoughness = float4(m.Base,m.Selected ? -m.Roughness : m.Roughness);
     // Unit-wide gaps between surface IDs keep AO=1 distinct from the next ID.
-    result.NormalMaterial = float4(oct.z < 0 ? octFold(oct.xy) : oct.xy,m.Metallic,2*m.Kind + m.AO);
+    // Negative half values are free. Use their exponent for custom channels
+    // and retain nine bits of metalness. Default draws keep the exact old data.
+    float metal=m.Channels==1u ? m.Metallic : -(1+.5*m.Metallic)*(1u<<m.Channels);
+    result.NormalMaterial = float4(oct.z < 0 ? octFold(oct.xy) : oct.xy,metal,2*m.Kind + m.AO);
     result.EmissionTransmission = float4(m.Emission,m.Transmission);
     result.Mask = float4(m.Selected ? 1 : 0,saturate(surfaceReflection(m.Roughness,m.Metallic)),0,0);
     return result;
@@ -175,6 +178,12 @@ float4 deferredLight(float2 at, float depth, float4 base, float4 normal, float4 
     m.Roughness = abs(base.w);
     m.Normal = deferredNormal(normal.xy);
     m.Metallic = normal.z;
+    m.Channels = 1u;
+    if (normal.z<0)
+    {
+        m.Channels=(asuint(-normal.z)>>23u)-127u;
+        m.Metallic=2*(asfloat((asuint(normal.z)&0x007fffffu)|0x3f800000u)-1);
+    }
     m.Kind = floor(normal.w*.5);
     m.AO = normal.w-2*m.Kind;
     // R16F loads have an implicit alpha of one, not blue transmission.

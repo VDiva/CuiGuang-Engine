@@ -344,6 +344,7 @@ struct Session {
     placing_asset: bool,
     place_kind: Option<&'static str>,
     world: world::World,
+    director: ui::director::Director,
     tiles: tiles::Brush,
     hidden: std::collections::HashSet<usize>,
     isolated: bool,
@@ -739,6 +740,7 @@ impl Studio {
                 }
             }
             Some("loaded") => {
+                self.session.director = Default::default();
                 self.session.perf=Default::default();
                 self.session.views = views::State::default();
                 self.release_keys();
@@ -884,6 +886,9 @@ impl Studio {
                 }
             }
             Some("changed") => {
+                if self.session.director.open && !self.session.playing && message["message"].is_null() {
+                    self.refresh_director();
+                }
                 self.close_diagnostics();
                 self.session.perf.inspection=None;
                 self.dismiss_media();
@@ -962,6 +967,9 @@ impl Studio {
                 }
             }
             Some("nodeUpdated") => {
+                if self.session.director.open && !self.session.playing && message["background"]!=true {
+                    self.refresh_director();
+                }
                 if !self.session.playing && message["background"]!=true { self.close_diagnostics(); }
                 self.session.perf.inspection=None;
                 let background = message["background"] == true;
@@ -1102,6 +1110,15 @@ impl Studio {
                     match serde_json::from_value(message) {
                         Ok(page)=>self.session.perf.diagnostics=Some(page),
                         Err(error)=>self.error(format!("无法读取运行诊断  {error}")),
+                    }
+                }
+            }
+            Some("directorState") => {
+                if req_id.is_some() { self.finish_busy(req_id); }
+                if !self.session.playing {
+                    match serde_json::from_value(message) {
+                        Ok(page) => self.session.director.update(page),
+                        Err(error) => self.error(format!("无法读取布景面板  {error}")),
                     }
                 }
             }

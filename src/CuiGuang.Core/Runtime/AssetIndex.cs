@@ -61,7 +61,7 @@ internal sealed class AssetIndex
         ".cgs" => typeof(Scene),
         ".cgmat" => typeof(MaterialAsset),
         ".cgvolume" => typeof(PostProcessProfile),
-        ".cube" => typeof(byte[]),
+        ".cube" or ".ies" => typeof(byte[]),
         ".cgmi" => typeof(MaterialInstanceAsset),
         ".cgtimeline" => typeof(TimelineAsset),
         ".cgui" => typeof(HudAsset),

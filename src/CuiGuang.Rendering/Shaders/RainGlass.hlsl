@@ -34,6 +34,7 @@ SceneOutput PSRainGlass(Surface s)
     [loop] for(uint j=0;j<(uint)SceneFlags.y;++j)
     {
         LocalLight lamp=LocalLights[j];
+        if ((((uint)lamp.Filter.x >> 3u) & receiverChannels())==0) continue;
         float3 off=lamp.PositionRange.xyz-p;
         float d2=dot(off,off);
         float atten=1-d2/(lamp.PositionRange.w*lamp.PositionRange.w);
@@ -42,8 +43,10 @@ SceneOutput PSRainGlass(Surface s)
         atten=atten*atten/max(.28,d2);
         if (lamp.AxisOuter.w>-1)
             atten*=smoothstep(lamp.AxisOuter.w,lamp.RadianceInner.w,dot(-l,lamp.AxisOuter.xyz));
+        [branch] if (lamp.Shadow.z>=8) atten*=fixtureFilter(j,lamp,-l);
         if (atten<=0) continue;
         if (lamp.Shadow.x>0) atten*=localVisibility(lamp,p,off,abs(dot(n,l)));
+        [branch] if (((uint)lamp.Shadow.z&7u)!=0) lamp.RadianceInner.rgb*=projectedCookie(j,lamp,off);
         float rim=saturate(.3+dot(l,normalDelta));
         light+=lamp.RadianceInner.rgb*atten*(.13+.5*rim);
     }

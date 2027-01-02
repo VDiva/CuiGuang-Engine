@@ -189,6 +189,11 @@ public static class ComponentRegistry
         public override JsonTypeInfo GetTypeInfo(Type type, JsonSerializerOptions options)
         {
             var info = base.GetTypeInfo(type, options);
+            // An unbound texture must not change existing UI scenes or their recorded input fingerprints.
+            if (type == typeof(VideoPlayerComponent) || type == typeof(UiWidget))
+                foreach (var property in info.Properties)
+                    if (property.Name is nameof(VideoPlayerComponent.TargetTexture) or nameof(UiWidget.RenderTexture))
+                        property.ShouldSerialize = static (_, value) => value is string { Length: > 0 };
             // Keep existing controllers and their replay fingerprints unchanged.
             if (type == typeof(UiControllerComponent))
                 foreach (var property in info.Properties)

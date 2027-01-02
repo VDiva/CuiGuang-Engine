@@ -113,6 +113,7 @@ internal sealed class Player : IDisposable
     int rendered, pairedFrames, deviceFailures;
     double previous, nextFrame;
     bool firstFrameReady;
+    bool traceFrames;
 
     Player(string[] args, Scene scene, UpdateSession update, ScriptLibrary? scripts, ProjectSettings settings)
     {
@@ -151,9 +152,9 @@ internal sealed class Player : IDisposable
 
     void CreateGraphics()
     {
-        renderer = new Renderer(forceSoftware || deviceFailures >= 2);
+        renderer = new Renderer(forceSoftware || deviceFailures >= 2) { EnableGpuProfiling = traceFrames };
         var (width, height) = FrameSize();
-        output = new Renderer.WindowOutput(renderer, window.Handle, width, height);
+        output = new Renderer.WindowOutput(renderer, window.Handle, width, height) { TrackPresentation = traceFrames };
     }
 
     void Restart()
@@ -161,7 +162,7 @@ internal sealed class Player : IDisposable
         bool firstLaunch = game == null;
         StopSession();
         particles.Reset();
-        game = new PlaySession(original.Clone()) { Burst = particles.Burst };
+        game = new PlaySession(original.Clone()) { Burst = particles.Burst, ProfileStep = traceFrames };
         game.SceneChanged += SceneChanged;
         SceneChanged();
         if (!check) audio = new GameAudio(game, update.DataRoot);
@@ -186,6 +187,9 @@ internal sealed class Player : IDisposable
 
     int Run()
     {
+        using var trace = PlayerFrameTrace.Open();
+        traceFrames = trace!=null;
+        long waitTicks = 0;
         Input.HostWindow = window.Handle;
         CreateGraphics();
         Restart();
@@ -207,14 +211,17 @@ internal sealed class Player : IDisposable
                 video?.Tick(game: false, paused: true);
                 NativeWindow.Wait(100);
                 previous = nextFrame = clock.Elapsed.TotalSeconds;
+                waitTicks = 0;
                 continue;
             }
 
             double interval = minimized ? .05 : check || settings.FrameRate == 0 ? 0 : 1d / settings.FrameRate;
             if (now + .0005 < nextFrame)
             {
+                long beforeWait = traceFrames ? Stopwatch.GetTimestamp() : 0;
                 if (minimized) NativeWindow.Wait((int)((nextFrame - now) * 1000));
                 else window.WaitForFrame(clock, nextFrame);
+                if (traceFrames) waitTicks += Stopwatch.GetTimestamp()-beforeWait;
                 continue;
             }
             nextFrame = (now >= nextFrame + interval ? now : nextFrame) + interval;
@@ -222,6 +229,7 @@ internal sealed class Player : IDisposable
             previous = now;
             if (minimized)
             {
+                waitTicks = 0;
                 if (audio != null) audio.Paused = true;
                 // Keep active rooms and Steam callbacks alive while no frames are visible.
                 Input.Sample([], default, []);
@@ -233,15 +241,24 @@ internal sealed class Player : IDisposable
 
             var (width, height) = FrameSize();
             window.SampleInput(width, height, click);
+            long start = traceFrames ? Stopwatch.GetTimestamp() : 0;
             game.Step(dt);
+            var phases = game.LastStepTimes;
+            double cloth = !game.Paused ? game.Scene.FabricMilliseconds : 0;
             if (game.RestartRequested) Restart();
+            long simulationEnd = traceFrames ? Stopwatch.GetTimestamp() : 0;
             if (!game.Paused) particles.Step(game.Scene, Time.deltaTime);
+            long particlesEnd = traceFrames ? Stopwatch.GetTimestamp() : 0;
             bool capture = check && !probeClient && rendered >= 11 &&
                 (!checkPair || game.Network.Room.Players.Count >= 2 && ++pairedFrames >= 8);
             try
             {
                 if (capture) output.CaptureNextFrame = pixels => Screenshot.Save(pixels, width, height);
-                if (!Present(width, height) && !check)
+                bool presented = Present(width, height);
+                trace?.Record(renderer,output,presented,deviceFailures,width,height,
+                    waitTicks,start,simulationEnd,particlesEnd,phases,cloth);
+                waitTicks = 0;
+                if (!presented && !check)
                 {
                     NativeWindow.Wait(50);
                     continue;
@@ -251,6 +268,8 @@ internal sealed class Player : IDisposable
             {
                 Debug.Log($"显卡已重置 (0x{renderer.DeviceRemovedReason:X8})，重新创建设备。");
                 deviceFailures++;
+                trace?.Drain();
+                waitTicks = 0;
                 video?.Dispose();
                 video = null;
                 output.Dispose();

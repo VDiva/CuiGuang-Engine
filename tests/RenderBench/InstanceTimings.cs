@@ -28,17 +28,20 @@ sealed class InstanceTimings(int count)
         Show("instance upload", frames.Select(s => s.Stats.InstanceUploadMs));
         Show("submit", frames.Select(s => s.Submit));
         Show("GPU", resolved.OfType<Renderer.GpuTiming>().Select(t => t.Total));
+        Show("GPU shadows", resolved.OfType<Renderer.GpuTiming>().Select(t => t.Shadows));
+        Show("GPU geometry", resolved.OfType<Renderer.GpuTiming>().Select(t => t.Geometry));
+        Show("GPU post", resolved.OfType<Renderer.GpuTiming>().Select(t => t.Post));
         Show("wait for readback", frames.Select(s => s.Wait));
         Show("map + copy", frames.Select(s => s.Copy));
         if (folder == null) return;
         using var writer = File.CreateText(Path.Combine(folder,mode + "-timings.csv"));
-        writer.WriteLine("frame,syncMs,visibilityMs,candidatesMs,sortMs,uploadMs,submitMs,gpuMs,geometryMs,postMs,waitMs,mapCopyMs,totalMs,bytesUploaded,draws");
+        writer.WriteLine("frame,syncMs,visibilityMs,candidatesMs,sortMs,uploadMs,submitMs,gpuMs,geometryMs,postMs,waitMs,mapCopyMs,totalMs,bytesUploaded,draws,shadowMs");
         for (int i = 0; i < frames.Length; i++)
         {
             var s = frames[i];
             var r = s.Stats;
             var g = resolved[i];
-            writer.WriteLine($"{s.Frame},{r.SceneSyncMs},{r.VisibilityMs},{r.ShadowCandidatesMs},{r.SortMs},{r.InstanceUploadMs},{s.Submit},{g?.Total},{g?.Geometry},{g?.Post},{s.Wait},{s.Copy},{s.Total},{r.InstanceUploadBytes},{r.DrawCalls}");
+            writer.WriteLine($"{s.Frame},{r.SceneSyncMs},{r.VisibilityMs},{r.ShadowCandidatesMs},{r.SortMs},{r.InstanceUploadMs},{s.Submit},{g?.Total},{g?.Geometry},{g?.Post},{s.Wait},{s.Copy},{s.Total},{r.InstanceUploadBytes},{r.DrawCalls},{g?.Shadows}");
         }
     }
 }

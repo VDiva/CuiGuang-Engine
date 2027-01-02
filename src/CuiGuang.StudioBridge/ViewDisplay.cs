@@ -47,6 +47,12 @@ static partial class Program
                 "Emissive" => SceneViewMode.Emissive,
                 "ShadowCascades" => SceneViewMode.ShadowCascades,
                 "ProbeInfluence" => SceneViewMode.ProbeInfluence,
+                "LightOverlap" => SceneViewMode.LightOverlap,
+                "TransparentLayers" => SceneViewMode.TransparentLayers,
+                "ReflectionHits" => SceneViewMode.ReflectionHits,
+                "MotionVectors" => SceneViewMode.MotionVectors,
+                "TemporalHistory" => SceneViewMode.TemporalHistory,
+                "ReactiveMask" => SceneViewMode.ReactiveMask,
                 _ => SceneViewMode.Lit
             };
             wire = mode == "Wire";

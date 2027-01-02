@@ -115,6 +115,11 @@ public sealed class WindZoneComponent : VisualComponent
     public float Strength { get; set; } = .35f;
     public float Speed { get; set; } = 2;
     public float Turbulence { get; set; } = .4f;
+    /// <summary>Sideways and vertical gusts relative to the mean speed. Zero keeps axial wind.</summary>
+    public float Crosswind { get; set; }
+    /// <summary>Open fraction of this inlet. Closing it stops forcing, not existing air motion.</summary>
+    public float Opening { get; set; } = 1;
+    public bool AirOnly { get; set; }
 }
 
 /// <summary>Seeded grass blades in a local XZ rectangle, with tapered tips and rooted wind motion.</summary>

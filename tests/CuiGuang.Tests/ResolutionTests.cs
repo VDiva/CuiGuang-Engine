@@ -44,6 +44,24 @@ internal static class ResolutionTests
         asset = asset with { RenderScale = .8f };
         Check(Sample(50) == .8f, "Manual scale change");
         Check(control.Update(fixedScale, frame, frame - 1, 99) == 1, "Disable dynamic resolution");
+        asset = fixedScale with
+        {
+            RenderScale=.85f, DynamicResolution=new(60,.75f){AdaptiveBudget=true},
+            TemporalUpscale=true, TemporalReflections=true
+        };
+        Check(JsonSerializer.Deserialize<RenderPipelineAsset>(JsonSerializer.Serialize(asset))==asset,
+            "Adaptive settings round trip");
+        for(int i=0;i<50;i++)
+            Check(Sample(i%23==7 ? 60 : 13)==.85f,"One-off GPU spike forced a resize");
+        for(int i=0;i<24 && control.Decision!="p90_down";i++) Sample(i%3==0 ? 10 : 16.3);
+        Check(control.Decision=="p90_down" && Sample(15)==.80f,"Sustained pressure missed the 80% tier");
+        for(int i=0;i<32;i++) Sample(25);
+        Check(Sample(25)==.75f,"Severe load must respect adaptive minimum");
+        for(int i=0;i<90;i++) Check(Sample(13)==.75f,"Raised without headroom for the next tier");
+        for(int i=0;i<90;i++) Sample(7);
+        Check(Sample(7)==.80f,"Adaptive recovery skipped an intermediate tier");
+        for(int i=0;i<120;i++) Sample(7);
+        Check(Sample(7)==.85f,"Adaptive recovery ignored project maximum");
         Console.WriteLine("PASS  Dynamic resolution / stale samples / cooldown / bounds / recovery");
     }
 }

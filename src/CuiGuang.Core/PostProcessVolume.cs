@@ -14,6 +14,11 @@ public sealed record PostProcessProfile
     public float MinExposure { get; init; } = -4;
     public float MaxExposure { get; init; } = 4;
     public float AdaptationSpeed { get; init; } = 2;
+    public float AdaptationDownSpeed { get; init; }
+    public float ExposureLowPercent { get; init; }
+    public float ExposureHighPercent { get; init; } = 100;
+    public float MeterCenterWeight { get; init; }
+    public float LocalExposure { get; init; }
     public float Saturation { get; init; } = 1;
     public float Contrast { get; init; } = 1;
     public float Temperature { get; init; }
@@ -105,6 +110,11 @@ public sealed class PostProcessVolumeComponent : Component
     [JsonIgnore] public float MinExposure { get => Profile.MinExposure; set => Local(Profile with { MinExposure = value }); }
     [JsonIgnore] public float MaxExposure { get => Profile.MaxExposure; set => Local(Profile with { MaxExposure = value }); }
     [JsonIgnore] public float AdaptationSpeed { get => Profile.AdaptationSpeed; set => Local(Profile with { AdaptationSpeed = value }); }
+    [JsonIgnore] public float AdaptationDownSpeed { get => Profile.AdaptationDownSpeed; set => Local(Profile with { AdaptationDownSpeed = value }); }
+    [JsonIgnore] public float ExposureLowPercent { get => Profile.ExposureLowPercent; set => Local(Profile with { ExposureLowPercent = value }); }
+    [JsonIgnore] public float ExposureHighPercent { get => Profile.ExposureHighPercent; set => Local(Profile with { ExposureHighPercent = value }); }
+    [JsonIgnore] public float MeterCenterWeight { get => Profile.MeterCenterWeight; set => Local(Profile with { MeterCenterWeight = value }); }
+    [JsonIgnore] public float LocalExposure { get => Profile.LocalExposure; set => Local(Profile with { LocalExposure = value }); }
     [JsonIgnore] public float Saturation { get => Profile.Saturation; set => Local(Profile with { Saturation = value }); }
     [JsonIgnore] public float Contrast { get => Profile.Contrast; set => Local(Profile with { Contrast = value }); }
     [JsonIgnore] public float Temperature { get => Profile.Temperature; set => Local(Profile with { Temperature = value }); }

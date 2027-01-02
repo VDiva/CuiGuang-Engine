@@ -187,6 +187,8 @@ public static class SceneObjectFactory
     public static bool ShowUIProperty(Component component, string property, bool anchored, GameObject? owner = null)
     {
         if (property == "Enabled") return true;
+        if (owner != null && component is VideoPlayerComponent video && !string.IsNullOrWhiteSpace(video.TargetTexture))
+            return property is not ("X" or "Y" or "WidthPercent" or "HeightPercent");
         if (component is Skeleton2DComponent)
             return property is not ("Texture" or "NormalTexture" or "AtlasColumns" or "AtlasRows");
         if (owner != null && component is RectTransformComponent &&
@@ -241,6 +243,7 @@ public static class SceneObjectFactory
         UiKind.Toggle => ["Checked"],
         UiKind.InputField => ["CharacterLimit","ReadOnly"],
         UiKind.Image => ["Fill","PreserveAspect"],
+        UiKind.RawImage => ["RenderTexture","PreserveAspect"],
         _ => []
     };
 

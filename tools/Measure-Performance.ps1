@@ -6,6 +6,8 @@ Collect Release benchmarks and optionally compare their medians to an earlier su
 .\tools\Measure-Performance.ps1 -Rounds 3 -OutputDirectory work\perf-before
 .EXAMPLE
 .\tools\Measure-Performance.ps1 -Baseline work\perf-before\summary.json -FailOnRegression
+.EXAMPLE
+.\tools\Measure-Performance.ps1 -IncludeGpu -CheckGpuOnce -Rounds 3
 #>
 [CmdletBinding()]
 param(
@@ -17,14 +19,27 @@ param(
     [ValidateRange(0, 10000)][double]$SlackMs = 0.25,
     [switch]$IncludeGpu,
     [switch]$NoBuild,
-    [switch]$FailOnRegression
+    [switch]$FailOnRegression,
+    [switch]$CheckGpuOnce
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if ($FailOnRegression -and !$Baseline) { throw '-FailOnRegression requires -Baseline.' }
+if ($CheckGpuOnce -and !$IncludeGpu) { throw '-CheckGpuOnce requires -IncludeGpu.' }
+$references = @{}
 if ($Baseline) {
     $previous = Get-Content -LiteralPath $Baseline -Encoding UTF8 -Raw | ConvertFrom-Json
     if ($previous.schema -notin 1,2,3,4,5 -or !$previous.metrics) { throw 'Invalid baseline.' }
+    if ($previous.system.cpu -ne $env:PROCESSOR_IDENTIFIER -or $previous.system.cores -ne [Environment]::ProcessorCount) {
+        throw 'Baseline CPU or processor count differs.'
+    }
+    if ([bool]$previous.system.gpu -ne $IncludeGpu.IsPresent) { throw 'Baseline configuration differs for -IncludeGpu.' }
+    foreach ($metric in $previous.metrics) {
+        if (!$metric.key -or $null -eq $metric.median -or $references.ContainsKey($metric.key)) {
+            throw "Invalid or duplicate baseline metric: $($metric.key)."
+        }
+        $references[$metric.key] = [double]$metric.median
+    }
 }
 if (!$OutputDirectory) {
     $OutputDirectory = Join-Path $root "work\perf-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
@@ -45,6 +60,7 @@ if ($IncludeGpu) { $jobs['RenderBench'] = 'tests\RenderBench' }
 $bins = @{}
 $hashes = [ordered]@{}
 $samples = @{}
+$runs = [Collections.Generic.List[object]]::new()
 $system = [ordered]@{
     cpu = $env:PROCESSOR_IDENTIFIER
     cores = [Environment]::ProcessorCount
@@ -52,27 +68,38 @@ $system = [ordered]@{
     gpu = $null
     runtime = $null
 }
+function Set-BenchmarkEnvironment([string]$Key, [string]$Value) {
+    if ($system[$Key] -and $system[$Key] -ne $Value) { throw "Benchmark configuration changed for $Key." }
+    if ($Baseline -and $previous.system.$Key -ne $Value -and
+        !($Key -eq 'runtime' -and $previous.schema -eq 1 -and !$previous.system.runtime)) {
+        throw "Baseline configuration differs for $Key."
+    }
+    $system[$Key] = $Value
+}
 function Add-Measurement([string]$Case, [string]$Metric, [string]$Value) {
     $key = "$Case/$Metric"
     if (!$samples.ContainsKey($key)) { $samples[$key] = [Collections.Generic.List[double]]::new() }
+    if ($samples[$key].Count -ne $round - 1) { throw "Missing or duplicate measurement for $key in round $round." }
     $samples[$key].Add([double]::Parse($Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture))
 }
 function Invoke-Benchmark([string]$Name, [string]$Program, [string[]]$Options, [int]$Count) {
     $log = Join-Path $OutputDirectory "$round-$Name.txt"
     Write-Host "[$round/$Rounds] $Name"
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     $lines = & dotnet.exe $bins[$Program] @Options
     $status = $LASTEXITCODE
+    $timer.Stop()
     $lines | Set-Content -LiteralPath $log -Encoding UTF8
     if ($status) { throw "$Program failed with $status. See $log" }
     $found = 0
     foreach ($line in $lines) {
         if ($line -match '^Simulation backend = (.+)$') {
-            $system.backend = $Matches[1]
+            Set-BenchmarkEnvironment backend $Matches[1]
         } elseif ($line -match '^Simulation runtime = (.+)$') {
-            $system.runtime = $Matches[1]
+            Set-BenchmarkEnvironment runtime $Matches[1]
         } elseif ($line -match '^(.+) \| (.+x MSAA) \| Rust \| (.+)$') {
-            $system.gpu = "$($Matches[1]) $($Matches[2])"
-            $system.runtime = $Matches[3]
+            Set-BenchmarkEnvironment gpu "$($Matches[1]) $($Matches[2])"
+            Set-BenchmarkEnvironment runtime $Matches[3]
         } elseif ($line -match '^Reference \d+ rows n=') {
             # The full projection is timed alongside the HUD only as a control.
             continue
@@ -127,6 +154,7 @@ function Invoke-Benchmark([string]$Name, [string]$Program, [string[]]$Options, [
         }
     }
     if ($found -ne $Count) { throw "Expected $Count cases, found $found. Check $log" }
+    $runs.Add([pscustomobject]@{round=$round; job=$Name; log=[IO.Path]::GetFileName($log); elapsedMs=$timer.ElapsedMilliseconds})
 }
 
 $oldPath = $env:PATH
@@ -173,25 +201,26 @@ try {
         Invoke-Benchmark edit CuiGuang.StudioBridge @('--edit-bench') 9
         if ($IncludeGpu) {
             Invoke-Benchmark render RenderBench @('--require-rust') 5
-            Invoke-Benchmark sprites RenderBench @('--sprites') 1
-            Invoke-Benchmark instances RenderBench @('--instances') 3
+            # Only these two correctness jobs emit counters without frame timings.
+            if (!$CheckGpuOnce -or $round -eq 1) {
+                Invoke-Benchmark sprites RenderBench @('--sprites','--require-rust') 1
+                Invoke-Benchmark instances RenderBench @('--instances','--require-rust') 3
+            }
         }
     }
     if (!$system.runtime -or !$system.backend -or ($IncludeGpu -and !$system.gpu)) { throw 'Missing runtime, device or simulation backend.' }
     if ($Baseline) {
-        foreach ($key in $system.Keys) {
-            if ($previous.schema -eq 1 -and $key -eq 'runtime' -and !$previous.system.runtime) { continue }
-            if ($previous.system.$key -ne $system[$key]) { throw "Baseline configuration differs for $key." }
-        }
-        foreach ($metric in $previous.metrics) {
-            if (!$samples.ContainsKey($metric.key)) { throw "Missing case $($metric.key)." }
+        foreach ($key in $references.Keys) {
+            if (!$samples.ContainsKey($key)) { throw "Missing case $key." }
         }
     }
     $metrics = foreach ($key in ($samples.Keys | Sort-Object)) {
         $values = $samples[$key].ToArray()
-        if ($values.Length -ne $Rounds) { throw "Missing or duplicate measurements for $key." }
-        [Array]::Sort($values)
-        $value = ($values[[int][math]::Floor(($Rounds-1)/2)] + $values[[int][math]::Floor($Rounds/2)]) / 2
+        $expected = if ($CheckGpuOnce -and $key -match '^(Atlas|Instances|Shadows|Mixed)/') { 1 } else { $Rounds }
+        if ($values.Length -ne $expected) { throw "Missing or duplicate measurements for $key." }
+        $sorted = $values.Clone()
+        [Array]::Sort($sorted)
+        $value = ($sorted[($expected-1) -shr 1] + $sorted[$expected -shr 1]) / 2
         $reference = $null
         $worse = $false
         $newCase = $Baseline -and $previous.schema -eq 1 -and $key -match '^(Undo2 |Undo100 |Projection |Obstacles |Tiles |Instances/|Atlas/)'
@@ -206,17 +235,17 @@ try {
             $newCase = $true
         }
         if ($Baseline -and !$newCase) {
-            $match = @($previous.metrics | Where-Object key -EQ $key)
-            if ($match.Count -ne 1 -or $null -eq $match[0].median) { throw "No unique baseline for $key." }
-            $reference = [double]$match[0].median
+            if (!$references.ContainsKey($key)) { throw "No baseline for $key." }
+            $reference = $references[$key]
             $slack = if ($key.EndsWith('_ms')) { $SlackMs } elseif ($key -match '/(bytes|utf8)$') { 256 } else { 0 }
             $worse = $value -gt ($reference * (1 + $RegressionPercent / 100) + $slack)
         }
-        [pscustomobject]@{key=$key; median=$value; baseline=$reference; regression=$worse; samples=$values}
+        [pscustomobject]@{key=$key; median=$value; baseline=$reference; regression=$worse; samples=$values; sampleCount=$values.Length}
     }
     $path = Join-Path $OutputDirectory 'summary.json'
     [ordered]@{
         schema=5; utc=[DateTime]::UtcNow.ToString('o'); commit=$commit; dirty=$dirty; sha256=$hashes; system=$system; rounds=$Rounds
+        checkGpuOnce=$CheckGpuOnce.IsPresent; runs=$runs
         regressionPercent=$RegressionPercent; slackMs=$SlackMs; slackBytes=256; metrics=$metrics
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $path -Encoding UTF8
     $metrics | Format-Table key, median, baseline, regression -AutoSize

@@ -11,7 +11,7 @@ public sealed partial class Renderer
     // Keep this layout and its position in the batch key in sync with ObjectData in Scene.hlsl.
     [StructLayout(LayoutKind.Sequential)]
     readonly record struct LayerData(Vector4 Coat, Vector4 Scatter, Vector4 Detail, Vector4 Glass,
-        Vector4 Highlight, Vector4 Display, Vector4 Maps);
+        Vector4 Highlight, Vector4 Display, Vector4 Maps, Vector4 Coating);
     string? _materialRoot;
     static float Bounded(float x, float min, float max, float fallback = 0) =>
         float.IsFinite(x) ? Math.Clamp(x,min,max) : fallback;
@@ -19,9 +19,12 @@ public sealed partial class Renderer
     static Vector3 Positive(Vector3 x) => float.IsFinite(x.LengthSquared()) ? Vector3.Clamp(x,Vector3.Zero,new(100)) : Vector3.Zero;
 
     LayerData MaterialLayer(GameObject obj, int index, MaterialSlot? slot, bool transparent,
-        out ID3D11ShaderResourceView? relief, out ID3D11ShaderResourceView? normals)
+        out ID3D11ShaderResourceView? relief, out ID3D11ShaderResourceView? normals,
+        out ID3D11ShaderResourceView? coatNormal, out ID3D11ShaderResourceView? coatMask)
     {
-        relief = normals = null;
+        relief = normals = coatNormal = coatMask = null;
+        var renderer=obj.Get<MeshRendererComponent>();
+        Vector4 coating=new(((renderer?.LightingChannels ?? 1)&7)^1,0,0,0);
         Vector4 coat=default, scatter=default, detail=default, glass=default, highlight=default, display=default;
         float rainFilm=0;
         // The per-object layer controls transmission, but has no yarn channel.
@@ -33,6 +36,16 @@ public sealed partial class Renderer
             scatter = new(Positive(m.ScatterColor),Unit(m.Subsurface));
             detail = new(Math.Clamp(m.DetailScale,.1f,64),Unit(m.DetailNormal),Unit(m.Snow),Unit(m.Wetness));
             if (m.DetailNormal>0) normals=MapTexture(Atlas(_materialRoot,m.DetailNormalMap));
+            if (coat.X>0 && m.CoatNormalStrength>0)
+            {
+                coatNormal=MapTexture(Atlas(_materialRoot,m.CoatNormalMap) ?? m.CoatNormalTexture);
+                if (coatNormal!=null) coating.Y=Bounded(m.CoatNormalStrength,0,8,1);
+            }
+            if (coat.X>0 && m.CoatMaskStrength>0)
+            {
+                coatMask=MapTexture(Atlas(_materialRoot,m.CoatMaskMap) ?? m.CoatMaskTexture);
+                if (coatMask!=null) coating.Z=Unit(m.CoatMaskStrength);
+            }
             if (m.HeightScale>0)
             {
                 relief=MapTexture(Atlas(_materialRoot,m.HeightMap));
@@ -64,21 +77,24 @@ public sealed partial class Renderer
         }
         if (!_captureOnly && obj.Get<CaptureDisplayComponent>() is { } screen && screen.Slot == index)
         {
-            for (int i=0;i<_captureTargets.Count;i++)
-                if (_captureTargets[i].Channel == screen.Channel && _captureTargets[i].View != null)
-                {
-                    display.X = i+1;
-                    display.Y = Math.Clamp(screen.Brightness,0,32);
-                    break;
-                }
+            int indexInTable = DisplayIndex(screen.Channel);
+            if (indexInTable < 0 && screen.Channel?.Trim() is { } trimmed && trimmed != screen.Channel)
+                indexInTable = DisplayIndex(trimmed);
+            if (indexInTable >= 0)
+            {
+                // The integer part is the 1-based texture slot. The fractional bit
+                // requests sRGB decoding for a typed video surface shared with the HUD.
+                display.X = indexInTable+1 + (_displayViews[indexInTable].Video ? .5f : 0);
+                display.Y = Math.Clamp(screen.Brightness,0,32);
+            }
         }
         // Backlight alone fits the existing transmission channels. Avoid
         // promoting such surfaces to the forward layered-material pass.
         if (!transparent && coat.X == 0 && coat.Z == 0 && coat.W == 0 && scatter.W == 0 &&
             detail.Y == 0 && detail.Z == 0 && detail.W == 0 && fiberScatter == 0 && display.Z == 0)
             coat = default;
-        display.W = obj.Get<MeshRendererComponent>() is { ReceiveShadows:false } ? 1 : 0;
-        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,fiberScatter,rainFilm));
+        display.W = renderer is { ReceiveShadows:false } ? 1 : 0;
+        return new(coat,scatter,detail,glass,highlight,display,new(relief!=null?1:0,normals!=null?1:0,fiberScatter,rainFilm),coating);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -125,7 +141,7 @@ public sealed partial class Renderer
             frame.MaterialOptions.Y = high60 && !_displayTaa ? -.22f : -.32f;
         var data=new QualityData();
         ActiveFogVolumes = ActiveLensFlares = 0;
-        _mistMask = ActiveSmokeVolumes = SmokeSteps = 0;
+        _mistMask = ActiveSmokeVolumes = SmokeSteps = FogHistoryVolumes = 0;
         _fineMist = false;
         if (pipeline.SmoothCutouts && Samples==4 && !input.Wireframe) data.Options.X=1;
         if (pipeline.ContactShadows && frame.Flags.Y>0 && pipeline.PostProcessing) data.Options.Y=1;
@@ -160,7 +176,7 @@ public sealed partial class Renderer
                         data.Volumes[slot] = new FogBox
                         {
                             PhaseGrid=new(Bounded(fog.Anisotropy,-.8f,.8f),side,1,0),
-                            Inverse=inv, TintDensity=new(Positive(fog.Color),Math.Min(10,fog.Density)),
+                            Inverse=inv, TintDensity=new(Positive(fog.Color),Math.Min(10,fog.Density*_fogDensityScale)),
                             Settings=new(Bounded(fog.EdgeFade,.001f,.5f,.2f),Unit(fog.Noise),Bounded(fog.Speed,-100,100),Bounded(fog.LightScattering,0,16)),
                             Transport=new(local,fog.SimulateSmoke ? 1 : 0,Unit(fog.SelfShadow),grid ? slot+1 : 0),
                             WindSteps=new(wind,steps), ScreenRect=MistBounds(box*frame.ViewProjection)
@@ -188,7 +204,7 @@ public sealed partial class Renderer
                         input.Time >= -5 && frame.Background.W==0 && !input.TransparentBackground:
                         float speed = float.IsFinite(input.Time * sky.CloudSpeed) ? sky.CloudSpeed : 0;
                         data.Sky=new(Unit(sky.Haze),Bounded(sky.SunDisk,0,10),Bounded(sky.CloudHeight,5,5000,110),1);
-                        data.Clouds=new(Unit(sky.CloudCoverage),Bounded(sky.CloudDensity,0,5),speed,0);
+                        data.Clouds=new(Unit(sky.CloudCoverage*_cloudScale),Bounded(sky.CloudDensity*_cloudScale,0,5),speed,0);
                         data.CloudLighting=new(Bounded(sky.CloudThickness,.02f,2,.22f),Unit(sky.CloudSelfShadow),
                             Unit(sky.CloudGroundShadow),Unit(sky.CloudMultiScattering));
                         data.SkyScattering=new(Bounded(sky.SunShafts,0,3),Bounded(sky.CloudSilverLining,0,2),

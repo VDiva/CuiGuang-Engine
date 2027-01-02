@@ -15,7 +15,7 @@ internal sealed class SceneGuidIndex
         bool Ambiguous=false,bool NeedsFallback=false);
     internal sealed record RuntimeLookup(IReadOnlyDictionary<string,string> Unique,
         IReadOnlyDictionary<string,Conflict>? Conflicts);
-    sealed record Snapshot(string Root,Dictionary<string,Entry> Entries,
+    sealed record Snapshot(string Root,bool ForRuntime,Dictionary<string,Entry> Entries,
         Dictionary<string,string> Absolute,RuntimeLookup Runtime)
     {
         internal IReadOnlyDictionary<string,string> Paths(bool relative) => relative ? Runtime.Unique : Absolute;
@@ -31,31 +31,33 @@ internal sealed class SceneGuidIndex
         public readonly byte[] Buffer = new byte[64*1024];
     }
 
-    // Published dictionaries are never mutated. Bound shared metadata to two
-    // projects and cap both entry count and string storage for each one.
+    // Published dictionaries are never mutated. Keep at most two snapshots,
+    // which can be two views of one project if it contains hidden sidecars.
     // Larger projects still benefit from their document's own local index.
     const int MaxEntries = 16_384, MaxCharacters = 4 * 1024 * 1024;
     static readonly object gate = new();
     static Snapshot? recent, previous;
     static Scan? idle;
 
-    static Snapshot? Find(string root)
+    static Snapshot? Find(string root,bool runtime)
     {
         lock (gate)
         {
-            if (recent?.Root == root) return recent;
+            // Prefer a matching view, but reuse the other one's file stamps.
+            // Read validates the exact set of paths before reusing its maps.
+            if (recent?.Root == root && (recent.ForRuntime == runtime || previous?.Root != root)) return recent;
             if (previous?.Root != root) return null;
             (recent,previous)=(previous,recent);
             return recent;
         }
     }
 
-    static void Publish(Snapshot snapshot,long characters)
+    static void Publish(Snapshot snapshot,long characters,bool separateViews)
     {
         lock (gate)
         {
-            if (recent?.Root == snapshot.Root) recent = null;
-            if (previous?.Root == snapshot.Root) previous = null;
+            if (recent?.Root == snapshot.Root && (!separateViews || recent.ForRuntime == snapshot.ForRuntime)) recent = null;
+            if (previous?.Root == snapshot.Root && (!separateViews || previous.ForRuntime == snapshot.ForRuntime)) previous = null;
             if (snapshot.Entries.Count > MaxEntries || characters > MaxCharacters) return;
             if (recent != null) previous = recent;
             recent = snapshot;
@@ -65,8 +67,7 @@ internal sealed class SceneGuidIndex
     internal static IReadOnlyDictionary<string,string>? ResolveStandalone(string root,bool relative) =>
         Read(null,root)?.Paths(relative);
 
-    // The runtime also reads hidden sidecars on visible assets. Defer to its
-    // alias resolver whenever a scene snapshot cannot establish uniqueness.
+    // The runtime also reads hidden sidecars on visible assets.
     internal static IReadOnlyDictionary<string,string>? RuntimePaths(string root) => RuntimeEntries(root)?.Unique;
 
     internal static RuntimeLookup? RuntimeEntries(string root)
@@ -104,10 +105,11 @@ internal sealed class SceneGuidIndex
                 new DriveInfo(projectRoot) is not { DriveType: DriveType.Fixed, DriveFormat: "NTFS" })
                 return null;
             var current = owner?.current;
-            var prior = current?.Root == projectRoot ? current : Find(projectRoot);
+            var prior = current?.Root == projectRoot ? current : Find(projectRoot,runtime);
+            bool separateViews = false;
             scan.Directories.Push(assets);
             while (scan.Directories.TryPop(out string? folder))
-                if (!ReadDirectory(scan,folder,prior,runtime)) return null;
+                if (!ReadDirectory(scan,folder,prior,runtime,ref separateViews)) return null;
 
             var pending=scan.Pending;
             bool changed = prior == null;
@@ -165,9 +167,9 @@ internal sealed class SceneGuidIndex
                     relative.Add(guid,local);
                     characters+=local.Length;
                 }
-                prior=new(projectRoot,pending,absolute,new(relative,conflicts));
+                prior=new(projectRoot,runtime,pending,absolute,new(relative,conflicts));
                 scan.Pending=new(StringComparer.Ordinal);
-                Publish(prior,characters);
+                Publish(prior,characters,separateViews);
             }
             // An unchanged runtime snapshot can also be reused by strict
             // scene and prefab readers. They must still reject every conflict.
@@ -228,7 +230,7 @@ internal sealed class SceneGuidIndex
         return Path.Join(folder,name);
     }
 
-    static bool ReadDirectory(Scan scan,string folder,Snapshot? prior,bool runtime)
+    static bool ReadDirectory(Scan scan,string folder,Snapshot? prior,bool runtime,ref bool separateViews)
     {
         const int listDirectory=1, backupSemantics=0x02000000, fileIdBothDirectoryInfo=10, noMoreFiles=18;
         using var handle=CreateFile(folder,listDirectory,FileShare.ReadWrite|FileShare.Delete,IntPtr.Zero,
@@ -253,8 +255,10 @@ internal sealed class SceneGuidIndex
                     }
                     else if(name.EndsWith(".meta",StringComparison.OrdinalIgnoreCase))
                     {
-                        if(runtime && !visible && entry.Size<=4096) return false;
-                        if(visible && entry.Size<=4096 && !scan.Pending.TryAdd(PathKey(folder,name[..^5],prior),
+                        // RuntimeAssets.ReadId opens file + ".meta" directly.
+                        // SceneFile's strict scan instead enumerates visible sidecars.
+                        if(!visible && entry.Size<=4096) separateViews=true;
+                        if((visible || runtime) && entry.Size<=4096 && !scan.Pending.TryAdd(PathKey(folder,name[..^5],prior),
                             new(new(entry.FileId,entry.Changed,entry.Written,entry.Size),null))) return false;
                     }
                     // AssetIndex treats full paths as case insensitive, including

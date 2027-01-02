@@ -13,10 +13,18 @@ internal sealed class VlcMediaView : Image, IDisposable
     readonly VlcPlayback playback = new();
     readonly DispatcherTimer pump = new(DispatcherPriority.Render);
     readonly Action<nint,int,int,int> present;
+    static long nextFrame;
+    public long FrameId { get; private set; }
+    public readonly Action<byte[]> CopyFrame;
 
     public VlcMediaView()
     {
         present = Present;
+        CopyFrame = pixels =>
+        {
+            var image = (WriteableBitmap)Source;
+            image.CopyPixels(pixels,image.PixelWidth*4,0);
+        };
         pump.Tick += (_,_) => playback.Tick(present);
         playback.Opened += () => Opened?.Invoke();
         playback.Ended += () => { pump.Stop(); Ended?.Invoke(); };
@@ -50,6 +58,7 @@ internal sealed class VlcMediaView : Image, IDisposable
             Source = bitmap = new WriteableBitmap(width,height,dpiX,dpiY,PixelFormats.Bgr32,null);
         }
         bitmap.WritePixels(new Int32Rect(0,0,width,height),buffer,stride*height,stride);
+        FrameId = Interlocked.Increment(ref nextFrame);
     }
 
     public void Dispose()

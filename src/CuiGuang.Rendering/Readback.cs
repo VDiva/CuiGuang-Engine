@@ -35,7 +35,11 @@ public sealed partial class Renderer
     public bool TrySubmit(Scene scene, RenderFrame frame, SceneParticles? particles)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_pending == Slots && frame.Width == _outputWidth && frame.Height == _outputHeight) return false;
+        if (_pending == Slots && frame.Width == _outputWidth && frame.Height == _outputHeight)
+        {
+            videoInputs?.Discard();
+            return false;
+        }
         var source = DrawWithParticles(scene, frame, particles);
         int slot = (_head + _pending) % Slots;
         _context.CopyResource(Staging(slot), source);
@@ -52,8 +56,7 @@ public sealed partial class Renderer
         ObjectDisposedException.ThrowIf(_disposed, this);
         result = default;
         if (_pending == 0) return false;
-        if (stride < _outputWidth * 4 || destination.Length < (long)stride * (_outputHeight - 1) + _outputWidth * 4)
-            throw new ArgumentException("Buffer is too small for the submitted frame.", nameof(destination));
+        ValidateDestination(destination, stride, _outputWidth, _outputHeight);
         for (int i = _pending - 1; i >= 0; i--)
         {
             int slot = (_head + i) % Slots;
@@ -84,16 +87,42 @@ public sealed partial class Renderer
         }
     }
 
+    /// <summary>Synchronously render into caller-owned BGRA rows, without retaining the buffer.
+    /// As with Render, this supersedes queued frames. Row padding is left untouched.</summary>
+    public void RenderInto(Scene scene, RenderFrame frame, Span<byte> destination, int stride)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        // Reject bad buffers before drawing or disturbing an in-flight view.
+        ValidateDestination(destination, stride, frame.Width, frame.Height);
+        try { ReadPixels(DrawScene(scene, frame), destination, stride); }
+        catch (SharpGen.Runtime.SharpGenException ex)
+        {
+            CheckDeviceLost(ex.ResultCode);
+            throw;
+        }
+    }
+
+    private static void ValidateDestination(Span<byte> destination, int stride, int width, int height)
+    {
+        if (width < 1 || height < 1 || stride < width * 4L || destination.Length < (long)stride * (height - 1) + width * 4L)
+            throw new ArgumentException("Buffer is too small for the submitted frame.", nameof(destination));
+    }
+
     private byte[] ReadPixels(ID3D11Texture2D source)
     {
-        DiscardPending();
         if (_pixels.Length == 0) _pixels = new byte[checked(_outputWidth * _outputHeight * 4)];
+        ReadPixels(source, _pixels, _outputWidth * 4);
+        return _pixels;
+    }
+
+    private void ReadPixels(ID3D11Texture2D source, Span<byte> destination, int stride)
+    {
+        DiscardPending();
         var staging = Staging(0);
         _context.CopyResource(staging, source);
         var mapped = _context.Map(staging, 0, MapMode.Read);
-        try { CopyRows(mapped, _pixels, _outputWidth * 4); }
+        try { CopyRows(mapped, destination, stride); }
         finally { _context.Unmap(staging, 0); }
-        return _pixels;
     }
 
     private unsafe void CopyRows(MappedSubresource mapped, Span<byte> destination, int stride)

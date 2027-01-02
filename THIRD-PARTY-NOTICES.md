@@ -35,6 +35,7 @@ StudioBridge 的 MCP 服务使用 [ModelContextProtocol.Core 2.5.0](https://www.
 | SharpGLTF.Core | 1.0.6 | 直接 | [SharpGLTF](https://github.com/vpenades/SharpGLTF/blob/5153478a209ca2e276d8092f7166ff9d7ae4974f/LICENSE) |
 | SharpZipLib | 1.4.2 | 直接 | [SharpZipLib](https://github.com/icsharpcode/SharpZipLib/blob/33f64eb0f28cdd2b084cb822fcc224c7c5aba553/LICENSE.txt) |
 | Vortice.Direct3D11 | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
+| Vortice.MediaFoundation | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
 | Vortice.Direct3D9 | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
 | Vortice.D3DCompiler | 3.6.2 | 直接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
 | Vortice.DirectX | 3.6.2 | 间接 | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows/blob/cd916a03f206165bec67982ed501e88820d4182b/LICENSE) |
@@ -67,7 +68,7 @@ Steamworks.NET 使用下方的 MIT 许可。引擎不附带 Valve 的 `steam_api
 - Copyright © 2000-2018 SharpZipLib Contributors
 - Copyright © 2000-2022 SharpZipLib Contributors
 
-### Vortice.Direct3D11, Vortice.Direct3D9, Vortice.D3DCompiler, Vortice.DirectX, Vortice.DXGI, Vortice.Mathematics
+### Vortice.Direct3D11, Vortice.MediaFoundation, Vortice.Direct3D9, Vortice.D3DCompiler, Vortice.DirectX, Vortice.DXGI, Vortice.Mathematics
 
 Copyright (c) Amer Koleci and Contributors
 

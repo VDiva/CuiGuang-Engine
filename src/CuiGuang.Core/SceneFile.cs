@@ -161,7 +161,7 @@ public static partial class SceneFile
         // Scene handles are already invalid during OnApplicationQuit and OnDestroy.
         if (PlaySession.Current?.Scene != scene ||
             !scene.Objects.Exists(o => o.Parent == null && o.Persistent)) return scene;
-        var result = new Scene { Name = scene.Name, SunIntensity = scene.SunIntensity, Shadows = scene.Shadows };
+        var result = new Scene { Name = scene.Name, SunIntensity = scene.SunIntensity, Shadows = scene.Shadows, Direction=scene.Direction };
         foreach (var node in scene.Objects)
         {
             var root = node;
@@ -205,13 +205,16 @@ public static partial class SceneFile
             writer.Write(scene.Objects.Count);
             foreach (var o in scene.Objects)
             {
-                if (o.Parent == null) writer.Write(JsonSerializer.Serialize(o, options));
+                // CGS1 has no scene extension block. Attach optional metadata once.
+                bool direction = o == scene.Objects[0] && !scene.Direction.Empty;
+                if (o.Parent == null && !direction) writer.Write(JsonSerializer.Serialize(o, options));
                 else
                 {
-                    if (!indices.TryGetValue(o.Parent, out int parent))
-                        throw new InvalidDataException("场景包含无效的父级。");
                     var data = JsonSerializer.SerializeToNode(o, options)!.AsObject();
-                    data["ParentIndex"] = parent;
+                    if (o.Parent != null)
+                        data["ParentIndex"] = indices.TryGetValue(o.Parent,out int parent) ? parent :
+                            throw new InvalidDataException("场景包含无效的父级。");
+                    if (direction) data["direction"]=JsonSerializer.SerializeToNode(scene.Direction,options);
                     writer.Write(data.ToJsonString());
                 }
                 writer.Write(o.Meshes.Count);
@@ -417,6 +420,8 @@ public static partial class SceneFile
             ["objects"] = objectNodes
         };
         if (inlineMeshes.Count > 0) root["meshes"] = inlineMeshes;
+        if (format == FormatCgs2 && !scene.Direction.Empty)
+            root["direction"]=JsonSerializer.SerializeToNode(scene.Direction,options);
 
         using var writer = new Utf8JsonWriter(file, new JsonWriterOptions { Indented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         root.WriteTo(writer, PrettyOptions);
@@ -579,6 +584,8 @@ public static partial class SceneFile
         for (int i = 0; i < objects; i++)
         {
             using var data = JsonDocument.Parse(reader.ReadString());
+            if (i==0 && data.RootElement.TryGetProperty("direction",out var direction))
+                scene.Direction = SceneDirection.Read(direction,options);
             var o = data.RootElement.Deserialize<GameObject>(options) ?? throw new InvalidDataException();
             if (o.Name == null || o.Source == null || o.AssetId == null || o.MaterialId == null || o.PrefabId == null ||
                 o.Components == null || o.Components.Any(c => c == null))
@@ -660,6 +667,8 @@ public static partial class SceneFile
             };
 
             long budget = MaxBytes;
+            if (!isPrefab && root.TryGetProperty("direction",out var direction))
+                scene.Direction=SceneDirection.Read(direction,options);
             var meshTable = new List<Mesh>();
             if (root.TryGetProperty("meshes", out var meshesProp) && meshesProp.ValueKind == JsonValueKind.Array)
             {

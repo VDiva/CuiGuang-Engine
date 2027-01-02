@@ -9,6 +9,7 @@ namespace CuiGuang.Core;
 [ComponentDiscriminator("bakedSurface")]
 public sealed class BakedSurfaceComponent : Component
 {
+    [JsonInclude] public string Fingerprint { get; internal set; } = "";
     [JsonInclude] public TextureMap? Lightmap { get; internal set; }
     [JsonInclude] public Vector3 Minimum { get; internal set; }
     [JsonInclude] public Vector3 Span { get; internal set; }
@@ -17,7 +18,10 @@ public sealed class BakedSurfaceComponent : Component
     public override void Update(GameObject owner, float dt) { }
 }
 
-public sealed record BakedProbe(Vector3 Position, Vector3 Ambient, TextureMap Reflection);
+public sealed record BakedProbe(Vector3 Position, Vector3 Ambient, TextureMap Reflection)
+{
+    public string Fingerprint { get; init; } = "";
+}
 
 [ComponentDiscriminator("bakedProbes")]
 public sealed class BakedProbesComponent : Component
@@ -33,16 +37,21 @@ public sealed record BakeSettings(BakeQuality Quality = BakeQuality.Standard, bo
 {
     /// <summary>One preserves the original single-hit bake. Higher values trace up to three further surfaces.</summary>
     public int DiffuseBounces { get; init; } = 1;
+    /// <summary>Reuse complete lightmaps and probe captures only when their transport inputs match.</summary>
+    public bool Incremental { get; init; }
+    [JsonIgnore] public string? AssetRoot { get; init; }
     public const int MaxDiffuseBounces = 4;
 }
 public sealed record BakeStatistics(int Receivers, int Triangles, int Probes, long Bytes, double Seconds)
 {
     /// <summary>Continuation rays only. Does not include primary samples or light visibility tests.</summary>
     public long SecondaryRays { get; init; }
+    public int ReusedReceivers { get; init; }
+    public int ReusedProbes { get; init; }
 }
 
 /// <summary>CPU light transport for static scenes. Work on a snapshot and install only after the full bake succeeds.</summary>
-public static class LightBaker
+public static partial class LightBaker
 {
     const float BounceGain = .64f;
 
@@ -71,6 +80,7 @@ public static class LightBaker
     // without copying two complete UV charts into every face and its BVH copy.
     sealed class BakeMaterial(GameObject owner, Mesh mesh, MaterialSlot? slot, TextureMap? albedo)
     {
+        public readonly int Channels=(owner.Get<MeshRendererComponent>()?.LightingChannels ?? 1)&7;
         public readonly LightSampling? Albedo = albedo is {Valid:true} ? new(albedo,true) : null;
         public readonly LightSampling? Glow = slot?.EmissionMap is {Valid:true} emission ? new(emission,false) : null;
         public readonly LightSampling? Normal = slot?.Normal is {Valid:true} normal ? new(normal,false) : null;
@@ -217,8 +227,19 @@ public static class LightBaker
     }
 
     readonly record struct BakeLight(Vector3 Position, Vector3 Axis, Vector3 Color, float Range,
-        bool Shadow, float Inner, float Outer, bool Rect)
+        bool Shadow, float Inner, float Outer, bool Rect, Vector3 Right, Vector3 Up,
+        Vector4 Doors, IesDistribution? Profile, LightSampling? Cookie, float Radius, bool BakeHighlight,
+        int Channels, float CookieScale)
     {
+        public Vector3 Distribution(Vector3 ray)
+        {
+            float strength=Photometry.Filter(ray,Axis,Right,Up,Doors,Profile);
+            if (Cookie==null) return new(strength);
+            float scale=.5f*Outer/(CookieScale*Math.Max(.00001f,Vector3.Dot(ray,Axis)*MathF.Sqrt(1-Outer*Outer)));
+            float u=.5f+Vector3.Dot(ray,Right)*scale, v=.5f-Vector3.Dot(ray,Up)*scale;
+            if (u<0 || u>1 || v<0 || v>1) return Vector3.Zero;
+            return Cookie.Sample(u,v)*strength;
+        }
         public float Attenuation(Vector3 ray)
         {
             if (Outer < -1) return 1;
@@ -229,9 +250,10 @@ public static class LightBaker
         }
     }
 
-    static List<BakeLight> BakeLights(Scene scene)
+    static List<BakeLight> BakeLights(Scene scene,string? root)
     {
         var result = new List<BakeLight>();
+        var profiles=new Dictionary<string,IesDistribution>();
         foreach (var obj in scene.Objects)
         {
             if (!obj.ActiveInHierarchy) continue;
@@ -240,27 +262,66 @@ public static class LightBaker
                 if (!c.Enabled) continue;
                 Vector3 color;
                 float range, inner=0, outer=0;
+                IesDistribution? profile=null;
+                TextureMap? cookie=null;
+                float radius=0, cookieScale=1;
+                int channels;
                 bool shadow;
                 if (c is LocalLightComponent lamp)
                 {
-                    color = lamp.Color * lamp.Intensity;
+                    if (lamp.BakeMode==LightBakeMode.Movable) continue;
+                    channels=lamp.LightingChannels&7;
+                    color=lamp.Color*Photometry.Tint(lamp.TemperatureKelvin)*Photometry.Candela(lamp);
+                    if (lamp is not RectLightComponent) radius=Math.Clamp(lamp.SourceRadius,0,100);
+                    if (!string.IsNullOrWhiteSpace(lamp.IesPath))
+                    {
+                        if (string.IsNullOrWhiteSpace(root)) throw new InvalidDataException("烘焙 IES 灯光需指定项目目录。");
+                        if (!profiles.TryGetValue(lamp.IesPath,out profile))
+                            profiles[lamp.IesPath]=profile=IesDistribution.Load(root,lamp.IesPath);
+                    }
                     range = lamp.Range;
                     shadow = lamp.CastShadows;
-                    if (lamp is SpotLightComponent spot) (inner,outer) = (spot.InnerAngle,spot.OuterAngle);
+                    if (lamp is SpotLightComponent spot)
+                        (inner,outer,cookie,cookieScale)=(spot.InnerAngle,spot.OuterAngle,spot.Cookie,spot.CookieScale);
                 }
                 else if (c is LightComponent {Kind: not LightKind.Directional} light)
                 {
                     color = light.Color * light.Intensity;
                     range = light.Range;
                     shadow = light.CastShadows;
-                    if (light.Kind == LightKind.Spot) (inner,outer) = (light.InnerAngle,light.OuterAngle);
+                    channels=light.LightingChannels&7;
+                    if (light.Kind == LightKind.Spot)
+                        (inner,outer,cookie,cookieScale)=(light.InnerAngle,light.OuterAngle,light.Cookie,light.CookieScale);
                 }
                 else continue;
                 var axis = Vector3.TransformNormal(-Vector3.UnitZ,obj.World);
                 if (range<=0 || axis.LengthSquared()<1e-10f || color.LengthSquared()<=0) continue;
-                result.Add(new(obj.WorldPosition,Vector3.Normalize(axis),color,range,shadow,
+                axis=Vector3.Normalize(axis);
+                var right=Vector3.Cross(axis,Vector3.TransformNormal(Vector3.UnitY,obj.World));
+                if (right.LengthSquared()<1e-12f) continue;
+                right=Vector3.Normalize(right);
+                var source=new BakeLight(obj.WorldPosition,axis,color,range,shadow,
                     MathF.Cos(inner*.5f*GameObject.Rad), outer>0 ? MathF.Cos(outer*.5f*GameObject.Rad) :
-                    (c is RectLightComponent ? 0 : -2), c is RectLightComponent));
+                    (c is RectLightComponent ? 0 : -2), c is RectLightComponent,right,Vector3.Cross(right,axis),
+                    Photometry.Doors(c as RectLightComponent),profile,cookie is {Valid:true} ? new(cookie,true) : null,
+                    radius,c is not LocalLightComponent {BakeMode:LightBakeMode.Stationary},channels,
+                    float.IsFinite(cookieScale) ? Math.Clamp(cookieScale,.01f,64) : 1);
+                if (c is not RectLightComponent rect)
+                {
+                    result.Add(source);
+                    continue;
+                }
+                // The raster path uses two Gaussian samples per emitter dimension.
+                // Split the flux once and trace each visibility ray independently.
+                const float gaussian=.5f*.57735027f;
+                var dx=source.Right*(gaussian*Math.Clamp(rect.Width,.01f,1000));
+                var dy=source.Up*(gaussian*Math.Clamp(rect.Height,.01f,1000));
+                for (int q=0;q<4;q++)
+                    result.Add(source with
+                    {
+                        Position=source.Position+((q&1)==0?-dx:dx)+((q&2)==0?-dy:dy),
+                        Color=source.Color*.25f
+                    });
             }
         }
         return result;
@@ -270,16 +331,21 @@ public static class LightBaker
     static bool Static(GameObject obj, bool strict)
     {
         if (!obj.ActiveInHierarchy || obj.Meshes.Count == 0 || obj.Meshes.Any(m => m.Pose != null)) return false;
+        var renderer=obj.Get<MeshRendererComponent>();
+        if (renderer is {Enabled:false} or {BakeMode:LightBakeMode.Movable}) return false;
         if (strict && obj.Get<ColliderComponent>() is not { Static:true }) return false;
+        if (renderer is {BakeMode:LightBakeMode.Static or LightBakeMode.Stationary}) return true;
         for (GameObject? parent = obj; parent != null; parent = parent.Parent)
             if (parent.Components.Any(c => c.Enabled && c is RigidBodyComponent or AnimatorComponent or
                 ScriptComponent or RotateComponent or BobComponent or TimelineComponent or Graphic2DComponent or WaterFlowComponent
-                or CharacterComponent or NavAgentComponent)) return false;
+                or CharacterComponent or NavAgentComponent or FabricComponent or SuspendedMotionComponent or WaterFloatComponent
+                or MeshRendererComponent {BakeMode:LightBakeMode.Movable})) return false;
         return true;
     }
 
     public static void Clear(Scene scene)
     {
+        stagedBakes.Remove(scene);
         foreach (var obj in scene.Objects)
         {
             obj.Components.RemoveAll(c => c is BakedSurfaceComponent or BakedProbesComponent);
@@ -297,6 +363,8 @@ public static class LightBaker
             .All(pair => pair.First.Name == pair.Second.Name && pair.First.World == pair.Second.World))
             throw new InvalidOperationException("场景已更改，请重新烘焙。");
         if (ReferenceEquals(target,baked)) return;
+        if (stagedBakes.TryGetValue(baked,out var stage) && Fingerprint(target,stage.Settings)!=stage.Fingerprint)
+            throw new InvalidOperationException("场景光照、探针、材质或静态几何已更改，请重新烘焙。");
         for (int i=0;i<target.Objects.Count;i++)
             if (!target.Objects[i].Components.OfType<LightVolumeComponent>().Select(c => (c.GetType(),c.Size))
                 .SequenceEqual(baked.Objects[i].Components.OfType<LightVolumeComponent>().Select(c => (c.GetType(),c.Size))))
@@ -347,7 +415,8 @@ public static class LightBaker
         var directional = light.GetComponent<LightComponent>();
         var solar = (env?.SunRadiance / 4 ?? Vector3.One) *
             (directional?.Color ?? Vector3.One) * (directional?.Intensity ?? 1);
-        var lights = BakeLights(scene);
+        var lights = BakeLights(scene,settings.AssetRoot);
+        var inputs = new BakeInputs(scene,settings,lights,token);
         var shapes = new List<(GameObject Obj, int Start, int End, Vector3 Min, Vector3 Span)>();
         var geometry = new List<Face>();
         foreach (var o in scene.Objects)
@@ -389,7 +458,7 @@ public static class LightBaker
                     geometry.Add(face);
                 }
             }
-            if (geometry.Count > start)
+            if (geometry.Count > start && o.Get<MeshRendererComponent>()?.BakeMode!=LightBakeMode.Stationary)
                 shapes.Add((o,start,geometry.Count,lower,Vector3.Max(upper-lower,new(.0001f))));
         }
         if (geometry.Count == 0) throw new InvalidOperationException("没有可烘焙的静态不透明网格。");
@@ -464,6 +533,7 @@ public static class LightBaker
             if (reflection) highlights=solar*(.72f*MathF.PI)*Specular(f0,rough,normal,-d,sun,nl);
             foreach (var local in lights)
             {
+                if ((local.Channels&material.Channels)==0) continue;
                 Vector3 ray = local.Position-pos;
                 float length = ray.Length();
                 if (length >= local.Range || length < .0001f) continue;
@@ -474,9 +544,10 @@ public static class LightBaker
                 if (angular<=0 || (settings.Shadows && local.Shadow &&
                     tree.Ray(faces,pos,ray,length)>=0)) continue;
                 float falloff = 1 - length*length/(local.Range*local.Range);
-                var incident=local.Color*(angular*falloff*falloff/Math.Max(.05f,length*length));
+                var incident=local.Color*local.Distribution(-ray)*
+                    (angular*falloff*falloff/Math.Max(.05f,Math.Max(local.Radius*local.Radius,length*length)));
                 irradiance+=incident*(facing/MathF.PI);
-                if (reflection) highlights+=incident*Specular(f0,rough,normal,-d,ray,facing);
+                if (reflection && local.BakeHighlight) highlights+=incident*Specular(f0,rough,normal,-d,ray,facing);
             }
             return color*(1-metal)*irradiance + glow*material.Emission;
         }
@@ -517,11 +588,21 @@ public static class LightBaker
         }
         var maps = new BakedSurfaceComponent[shapes.Count];
         long secondaryRays=0;
-        int done=0;
+        int done=0, reusedReceivers=0, reusedProbes=0;
         Parallel.For(0,shapes.Count,new ParallelOptions { CancellationToken=token,
             MaxDegreeOfParallelism=Math.Clamp(Environment.ProcessorCount-1,1,8) }, index =>
         {
             var item = shapes[index];
+            var stamp=inputs.Surface(item.Min,item.Span,index);
+            if (settings.Incremental && item.Obj.Get<BakedSurfaceComponent>() is { Lightmap:{Valid:true} } cached &&
+                cached.Fingerprint==stamp && cached.Transform==item.Obj.World &&
+                cached.Lightmap.Width==size*3 && cached.Lightmap.Height==size*2)
+            {
+                maps[index]=cached;
+                Interlocked.Increment(ref reusedReceivers);
+                progress?.Report(Interlocked.Increment(ref done)*90/shapes.Count);
+                return;
+            }
             long localRays=0;
             int width = size*3;
             var pixels = new byte[width*size*2*4];
@@ -574,14 +655,22 @@ public static class LightBaker
             for (int p=0;p<depths.Length;p++)
                 if (float.IsNegativeInfinity(depths[p])) Write(pixels,p*4,new(.45f,.49f,.53f),1);
             maps[index]=new(){ Lightmap=new("静态光照",width,size*2,pixels), Minimum=item.Min, Span=item.Span,
-                Transform=item.Obj.World, Direction=sun };
+                Transform=item.Obj.World, Direction=sun, Fingerprint=stamp };
             Interlocked.Add(ref secondaryRays,localRays);
             progress?.Report(Interlocked.Increment(ref done)*90/shapes.Count);
         });
         var probes = new List<BakedProbe>();
-        BakedProbe CaptureAt(Vector3 p)
+        BakedProbe CaptureAt(Vector3 p,BakedProbe? previous)
         {
             int w=size*2;
+            if (settings.Incremental && previous is {Reflection:{Valid:true}} &&
+                previous.Position==p && previous.Fingerprint==inputs.Transport &&
+                previous.Reflection.Width==w && previous.Reflection.Height==size)
+            {
+                bytes+=previous.Reflection.StoredByteCount;
+                reusedProbes++;
+                return previous;
+            }
             var pixels = new byte[w*size*4];
             bytes += pixels.Length;
             Vector3 ambient=default;
@@ -603,7 +692,7 @@ public static class LightBaker
                     Write(pixels,(y*w+i)*4,color*MathF.ScaleB(256f/255,-e),(e+128)/255f);
                 }
             }
-            return new(p,ambient/weights,new("反射探针",w,size,pixels) { Radiance=true });
+            return new(p,ambient/weights,new("反射探针",w,size,pixels) { Radiance=true }) { Fingerprint=inputs.Transport };
         }
         int grid=settings.ProbeAnchor>=0 ? 1 : settings.ProbeGrid;
         for(int z=0;z<grid;z++)
@@ -612,7 +701,7 @@ public static class LightBaker
             Vector3 p = tree.Lower+(tree.Upper-tree.Lower)*new Vector3((x+.5f)/grid,.5f,(z+.5f)/grid);
             p.Y = tree.Lower.Y + Math.Clamp(p.Y-tree.Lower.Y,1,2);
             if(settings.ProbeAnchor>=0) p=scene.Objects[settings.ProbeAnchor].WorldPosition;
-            probes.Add(CaptureAt(p));
+            probes.Add(CaptureAt(p,light.Get<BakedProbesComponent>()?.Probes?.ElementAtOrDefault(probes.Count)));
         }
         var reflections = new List<(ReflectionProbeComponent Probe, BakedProbe Capture)>();
         var volumes = new List<(LightProbeVolumeComponent Volume, BakedLightVolume Capture)>();
@@ -624,16 +713,41 @@ public static class LightBaker
                 if (component is not LightVolumeComponent { Enabled:true, ValidSize:true }) continue;
                 if (component is ReflectionProbeComponent { Panorama:null } reflection &&
                     string.IsNullOrWhiteSpace(reflection.PanoramaPath))
-                    reflections.Add((reflection,CaptureAt(obj.WorldPosition)));
+                    reflections.Add((reflection,CaptureAt(obj.WorldPosition,reflection.Capture)));
                 if (component is not LightProbeVolumeComponent volume) continue;
                 int n=volume.Grid;
+                if (settings.Incremental && volume.Capture is { Samples:not null } previous &&
+                    previous.Fingerprint==inputs.Transport && previous.Center==obj.WorldPosition &&
+                    previous.Size==volume.Size && previous.Grid==n && previous.Samples.Length==n*n*n &&
+                    (volume.VisibilityBias>0 ? previous.Clearance?.Length==2*n*n*n : previous.Clearance==null))
+                {
+                    reusedProbes+=previous.Samples.Length;
+                    bytes+=previous.Samples.Length*48+(previous.Clearance?.Length??0)*12;
+                    volumes.Add((volume,previous));
+                    continue;
+                }
                 var samples = new LightSample[n*n*n];
+                var clearance=volume.VisibilityBias>0 ? new Vector3[2*samples.Length] : null;
                 for (int i=0; i<samples.Length; i++)
                 {
                     CheckBudget();
                     Vector3 point = obj.WorldPosition + volume.Size *
                         (new Vector3(i%n,i/n%n,i/n/n)/(n-1) - new Vector3(.5f));
                     Vector3 avg=default, sx=default, sy=default, sz=default;
+                    if (clearance!=null)
+                    {
+                        // A trilinear neighbour is at most one cell away on each axis.
+                        for (int axis=0;axis<3;axis++)
+                        {
+                            Vector3 direction=default;
+                            direction[axis]=1;
+                            float cellSpan=volume.Size[axis]/(n-1);
+                            tree.Ray(faces,point,direction,cellSpan,out float positive,out _);
+                            tree.Ray(faces,point,-direction,cellSpan,out float negative,out _);
+                            clearance[i*2][axis]=positive;
+                            clearance[i*2+1][axis]=negative;
+                        }
+                    }
                     int rays = 4*size;
                     for (int k=0;k<rays;k++)
                     {
@@ -647,8 +761,8 @@ public static class LightBaker
                     // L1 radiance coefficients carry a factor of 3, cosine convolution contributes 2/3.
                     samples[i]=new(avg/rays,sx*(2f/rays),sy*(2f/rays),sz*(2f/rays));
                 }
-                bytes += samples.Length * 48;
-                volumes.Add((volume,new(obj.WorldPosition,volume.Size,n,samples)));
+                bytes += samples.Length * 48 + (clearance?.Length??0)*12;
+                volumes.Add((volume,new(obj.WorldPosition,volume.Size,n,samples){Clearance=clearance,Fingerprint=inputs.Transport}));
             }
         }
         CheckBudget();
@@ -657,8 +771,9 @@ public static class LightBaker
         if (probes.Count>0) light.Components.Add(new BakedProbesComponent { Probes=probes.ToArray() });
         foreach (var pair in reflections) pair.Probe.Capture = pair.Capture;
         foreach (var pair in volumes) pair.Volume.Capture = pair.Capture;
+        stagedBakes.AddOrUpdate(scene,new(settings,inputs.Complete));
         progress?.Report(100);
         return new(maps.Length,faces.Length,probes.Count+reflections.Count+volumes.Sum(v=>v.Capture.Samples.Length),
-            bytes,timer.Elapsed.TotalSeconds) { SecondaryRays=secondaryRays };
+            bytes,timer.Elapsed.TotalSeconds) { SecondaryRays=secondaryRays,ReusedReceivers=reusedReceivers,ReusedProbes=reusedProbes };
     }
 }

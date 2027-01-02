@@ -78,6 +78,19 @@ internal static class SmokeChecks
         fog.LocalLightScattering=2;
         var lit=Draw();
         Require(Center(lit)>Center(basic)+8 && Center(lit,2)>Center(basic,2)+8,"Missing local lights in fog");
+        red.VolumetricScattering=0;
+        var disabled=Draw();
+        Require(Center(disabled,2)<Center(lit,2)-8 && Math.Abs(Center(disabled)-Center(lit))<=2,
+            "Per-light fog scattering switch changed the other lamp");
+        red.VolumetricScattering=1;
+        red.Cookie=new TextureMap("Opaque black",1,1,[0,0,0,255]);
+        Require(Center(Draw(),2)<Center(lit,2)-8,"Fog ignored a black projector cookie");
+        red.Cookie=new TextureMap("Split",2,2,[0,0,0,255,255,255,255,255,0,0,0,255,255,255,255,255]);
+        red.CookieRotationSpeed=180;
+        var projected=Draw();
+        Require(!projected.SequenceEqual(Draw(1)),"Fog projector did not rotate");
+        red.Cookie=null;
+        red.CookieRotationSpeed=0;
         fog.FineLighting=true;
         fog.RaySamples=12;
         fog.Anisotropy=-.32f;
@@ -98,6 +111,10 @@ internal static class SmokeChecks
         green.CastShadows=true;
         var dark=Draw();
         Require(gpu.LocalShadowFaces==7 && Center(dark)<Center(lit)-8,"Missing point light shadow in fog");
+        green.CastVolumetricShadow=false;
+        Require(Center(Draw())>Center(dark)+8 && gpu.LocalShadowFaces==7 && gpu.LocalShadowUpdates==0,
+            "Volume-only shadow switch rebuilt or discarded surface depth");
+        green.CastVolumetricShadow=true;
         blocker.Position+=Vector3.UnitY*4;
         spot.Rotation=new(0,180,0);
         var turned=Draw();

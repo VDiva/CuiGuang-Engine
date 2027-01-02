@@ -91,9 +91,26 @@ static class ResourceCacheChecks
         var pending = Resources.LoadAsync<CacheNode>("A");
         var fromSync = Resources.Load<CacheNode>("A");
         Require(fromSync == Pump(game,pending), "Sync join must not wait on its own game tick.");
+        var queued = Resources.LoadAsync<CacheNode>("A");
+        Require(SpinWait.SpinUntil(() => Resources.PendingCallbacks == 1, 3000),
+            "Queue script initialization before synchronous takeover.");
+        var joined = Resources.Load<CacheNode>("A");
+        Require(Resources.PendingCallbacks == 0 &&
+            joined == queued.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(),
+            "Sync join must release the queued initialization slot immediately.");
+        int enables = CacheNode.Enables;
+        game.Step(.01f);
+        Require(Resources.PendingCallbacks == 0 && CacheNode.Enables == enables,
+            "Sync join must not initialize the same asset twice.");
         var abandoned = Resources.LoadAsync<CacheNode>("A");
+        Require(SpinWait.SpinUntil(() => Resources.PendingCallbacks == 1, 3000),
+            "Queue script initialization before unloading.");
         Require(Resources.Unload("A"), "Unload pending asset.");
         Cancelled(abandoned);
+        Require(Resources.PendingCallbacks == 0, "Unload must release the queued slot before the next tick.");
+        game.Step(.01f);
+        Require(Resources.PendingCallbacks == 0 && CacheNode.Enables == enables,
+            "Unloaded assets must not initialize when queued work drains.");
         Resources.CacheBudgetBytes = long.MaxValue;
         Resources.Load<byte[]>("Three");
         Resources.SetCallbackBudget(maxCallbacks:1);
@@ -106,6 +123,7 @@ static class ResourceCacheChecks
         game.Step(.01f);
         Task.WhenAll(batch).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
         Require(completed.SequenceEqual([0,1,2]) && Resources.PendingCallbacks==0,"Remaining callbacks in FIFO order");
+        CheckCallbackCancellation(game);
         var previous = Resources.Load<CacheNode>("A");
         bool called = false;
         var stale = Resources.LoadAsync<CacheNode>("A", _ => called = true);
@@ -120,5 +138,47 @@ static class ResourceCacheChecks
         other.Step(.01f);
         Require(Resources.CachedBytes == 0 && Resources.Load<CacheNode>("A") == null && !called, "New session isolation.");
         Console.WriteLine("PASS  async DataAsset cycles, game-thread completion, cancellation and session isolation");
+    }
+
+    static void CheckCallbackCancellation(PlaySession game)
+    {
+        // Cancel entries on both sides of live work from a different thread.
+        Resources.SetCallbackBudget(maxCallbacks:1);
+        using var source = new CancellationTokenSource();
+        var completed = new List<int>();
+        Task Queue(int i, CancellationToken token = default) =>
+            Resources.LoadAsync<byte[]>("Three", _ => completed.Add(i),token);
+        var waiting = Enumerable.Range(0,32).Select(i => Queue(i,source.Token)).ToList();
+        var first = Queue(32);
+        waiting.Add(Queue(33,source.Token));
+        var second = Queue(34);
+        Require(Resources.PendingCallbacks == 35,"Expected all notifications before cancellation.");
+        Task.Run(source.Cancel).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Cancelled(Task.WhenAll(waiting));
+        Require(waiting.All(t => t.IsCanceled) && Resources.PendingCallbacks == 2,
+            "Canceled callbacks must no longer be counted or retain a frame slot.");
+        game.Step(.01f);
+        Require(completed.SequenceEqual([32]) && Resources.PendingCallbacks == 1, "First surviving callback");
+        game.Step(.01f);
+        Task.WhenAll(first,second).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Require(completed.SequenceEqual([32,34]) && Resources.PendingCallbacks == 0, "Second surviving callback");
+
+        Resources.SetCallbackBudget();
+        using var nested = new CancellationTokenSource();
+        Task? next = null;
+        var head = Resources.LoadAsync<byte[]>("Three", _ =>
+        {
+            nested.Cancel();
+            next = Queue(36);
+        });
+        var skipped = Queue(35,nested.Token);
+        game.Step(.01f);
+        Cancelled(skipped);
+        Require(next != null && Resources.PendingCallbacks == 1 && completed.SequenceEqual([32,34]),
+            "A callback added during a tick must not fill a canceled slot in the current batch.");
+        game.Step(.01f);
+        Task.WhenAll(head,next!).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        Require(completed.SequenceEqual([32,34,36]) && Resources.PendingCallbacks == 0, "Next tick callback");
+        Console.WriteLine("PASS  callback cancellation, FIFO budget and reentrant next-step delivery");
     }
 }

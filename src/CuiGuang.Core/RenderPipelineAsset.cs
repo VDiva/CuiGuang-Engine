@@ -17,7 +17,12 @@ public enum MaterialFiltering { Trilinear, Anisotropic4, Anisotropic8, Anisotrop
 public enum RenderPipelinePreset { BuiltIn, URP, HDRP, Toon }
 
 /// <summary>GPU budget for native game views. RenderScale remains the upper limit.</summary>
-public sealed record DynamicResolutionSettings(int TargetFps = 60, float MinimumScale = .75f);
+public sealed record DynamicResolutionSettings(int TargetFps = 60, float MinimumScale = .75f)
+{
+    /// <summary>Use measured GPU P90 with headroom and smaller steps. False keeps the original policy.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AdaptiveBudget { get; init; }
+}
 
 /// <summary>Desktop pipeline settings shared by the editor viewport and Windows player.</summary>
 public sealed record RenderPipelineAsset
@@ -27,6 +32,14 @@ public sealed record RenderPipelineAsset
     public RenderPerformance PerformanceMode { get; init; }
     /// <summary>Internal resolution as a fraction of output resolution. HUD and editor tools stay native.</summary>
     public float RenderScale { get; init; } = 1;
+    /// <summary>Progressively upload large 3D material maps. Budget excludes first-use previews.</summary>
+    public bool StreamMaterialMips { get; init; }
+    public int MipUploadKiB { get; init; }=4096;
+    /// <summary>Accumulate scaled High60 frames on the display grid when temporal AA and HDR particles are enabled.</summary>
+    public bool TemporalUpscale { get; init; }
+    /// <summary>Reproject validated screen-space reflection hits in High60 temporal views.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool TemporalReflections { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public DynamicResolutionSettings? DynamicResolution { get; init; }
     public bool WaterReflections { get; init; } = true;
@@ -37,6 +50,9 @@ public sealed record RenderPipelineAsset
     public bool SmoothCutouts { get; init; }
     public bool HdrParticles { get; init; }
     public bool ContactShadows { get; init; }
+    /// <summary>Use centred 256² local shadow views for lights with a small projected footprint.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AdaptiveLocalShadows { get; init; }
     /// <summary>Share lighting across matching interior samples on the 4× MSAA deferred path.</summary>
     public bool AdaptiveShading { get; init; }
     /// <summary>Broaden unresolved specular lobes using the shaded normal's screen-space variance.</summary>

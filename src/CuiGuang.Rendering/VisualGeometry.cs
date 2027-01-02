@@ -31,7 +31,7 @@ public sealed partial class Renderer
     static readonly Material RibbonMaterial = new("Ribbon");
     static readonly Material GrassMaterial = new("Grass",.84f,Kind:(int)SurfaceModel.Foliage);
 
-    void QueueVisual(GameObject owner, VisualComponent visual, int index, RenderFrame frame, uint passes)
+    void QueueVisual(AirFlowComponent? air, GameObject owner, VisualComponent visual, int index, RenderFrame frame, uint passes)
     {
         var cache = _visualGeometry.GetValue(owner,static _ => []);
         while (cache.Count <= index) cache.Add(new());
@@ -95,7 +95,7 @@ public sealed partial class Renderer
                     patch.CullDistance > 0 && Vector3.DistanceSquared(frame.CameraPosition,world.Translation) >
                         patch.CullDistance*patch.CullDistance) return;
                 grass = true;
-                mesh = GrassBlades(style,patch,world,frame.Time,out stream);
+                mesh = GrassBlades(air,style,patch,world,frame.Time,out stream);
                 slot.Tint = patch.Tint;
                 slot.Emission = 0;
                 if (patch.CastShadows) flags = passes | LocalCaster;
@@ -188,7 +188,7 @@ public sealed partial class Renderer
         return new(style.Vertices,style.Indices,RibbonMaterial);
     }
 
-    Mesh GrassBlades(VisualGeometry style, FoliagePatchComponent patch, Matrix4x4 world, float time, out bool stream)
+    Mesh GrassBlades(AirFlowComponent? air, VisualGeometry style, FoliagePatchComponent patch, Matrix4x4 world, float time, out bool stream)
     {
         int count = Math.Min(16384,patch.Count);
         var key = (count,patch.Seed,patch.Width,patch.Depth,patch.BladeWidth,patch.BladeHeight);
@@ -222,7 +222,17 @@ public sealed partial class Renderer
             style.Grass = new(vertices,indices,GrassMaterial);
         }
         stream = false;
-        if (_winds.Count == 0 || !Matrix4x4.Invert(world,out var inverse)) return style.Grass;
+        // Keep distant patches on the immutable vertex path when a local
+        // airflow volume is the only source. Include the half-blade root width.
+        if (air!=null)
+        {
+            var x = Vector3.Abs(Vector3.TransformNormal(Vector3.UnitX,world));
+            var z = Vector3.Abs(Vector3.TransformNormal(Vector3.UnitZ,world));
+            var span = x*(MathF.Abs(patch.Width)+patch.BladeWidth)+z*(MathF.Abs(patch.Depth)+patch.BladeWidth);
+            var gap = Vector3.Abs(2*(world.Translation-_airMin)-_airSize)-(_airSize+span);
+            if (gap.X>0 || gap.Y>0 || gap.Z>0) air=null;
+        }
+        if ((_winds.Count == 0 && air==null) || !Matrix4x4.Invert(world,out var inverse)) return style.Grass;
         stream = true;
         var original = style.Grass.Vertices;
         if (style.Vertices.Length != original.Length) style.Vertices = new Vertex[original.Length];
@@ -230,9 +240,12 @@ public sealed partial class Renderer
         for (int i = 0; i < original.Length; i += 5)
         {
             var foot = Vector3.Transform(original[i].Position,world);
-            Vector3 wind = default;
-            foreach (var (center,axis,zone) in _winds)
-                wind += WindField.Evaluate(foot,time,center,axis,zone);
+            if (air==null || !air.TryGetVelocity(foot,out var wind))
+            {
+                wind = default;
+                foreach (var (center,axis,zone) in _winds)
+                    wind += WindField.Evaluate(foot,time,center,axis,zone);
+            }
             var offset = Vector3.TransformNormal(wind,inverse)*original[i+4].Position.Y;
             for (int j = 0; j < 5; ++j)
             {

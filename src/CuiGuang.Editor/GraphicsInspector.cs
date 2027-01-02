@@ -154,7 +154,15 @@ partial class Studio
         };
         var body = GraphicsSection(obj, light, "lamp", title, english);
         ColorField(body, "颜色", light.Color, c => light.Color = c);
-        Range(body, "亮度", light.Intensity, 0, 200, v => light.Intensity = v);
+        Field(body,"灯组",light.LightGroup,v=>light.LightGroup=(string)v);
+        Field(body,"光强单位",light.IntensityUnit,v=>light.IntensityUnit=(LightIntensityUnit)v);
+        Field(body,"亮度",light.Intensity,v=>light.Intensity=Math.Max(0,(float)v));
+        Range(body,"色温 (K)，0 关闭",light.TemperatureKelvin,0,25000,v=>light.TemperatureKelvin=v);
+        if (light is not RectLightComponent)
+            Range(body,"灯泡半径 (m)",light.SourceRadius,0,5,v=>light.SourceRadius=v);
+        Field(body,"阴影优先级",light.ShadowPriority,v=>light.ShadowPriority=Math.Clamp((int)v,-100,100));
+        Field(body,"烘焙参与",light.BakeMode,v=>light.BakeMode=(LightBakeMode)v);
+        InspectAsset(body,obj,light,nameof(light.IesPath),light.IesPath);
         Range(body, "范围 (m)", light.Range, .01f, 100, v => light.Range = v);
         Property(body, "投射阴影", Tick(light.CastShadows, () =>
         {
@@ -173,6 +181,8 @@ partial class Studio
         {
             Range(body, "宽度 (m)", rectangle.Width, .01f, 100, v => rectangle.Width = v);
             Range(body, "高度 (m)", rectangle.Height, .01f, 100, v => rectangle.Height = v);
+            Range(body,"遮扉半角 (°)",rectangle.BarnDoorAngle,0,89,v=>rectangle.BarnDoorAngle=v);
+            Range(body,"遮扉长度 (m)",rectangle.BarnDoorLength,0,10,v=>rectangle.BarnDoorLength=v);
             body.Children.Add(Text("沿局部 −Z 照射，旋转物体可改变方向", Muted, 10.5).Margin(0, 3));
         }
         if (scene.Objects.Sum(o => o.Components.OfType<LocalLightComponent>().Count(l => l.Enabled && o.ActiveInHierarchy))
@@ -188,6 +198,7 @@ partial class Studio
             Range(body, "水平旋转", env.SkyRotation, -180, 180, v => env.SkyRotation = v);
         Range(body, "天空亮度", env.SkyBrightness, 0, 4, v => env.SkyBrightness = v);
         Range(body, "环境光", env.Ambient, 0, 4, v => env.Ambient = v);
+        Field(body,"间接光射线预算",env.BounceRayBudget,v=>env.BounceRayBudget=Math.Clamp((int)v,0,768));
         Range(body, "全局光照", env.GlobalIllumination, 0, 2, v => env.GlobalIllumination = v);
         Field(body, "自定义太阳光", env.SunRadiance.HasValue,
             enabled => env.SunRadiance = (bool)enabled ? new Vector3(4.3f, 4.15f, 3.95f) : null);

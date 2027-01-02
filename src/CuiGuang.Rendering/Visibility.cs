@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CuiGuang.Core;
 
@@ -62,17 +63,22 @@ public sealed partial class Renderer
             _validBounds = _itemCount;
             return;
         }
-        for (int i = 0; i < _itemCount; i++)
+        ClassifyManaged(views, _bounds.AsSpan(0, _itemCount), _masks);
+    }
+
+    private static void ClassifyManaged(in Views views, ReadOnlySpan<BoundsInput> bounds, Span<byte> masks)
+    {
+        for (int i = 0; i < bounds.Length; i++)
         {
-            ref readonly var b = ref _bounds[i];
+            ref readonly var b = ref bounds[i];
             int level = (b.Flags & 8) == 0 ? 0 :
                 DetailLevel(b.Lod, Vector3.Distance(views.Eye, Vector3.Transform(b.Center, b.World)));
-            if (level < 0) { _masks[i] = 128; continue; }
+            if (level < 0) { masks[i] = 128; continue; }
             int mask = level << 3;
             if (views.Camera.Intersects(b.Center, b.Extents, b.World)) mask |= 1;
             if ((b.Flags & 2) != 0 && views.Near.Intersects(b.Center, b.Extents, b.World)) mask |= 2;
             if ((b.Flags & 4) != 0 && views.Far.Intersects(b.Center, b.Extents, b.World)) mask |= 4;
-            _masks[i] = (byte)mask;
+            masks[i] = (byte)mask;
         }
     }
 
@@ -118,6 +124,8 @@ public sealed partial class Renderer
             var gpu = item.Mesh;
             ref readonly var world = ref _bounds[i].World;
             var worldCenter = Vector3.Transform(gpu.Center, world);
+            if (_streamMaps && item.Graphic==null && item.Slot!=null && (mask&1)!=0)
+                RequestMaterialMaps(item,world,worldCenter,input);
             // Off-screen lamps and shadow casters can still affect the camera.
             if (item.Model == SurfaceModel.Lamp && lamps < LightCount)
             {
@@ -241,7 +249,7 @@ public sealed partial class Renderer
             slot.Surface != null || slot.Finish != null || slot.Normal != null ||
             slot.EmissionMap != null || slot.Orm != null)) return false;
         foreach (var component in CollectionsMarshal.AsSpan(item.Owner.Components))
-            if (component is not (MeshRendererComponent { ReceiveShadows: true } or LodGroupComponent)) return false;
+            if (component is not (MeshRendererComponent { ReceiveShadows: true, LightingChannels: 1 } or LodGroupComponent)) return false;
         return true;
     }
 
@@ -267,16 +275,22 @@ public sealed partial class Renderer
     private const int SortCacheLimit = 64 * 1024;
     private float[] _sortDepths = [];
     private int[] _sortPermutation = [], _sortScratch = [];
+    private bool _hasInverseSort;
     private int _lastSortedCount;
 
     private sealed class DepthComparer : IComparer<OpaqueEntry>
     {
         public static readonly DepthComparer Instance = new();
+
+        // Sparse motion spaces full sorts far apart. Compile this tiny hot
+        // comparison once, including for the first crossing after a long pause.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public int Compare(OpaqueEntry a, OpaqueEntry b) => a.Depth.CompareTo(b.Depth);
     }
 
     private void SortOpaque()
     {
+        _hasInverseSort = false;
         var entries = CollectionsMarshal.AsSpan(_opaqueOrder);
         if (entries.Length < 2) return;
         if (!_instancing || entries.Length is < 128 or > SortCacheLimit)
@@ -311,6 +325,11 @@ public sealed partial class Renderer
         // preserves the original tie order while allowing tint/selection edits.
         opaqueSortReused = true;
         indices.CopyTo(_sortScratch);
+        ApplyOpaquePermutation(entries);
+    }
+
+    private void ApplyOpaquePermutation(Span<OpaqueEntry> entries)
+    {
         for (int i = 0; i < entries.Length; i++)
         {
             if (_sortScratch[i] == i) continue;

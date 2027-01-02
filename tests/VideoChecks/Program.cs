@@ -1,18 +1,25 @@
 using System.Diagnostics;
 using System.IO;
+using System.Numerics;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CuiGuang;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
 
-// Windows-only smoke test. Both fixtures are generated locally and silent.
+// Windows-only smoke tests with silent AVI and H.264 fixtures.
 static class Program
 {
     static int result = 1;
 
     [STAThread]
-    static int Main()
+    static int Main(string[] args)
     {
+        if (args.Contains("--bench-video")) { StudioGameVideoChecks.Benchmark(); return 0; }
+        if (args is ["--bench-mp4",var path]) { StudioGameVideoChecks.BenchmarkMovie(path); return 0; }
+        bool gpuOnly = args.Contains("--gpu-video-only"), requireGpu = args.Contains("--require-gpu-video");
         var app = new Application();
         using var surface = new GameSurface();
         var window = new Window
@@ -28,19 +35,28 @@ static class Program
                 var file = Path.Combine(temp.FullName,"Assets","Video","test.avi");
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!);
                 TestVideo.Write(file);
-                await Run(surface,temp.FullName);
-                await StudioGameVideoChecks.Run(temp.FullName);
+                if (!gpuOnly)
+                {
+                    await Run(surface,temp.FullName);
+                    await StudioGameVideoChecks.Run(temp.FullName);
+                }
+                var mp4 = Path.Combine(temp.FullName,StudioGameVideoChecks.Mp4Path);
+                StudioGameVideoChecks.WriteMp4(mp4);
+                await StudioGameVideoChecks.RunMp4(temp.FullName,requireGpu);
                 var output = temp.CreateSubdirectory("Game").FullName;
                 GameFiles.Build(World.Create(false),temp.FullName,output,null);
                 using (var locked = File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None))
+                using (var lockedMp4 = File.Open(mp4,FileMode.Open,FileAccess.Read,FileShare.None))
                 using (GameFiles.Mount(output))
                 {
-                    await StudioGameVideoChecks.Run(output);
-                    if (File.Exists(Path.Combine(output,"Assets","Video","test.avi")))
+                    if (!gpuOnly) await StudioGameVideoChecks.Run(output, forceSoftware:false);
+                    await StudioGameVideoChecks.RunMp4(output,requireGpu);
+                    if (File.Exists(Path.Combine(output,"Assets","Video","test.avi")) ||
+                        File.Exists(Path.Combine(output,StudioGameVideoChecks.Mp4Path)))
                         throw new Exception("Packed video extracted to disk");
                     Console.WriteLine("PASS  encrypted game video / locked source / seek / loop / release");
                 }
-                await MediaPreviewChecks.Run(window,file);
+                if (!gpuOnly) await MediaPreviewChecks.Run(window,file);
                 result = 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }
@@ -61,6 +77,14 @@ static class Program
         var owner = new GameObject("intro");
         scene.Objects.Add(owner);
         var clip = owner.Add(new VideoPlayerComponent { File="Assets/Video/test.avi", PlayOnStart=true, Mute=true, Loop=true });
+        foreach (int x in new[] { -30, 30 })
+        {
+            var image = new GameObject("Screen " + x);
+            image.Add(new RectTransformComponent { AnchoredPosition=new(x,0), SizeDelta=new(48,36) });
+            image.Add(new HudComponent { Text="", Widget=new UiWidget
+                { Kind=UiKind.RawImage, RenderTexture="Intro", PreserveAspect=true } });
+            scene.Objects.Add(image);
+        }
         int prepared=0, times=0, seeks=0, loops=0, ended=0;
         string? failure=null;
         clip.OnPrepared += () => prepared++;
@@ -106,19 +130,44 @@ static class Program
         await Until(() => ended == 1,"completion");
         if (loops != 1 || seeks != 2 || clip.IsPlaying) throw new Exception("loop state");
         Console.WriteLine("PASS  pause / seek / resume / pause session / loop / completion");
+        clip.TargetTexture = " Intro ";
         game.Act(GameAction.PlayVideo,owner.Name,owner);
         await Until(() => prepared == 2,"replay");
         surface.Draw(camera,0);
         if (clip.IsPlaying) throw new Exception("editor pause");
+        var controls = surface.Children.OfType<Canvas>().SelectMany(c => c.Children.Cast<UIElement>());
+        var decoder = controls.OfType<VlcMediaView>().Single();
+        if (decoder.Source is not WriteableBitmap bitmap) throw new Exception("Missing paused video bitmap");
+        void CheckScreens(bool bound)
+        {
+            var screens = controls.OfType<Border>().ToArray();
+            if (screens.Length != 2 || screens.Any(screen => bound
+                ? screen.Background is not ImageBrush { Stretch:Stretch.Uniform } brush || brush.ImageSource != bitmap
+                : screen.Background != null))
+                throw new Exception(bound ? "RawImages did not share the decoded bitmap" : "RawImage retained a stale frame");
+            if (bound && decoder.Visibility == Visibility.Visible) throw new Exception("Targeted video also drew fullscreen");
+        }
+        CheckScreens(true);
+        CheckMeshVideo(surface,scene);
+        clip.TargetTexture = " ";
+        surface.Draw(camera,0);
+        CheckScreens(false);
+        if (decoder.Visibility != Visibility.Visible) throw new Exception("Clearing the target did not restore overlay");
+        clip.TargetTexture = "Intro";
         await Until(() => clip.IsPlaying,"editor resume");
+        CheckScreens(true);
         owner.Enabled = false;
         await Until(() => !clip.IsPlaying,"owner disable");
+        CheckScreens(false);
         owner.Enabled = true;
         await Until(() => clip.IsPlaying,"owner re-enable");
+        CheckScreens(true);
         game.Act(GameAction.StopVideo,owner.Name,owner);
         await Until(() => !clip.IsPlaying,"stop");
+        CheckScreens(false);
+        clip.TargetTexture = "";
         if (clip.Playback != null || clip.CurrentTimeSeconds != 0) throw new Exception("stop state");
-        Console.WriteLine("PASS  replay / stop / cleanup");
+        Console.WriteLine("PASS  replay / WPF shared RawImage / paused overlay switch / resume / disable / stop / cleanup");
         var player = owner.Get<VideoPlayerComponent>()!;
         var video = CuiGuang.Runtime.Resources.Load<byte[]>("Video/test.avi")!;
         player.Play(video);
@@ -203,4 +252,26 @@ static class Program
         Console.WriteLine("PASS  release streams on decode failure and game surface shutdown");
     }
 
+    static void CheckMeshVideo(GameSurface surface,Scene game)
+    {
+        var cube = World.Primitive("立方体");
+        cube.Add(new CaptureDisplayComponent { Channel="Intro" });
+        game.Objects.Add(cube);
+        using var renderer = new CuiGuang.Rendering.Renderer(forceSoftware:true);
+        var scene = new Scene();
+        scene.Objects.Add(cube);
+        var eye = new Vector3(0,0,3);
+        var frame = new RenderFrame(48,48,Matrix4x4.CreateLookAt(eye,default,Vector3.UnitY),
+            Matrix4x4.CreatePerspectiveFieldOfView(.9f,1,.05f,60),eye,Vector3.UnitY,1,0,false,false,false,null)
+            { Pipeline = new RenderPipelineAsset { PostProcessing=false } };
+        byte[] Draw() => renderer.Render(scene,frame).ToArray();
+        var before = Draw();
+        surface.SubmitVideos(renderer.VideoTextures);
+        var movie = Draw();
+        surface.SubmitVideos(renderer.VideoTextures);
+        if (before.SequenceEqual(movie) || !movie.SequenceEqual(Draw()) || !before.SequenceEqual(Draw()))
+            throw new Exception("WPF mesh video missing, changed on pause or retained after unbinding");
+        game.Objects.Remove(cube);
+        Console.WriteLine("PASS  WPF decoded bitmap / mesh video / paused reuse / material fallback");
+    }
 }

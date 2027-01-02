@@ -12,6 +12,8 @@ public sealed partial class Renderer
     readonly ConditionalWeakTable<Mesh,TriangleBlocks> _bounceBlocks = new();
     public int ActiveBounceLights { get; private set; }
     public int ActiveEmissionLights { get; private set; }
+    int _bounceRayBudget;
+    public int BounceRaysTraced { get; private set; }
 
     void QueueRadiance(GameObject owner, RadianceComponent settings, Vector3 eye)
     {
@@ -34,7 +36,7 @@ public sealed partial class Renderer
     }
 
     void AddRadianceLight(GameObject owner, Vector3 eye, Vector3 centre, Vector3 flux, float radius, bool bounce,
-        Vector3 normal = default)
+        Vector3 normal = default, Vector4? filter = null)
     {
         float cost = (.25f+Vector3.DistanceSquared(eye,centre))/(radius*MathF.Sqrt(Math.Max(.01f,flux.Length())));
         // Never let secondary sources displace a direct light in the 64-light list.
@@ -42,9 +44,10 @@ public sealed partial class Renderer
         // A 180-degree source emits only into the hemisphere of the hit;
         // real spotlights are limited to 179 degrees.
         _pendingLights.Add((bounce ? float.MaxValue : cost, _pendingLights.Count, owner, new LocalLight {
+            Filter = filter ?? new Vector4(9,1,1,0),
             PositionRange = new(centre,radius), RadianceInner = new(flux,bounce ? .48f : 0),
             AxisOuter = bounce ? new(normal,0) : new(0,0,0,-2)
-        }, false, default, default, null));
+        }, false, default, default, null, null));
     }
 
     void CollectIndirectLights(Vector3 eye)
@@ -52,6 +55,9 @@ public sealed partial class Renderer
         if (_radiantOwners.Count == 0) return;
         int direct = _pendingLights.Count;
         int budget = Math.Min(12,MaxLocalLights-direct);
+        // On capped profiles spend rays first on nearby, bright sources.
+        if(_bounceRayBudget>0 && direct>1)
+            _pendingLights.Sort(static (a,b)=>a.Cost==b.Cost ? a.Order.CompareTo(b.Order) : a.Cost.CompareTo(b.Cost));
         for (int i=0; i<direct && budget>0; i++)
         {
             var source=_pendingLights[i];
@@ -64,22 +70,40 @@ public sealed partial class Renderer
             var right = spot ? Vector3.Normalize(Vector3.Cross(axis,Math.Abs(axis.Y)<.98f?Vector3.UnitY:Vector3.UnitZ)) : Vector3.UnitX;
             var up = spot ? Vector3.Cross(axis,right) : Vector3.UnitZ;
             int count=Math.Clamp(settings.BounceSamples,0,12);
+            if(_bounceRayBudget>0)
+                count=Math.Min(count,(_bounceRayBudget-BounceRaysTraced)/(settings.ClipBounce?2:1));
+            if(count<=0) continue;
+            var doors=Photometry.Doors(source.Fixture as RectLightComponent);
+            var distribution=Distribution(source.Fixture);
+            Vector3 rightAxis=new(source.Right.X,source.Right.Y,source.Right.Z);
+            Vector3 upAxis=new(source.Up.X,source.Up.Y,source.Up.Z);
             float radius=Bounded(settings.BounceRadius,.05f,40,3);
             for(int j=0;j<count && budget>0;j++)
             {
                 float z=1-(j+.5f)/count*(spot ? 1-light.AxisOuter.W : 2);
                 var (sn,cs)=MathF.SinCos(2.3999632f*j);
                 var d=(spot ? axis : Vector3.UnitY)*z+(cs*right+sn*up)*MathF.Sqrt(Math.Max(0,1-z*z));
+                float filter=Photometry.Filter(d,axis,rightAxis,upAxis,doors,distribution);
+                if(filter<=0) continue;
                 float distance=p.W;
+                BounceRaysTraced++;
                 if(!TraceDiffuse(origin,d,ref distance,out var normal,out var albedo)) continue;
                 float fade=1-distance*distance/(p.W*p.W);
                 var rgb=light.RadianceInner;
                 float cone=spot?Math.Clamp((z-light.AxisOuter.W)/Math.Max(.001f,rgb.W-light.AxisOuter.W),0,1):1;
                 float energy=Bounded(settings.BounceStrength,0,4)*fade*fade*cone*
                     Math.Abs(Vector3.Dot(normal,d))/count;
-                var flux=albedo*new Vector3(rgb.X,rgb.Y,rgb.Z)*energy;
+                var flux=albedo*new Vector3(rgb.X,rgb.Y,rgb.Z)*(energy*filter);
                 if (!(flux.LengthSquared()>.000001f)) continue;
-                AddRadianceLight(source.Owner,eye,origin+d*distance+normal*Math.Min(radius*.02f,.03f),flux,radius,true,normal);
+                var patch=origin+d*distance+normal*Math.Min(radius*.02f,.03f);
+                float reach=radius;
+                if(settings.ClipBounce)
+                {
+                    BounceRaysTraced++;
+                    TraceDiffuse(patch,normal,ref reach,out _,out _);
+                    if(reach<.025f) continue;
+                }
+                AddRadianceLight(source.Owner,eye,patch,flux,reach,true,normal,light.Filter);
                 budget--; ActiveBounceLights++;
             }
         }
@@ -116,8 +140,12 @@ public sealed partial class Renderer
     // Local rigid surfaces only. Skip vertex-animated geometry rather than
     // reading skinned vertices back from the GPU or testing a stale bind pose.
     bool TraceDiffuse(Vector3 origin,Vector3 direction,ref float nearest,out Vector3 normal,out Vector3 color)
+        => TraceDiffuse(origin,direction,ref nearest,out normal,out color,out _);
+
+    bool TraceDiffuse(Vector3 origin,Vector3 direction,ref float nearest,out Vector3 normal,out Vector3 color,out int hit)
     {
         normal=color=default;
+        hit=-1;
         bool found=false;
         for(int i=0;i<_itemCount;i++)
         {
@@ -168,7 +196,7 @@ public sealed partial class Renderer
                     normal=Vector3.Normalize(Vector3.TransformNormal(Vector3.Cross(ab,ac),item.Normal));
                     if(Vector3.Dot(normal,direction)>0)normal=-normal;
                     color=hitColor*hitColor*(1-Unit(MetalFactor(item.Owner,item.Index,item.Slot)));
-                    nearest=t;found=true;
+                    nearest=t;found=true;hit=i;
                 }
             }
         }

@@ -42,9 +42,16 @@ public partial class Scene
             return colliders;
         }
 
+        public void NoObstacles()
+        {
+            if (collected) return;
+            colliders.Clear();
+            collected = true;
+        }
+
         public void Moved(GameObject owner)
         {
-            if (collected) colliders.Moved(owner);
+            if (collected && colliders.Count != 0) colliders.Moved(owner);
         }
 
         public void Clear()
@@ -64,6 +71,12 @@ public partial class Scene
         shareNavigation ? (navigation ??= new()).Target(game, name) : game.Find(name);
     internal NavAgentComponent.ObstacleIndex NavigationCandidates() =>
         (navigation ??= new()).Colliders(this, shareNavigation);
+    // A complete crowd scan containing only empty objects or single
+    // non-collider components also proves the current obstacle batch empty.
+    internal void NoCrowdObstacles()
+    {
+        if (shareNavigation) navigation?.NoObstacles();
+    }
     internal void NavigationMoved(GameObject owner) => navigation?.Moved(owner);
     internal NavAgentComponent.GridSearch? NavigationSearch;
 

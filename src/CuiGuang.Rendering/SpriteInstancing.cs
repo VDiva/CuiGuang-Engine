@@ -47,13 +47,21 @@ public sealed partial class Renderer
         int head = 0, runs = 0, used = 0;
         while (head < draws.Length && runs < BatchSize && used < BatchSize && IsAtlasSprite(draws[head]))
         {
-            var key = SpriteKey(draws[head]);
             int count = 1;
-            while (count < BatchSize && head + count < draws.Length)
+            // Alternating illuminated normal maps make every sprite a singleton.
+            // Compare the bound views first to avoid constructing two large
+            // material keys for each pair. Never change transparent draw order.
+            ref readonly var first = ref draws[head];
+            if (head + 1 < draws.Length && first.Normal == draws[head+1].Normal &&
+                first.Albedo == draws[head+1].Albedo)
             {
-                ref readonly var next = ref draws[head + count];
-                if (!IsAtlasSprite(next) || SpriteKey(next) != key) break;
-                ++count;
+                var key = SpriteKey(first);
+                while (count < BatchSize && head + count < draws.Length)
+                {
+                    ref readonly var next = ref draws[head + count];
+                    if (!IsAtlasSprite(next) || SpriteKey(next) != key) break;
+                    ++count;
+                }
             }
             // Start the next page before this run rather than splitting a draw.
             if (count > 1)

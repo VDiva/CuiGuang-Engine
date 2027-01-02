@@ -132,6 +132,11 @@ static partial class Program
         }
         if (args is ["--edit-bench"]) return BenchmarkEditReplies();
         if (args is ["--check-document", var folder]) return CheckDocument(folder);
+        if (args is ["--check-director"]) { CheckDirector(); return 0; }
+        if(args is ["--check-variant-storage",var sourceFile,var compactFile]) { CheckVariantStorage(sourceFile,compactFile); return 0; }
+        if (args is ["--check-shot-output",var shotFolder]) { CheckShotOutput(shotFolder); return 0; }
+        if (args is ["--render-shots",_,_] or ["--render-shots",_,_,"--warp"])
+            return RenderShots(args[1],args[2],args.Length==4);
         if (args is ["--check-selection", var selectionFolder]) return CheckSelectionEdits(selectionFolder);
         if (args is ["--check-workspaces", var scenes]) return CheckWorkspaces(scenes);
         if (args is ["--check-blueprints"]) return CheckBlueprintDebug();

@@ -179,9 +179,11 @@ public sealed partial class Physics
             // Only the bounded rays contributed to axis, spread and lateral.
             float width = axis != default && lateral + spread < reach
                 ? (spread + lateral) * 1.001f + .001f : 0;
-            var batch = new CastBounds(bounds, anchor, spread, finiteEnd, axis, width);
-            if (finiteCount == 0 && count > 1 && T.Kind != SceneCastKind.Box)
-                batch = ParallelBounds(batch, rays.AsSpan(0, count), requests);
+            // The unbounded tail has its own origins, direction and sweep
+            // radii. Even a single infinite query can dominate a mixed batch.
+            var infinite = finiteCount < count && count > 1 && T.Kind != SceneCastKind.Box
+                ? ParallelBounds(rays.AsSpan(finiteCount, count - finiteCount), requests) : default;
+            var batch = new CastBounds(bounds, finiteEnd, new(anchor, spread, axis, width), infinite);
             foreach (var obj in scene.Objects)
             {
                 if (!MatchesQueryFilter(obj, layers)) continue;
@@ -258,27 +260,28 @@ public sealed partial class Physics
     // Infinite rays have no endpoint error bound. Only exactly parallel
     // normalized directions (including reversals) allow a constant width.
     // A single exceptional input leaves the entire group on its old path.
-    static CastBounds ParallelBounds<T>(CastBounds fallback, ReadOnlySpan<BatchRay> rays,
+    static CastLine ParallelBounds<T>(ReadOnlySpan<BatchRay> rays,
         ReadOnlySpan<T> requests) where T : struct, ISceneCast
     {
         var anchor = requests[rays[0].Index].Origin;
         var axis = rays[0].Direction;
-        if (MathF.Abs(axis.LengthSquared() - 1f) > 1e-5f) return fallback;
+        if (MathF.Abs(axis.LengthSquared() - 1f) > 1e-5f) return default;
         float spreadSquared = 0, radius = 0;
         foreach (ref readonly var ray in rays)
         {
             ref readonly var q = ref requests[ray.Index];
             if (!float.IsPositiveInfinity(q.MaxDistance) || !(q.Origin.LengthSquared() <= 1e24f) ||
-                !(q.Radius <= 1e12f) || (ray.Direction != axis && ray.Direction != -axis)) return fallback;
+                !(q.Radius <= 1e12f) || (ray.Direction != axis && ray.Direction != -axis)) return default;
             spreadSquared = MathF.Max(spreadSquared, Vector3.DistanceSquared(anchor, q.Origin));
             radius = MathF.Max(radius, q.Radius);
         }
         float spread = MathF.Sqrt(spreadSquared);
-        return new(fallback.Area, anchor, spread, 0, axis, spread * 1.001f + 2f * radius + .001f);
+        return new(anchor, spread, axis, spread * 1.001f + 2f * radius + .001f);
     }
 
-    readonly record struct CastBounds(RayArea Area, Vector3 Anchor, float Spread, int FiniteEnd,
-        Vector3 Axis, float Width)
+    readonly record struct CastBounds(RayArea Area, int FiniteEnd, CastLine Finite, CastLine Infinite);
+
+    readonly record struct CastLine(Vector3 Anchor, float Spread, Vector3 Axis, float Width)
     {
         // Use the infinite line, not a fitted hit point. A sphere of twice
         // the padded half-extent covers all corners of the target cube.
@@ -331,18 +334,32 @@ public sealed partial class Physics
             // Boxes use the same test for every group. Reject once, even
             // when the request set contains infinite and finite distances.
             if (!batch.Area.Overlaps(area)) return;
-            if (batch.Width > 0 && center.LengthSquared() + half.LengthSquared() <= 1e32f &&
+            if ((batch.Finite.Width > 0 || batch.Infinite.Width > 0) &&
+                center.LengthSquared() + half.LengthSquared() <= 1e32f &&
                 MathF.Abs(rotation.LengthSquared() - 1f) <= 1e-5f)
             {
-                if (batch.FiniteEnd == 0)
-                {
-                    if (batch.OutsideParallel(center, half.Length())) return;
-                }
-                else if (batch.OutsideLine(center, half.Length())) firstNode = batch.FiniteEnd;
+                float radius = half.Length();
+                if (batch.Finite.Width > 0 && batch.Finite.OutsideLine(center, radius)) firstNode = batch.FiniteEnd;
+                if (batch.Infinite.Width > 0 && batch.Infinite.OutsideParallel(center, radius))
+                    nodes = nodes[..batch.FiniteEnd];
             }
         }
-        else if ((sphere || axial) && float.IsFinite(nodes[0].Reach))
+        else if (sphere || axial)
         {
+            float radius = !axial ? half.X : col.Shape == CollisionShape.Cylinder
+                ? cylinder.HalfLength + cylinder.Radius : capsule.HalfLength + capsule.Radius;
+            // Only discard the infinite suffix. Its roots share no reach
+            // limit with the finite prefix. Keep rotated Bepu primitives and
+            // near-parallel cylinder caps (which may divide by a subnormal).
+            if (batch.Infinite.Width > 0 &&
+                (sphere || (pose.Orientation == Quaternion.Identity &&
+                    (col.Shape == CollisionShape.Capsule || batch.Infinite.Axis.Y == 0f ||
+                    MathF.Abs(batch.Infinite.Axis.Y) >= 1e-4f))) &&
+                batch.Infinite.OutsideParallel(center, radius))
+            {
+                if (batch.FiniteEnd == 0) return;
+                nodes = nodes[..batch.FiniteEnd];
+            }
             // Do not cull at a tight sphere AABB. Cancellation in b²-c can
             // make a grazing ray hit outside it. Every node contains its ray
             // origins. If the origin-center distance D exceeds 3*(r+travel),
@@ -353,9 +370,7 @@ public sealed partial class Physics
             // For Bepu axial primitives use half length plus radius, including
             // the minimum capsule shaft, and leave another full radius/step
             // for local-space rotation, ray-origin shifting and end-cap tests.
-            float radius = !axial ? half.X : col.Shape == CollisionShape.Cylinder
-                ? cylinder.HalfLength + cylinder.Radius : capsule.HalfLength + capsule.Radius;
-            if (center.LengthSquared() + radius * radius <= 1e32f &&
+            if (batch.FiniteEnd != 0 && center.LengthSquared() + radius * radius <= 1e32f &&
                 (!axial || MathF.Abs(pose.Orientation.LengthSquared() - 1f) <= 1e-5f))
             {
                 float factor = axial ? 4f : 3f;
@@ -373,14 +388,14 @@ public sealed partial class Physics
                 // original several radii. Retain the tighter travel cap on
                 // short rays and never apply this test to exceptional inputs.
                 baseExtent = factor * radius + .001f;
-                clearance = (Vector3.Distance(center, batch.Anchor) + batch.Spread) * .125f;
+                clearance = (Vector3.Distance(center, batch.Finite.Anchor) + batch.Finite.Spread) * .125f;
                 if (clearance < factor * nodes[0].Reach)
                 {
                     extent = new Vector3(baseExtent + clearance);
                     area = new(center - extent, center + extent);
                     if (batch.FiniteEnd == nodes.Length && !batch.Area.Overlaps(area)) return;
                 }
-                if (batch.Width > 0 && batch.OutsideLine(center, baseExtent + clearance))
+                if (batch.Finite.Width > 0 && batch.Finite.OutsideLine(center, baseExtent + clearance))
                 {
                     // Infinite and exceptional rays still need the original
                     // curve test. Do not pass a finite group's area to them.
@@ -388,25 +403,6 @@ public sealed partial class Physics
                     bounded = false;
                     nextGroup = -1;
                 }
-            }
-        }
-        else if ((sphere || axial) && batch.Width > 0)
-        {
-            // No finite root. For Bepu, restrict the test to identity poses.
-            // A nearly parallel cylinder cap can divide by a subnormal Y
-            // and report an infinite hit. Keep that observable scalar result.
-            if (sphere)
-            {
-                if (batch.OutsideParallel(center, half.X)) return;
-            }
-            else if (pose.Orientation == Quaternion.Identity)
-            {
-                if (col.Shape == CollisionShape.Capsule)
-                {
-                    if (batch.OutsideParallel(center, capsule.HalfLength + capsule.Radius)) return;
-                }
-                else if ((batch.Axis.Y == 0f || MathF.Abs(batch.Axis.Y) >= 1e-4f) &&
-                    batch.OutsideParallel(center, cylinder.HalfLength + cylinder.Radius)) return;
             }
         }
         for (int n = firstNode; n < nodes.Length;)

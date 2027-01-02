@@ -22,6 +22,8 @@ internal sealed class GameSurface : Grid, IDisposable
     readonly Image stageImage = new() { IsHitTestVisible = false, Stretch = Stretch.Uniform };
     readonly Canvas movies = new() { IsHitTestVisible = false, ClipToBounds = true };
     readonly Dictionary<VideoPlayerComponent,VideoFrame> video = [];
+    readonly List<VideoFrame> videoOrder = [];
+    readonly Dictionary<string,VlcMediaView> videoTextures = new(StringComparer.Ordinal);
     readonly Effects effects = new() { IsHitTestVisible = false };
     // The 3D viewport draws these with the actual scene depth. A raster 2D
     // stage covers the viewport, so only that case keeps its WPF overlay.
@@ -119,9 +121,6 @@ internal sealed class GameSurface : Grid, IDisposable
         foreach (var owner in scene.Objects)
         {
             if (game == null && owner.Get<RectTransformComponent>() == null) continue;
-            foreach (var component in owner.Components)
-                if (game != null && component is VideoPlayerComponent clip && !video.ContainsKey(clip))
-                    video.Add(clip,new VideoFrame(owner,clip,movies,root));
             foreach (var spec in owner.Components.OfType<HudComponent>())
             {
                 var text = new TextBlock { FontWeight = FontWeights.SemiBold, Foreground = BrushFor(spec.Color),
@@ -211,6 +210,34 @@ internal sealed class GameSurface : Grid, IDisposable
         }
     }
 
+    // Resolve the first live producer in scene order once for all receivers.
+    // SubmitVideos can also be called independently after a pause or stop.
+    void CollectVideoTextures(Scene scene)
+    {
+        videoTextures.Clear();
+        foreach (var source in videoOrder) source.Publish(scene,videoTextures);
+    }
+
+    // Only mesh receivers need a copy for the separate scene renderer. RawImages
+    // can use the decoder's WriteableBitmap directly, even with multiple views.
+    public void SubmitVideos(Renderer.VideoInputs inputs)
+    {
+        if (game == null || videoOrder.Count == 0) return;
+        CollectVideoTextures(game.Scene);
+        if (videoTextures.Count == 0) return;
+        foreach (var obj in game.Scene.Objects)
+        {
+            if (obj.Meshes.Count == 0 || obj.Get<CaptureDisplayComponent>() is not { } display ||
+                (uint)display.Slot >= (uint)obj.Meshes.Count || !obj.ActiveInHierarchy ||
+                obj.GetComponent<MeshRendererComponent>() is { Enabled:false }) continue;
+            var name = display.Channel?.Trim();
+            if (string.IsNullOrEmpty(name) || !videoTextures.Remove(name,out var source)) continue;
+            var bitmap = (WriteableBitmap)source.Source;
+            inputs.Submit(name,bitmap.PixelWidth,bitmap.PixelHeight,source.FrameId,source.CopyFrame);
+            if (videoTextures.Count == 0) break;
+        }
+    }
+
     bool syncing;
     void SyncControl(FrameworkElement control,GameObject owner,HudComponent spec,UiWidget widget)
     {
@@ -235,34 +262,72 @@ internal sealed class GameSurface : Grid, IDisposable
                     if(edit.Text!=spec.Text)edit.Text=spec.Text;
                     break;
                 case Border frame when widget.Kind is UiKind.Image or UiKind.RawImage:
-                    if(frame.Tag==widget.Picture)break;
-                    frame.Tag=widget.Picture;
-                    frame.Background=widget.Kind==UiKind.RawImage?null:BrushFor(spec.Color);
-                    if(widget.Picture==null)break;
-                    try
+                    if (widget.Kind == UiKind.RawImage && widget.RenderTexture.Length > 0 &&
+                        videoTextures.TryGetValue(widget.RenderTexture,out var source) && source.Source is WriteableBitmap bitmap)
                     {
-                        using var stream=new MemoryStream(widget.Picture,false);
-                        var image=new System.Windows.Media.Imaging.BitmapImage();
-                        image.BeginInit();image.CacheOption=System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
-                        image.StreamSource=stream;image.EndInit();image.Freeze();
-                        var uv=widget.UV;
-                        frame.Background=new ImageBrush(image) {
-                            Viewbox=new(uv.X,1-uv.Y-uv.W,Math.Abs(uv.Z),Math.Abs(uv.W)),
-                            Stretch=widget.PreserveAspect?Stretch.Uniform:Stretch.Fill };
+                        if (frame.Tag != bitmap)
+                        {
+                            frame.Tag = bitmap;
+                            frame.Background = new ImageBrush(bitmap);
+                        }
                     }
-                    catch(Exception ex) when(ex is IOException or ArgumentException or NotSupportedException or FormatException)
-                    { CuiGuang.Debug.Log(ex.Message); }
+                    else if (frame.Tag != widget.Picture)
+                    {
+                        frame.Tag=widget.Picture;
+                        frame.Background=widget.Kind==UiKind.RawImage?null:BrushFor(spec.Color);
+                        if(widget.Picture==null)break;
+                        try
+                        {
+                            using var stream=new MemoryStream(widget.Picture,false);
+                            var image=new BitmapImage();
+                            image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;
+                            image.StreamSource=stream;image.EndInit();image.Freeze();
+                            frame.Background=new ImageBrush(image);
+                        }
+                        catch(Exception ex) when(ex is IOException or ArgumentException or NotSupportedException or FormatException)
+                        { CuiGuang.Debug.Log(ex.Message); }
+                    }
+                    if (frame.Background is ImageBrush brush)
+                    {
+                        var uv = widget.UV;
+                        var viewbox = new Rect(uv.X,1-uv.Y-uv.W,Math.Abs(uv.Z),Math.Abs(uv.W));
+                        var stretch = widget.PreserveAspect ? Stretch.Uniform : Stretch.Fill;
+                        if (brush.Viewbox != viewbox) brush.Viewbox = viewbox;
+                        if (brush.Stretch != stretch) brush.Stretch = stretch;
+                    }
                     break;
             }
         }
         finally {syncing=false;}
     }
 
-    unsafe void DrawStage(Scene scene)
+    unsafe void DrawStageAndFindVideos(Scene scene)
     {
         Stage2DComponent? stage = null;
-        foreach (var owner in scene.Objects)
-            if (owner.ActiveInHierarchy && owner.Get<Stage2DComponent>() is { } active) stage = active;
+        // Reuse the stage traversal to refresh video membership and scene order.
+        // Scripts can replace objects and components without changing the count.
+        videoOrder.Clear();
+        for (int i = 0; i < scene.Objects.Count; i++)
+        {
+            var owner = scene.Objects[i];
+            bool foundStage = false;
+            for (int j = 0; j < owner.Components.Count; j++)
+            {
+                var component = owner.Components[j];
+                if (component is VideoPlayerComponent clip)
+                {
+                    if (!video.TryGetValue(clip,out var source))
+                        video.Add(clip,source = new VideoFrame(owner,clip,movies,root));
+                    source.Bind(owner,i,j);
+                    videoOrder.Add(source);
+                }
+                else if (!foundStage && component is Stage2DComponent { Enabled:true } active && owner.ActiveInHierarchy)
+                {
+                    stage = active;
+                    foundStage = true;
+                }
+            }
+        }
         if (stage == null || stage.Pixels.IsEmpty) { stageImage.Source = null; return; }
         int width = stage.FrameWidth, height = stage.FrameHeight;
         if (stageImage.Source is not WriteableBitmap frame || frame.PixelWidth != width || frame.PixelHeight != height)
@@ -275,7 +340,7 @@ internal sealed class GameSurface : Grid, IDisposable
     {
         if (game == null || ActualWidth <= 1 || ActualHeight <= 1) return;
         audio?.Sync(camera, game.Paused || dt <= 0);
-        DrawStage(game.Scene);
+        DrawStageAndFindVideos(game.Scene);
         effects.Visibility = stageImage.Source == null ? Visibility.Collapsed : Visibility.Visible;
         if (hudVersion != PlaySession.UiVersion) BindHud(game.Scene);
         foreach (var (clip,frame) in video)
@@ -284,6 +349,7 @@ internal sealed class GameSurface : Grid, IDisposable
             if (frame.Attached(game.Scene)) frame.Step(ActualWidth,ActualHeight,game.Paused || dt <= 0);
             else { frame.Close(); video.Remove(clip); }
         }
+        CollectVideoTextures(game.Scene);
         DrawHud(game.Scene, new UiView(game.Scene, (float)ActualWidth, (float)ActualHeight, camera.View,
             camera.Projection((float)(ActualWidth / ActualHeight)), false));
         effects.Step(game.Scene, camera.View * camera.Projection((float)(ActualWidth / ActualHeight)), game.Paused ? 0 : dt);
@@ -340,7 +406,16 @@ internal sealed class GameSurface : Grid, IDisposable
             }
             if (visible && anchored) visible = MeshClip.ClipScrollViews(owner, view, quad, ref clip);
             item.Visual.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-            if (!visible) continue;
+            if (!visible)
+            {
+                // A hidden receiver must not retain a retired decoder's bitmap.
+                if (control is Border { Tag: WriteableBitmap } hidden)
+                {
+                    hidden.Tag = null;
+                    hidden.Background = null;
+                }
+                continue;
+            }
             var box = quad.Box;
             item.Quad = quad;
             item.Anchored = anchored;
@@ -706,7 +781,25 @@ internal sealed class GameSurface : Grid, IDisposable
         VlcMediaView? element;
         VideoPlayerComponent.VideoPlayback? playback;
         bool playing;
-        public bool Attached(Scene scene) => owner.Components.Contains(clip) && scene.Objects.Contains(owner);
+        int ownerIndex, componentIndex;
+        public void Bind(GameObject next,int index,int slot) => (owner,ownerIndex,componentIndex) = (next,index,slot);
+
+        public bool Attached(Scene scene)
+        {
+            // Playback callbacks can move or remove objects and components.
+            if ((uint)ownerIndex >= (uint)scene.Objects.Count || scene.Objects[ownerIndex] != owner)
+                ownerIndex = scene.Objects.IndexOf(owner);
+            if ((uint)componentIndex >= (uint)owner.Components.Count || owner.Components[componentIndex] != clip)
+                componentIndex = owner.Components.IndexOf(clip);
+            return ownerIndex >= 0 && componentIndex >= 0;
+        }
+
+        public void Publish(Scene scene,Dictionary<string,VlcMediaView> textures)
+        {
+            if (clip.TargetTexture.Length > 0 && playback is { Current:true } && clip.Enabled && owner.ActiveInHierarchy &&
+                element?.Source is WriteableBitmap && Attached(scene))
+                textures.TryAdd(clip.TargetTexture,element);
+        }
 
         public void Suspend()
         {
@@ -773,11 +866,18 @@ internal sealed class GameSurface : Grid, IDisposable
             {
                 if (element == null && visible) Open(request);
                 if (element is not { } control || !request.Current) return;
-                control.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-                Canvas.SetLeft(control,Scale(clip.X,width));
-                Canvas.SetTop(control,Scale(clip.Y,height));
-                control.Width=Scale(clip.WidthPercent,width);
-                control.Height=Scale(clip.HeightPercent,height);
+                bool overlay = visible && clip.TargetTexture.Length == 0;
+                var visibility = overlay ? Visibility.Visible : Visibility.Collapsed;
+                if (control.Visibility != visibility) control.Visibility = visibility;
+                if (overlay)
+                {
+                    double x = Scale(clip.X,width), y = Scale(clip.Y,height);
+                    double w = Scale(clip.WidthPercent,width), h = Scale(clip.HeightPercent,height);
+                    if (Canvas.GetLeft(control) != x) Canvas.SetLeft(control,x);
+                    if (Canvas.GetTop(control) != y) Canvas.SetTop(control,y);
+                    if (control.Width != w) control.Width = w;
+                    if (control.Height != h) control.Height = h;
+                }
                 control.Volume=clip.Volume;
                 control.IsMuted=clip.Mute;
                 control.SpeedRatio=clip.PlaybackRate;
@@ -813,6 +913,8 @@ internal sealed class GameSurface : Grid, IDisposable
         if (game != null) { game.Burst = null; game = null; }
         foreach (var frame in video.Values) frame.Close();
         video.Clear();
+        videoOrder.Clear();
+        videoTextures.Clear();
         ui.Children.Clear(); hud.Clear(); visibleHud.Clear(); displayedView = default; effects.Reset();
         textFonts?.Dispose();
         textFonts = null;

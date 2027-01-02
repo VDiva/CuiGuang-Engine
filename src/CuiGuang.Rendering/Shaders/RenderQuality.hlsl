@@ -31,6 +31,8 @@ SamplerState MaterialSampler : register(s3);
 Texture2D<float4> CaptureImage : register(t70);
 Texture2D<float4> HeightTexture : register(t72);
 Texture2D<float4> DetailTexture : register(t73);
+Texture2D<float4> CoatNormalTexture : register(t88);
+Texture2D<float4> CoatMaskTexture : register(t89);
 // Each enhanced volume has 32 slices. RGB is in-scattering per metre,
 // alpha is extinction per metre, both evaluated in world space.
 Texture3D<float4> MistLighting : register(t77);
@@ -316,7 +318,7 @@ float3 rainNormal(float2 uv,float3 p,float3 n,out float coverage)
     float pulse=frac(time*(.09+.09*seed)+hash(cell-19));
     float bead=smoothstep(0,.54,pulse)*(1-smoothstep(.91,1,pulse));
     bead*=saturate(1-rivulet.w-fine.w)*saturate(1-dot(d,d)*.86);
-    float fade=LayerMaps.w*(1-smoothstep(1.2,3.5,max(fwidth(q).x,fwidth(q).y)));
+    float fade=saturate(LayerMaps.w*Shot.x)*(1-smoothstep(1.2,3.5,max(fwidth(q).x,fwidth(q).y)));
     float2 slope=(rivulet.xy+.79*fine.xy+1.32*bead*d)*fade;
     coverage=saturate(rivulet.z+.8*fine.z+bead)*fade;
     float3 x=ddx(p),y=ddy(p);
@@ -328,10 +330,16 @@ float3 rainNormal(float2 uv,float3 p,float3 n,out float coverage)
 }
 
 float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2 uv,float2 screen,float vis,float3 tangent,
-                     out float4 refraction)
+                     float2 yarn,float3 coatN,float coverage,out float4 refraction)
 {
     refraction=0;
-    if(DisplayParams.x>0) return CaptureImage.Sample(PostSampler,uv).rgb*DisplayParams.y;
+    if(DisplayParams.x>0)
+    {
+        float3 rgb=CaptureImage.Sample(PostSampler,uv).rgb;
+        // Video shares a display-encoded UNORM view with the HUD. Camera views are already linear.
+        if(frac(DisplayParams.x)>0) rgb=fromSRGB(rgb);
+        return rgb*DisplayParams.y;
+    }
     float nv=saturate(dot(n,v));
     float3 l=SunIntensity.xyz;
     float3 h=(l+v)*rsqrt(max(1e-8,dot(l+v,l+v)));
@@ -339,17 +347,18 @@ float3 layerLighting(float3 color, float3 base,float3 n,float3 v,float3 p,float2
     float3 sunlight=SunColor.rgb*SunIntensity.w*vis;
     if(CoatParams.y>0)
     {
-        [branch] if(LayerMaps.z>0)
-            color=fiberLighting(color,base,nv,nl,saturate(dot(n,h)),sunlight,LayerMaps.z);
+        [branch] if(yarn.x>0)
+            color=fiberLighting(color,base,nv,nl,saturate(dot(n,h)),sunlight,yarn.x);
         float f=.04+.96*pow(1-nv,5);
-        [branch] if (CoatParams.x>0)
+        [branch] if (coverage>0)
         {
-            float distribution=coatDistribution(n,h,tangent,CoatParams.y,CoatParams.w);
-            float3 refl=reflect(-v,n);
+            float distribution=coatDistribution(coatN,h,tangent,CoatParams.y,CoatParams.w);
+            float3 refl=reflect(-v,coatN);
             float3 coat=SceneFlags.x>0 ? environment(refl,CoatParams.y)*Sky.z : lerp(.04,.68,saturate(refl.y));
-            color=lerp(color,coat+sunlight*nl*distribution*.25,f*CoatParams.x);
+            float coatF=.04+.96*pow(1-saturate(dot(coatN,v)),5);
+            color=lerp(color,coat+sunlight*saturate(dot(coatN,l))*distribution*.25,coatF*coverage);
         }
-        color+=CoatParams.z*sqrt(max(base,0))*pow(1-saturate(dot(h,v)),4)*sunlight*nl;
+        color+=yarn.y*sqrt(max(base,0))*pow(1-saturate(dot(h,v)),4)*sunlight*nl;
         float back=saturate((dot(-n,l)+.35)/1.35);
         color+=ScatterParams.rgb*ScatterParams.a*base*back*SunColor.rgb*SunIntensity.w*(.08+.17*vis);
         if(GlassParams.w>0 && Lens.z<.5 && CameraTime.w>=-5)

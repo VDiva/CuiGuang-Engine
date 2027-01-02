@@ -46,6 +46,10 @@ pub(super) const COMPONENTS: &[(&str, &str)] = &[
     ("渲染/大气/天空大气与云", "SkyAtmosphere"),
     ("渲染/灯光/镜头光晕", "LensFlare"),
     ("渲染/自然/风场", "WindZone"),
+    ("渲染/自然/三维气流域", "AirFlow"),
+    ("渲染/自然/天气联动", "WeatherDirector"),
+    ("渲染/自然/网格距离场", "MeshDistanceField"),
+    ("渲染/摄影机/电影镜头", "CineCamera"),
     ("渲染/自然/草地植被", "FoliagePatch"),
     ("渲染/自然/地形渲染器", "TerrainRenderer"),
     ("渲染/场景捕获", "SceneCapture"),
@@ -191,6 +195,9 @@ impl Picker {
                 Command::BuiltIn("Climate") => "weather rain snow thunderstorm fog 雨 雪 雷 雾",
                 Command::BuiltIn("LODGroup") => "virtualgeometry virtualized geometry nanite 高面数 分簇 像素误差",
                 Command::BuiltIn("WaterFlow") => "waves 海浪 浪花",
+                Command::BuiltIn("AirFlow") => "wind 风场 空气 气流模拟",
+                Command::BuiltIn("WeatherDirector") => "weather 天气 云影 雨 雾 湿度",
+                Command::BuiltIn("CineCamera") => "camera 电影 相机 摄影机 跟焦 光圈 曝光",
                 Command::BuiltIn("Text") => "tmptext 文本",
                 Command::BuiltIn("ScrollView") => "滚动视图 滚动框",
                 Command::BuiltIn("ContentSizeFitter") => "自适应大小",
@@ -659,6 +666,7 @@ mod tests {
             ("虚拟几何", "LODGroup"),
             ("Nanite", "LODGroup"),
             ("海浪", "WaterFlow"),
+            ("空气", "AirFlow"),
         ] {
             p.filter(query);
             assert!(p.shown.iter().any(|&i| p.entries[i].command.detail() == kind));

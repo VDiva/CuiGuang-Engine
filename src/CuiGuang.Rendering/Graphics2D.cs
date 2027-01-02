@@ -117,11 +117,19 @@ public sealed partial class Renderer
             _mappedSprites = new bool[_items.Length];
         bool canShare = false, multipleMaps = false, hasFlatOrUnlit = false;
         string? commonMap = null, receiver = null, otherReceiver = null;
+        string? firstAtlas = null, lastAtlas = null;
         foreach (var (i, address) in graphicRequests)
         {
             if ((_masks[i] & 1) == 0) continue;
             var graphic = _items[i].Graphic!;
-            _atlasCache.Start(address);
+            // A pending short name has no cache entry until it resolves.
+            // Queue it once per view even when thousands of sprites use it.
+            if (address != firstAtlas && address != lastAtlas)
+            {
+                _atlasCache.Start(address);
+                if (firstAtlas == null) firstAtlas = address;
+                else lastAtlas = address;
+            }
             if (graphic is SpriteRendererComponent)
             {
                 if (_spriteNormals == SpriteNormals.None) continue;

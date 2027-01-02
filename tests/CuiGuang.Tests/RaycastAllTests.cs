@@ -200,6 +200,14 @@ static class RaycastAllTests
                 MaxDistance = i < 5 ? 5 : i < 10 ? 25 : 200
             }).ToArray();
             Verify([unlimited, ..diagonalGroup]);
+            // Only the finite prefix hits. The reverse case above has
+            // only the infinite suffix hitting. Neither may cull the other.
+            Verify([skew, ..Enumerable.Repeat(longer, 15)]);
+            Verify([skew, limited, longer, longer with { MaxDistance = 12 }, skew with { Direction = -diagonal }]);
+            Verify([cap, ..diagonalGroup, cap with { Direction = -cap.Direction }]);
+            Verify([..diagonalGroup, skew with { Origin = farTarget.Position - diagonal*40 }]);
+            Verify([..diagonalGroup, skew, unlimited with { Direction = -Vector3.UnitZ,
+                Origin = farTarget.Position + Vector3.UnitZ*10 }]);
             Verify([..diagonalGroup, unlimited with { MaxDistance = float.MaxValue }]);
             Verify([..diagonalGroup[..7], unlimited with { HitTriggers = false },
                 unlimited with { Ignore = farTarget }, unlimited with { MaxDistance = 1.01e16f },

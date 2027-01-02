@@ -697,6 +697,9 @@ public partial class Scene
     internal bool MeasureAnimation;
     Vector3? animationEye;
     internal long AnimationTicks;
+    /// <summary>Optional timing of the cloth simulation, included in Scene.Update.</summary>
+    [JsonIgnore] public bool ProfileFabric { get; set; }
+    [JsonIgnore] public double FabricMilliseconds { get; private set; }
     /// <summary>Advance all active behaviours by dt seconds.</summary>
     public void Update(float dt)
     {
@@ -712,10 +715,11 @@ public partial class Scene
             {
                 var owner = owners[i];
                 var local = owner.Components;
-                // A started, sealed mesh renderer has no update callback.
+                // Started, sealed renderers and colliders have no update callback.
                 // Check the live component slot before skipping it, since
                 // scripts can replace it without a structural notification.
-                if (local.Count == 0 || (local.Count == 1 && local[0] is MeshRendererComponent { Started: true }))
+                if (local.Count == 0 || (local.Count == 1 && local[0] is
+                    MeshRendererComponent { Started: true } or ColliderComponent { Started: true }))
                     continue;
                 if (!StillPresent(owner, i, ref offset) || !owner.ActiveInHierarchy) continue;
                 if (local.Count == 1)
@@ -776,7 +780,16 @@ public partial class Scene
             if (pooledObjects) objectSnapshot.Clear();
         }
         // Resolve moving attachment points after all object transforms have advanced.
-        if (iterationDepth == 0 && Fabrics != null) FabricSimulation.Step(this,dt);
+        if (iterationDepth == 0)
+        {
+            FabricMilliseconds = 0;
+            if (Fabrics != null)
+            {
+                long begin = ProfileFabric || MeasureAnimation ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                FabricSimulation.Step(this,dt);
+                if (begin!=0) FabricMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(begin).TotalMilliseconds;
+            }
+        }
         // Run one last pass when the final layout controller was disabled or removed.
         if (iterationDepth == 0 && (uiLayoutRequested || HasDrivenRects)) RequestUiLayout();
     }
@@ -831,13 +844,15 @@ public partial class Scene
 
     public Scene Clone()
     {
-        var copy = new Scene { Name = Name, SunIntensity = SunIntensity, Shadows = Shadows, SourcePath = SourcePath };
+        var copy = new Scene { Name = Name, SunIntensity = SunIntensity, Shadows = Shadows, SourcePath = SourcePath,
+            Direction = Direction };
         CloneInto(copy, Objects, null);
         return copy;
     }
 }
 
-public enum SceneViewMode { Lit, Unlit, WorldNormal, Roughness, Metallic, MaterialOcclusion, Emissive, ShadowCascades, ProbeInfluence }
+public enum SceneViewMode { Lit, Unlit, WorldNormal, Roughness, Metallic, MaterialOcclusion, Emissive, ShadowCascades, ProbeInfluence,
+    LightOverlap, TransparentLayers, ReflectionHits, MotionVectors, TemporalHistory, ReactiveMask }
 
 public sealed record RenderFrame(int Width, int Height, Matrix4x4 View, Matrix4x4 Projection,
     Vector3 CameraPosition, Vector3 SunDirection, float SunIntensity, float Time, bool Shadows,

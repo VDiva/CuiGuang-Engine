@@ -103,7 +103,12 @@ public sealed partial class SceneParticles
     // sampled RGB across emitters, including graphs edited during playback.
     readonly Dictionary<uint, string> graphColors = [];
     // Fractional emission belongs to one live component. Deleted emitters can be collected.
-    sealed class Emission { public float Remainder, Time; public PlayKit.Effects.FxGraph? Graph; }
+    sealed class Emission
+    {
+        public float Remainder, Time;
+        public FxGraph? Graph;
+        public Dictionary<(int Layer,int Id),Vector3>? PreviousAir,CurrentAir;
+    }
     readonly ConditionalWeakTable<ParticlesComponent,Emission> emitters = new();
 
     public IReadOnlyList<Particle> Items { get; }
@@ -196,10 +201,16 @@ public sealed partial class SceneParticles
         var state = emitters.GetValue(emitter,static _ => new Emission());
         if (emitter.Graph is {} graph)
         {
-            if (state.Graph != graph) { state.Graph = graph; state.Time = 0; }
+            if (state.Graph != graph) { state.Graph = graph; state.Time = 0; state.CurrentAir?.Clear(); }
             state.Time += dt;
-            if (emitter.Loop) state.Time %= graph.Duration;
-            Sample(graph, state.Time, obj.World, obj.Layer,scene,obj);
+            if (emitter.Loop && state.Time>=graph.Duration)
+            {
+                state.Time %= graph.Duration;
+                state.CurrentAir?.Clear();
+            }
+            (state.PreviousAir,state.CurrentAir)=(state.CurrentAir,state.PreviousAir);
+            state.CurrentAir?.Clear();
+            Sample(graph, state.Time, obj.World, obj.Layer,scene,obj,state,dt);
             return;
         }
         state.Graph = null;
@@ -220,7 +231,8 @@ public sealed partial class SceneParticles
         Sample(graph, seconds, world ?? owner?.World ?? Matrix4x4.Identity,owner?.Layer??0,scene,owner);
     }
 
-    void Sample(FxGraph graph, float seconds, Matrix4x4 root, int sourceLayer,Scene? scene, GameObject? owner)
+    void Sample(FxGraph graph, float seconds, Matrix4x4 root, int sourceLayer,Scene? scene, GameObject? owner,
+                Emission? live=null,float dt=0)
     {
         sampleStats.Reset();
         if(seconds<0 || seconds>graph.Duration || !float.IsFinite(seconds))return;
@@ -234,6 +246,18 @@ public sealed partial class SceneParticles
             var source=graph.Layers[graph.SourceOf(layer)].Emit;
             bool sceneHit=source.ParentOutput>=0 && source.Trigger==FxTrigger.SceneHit;
             if(sceneHit && scene==null)continue;
+            AirFlowComponent? air=null;
+            // Live, freely drifting particles integrate the current local velocity.
+            // Exact timeline seeks and impact events retain the birth-velocity path.
+            var move=graph.Layers[layer].Move;
+            if(live!=null && scene!=null && !sceneHit && move.WindInfluence>0 &&
+                move.Collision==FxCollision.None && graph.Layers[layer].Draw.ProjectDistance==0)
+                foreach(var candidate in scene.Objects)
+                    if(candidate.Get<AirFlowComponent>() is { Enabled:true,HasVelocity:true } region && candidate.ActiveInHierarchy)
+                    {
+                        air=region;
+                        break;
+                    }
             using var hits=sceneHit ? SceneHits(graph,layer,source,seconds,root,scene!,owner).GetEnumerator() : null;
             var samples=sceneHit ? default : new FxSampler.LayerSamples(graph,layer,seconds,sampleStats);
             int start=particles.Count;
@@ -267,7 +291,7 @@ public sealed partial class SceneParticles
                     if(p.Output.Style==FxStyle.Beam)
                         beam=Find(scene,p.Output.BeamTarget)?.WorldPosition ??
                             Vector3.Transform(new Vector3(p.Output.BeamX,p.Output.BeamY,p.Output.BeamZ),world);
-                    if(!sceneHit && !HasMotionHistory && sampleStats.Requested[layer]>=64)
+                    if(air==null && !sceneHit && !HasMotionHistory && sampleStats.Requested[layer]>=64)
                     {
                         trajectory=ParticleTrajectory.Create(p,world);
                         if(trajectory!=null && ParticleEmission.Supported(graph,layer) && Matrix4x4.Invert(world,out _))
@@ -285,8 +309,8 @@ public sealed partial class SceneParticles
                     x=Vector3.TransformNormal(Vector3.UnitX,world);
                     z=Vector3.TransformNormal(Vector3.UnitZ,world);
                 }
-                if(motion.WindInfluence!=0 || motion.CurrentInfluence!=0)
-                    p=EnvironmentVelocity(p,world,scene,seconds-p.Age);
+                if(motion.WindInfluence!=0 && air==null || motion.CurrentInfluence!=0)
+                    p=EnvironmentVelocity(p,world,scene,seconds-p.Age,air==null);
                 var position = Vector3.Transform(trajectory == null ? p.Position() : p.Origin,world);
                 var planeX=x; var planeZ=z;
                 // The trail uses the same update stack as the head, even on a nonlinear path.
@@ -298,6 +322,20 @@ public sealed partial class SceneParticles
                     _ => null
                 };
                 var velocity=Vector3.TransformNormal(p.Velocity,world);
+                if(air!=null)
+                {
+                    var key=(layer,p.Id);
+                    var offset=live!.PreviousAir?.GetValueOrDefault(key)??default;
+                    var at=position+offset;
+                    if(!air.TryGetVelocity(at,out var drift)) drift=WindField.Sample(scene!,at,seconds);
+                    drift*=motion.WindInfluence;
+                    offset+=drift*Math.Min(p.Age,dt);
+                    if(offset!=default) (live.CurrentAir??=new())[key]=offset;
+                    position+=offset;
+                    velocity+=drift;
+                    if(tail.HasValue && p.Output.Style is FxStyle.Streak or FxStyle.Lightning)
+                        tail+=offset-drift*Math.Min(p.Output.Tail,p.Age);
+                }
                 if(scene!=null && (motion.Collision!=FxCollision.None || p.Output.ProjectDistance>0))
                 {
                     if(surfaces==null || surfaceMask!=motion.CollisionMask)

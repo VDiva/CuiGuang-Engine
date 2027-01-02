@@ -64,7 +64,7 @@ public sealed partial class Renderer
         return true;
     }
 
-    void PrepareVisuals(RenderFrame frame, Matrix4x4 vp, uint passes)
+    void PrepareVisuals(Scene scene, RenderFrame frame, Matrix4x4 vp, uint passes)
     {
         // Release any residual maps after an aborted frame. Without a bound buffer
         // D3D11 reads zeros, preserving the usual fast path for legacy scenes.
@@ -86,6 +86,7 @@ public sealed partial class Renderer
         }
         VisualFrame data = default;
         var view = new Frustum(vp);
+        bool hasFoliage=false;
         int lightCount = 0, blockerCount = 0, maskCount = 0;
         foreach (var (owner,visual,_) in _visuals)
         {
@@ -95,12 +96,15 @@ public sealed partial class Renderer
                 case SortingGroup2DComponent:
                     _hasGroups = true;
                     break;
+                case FoliagePatchComponent:
+                    hasFoliage=true;
+                    break;
                 case DecalProjectorComponent decal when decal.Tint.W > 0 &&
                     decal.Size.X > 0 && decal.Size.Y > 0 && decal.Size.Z > 0 &&
                     view.Intersects(default,decal.Size*.5f,world):
                     _decals.Add((owner, decal, _decals.Count));
                     break;
-                case WindZoneComponent wind:
+                case WindZoneComponent { AirOnly:false, Opening:>0 } wind:
                     var direction = Vector3.TransformNormal(Vector3.UnitX,world);
                     if (direction.LengthSquared() > 1e-10f)
                         _winds.Add((world.Translation, Vector3.Normalize(direction), wind));
@@ -169,8 +173,18 @@ public sealed partial class Renderer
         _visualBuffer ??= Own(_device.CreateBuffer((uint)Unsafe.SizeOf<VisualFrame>(), BindFlags.ConstantBuffer));
         _context.UpdateSubresource(data,_visualBuffer);
         _context.PSSetConstantBuffer(6,_visualBuffer);
+        // Resolve the active simulation once, even if the volume's owner is on
+        // a layer excluded by this camera. A patch may have 16K blades.
+        AirFlowComponent? air=null;
+        if (hasFoliage && _airView!=null)
+            foreach (var owner in scene.Objects)
+                if (owner.ActiveInHierarchy && owner.Get<AirFlowComponent>() is { Enabled:true } flow)
+                {
+                    if (flow.HasVelocity) air=flow;
+                    break;
+                }
         foreach (var (owner,visual,index) in _visuals)
             if (visual is LineRendererComponent or TrailRendererComponent or BillboardComponent or FoliagePatchComponent or TerrainRendererComponent)
-                QueueVisual(owner,visual,index,frame,passes);
+                QueueVisual(air,owner,visual,index,frame,passes);
     }
 }

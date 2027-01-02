@@ -38,6 +38,11 @@ sealed class TimelinePanel : CreativePanel
     float End => drafts.Values.Max(track => track.Duration);
     readonly Button motion;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(48) };
+    readonly DispatcherTimer previewPoll = new() { Interval = TimeSpan.FromMilliseconds(8) };
+    const int ShotWidth = 480, ShotHeight = 270;
+    bool previewVisible, redraw, disposed;
+    Window? previewWindow;
+    WriteableBitmap? bitmap;
     readonly Stopwatch clock = new();
     readonly System.Windows.Shapes.Line cursor = new() { Stroke = B(Accent), StrokeThickness = 1.5, IsHitTestVisible = false };
     Renderer? device;
@@ -140,15 +145,17 @@ sealed class TimelinePanel : CreativePanel
         {
             if (Hit(e.GetPosition(graph)) is { } key) { Pause(); Curve!.Keys.Remove(key); Changed(); }
         };
-        Loaded += (_, _) => RenderShot();
-        Unloaded += (_, _) => Pause();
-        timer.Tick += (_, _) =>
+        Loaded += (_, _) =>
         {
-            var time = from + (float)clock.Elapsed.TotalSeconds;
-            if (time >= End && !Sequence.Loop) { Seek(End); return; }
-            seconds = time % End;
-            ShowFrame();
+            if (disposed) return;
+            previewWindow = Window.GetWindow(this);
+            if (previewWindow != null) previewWindow.StateChanged += WindowChanged;
+            UpdateVisibility();
         };
+        IsVisibleChanged += (_, _) => UpdateVisibility();
+        Unloaded += (_, _) => { DetachWindow(); Pause(); };
+        previewPoll.Tick += (_, _) => PresentShot();
+        timer.Tick += (_, _) => AdvancePlayhead();
         Switch(file is { Subject: null, Camera: not null } ? primary : initial);
     }
 
@@ -301,6 +308,14 @@ sealed class TimelinePanel : CreativePanel
         Changed();
     }
 
+    void AdvancePlayhead()
+    {
+        var time = from + (float)clock.Elapsed.TotalSeconds;
+        if (time >= End && !Sequence.Loop) { Seek(End); return; }
+        seconds = time % End;
+        ShowFrame();
+    }
+
     void Pause()
     {
         timer.Stop(); clock.Stop();
@@ -445,12 +460,58 @@ sealed class TimelinePanel : CreativePanel
         RenderShot();
     }
 
+    void WindowChanged(object? sender, EventArgs args) => UpdateVisibility();
+
+    void UpdateVisibility() => SetPreviewVisible(IsLoaded && IsVisible &&
+        previewWindow?.WindowState != WindowState.Minimized);
+
+    void DetachWindow()
+    {
+        if (previewWindow != null) previewWindow.StateChanged -= WindowChanged;
+        previewWindow = null;
+        SetPreviewVisible(false);
+    }
+
+    void SetPreviewVisible(bool visible)
+    {
+        if (disposed || previewVisible == visible) return;
+        previewVisible = visible;
+        if (!visible)
+        {
+            StopPreview();
+            timer.Stop();
+            return;
+        }
+        if (clock.IsRunning)
+        {
+            timer.Start();
+            AdvancePlayhead();
+        }
+        else RenderShot();
+    }
+
+    void PreviewFailed(Exception ex)
+    {
+        StopPreview();
+        previewError = true;
+        Error("无法预览镜头  ·  " + ex.Message);
+    }
+
+    // Keep one GPU frame in flight. Edits while busy only mark the latest
+    // pose dirty. A final seek still renders after the playback clock stops.
     void RenderShot(bool capture=false)
     {
-        if ((!IsLoaded && !capture) || previewError) return;
+        if (disposed || previewError || (!capture && !previewVisible)) return;
         try
         {
             device ??= new Renderer(software);
+            if (!capture && device.HasPendingFrame)
+            {
+                redraw = true;
+                previewPoll.Start();
+                return;
+            }
+            redraw = false;
             void Sample(int index)
             {
                 GameObject original = scene.Objects[index], obj = preview.Objects[index];
@@ -466,16 +527,66 @@ sealed class TimelinePanel : CreativePanel
             var lens = view;
             if (IsCamera || viewThroughCamera) { lens = new(); lens.Match(preview.Objects[primary]); }
             var sun = World.FindPrimaryLight(preview) ?? new GameObject("默认平行光");
-            var frame = new RenderFrame(480, 270, lens.View, lens.Projection(16f / 9), lens.Position, World.Sun(sun),
+            var frame = new RenderFrame(ShotWidth, ShotHeight, lens.View, lens.Projection(16f / 9), lens.Position, World.Sun(sun),
                 sun.Enabled ? preview.SunIntensity : 0, seconds, false, false, false, null);
-            var data = device.Render(preview, frame);
-            shot.Source = BitmapSource.Create(480, 270, 96, 96, PixelFormats.Bgra32, null, data, 480 * 4);
+            bitmap ??= new WriteableBitmap(ShotWidth, ShotHeight, 96, 96, PixelFormats.Bgra32, null);
+            if (capture)
+            {
+                // Explicit captures require this exact pose, superseding any
+                // outstanding preview in the renderer and on the dispatcher.
+                StopPreview();
+                var data = device.Render(preview, frame);
+                bitmap.WritePixels(new Int32Rect(0, 0, ShotWidth, ShotHeight), data, ShotWidth * 4, 0);
+                shot.Source = bitmap;
+                return;
+            }
+            if (!device.TrySubmit(preview, frame)) throw new InvalidOperationException("时间轴预览队列未释放。");
+            previewPoll.Start();
+            previewSignal = device.TryNotifyReadback();
+            if (previewSignal != null) _ = WakePreview(previewSignal, new(this));
         }
-        catch (Exception ex)
+        catch (Exception ex) { PreviewFailed(ex); }
+    }
+
+    Task? previewSignal;
+
+    // A superseding snapshot, new submission or hide can invalidate a posted
+    // wake-up. Never touch D3D or the bitmap off the owning dispatcher.
+    static async Task WakePreview(Task completion, WeakReference<TimelinePanel> owner)
+    {
+        await completion.ConfigureAwait(false);
+        if (!owner.TryGetTarget(out var panel) || panel.Dispatcher.HasShutdownStarted) return;
+        await panel.Dispatcher.InvokeAsync(() =>
         {
-            previewError = true;
-            Error("无法预览镜头  ·  " + ex.Message);
+            if (panel.previewSignal == completion) panel.PresentShot();
+        }, DispatcherPriority.Render);
+    }
+
+    void StopPreview()
+    {
+        previewSignal = null;
+        previewPoll.Stop();
+    }
+
+    unsafe void PresentShot()
+    {
+        if (!previewPoll.IsEnabled || device == null || bitmap == null) return;
+        try
+        {
+            if (!bitmap.TryLock(new Duration(TimeSpan.Zero))) return;
+            try
+            {
+                int stride = bitmap.BackBufferStride;
+                var pixels = new Span<byte>(bitmap.BackBuffer.ToPointer(), stride * ShotHeight);
+                if (!device.TryReadLatest(pixels, stride, out _)) return;
+                bitmap.AddDirtyRect(new Int32Rect(0, 0, ShotWidth, ShotHeight));
+            }
+            finally { bitmap.Unlock(); }
+            StopPreview();
+            if (shot.Source != bitmap) shot.Source = bitmap;
+            if (redraw) RenderShot();
         }
+        catch (Exception ex) { PreviewFailed(ex); }
     }
 
     void DrawCurve(bool fit)
@@ -640,10 +751,38 @@ sealed class TimelinePanel : CreativePanel
         if (drafts.Count<3 || bindings.Count!=1 ||
             Sequence.Track(TrackChannel.PositionX).Keys[0].Mode!=CurveMode.Hold)
             throw new InvalidOperationException("多对象时间轴或镜头切换无效。");
+
+        // The workspace check arranges this panel without a window. Exercise
+        // the same visibility transitions and pump its readback on this STA.
+        var expected = new byte[ShotWidth * ShotHeight * 4];
+        bitmap!.CopyPixels(expected, ShotWidth * 4, 0);
+        var original = shot.Source;
+        Seek(.999f);
+        SetPreviewVisible(true);
+        int submitted = device!.FrameNumber;
+        Seek(.5f); Seek(.999f); Seek(1);
+        if (!redraw || !device.HasPendingFrame || device.FrameNumber != submitted || timer.IsEnabled)
+            throw new InvalidOperationException("拖动时间轴时重复提交了预览。");
+        if (!SpinWait.SpinUntil(() => { PresentShot(); return !previewPoll.IsEnabled; }, 5000))
+            throw new TimeoutException("等待时间轴最后一帧超时。");
+        var actual = new byte[expected.Length];
+        bitmap.CopyPixels(actual, ShotWidth * 4, 0);
+        if (previewError || redraw || device.HasPendingFrame || device.FrameNumber != submitted + 1 ||
+            shot.Source != original || !actual.AsSpan().SequenceEqual(expected))
+            throw new InvalidOperationException("时间轴最后一帧与同步镜头不符。");
+        Seek(.999f);
+        SetPreviewVisible(false);
+        if (previewPoll.IsEnabled) throw new InvalidOperationException("隐藏的预览仍在轮询。");
+        Seek(1); RenderShot(true);
+        bitmap.CopyPixels(actual, ShotWidth * 4, 0);
+        if (previewError || device.HasPendingFrame || previewPoll.IsEnabled || !actual.AsSpan().SequenceEqual(expected))
+            throw new InvalidOperationException("同步镜头未取代未完成的预览。");
     }
 
     public override void Dispose()
     {
+        DetachWindow();
+        disposed = true;
         Pause(); device?.Dispose(); device = null;
     }
 }

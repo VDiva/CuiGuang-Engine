@@ -611,8 +611,8 @@ static partial class Program
         if (OperatingSystem.IsWindows())
         {
             File.SetAttributes(first+".meta",FileAttributes.Hidden);
-            if (SceneGuidIndex.RuntimeEntries(root) != null)
-                throw new InvalidDataException("Hidden metadata must use the complete runtime resolver");
+            if (old != null && SceneGuidIndex.RuntimeEntries(root)?.Unique.GetValueOrDefault(unique) != song)
+                throw new InvalidDataException("Runtime lookup skipped hidden metadata");
             Check(unique,song);
             File.SetAttributes(first+".meta",FileAttributes.Normal);
         }
@@ -636,6 +636,42 @@ static partial class Program
             throw new InvalidDataException("Resolving duplicates did not restore strict lookup or mutated the old snapshot");
         Check(shared,other);
         Console.WriteLine("PASS per-ID byte conflicts, strict readers, aliases, type order, hidden file changes, mounts and repair");
+        if (!OperatingSystem.IsWindows()) return;
+
+        // Runtime IDs include hidden sidecars. Scene and prefab validation must
+        // never inherit them, even when both views alternate on the same root.
+        string meta = first+".meta";
+        File.SetAttributes(meta,FileAttributes.Hidden);
+        string visible = Write("Assets/Audio/visible.wav",unique);
+        var conflict = SceneGuidIndex.RuntimeEntries(root);
+        Check(unique,SceneAssetField.Missing);
+        if (old != null && (conflict?.Conflicts?.GetValueOrDefault(unique).Ambiguous != true ||
+            SceneGuidIndex.ResolveStandalone(root,false)?[unique] != visible ||
+            SceneGuidIndex.ResolveStandalone(root,true)?[unique] != "Assets/Audio/visible.wav" ||
+            !ReferenceEquals(conflict,SceneGuidIndex.RuntimeEntries(root))))
+            throw new InvalidDataException("Runtime and strict GUID views interfered");
+        File.SetAttributes(meta,FileAttributes.Normal);
+        if (old != null) Reject(()=>SceneGuidIndex.ResolveStandalone(root,true));
+        File.SetAttributes(meta,FileAttributes.System);
+        Check(unique,SceneAssetField.Missing);
+        var strict = new SceneGuidIndex();
+        if (old != null && strict.Resolve(root,false)?[unique] != visible)
+            throw new InvalidDataException("Strict reader included system metadata");
+        var written = File.GetLastWriteTimeUtc(meta);
+        string replacement = Guid.NewGuid().ToString("N");
+        using (var stream = File.Open(meta,FileMode.Open,FileAccess.Write))
+            JsonSerializer.Serialize(stream,new { Guid=replacement });
+        File.SetLastWriteTimeUtc(meta,written);
+        Check(replacement,song);
+        Check(unique,"Assets/Audio/visible.wav");
+        if (old != null && (SceneGuidIndex.RuntimeEntries(root)?.Unique.GetValueOrDefault(replacement) != song ||
+            strict.Resolve(root,true)?.ContainsKey(replacement) != false ||
+            conflict?.Conflicts?.GetValueOrDefault(unique).Ambiguous != true))
+            throw new InvalidDataException("System metadata rewrite or snapshot isolation");
+        File.SetAttributes(meta,FileAttributes.Normal);
+        if (old != null && strict.Resolve(root,false)?[replacement] != first)
+            throw new InvalidDataException("Strict reader missed restored metadata");
+        Console.WriteLine("PASS hidden and system sidecars, alternating strict and runtime IDs and same-length rewrites");
     }
 
     static void CheckPickerGuids(string output)

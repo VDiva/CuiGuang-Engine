@@ -27,6 +27,9 @@ public sealed partial class Renderer
         volatile bool stopping;
         volatile int state; // 0 idle, 1 rendering, 2 available, 3 failed
         public bool Idle => state == 0;
+        readonly VideoInputs videoInputs = new();
+        public VideoInputs VideoTextures => Idle && !stopping ? videoInputs :
+            throw new InvalidOperationException("只能在直显线程空闲时提交视频。");
         public DirectFrames()
         {
             thread = new Thread(Run) { Name = "CuiGuang.D3D11", IsBackground = true };
@@ -62,7 +65,7 @@ public sealed partial class Renderer
             var slots = new ID3D11Texture2D?[2];
             try
             {
-                using var renderer = new Renderer();
+                using var renderer = new Renderer { videoInputs = this.videoInputs };
                 if (renderer.IsSoftware) throw new NotSupportedException("WARP 不支持此直显路径");
                 using var fence = renderer._device.CreateQuery(QueryType.Event, QueryFlags.None);
                 var context = renderer._context;

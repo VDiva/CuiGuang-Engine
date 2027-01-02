@@ -48,6 +48,7 @@ public static class PhysicsTests
         ManyStatics();
         Prewarm();
         StaticSync();
+        StaticOrderAndEdits();
         StaticContactEdit();
         Add2DInContact();
         TilemapRuns();
@@ -643,6 +644,46 @@ public static class PhysicsTests
         scene.Objects[1] = new GameObject("replacement");
         game.Step(Step);
         Check(world.BodyCount == 0, "Replaced object retained a static body");
+    }
+
+    static void StaticOrderAndEdits()
+    {
+        var scene = new Scene();
+        var left = Box(scene, new(-5, 0, 0), Vector3.One);
+        var right = Box(scene, new(5, 0, 0), Vector3.One);
+        using var game = Begin(scene, bepu: true);
+        game.Step(Step);
+        var physics = game.Physics;
+        var world = physics.BepuBackend!;
+        Check(physics.TryGetBepuBody(left, out var a), "Missing left body");
+        Check(physics.TryGetBepuBody(right, out var b), "Missing right body");
+        game.Step(Step);
+        Check(physics.TryGetBepuBody(right, out var stable) && b == stable, "Rebuilt unchanged static");
+        world.SetPose(b, Vector3.Zero, Quaternion.Identity);
+        game.Step(Step);
+        Check(world.TryGetPose(b, out var p, out _) && p == right.Position, "External edit ignored");
+        world.RemoveBody(b);
+        game.Step(Step);
+        Check(physics.TryGetBepuBody(right, out var replacement) && replacement != b, "Missing body after direct removal");
+        right.Components[0] = new ColliderComponent { Static = true, Size = new(3) };
+        game.Step(Step);
+        Check(physics.TryGetBepuBody(right, out var resized) && resized != replacement &&
+              world.Raycast(new(6, 3, 0), -Vector3.UnitY, 5, out _), "New component in stable slot ignored");
+        scene.Objects.Reverse();
+        right.Position = new(8, 0, 0);
+        game.Step(Step);
+        Check(world.TryGetPose(resized, out p, out _) && p == right.Position &&
+              physics.TryGetBepuBody(left, out var unchanged) && unchanged == a, "Reorder changed ownership");
+        var late = new Rigidbody2DComponent { Kinematic = true, Velocity = new(6, 0) };
+        right.Components.Add(late);
+        game.Step(Step);
+        Check(Math.Abs(right.Position.X - (8 + 6 * Step)) < 1e-5f, "Late 2D motion lost behind a static collider");
+        right.Components.Remove(late);
+        scene.Objects.Remove(left);
+        var next = Box(scene, new(-7, 0, 0), Vector3.One);
+        game.Step(Step);
+        Check(world.BodyCount == 2 && !physics.TryGetBepuBody(left, out _) &&
+              physics.TryGetBepuBody(next, out _), "Stable count concealed owner replacement");
     }
 
     static void StaticContactEdit()

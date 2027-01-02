@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using CuiGuang.Core;
 using CuiGuang.Runtime;
 
@@ -41,11 +42,13 @@ public sealed partial class Renderer
     sealed class AtlasCache
     {
         const int MaxReads = 4;
-        // ImageDecoder holds its own GDI+ token while decoding. Holding one
-        // extra token per active cache amortizes final shutdown across images.
-        // A read still in flight at disposal has its own independent lifetime.
+        // Share a single decoder token across cameras and short-lived thumbnail
+        // caches. Closing a cache still releases all pixels, queues and watchers.
+        // Each decode has its own token, including a read in flight at unload.
         sealed class DecoderSession : SafeHandle
         {
+            public static readonly Lazy<DecoderSession> Shared = new(() => new());
+
             [StructLayout(LayoutKind.Sequential)]
             struct Startup { public uint Version; public nint Callback; public int Background, External; }
 
@@ -57,12 +60,16 @@ public sealed partial class Renderer
             [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
             static extern void GdiplusShutdown(nint token);
 
-            public DecoderSession() : base(0,true)
+            DecoderSession() : base(0,true)
             {
                 Startup options = new() { Version=1, External=1 };
                 try
                 {
-                    if (GdiplusStartup(out var token,ref options,0)==0) SetHandle(token);
+                    if (GdiplusStartup(out var token,ref options,0)==0)
+                    {
+                        SetHandle(token);
+                        AssemblyLoadContext.GetLoadContext(typeof(DecoderSession).Assembly)!.Unloading += _ => Dispose();
+                    }
                 }
                 catch (DllNotFoundException) { } // HDR-only hosts can still use the managed decoder.
             }
@@ -74,7 +81,6 @@ public sealed partial class Renderer
                 return true;
             }
         }
-        DecoderSession? decoder;
         sealed class Entry(string address)
         {
             public readonly LinkedListNode<string> Node = new(address);
@@ -128,6 +134,7 @@ public sealed partial class Renderer
         Task? aliasWarmup;
         readonly Dictionary<string, Task<Result>> reads = new(StringComparer.OrdinalIgnoreCase);
         readonly Queue<string> queue = new();
+        readonly Queue<string> deferredNames = new();
         readonly HashSet<string> queued = new(StringComparer.OrdinalIgnoreCase);
         readonly LinkedList<string> recency = new();
         public readonly List<TextureMap> Retired = [];
@@ -165,12 +172,7 @@ public sealed partial class Renderer
                 foreach (var entry in entries.Values)
                     if (entry.Map != null) Retired.Add(entry.Map);
             }
-            else
-            {
-                Retired.Clear();
-                decoder?.Dispose();
-                decoder = null;
-            }
+            else Retired.Clear();
             entries.Clear();
             aliases.Clear();
             watcher?.Dispose();
@@ -178,6 +180,7 @@ public sealed partial class Renderer
             Interlocked.Exchange(ref refreshIndex,0);
             reads.Clear();
             queue.Clear();
+            deferredNames.Clear();
             queued.Clear();
             recency.Clear();
             index = null;
@@ -238,7 +241,6 @@ public sealed partial class Renderer
                 looseRoot = !bound && mount == null && Path.IsPathFullyQualified(folder) ? folder : null;
                 index = new(() => bound ? shared! : new AssetIndex(folder));
             }
-            if (OperatingSystem.IsWindows()) decoder ??= new();
             return index;
         }
 
@@ -364,8 +366,16 @@ public sealed partial class Renderer
                 if (entry.Map != null) Remember(address,entry);
                 return;
             }
+            // Repeated sprites can arrive before the first lookup has finished.
+            if (deferredNames.Count > 0 && queued.Contains(address)) return;
             var key = AtlasKey(address, prefetch:true);
-            if (key == null) return;
+            if (key == null)
+            {
+                // While the first short name warms the index, retain the rest
+                // of this view's requests instead of decoding them one by one.
+                if (queued.Add(address)) deferredNames.Enqueue(address);
+                return;
+            }
             if (entries.TryGetValue(key,out entry))
             {
                 if (entry.Map != null) Remember(address,entry);
@@ -376,11 +386,18 @@ public sealed partial class Renderer
             Pump();
         }
 
-        void Pump()
+        void Pump(bool resolveNames = false)
         {
-            while (reads.Count < MaxReads && queue.TryDequeue(out var address))
+            while (reads.Count < MaxReads)
             {
-                queued.Remove(address);
+                if (queue.TryDequeue(out var address)) queued.Remove(address);
+                else if (resolveNames && deferredNames.TryDequeue(out var name))
+                {
+                    queued.Remove(name);
+                    address = AtlasKey(name)!;
+                    if (reads.ContainsKey(address)) continue;
+                }
+                else break;
                 if (entries.ContainsKey(address)) continue;
                 var source = Index();
                 reads.Add(address, ReadAsync(source,looseRoot,address,null,0));
@@ -408,6 +425,10 @@ public sealed partial class Renderer
                 if (!entries.TryGetValue(address, out entry) || entry.Map == null)
                 {
                     address = AtlasKey(address)!;
+                    // Only a blocking consumer may resolve deferred names.
+                    // Keep a single request inline and fill available workers
+                    // for a burst. Aliases still share one read by canonical key.
+                    if (deferredNames.Count > 1 && queued.Contains(requested)) Pump(resolveNames:true);
                     entries.TryGetValue(address,out entry);
                 }
                 if (entry?.Map != null) Remember(requested,entry);
@@ -436,7 +457,6 @@ public sealed partial class Renderer
 
             var result = pending == null ? Read(source,looseRoot,address,old,stamp) : pending.GetAwaiter().GetResult();
             reads.Remove(address);
-            if (queue.Count > 0) Pump();
             if (result.Error != null)
             {
                 if (entry?.Error != result.Error) Debug.Log($"贴图 {address} · {result.Error}");
@@ -466,6 +486,9 @@ public sealed partial class Renderer
             entry.Failures = result.Error == null ? 0 : Math.Min(4, entry.Failures + 1);
             entry.NextCheck = source == null && result.Error == null ? long.MaxValue :
                 now + (1000 << Math.Max(0, entry.Failures - 1));
+            // Publish first so aliases that arrive out of order do not start
+            // a second decode of the image we just finished.
+            if (queue.Count > 0 || deferredNames.Count > 0) Pump(resolveNames:aliasWarmup == null);
             return entry.Map;
         }
 
@@ -473,6 +496,7 @@ public sealed partial class Renderer
         {
             ResetRecent();
             queue.Clear();
+            deferredNames.Clear();
             queued.Clear();
             if (aliases.Count > 4096) { aliases.Clear(); byteAliases = null; }
             while ((Bytes > Budget || entries.Count > 4096) && recency.First is { } head)
@@ -525,6 +549,8 @@ public sealed partial class Renderer
                     using var hdr = new MemoryStream(bytes, writable:false);
                     return new(RadiancePanorama.Read(hdr,address), stamp);
                 }
+                if (AtlasPng.TryDecode(bytes,address) is { } png) return new(png,stamp);
+                if (OperatingSystem.IsWindows()) _ = DecoderSession.Shared.Value;
                 var data = ImageDecoder.Decode(bytes, out int width, out int height)
                     ?? throw new InvalidDataException("请选择有效的 PNG、JPEG、BMP 或 HDR 贴图，尺寸不超过 4096。");
                 return new(new TextureMap(address, width, height, data), stamp);

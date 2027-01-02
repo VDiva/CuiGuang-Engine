@@ -124,6 +124,8 @@ internal static class InstanceChecks
             CheckPageBoundaries(gpu, view);
             CheckSparseUploads(gpu, view);
             CheckStaticView(gpu, view with { Shadows = true });
+            CheckMovingQueue(gpu, view with { Shadows = true });
+            CheckDepthRelations(gpu, view);
             Console.WriteLine($"PASS opaque instance order, overrides and batch split, {gpu.DeviceName}");
         }
     }
@@ -145,7 +147,7 @@ internal static class InstanceChecks
         void Change(int[] slots, int calls, int uploaded)
         {
             for (int i = 0; i < slots.Length; i++)
-                actors[slots[i]].Position = new(-1.4f + i * .4f, .5f, slots[i] / 4096f);
+                actors[slots[i]].Position = new(-1.4f + (i % 8) * .4f, .5f, slots[i] / 4096f);
             var image = gpu.Render(scene, view).ToArray();
             var stats = gpu.RenderStats;
             if (stats.InstanceUploads != calls || stats.InstanceUploadBytes != 144 * uploaded ||
@@ -162,6 +164,8 @@ internal static class InstanceChecks
         Change([0,4095], 2, 2);
         Change([10,11,15], 1, 6);
         Change([0,150,600,1400,4095], 4, 154);
+        Change(Enumerable.Range(0,4096).ToArray(), 1, 4096);
+        Change([0,128,257], 2, 130); // 127 unchanged slots, then 128.
         actors[0].Position = new(-1, .4f, 0);
         actors[^1].Position = new(1, -.4f, 4095 / 4096f);
         var expected = gpu.Render(scene, view).ToArray();
@@ -271,6 +275,131 @@ internal static class InstanceChecks
         Prime();
         view = view with { Shadows = false };
         Invalidate("pass change");
+    }
+
+    private static void CheckMovingQueue(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        var env = scene.Objects[1].Add(new EnvironmentComponent { FogDensity = 0, Bloom = 0, Instancing = true });
+        var mesh = World.Primitive("立方体");
+        mesh.Scale = new(.18f);
+        var cubes = new GameObject[192];
+        for (int i = 0; i < cubes.Length; i++)
+        {
+            scene.AddObject(cubes[i] = mesh.Clone());
+            cubes[i].Position = new((i % 16 - 7.5f) * .21f, (i / 16 - 5.5f) * .21f, 0);
+            cubes[i].Tint = new(i / 192f, .4f, .65f, 1);
+        }
+        // Make the indices for camera, near and far lists differ. Exercise a
+        // command head, a singleton selection and a shared-pose entry together.
+        cubes[1].Add(new MeshRendererComponent { CastShadows = false });
+        cubes[6].Position = new(4, 0, 0);
+        cubes[12].Position = new(80, 0, 0);
+        view = view with { Selected = cubes[91], Pipeline = new RenderPipelineAsset
+            { PerformanceMode = RenderPerformance.High60, PostProcessing = false } };
+        foreach (float bounce in new[] { 0, .5f })
+        {
+            env.GlobalIllumination = bounce;
+            gpu.Render(scene, view);
+            for (int step = 0; step < 5; step++)
+            {
+                int count = step switch { 2 => 32, 3 => 33, _ => 3 };
+                for (int j = 0; j < count; j++)
+                {
+                    var cube = cubes[j switch { 0 => 0, 1 => 91, 2 => 191, _ => j + 18 }];
+                    cube.Position += new Vector3(.013f, -.01f, step == 0 ? 0 : (j % 3 - 1) * .015f);
+                    cube.LocalRotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, .1f * (1 + step));
+                }
+                var actual = gpu.Render(scene, view).ToArray();
+                if (gpu.RenderStats.StaticViewReused || gpu.PartialShadowUpdates == 0)
+                    throw new InvalidOperationException($"Missed partial shadow redraw at step {step}");
+                if (!gpu.Render(scene, view).SequenceEqual(actual) || !gpu.RenderStats.StaticViewReused)
+                    throw new InvalidOperationException("Replaying patched shadow or instance poses changed the frame.");
+                // Clear the shadow lists and force the opaque queue through a full rebuild.
+                gpu.Render(scene, view with { Shadows = false });
+                if (!gpu.Render(scene, view).SequenceEqual(actual))
+                    throw new InvalidOperationException($"Patched queue differed from a full rebuild at {step}, GI={bounce}.");
+            }
+        }
+        Console.WriteLine("PASS moving opaque queue, mixed camera/shadow masks, 32/33 moves and GI partial redraw");
+    }
+
+    private static void CheckDepthRelations(Renderer gpu, RenderFrame view)
+    {
+        var scene = World.Create(true);
+        scene.Objects[1].Add(new EnvironmentComponent { FogDensity = 0, Bloom = 0, Instancing = true });
+        var source = World.Primitive("立方体");
+        source.Scale = new(.14f);
+        var cubes = new GameObject[192];
+        for (int i = 0; i < cubes.Length; i++)
+        {
+            scene.AddObject(cubes[i] = source.Clone());
+            cubes[i].Position = new((i % 16 - 7.5f) * .19f, (i / 16 - 5.5f) * .19f, 0);
+        }
+        void At(int index, float z) => cubes[index].Position = cubes[index].Position with { Z = z };
+        void Check(bool reused, string step)
+        {
+            gpu.Render(scene, view);
+            if (gpu.RenderStats.StaticViewReused || gpu.RenderStats.OpaqueSortReused != reused)
+                throw new InvalidOperationException($"Depth order at {step}: {gpu.RenderStats}");
+        }
+        At(0, 1);
+        At(191, -1);
+        At(94, .5f);
+        At(95, .5f);
+        gpu.Render(scene, view);
+        At(0, .9f);
+        At(191, -.8f);
+        Check(true, "both ends");
+        At(94, .4f);
+        At(95, .4f);
+        Check(true, "move tie together");
+        At(94, .35f);
+        Check(false, "break tie");
+        At(94, .45f);
+        Check(false, "swap neighbors");
+        At(94, .4f);
+        Check(false, "create tie");
+        At(94, .6f);
+        At(95, .6f);
+        Check(true, "repeat tie after sort");
+        var actual = gpu.Render(scene, view).ToArray();
+        // A selection change rebuilds the draw list with the same depths.
+        gpu.Render(scene, view with { Selected = cubes[94] });
+        if (!gpu.RenderStats.OpaqueSortReused || !gpu.Render(scene, view).SequenceEqual(actual))
+            throw new InvalidOperationException("Depth cache diverged from the patched order.");
+        // Cross and split several tied groups in the same patch. Compare the
+        // entire permutation with a fresh key/value sort, including occluded
+        // members whose order cannot be checked by comparing pixels alone.
+        const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var permutation = typeof(Renderer).GetField("_sortPermutation", fields)!;
+        var inverse = typeof(Renderer).GetField("_sortScratch", fields)!;
+        var depths = typeof(Renderer).GetField("_sortDepths", fields)!;
+        int[] Order() => ((int[])permutation.GetValue(gpu)!).AsSpan(0,cubes.Length).ToArray();
+        for (int step = 0; step < 8; step++)
+        {
+            for (int i = 0; i < 32; i++)
+                At(8 + i * 5, ((step * 3 + i) % 7 - 3) * .22f);
+            Check(false, "cross multiple groups");
+            var order = Order();
+            var positions = (int[])inverse.GetValue(gpu)!;
+            var submitted = (float[])depths.GetValue(gpu)!;
+            for (int i = 0; i < order.Length; i++)
+            {
+                var cube = cubes[order[i]];
+                float z = -Vector3.Transform(cube.Position, view.View).Z;
+                if (positions[order[i]] != i || submitted[order[i]] != z)
+                    throw new InvalidOperationException("Invalid sparse depth cache after crossing.");
+            }
+            var pixels = gpu.Render(scene, view).ToArray();
+            var changed = view.View;
+            changed.M43 -= .1f;
+            gpu.Render(scene, view with { View = changed });
+            if (!gpu.Render(scene, view).SequenceEqual(pixels) || !Order().SequenceEqual(order) ||
+                gpu.RenderStats.OpaqueSortReused)
+                throw new InvalidOperationException("Sparse permutation disagrees with the complete sort.");
+        }
+        Console.WriteLine("PASS depth edits, ties, neighbor crossing and full replay");
     }
 
     private static void CheckSimpleSlots(Renderer gpu, RenderFrame view)

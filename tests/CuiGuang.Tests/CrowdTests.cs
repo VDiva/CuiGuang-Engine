@@ -18,14 +18,112 @@ static class CrowdTests
         CheckGridTransitions();
         CheckMovingHierarchy();
         CheckBatch();
+        CheckObstacleFreeBatch();
+        CheckSearchNeighborhood();
+        CheckSnapshotSearchScratch();
         CheckSoloTargetChanges();
         CheckDistinctTargets();
         CheckMovingObstacleBatch();
+        CheckSharedObstacleBounds();
         CheckOwnerReplacement();
         CheckNavMeshScratch();
         var reference = Simulate(false);
         Check(reference.SequenceEqual(Simulate(true)), "Crowd changed an agent trajectory");
         Console.WriteLine("PASS  Crowd grid / live transforms / ordered steering / scene edits");
+    }
+
+    static void CheckSearchNeighborhood()
+    {
+        // A thin wall between rows must stop both diagonal and axial moves.
+        // Additional boxes share its search window and span multiple bands,
+        // but lie beyond every viable detour in this setup.
+        var scene = new Scene();
+        var actor = new GameObject("runner");
+        var nav = actor.Add(new NavAgentComponent { CellSize=.5f, Radius=.03f, StopDistance=0 });
+        scene.AddObject(actor);
+        void Wall(float x, float z, float width, float depth) => scene.AddObject(new GameObject("wall")
+        {
+            Position = new(x,.5f,z),
+            Components = { new ColliderComponent { Static=true, Size=new(width,1,depth) } }
+        });
+        Wall(0,3.25f,2.2f,.01f);
+        var goal = new Vector3(0,0,7);
+        var index = new NavAgentComponent.ObstacleIndex();
+        var search = new NavAgentComponent.GridSearch();
+        (int Expanded, Vector3[] Path) Route(bool smooth)
+        {
+            nav.SmoothPath = smooth;
+            var path = new Queue<Vector3>();
+            int count = search.Detour(nav,index,actor,null,goal,path);
+            return (count,path.ToArray());
+        }
+        index.Build(scene);
+        var raw = Route(false);
+        var smooth = Route(true);
+        var queries = new[]
+        {
+            new PathQuery(Vector3.Zero,goal),
+            new PathQuery(goal,Vector3.Zero,PathOptions.Default with { AllowDiagonal=false }),
+            new PathQuery(Vector3.Zero,goal,PathOptions.Default with { AllowPartialPath=true, MaxExpandedNodes=3 })
+        };
+        var original = new PathGrid(scene,.5f,.03f);
+        var reference = queries.Select(q=>PathfindingSystem.FindPathSync(original,q)).ToArray();
+        Check(raw.Path.Length>2 && smooth.Path.Length>1 && reference[0].VisitedNodes>0 &&
+            reference[2].Status==PathStatus.PartialPath, "Thin test wall did not force a detour");
+        for (int i=1; i<=72; i++)
+        {
+            Wall(i%2==0 ? 7 : -7, i*.1f, .12f, i==1 ? 120 : .4f);
+            if (i is not (1 or 15 or 31 or 63 or 64 or 72)) continue;
+            index.Build(scene);
+            foreach (bool filter in new[]{false,true})
+            {
+                var actual = Route(filter);
+                var expected = filter ? smooth : raw;
+                Check(actual.Expanded==expected.Expanded && actual.Path.SequenceEqual(expected.Path),
+                    "Far boxes changed grid detour or expansion order");
+            }
+            var grid = new PathGrid(scene,.5f,.03f);
+            var batch = PathfindingSystem.FindPathsBatchAsync(grid,queries).GetAwaiter().GetResult();
+            for (int j=0; j<queries.Length; j++)
+                Check(batch[j].Status==reference[j].Status && batch[j].VisitedNodes==reference[j].VisitedNodes &&
+                    batch[j].TotalCost==reference[j].TotalCost && batch[j].Waypoints.SequenceEqual(reference[j].Waypoints),
+                    "Far boxes changed batch detour, cost or expansion order");
+        }
+    }
+
+    static void CheckSnapshotSearchScratch()
+    {
+        // Many expansions force the cell table to grow. The huge wall is too
+        // wide to go around within the budget, but allows a partial route.
+        var scene = new Scene();
+        scene.AddObject(new GameObject("barrier")
+        {
+            Position = new(0,.5f,10.25f),
+            Components = { new ColliderComponent { Static=true, Size=new(10000,1,.02f) } }
+        });
+        var grid = new PathGrid(scene,.5f,.1f);
+        var start = Vector3.Zero;
+        var goal = new Vector3(0,0,25);
+        PathQuery Request(int limit, bool partial) => new(start,goal,PathOptions.Default with
+            { MaxExpandedNodes=limit, AllowPartialPath=partial });
+        var first = PathfindingSystem.FindPathSync(grid,Request(12,true));
+        Check(first.Status==PathStatus.PartialPath && first.VisitedNodes==12 &&
+            first.Waypoints.SequenceEqual(new[] { start,new Vector3(0,0,5.5f) }), "Initial partial route");
+        foreach (int limit in new[]{1,100,900,6000,12})
+        {
+            var none = PathfindingSystem.FindPathSync(grid,Request(limit,false));
+            Check(none.Status==PathStatus.Unreachable && none.VisitedNodes==limit && none.WaypointCount==0,
+                "Snapshot search changed the expansion budget");
+            var again = PathfindingSystem.FindPathSync(grid,Request(12,true));
+            Check(again.VisitedNodes==first.VisitedNodes && again.TotalCost==first.TotalCost &&
+                again.Waypoints.SequenceEqual(first.Waypoints), "Stale snapshot nodes or frontier entries");
+        }
+        var batch = Enumerable.Range(0,32).Select(i=>Request(12,i%2==0)).ToArray();
+        var paths = PathfindingSystem.FindPathsBatchAsync(grid,batch).GetAwaiter().GetResult();
+        for (int i=0; i<paths.Length; i++)
+            Check(paths[i].VisitedNodes==12 && (i%2==0
+                ? paths[i].Status==PathStatus.PartialPath && paths[i].Waypoints.SequenceEqual(first.Waypoints)
+                : paths[i].Status==PathStatus.Unreachable && paths[i].WaypointCount==0), "Concurrent snapshot state leak");
     }
 
     static void CheckMovingHierarchy()
@@ -370,6 +468,47 @@ static class CrowdTests
         Check(game.LastStepTimes.navPlans == 0, "Stale planning counters");
     }
 
+    static void CheckObstacleFreeBatch()
+    {
+        foreach (string mode in new[] { "single", "multiple", "callback" })
+        {
+            var scene = new Scene();
+            var lead = new GameObject("lead") { Position = new(-10,0,0) };
+            lead.Add(new NavAgentComponent { Target = "goal" });
+            scene.AddObject(lead);
+            var wall = new GameObject("wall") { Position = new(0,.5f,2.5f) };
+            if (mode == "multiple") wall.Add(new MeshRendererComponent());
+            void Insert() => wall.Components.Add(new ColliderComponent { Static=true, Size=new(3,1,1) });
+            int step = 0;
+            if (mode == "callback")
+            {
+                var edit = new GameObject("edit");
+                edit.Add(new Edit(() => { if (++step == 2) Insert(); }));
+                scene.AddObject(edit);
+            }
+            var walker = new GameObject("walker");
+            var agent = walker.Add(new NavAgentComponent { Target = "goal", Speed = 60 });
+            scene.AddObject(walker);
+            for (int i=0;i<40;i++)
+            {
+                var other = new GameObject("other") { Position = new(8+i,0,4) };
+                other.Add(new NavAgentComponent { Target = "missing" });
+                scene.AddObject(other);
+            }
+            scene.Objects.AddRange([wall, new GameObject("goal") { Position=new(0,0,10) }]);
+            using var game = new PlaySession(scene);
+            game.Start();
+            scene.Update(1f/60);
+            var first = walker.Position;
+            // The second step reuses the route. An unannounced insertion
+            // before or inside this step must still block the next segment.
+            if (mode != "callback") Insert();
+            scene.Update(1f/60);
+            Check(first.Z > .99f && walker.Position == first && agent.BlockCount == 1,
+                $"Crowd kept an empty obstacle batch after {mode} insertion");
+        }
+    }
+
     static void CheckSoloTargetChanges()
     {
         var scene = new Scene();
@@ -443,7 +582,7 @@ static class CrowdTests
 
     static void CheckMovingObstacleBatch()
     {
-        foreach (int depth in new[] { 0, 1, 2, 3 })
+        foreach (int depth in new[] { 0, 1, 2, 3, 4 })
         {
             var direct = Run(depth, false);
             var rebuilt = Run(depth, true);
@@ -461,15 +600,23 @@ static class CrowdTests
                 other.Add(new ColliderComponent());
                 scene.AddObject(other);
             }
-            float z = child ? 14 : 6;
+            bool nested = depth == 4;
+            float z = nested ? 22 : child ? 14 : 6;
             var mover = new NamedAgent("mover") { Position = new(-40,0,z) };
-            mover.Add(new NavAgentComponent { Target="east", Speed=2400, CrowdAvoidance=false });
+            mover.Add(new NavAgentComponent { Target="east", Speed=nested ? 1200 : 2400, CrowdAvoidance=false });
             scene.AddObject(mover);
             GameObject parent = mover;
             if (depth > 1)
             {
                 parent = new GameObject("middle") { Parent = mover };
                 if (depth == 3) parent.Add(new NavAgentComponent { Target="missing" });
+                if (nested)
+                {
+                    // Parent and child each move 20 m before the walker.
+                    parent.Position = new(0,0,-8);
+                    parent.Add(new NavAgentComponent { Target="inner", Speed=1200, CrowdAvoidance=false });
+                    scene.AddObject(new GameObject("inner") { Position=new(40,0,14) });
+                }
                 scene.AddObject(parent);
                 var other = new GameObject("second box") { Parent=mover, Position=new(0,0,9) };
                 other.Add(new ColliderComponent());
@@ -506,6 +653,55 @@ static class CrowdTests
                 later.LastExpandedNodes > 0 && later.CurrentPath.Count > 1,
                 $"Stale moving obstacle, child={child}, rebuild={rebuild}");
             return later.CurrentPath.ToArray();
+        }
+    }
+
+    static void CheckSharedObstacleBounds()
+    {
+        foreach (int depth in new[] { 1, 2, 8, 9 })
+        {
+            var scene = new Scene();
+            var actor = new GameObject("observer") { Position = new(2,0,0) };
+            var nav = actor.Add(new NavAgentComponent { Radius = .25f });
+            scene.AddObject(actor);
+            for (int i = 0; i < 40; i++)
+            {
+                var filler = new GameObject("filler") { Position = new(120 + i*4,0,10) };
+                filler.Add(new ColliderComponent());
+                scene.AddObject(filler);
+            }
+            var chain = new List<GameObject>();
+            for (int i = 0; i < depth; i++)
+            {
+                var mover = new GameObject("carrier") { Parent = chain.LastOrDefault() };
+                mover.Add(new NavAgentComponent());
+                scene.AddObject(mover);
+                chain.Add(mover);
+            }
+            var child = new GameObject("box") { Parent=chain[^1], Position=new(4,0,3) };
+            child.Add(new ColliderComponent());
+            scene.AddObject(child);
+            var index = new NavAgentComponent.ObstacleIndex();
+            index.Build(scene, true);
+            bool Blocked() => index.Blocked(nav, actor, null, new(2,0,6));
+            Check(!Blocked(), "Unexpected initial obstruction");
+            // Move both inside a cell and outside the supported grid. Once
+            // unbounded, the obstacle must still follow every ancestor.
+            foreach (float distance in new[] { 0, 32, 1_100_000f })
+            {
+                chain[0].Position = new(-2-distance,0,0);
+                index.Moved(chain[0]);
+                if (distance != 0) Check(!Blocked(), "Stale carried bounds");
+                chain[^1].Position += new Vector3(distance,0,0);
+                index.Moved(chain[^1]);
+                Check(Blocked(), $"Missing carried obstruction at depth {depth}, distance {distance}");
+                foreach (var mover in chain)
+                {
+                    mover.Position = default;
+                    index.Moved(mover);
+                }
+                Check(!Blocked(), "Carried obstacle was not released");
+            }
         }
     }
 

@@ -11,6 +11,7 @@
     <InternalsVisibleTo Include="CuiGuang.Adventure" />
     <InternalsVisibleTo Include="CuiGuang.Demos" />
     <InternalsVisibleTo Include="CuiGuang.Rendering" />
+    <InternalsVisibleTo Include="CuiGuang.Player" />
     <InternalsVisibleTo Include="CuiGuang.Tests" />
     <InternalsVisibleTo Include="SimulationBench" />
     <InternalsVisibleTo Include="SteamChecks" />

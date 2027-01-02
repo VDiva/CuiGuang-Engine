@@ -91,6 +91,46 @@ if (video != null)
     video.Play(pack.OpenStream("Assets/Movies/Intro.mp4"));
 ```
 
+### 将视频显示在 UI 或模型上
+
+在「视频播放器 → 目标渲染纹理」填入一个名称，例如 `LobbyTV`。播放器会把当前帧输出到这个通道，并停止直接覆盖游戏画面。纹理尺寸跟随视频帧，无需预先创建资源文件。
+
+| 显示位置 | 设置 |
+| --- | --- |
+| UI 窗口或画布 | 创建「原始图像（RawImage）」，在「渲染纹理」中填入 `LobbyTV`。用 RectTransform 控制位置和大小，勾选「保持比例」可避免拉伸。 |
+| 3D 场景中的屏幕 | 给带 UV 的模型添加「渲染 → 渲染纹理显示」，把「纹理通道名称」设为 `LobbyTV`，将「材质槽索引」设为屏幕所在的槽位（从 0 开始），按需调整亮度。 |
+| 原有屏幕覆盖 | 清空「目标渲染纹理」，用播放器的 X、Y、宽度和高度百分比摆放画面。 |
+
+同名的多个接收端共享视频帧。通道名区分大小写，首尾空白会被忽略。切换通道无需重播，暂停时保留当前帧。视频尚未出帧、被禁用或停止时，RawImage 显示原先设置的图像，无图时透明。模型恢复同名场景捕获或原材质。同时有多个视频输出到同名通道时，使用场景顺序中第一个启用且有画面的播放器。
+
+脚本也可以在运行时切换显示位置。下例假设 `panel` 是原始图像对象，`monitor` 是已经添加渲染纹理显示组件的模型。
+
+```csharp
+video.TargetTexture = "LobbyTV";
+panel.Get<HudComponent>()!.Widget!.RenderTexture = video.TargetTexture;
+monitor.Get<CaptureDisplayComponent>()!.Channel = video.TargetTexture;
+```
+
+### 降低视频纹理开销
+
+在 Windows 的 Studio 游戏视口和导出的 Player 中，建议用 H.264 编码的 MP4，并通过 `video.Play("Assets/Video/intro.mp4")` 播放。引擎会优先让 Windows Media Foundation 将新帧写入 D3D11 纹理，跳过引擎侧的 RV32 帧缓冲和逐帧 CPU 上传。音频和画面使用同一个播放时钟。是否启用硬件解码取决于系统、显卡驱动和片源。
+
+这个路径支持项目内的 MP4、M4V、加密游戏包中的同类资源和带 `ftyp` 文件头的 MP4 字节数组。包内文件按需读取，无需解包到磁盘。引擎会先检查 `avc1` 视频轨道，优先处理 H.264 Baseline、Main 和 High（最高 Level 5.1）。其他编码配置和不兼容的设备会自动使用 LibVLC。直接传入 `Stream`、使用 WARP、经典编辑器或资源预览时仍使用 LibVLC。排查兼容性问题时，可在启动进程前设置环境变量 `CUIGUANG_VIDEO_BACKEND=vlc`。已有的 `CUIGUANG_VLC_HW=none` 会强制使用 LibVLC 软件解码。
+
+如果 1080p 视频只在一个宽约 900 像素的窗口里播放，可以在「视频播放器 → 纹理最长边（像素）」填写 `960`，或在调用 `Play()` 前设置 `video.MaxTextureSize = 960`。默认值 `0` 保留原分辨率。设置非零值后，下次播放时按原比例缩小输出，不会放大小视频。多个接收端使用同一分辨率，按其中最大的显示区域选择上限。
+
+| 16∶9 输出尺寸 | 每帧像素数据 | LibVLC 回退时每秒上传量（30 帧） |
+| --- | ---: | ---: |
+| 1920 × 1080 | 7.91 MiB | 237.3 MiB/s |
+| 1280 × 720 | 3.52 MiB | 105.5 MiB/s |
+| 960 × 540 | 1.98 MiB | 59.3 MiB/s |
+
+上表按每像素 4 字节估算，不含内存对齐和驱动开销。Media Foundation 在写入目标纹理时缩放。LibVLC 在输出 RV32 帧时缩放。片源解码仍按原视频进行，缩放本身也消耗算力。`VideoWidth` 和 `VideoHeight` 仍报告片源尺寸。
+
+在源码根目录运行 `dotnet run --project tests/VideoChecks -c Release -- --bench-video` 可测量纹理上传、8 个原始图像共享一帧和 2 万对象场景的耗时。该测试用合成帧隔离显示开销，不包含媒体解码。
+
+运行 `dotnet run --project tests/VideoChecks -c Release -- --bench-mp4 "D:\clips\test.mp4"` 可测试实际解码和显示。测试将文件读入内存，静音播放最多 30 秒，报告首帧时间、帧数、进程 CPU 时间和引擎上传量。可用 `CUIGUANG_VIDEO_BACKEND=vlc` 对同一片源做对照。运行 `dotnet run --project tests/VideoChecks -c Release -- --gpu-video-only --require-gpu-video` 可验证暂停定位、循环和加密包播放，发生回退时测试会失败。
+
 ## 从源码验证导出
 
 在源码根目录运行下列命令。第二条命令会创建临时项目，编译示例，嵌入插件，删除插件源文件，再运行导出的游戏并验证脚本执行结果及截图。第三条命令在内存中验证混音、空间声及暂停行为。

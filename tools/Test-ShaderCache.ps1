@@ -6,6 +6,8 @@ param(
     [string]$CacheDirectory,
     [string]$OutputDirectory = "$PSScriptRoot/../work/shader-check-$([guid]::NewGuid().ToString('N'))",
     [string[]]$Variant = @('Scene.Standard.1.PSGBuffer.bin'),
+    [ValidateRange(0,8)][int]$ShaderCompilerSlots = 6,
+    [switch]$CheckHistory,
     [switch]$MeasureOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -19,12 +21,20 @@ $cache = New-Item -ItemType Directory -Path "$root/cache"
 if ($CacheDirectory) {
     Get-ChildItem -LiteralPath $CacheDirectory -File -Filter '*.bin' | Copy-Item -Destination $cache.FullName
 }
+if ($CheckHistory) {
+    # Keep the seed, concurrent repairs and history checks on one snapshot,
+    # even when an editor saves a shader during the run.
+    $source = Split-Path -Parent $project
+    $copy = New-Item -ItemType Directory -Path "$root/source"
+    Copy-Item -LiteralPath $project,"$source/ShaderLibrary.cs","$source/Shaders" -Destination $copy.FullName -Recurse
+    $project = Join-Path $copy.FullName (Split-Path $project -Leaf)
+}
 
 function Start-ShaderCheck([string]$Name) {
     $directory = New-Item -ItemType Directory -Path "$root/$Name"
     $msbuild = @('msbuild', ('"' + $project + '"'), '-t:CompileShaderLibrary', '-p:Configuration=Release',
         ('"-p:IntermediateOutputPath=' + $directory.FullName + '/"'),
-        ('"-p:ShaderCacheDirectory=' + $cache.FullName + '"'), '-verbosity:minimal')
+        ('"-p:ShaderCacheDirectory=' + $cache.FullName + '"'), "-p:ShaderCompilerSlots=$ShaderCompilerSlots", '-verbosity:minimal')
     Start-Process -FilePath $dotnet -ArgumentList $msbuild -PassThru -WindowStyle Hidden -RedirectStandardOutput "$root/$Name.log" -RedirectStandardError "$root/$Name.err"
 }
 function Complete-ShaderCheck($Process,[string]$Name) {
@@ -78,3 +88,31 @@ if (($results | Where-Object sha256 -ne $seed.sha256) -or $warm.compiled -ne 0) 
     throw 'Concurrent or warm output disagrees with the seed.'
 }
 if (!$MeasureOnly -and $total -ne $Variant.Count) { throw "Expected $($Variant.Count) repairs, got $total." }
+
+if ($CheckHistory) {
+    # Work only on a private source copy. A single-entry shader makes it
+    # possible to assert the exact number of compiles at each step.
+    $shader = Join-Path $copy.FullName 'Shaders/Spatial.hlsl'
+    $original = [IO.File]::ReadAllText($shader)
+    $edited = $original.Replace('-.055,.055','-.025,.025')
+    if ($edited -eq $original) { throw 'Spatial test edit did not apply.' }
+    [IO.File]::WriteAllText($shader,$edited)
+    $edit = Complete-ShaderCheck (Start-ShaderCheck 'edit') 'edit'
+    if ($edit.compiled -ne 1 -or $edit.sha256 -eq $seed.sha256) { throw 'Edit reused stale bytecode.' }
+    [IO.File]::WriteAllText($shader,$original)
+    $undo = Complete-ShaderCheck (Start-ShaderCheck 'undo') 'undo'
+    [IO.File]::WriteAllText($shader,$edited)
+    $redo = Complete-ShaderCheck (Start-ShaderCheck 'redo') 'redo'
+    if ($undo.compiled -or $redo.compiled -or $undo.sha256 -ne $seed.sha256 -or $redo.sha256 -ne $edit.sha256) {
+        throw 'Undo or redo failed to restore the exact shader library from cache.'
+    }
+    $previous = Join-Path $cache.FullName 'Spatial.Standard.1.PSScale.bin.previous'
+    $bytes = [IO.File]::ReadAllBytes($previous)
+    $bytes[-1] = $bytes[-1] -bxor 1
+    [IO.File]::WriteAllBytes($previous,$bytes)
+    [IO.File]::WriteAllText($shader,$original)
+    $repair = Complete-ShaderCheck (Start-ShaderCheck 'repair') 'repair'
+    if ($repair.compiled -ne 1 -or $repair.sha256 -ne $seed.sha256) { throw 'Corrupt history was not repaired.' }
+    @($edit,$undo,$redo,$repair) | Export-Csv "$root/history.csv"
+    'PASS shader edit, undo, redo and damaged history'
+}

@@ -60,16 +60,22 @@ public sealed partial class Renderer
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Add(in Pose pose)
+        public void Add(in Pose pose) => Add(pose.World, pose.Normal, pose.Tint);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Add(in Matrix4x4 world, in Matrix4x4 normal, Vector4 tint)
         {
             int i = _used++;
             ref var old = ref _poses[i];
-            if (i < _previous && old.World == pose.World && old.Normal == pose.Normal && old.Tint == pose.Tint)
+            if (i < _previous && old.World == world && old.Normal == normal && old.Tint == tint)
                 return;
-            if (_end != 0 && i - _end >= MinGap) KeepGap(_end, i);
-            _first = Math.Min(_first, i);
+            // Added in slot order. A dense run never needs to revisit its start.
+            if (_end == 0) _first = i;
+            else if (i - _end >= MinGap) KeepGap(_end, i);
             _end = i + 1;
-            old = pose;
+            old.World = world;
+            old.Normal = normal;
+            old.Tint = tint;
         }
 
         private void KeepGap(int start, int end)
@@ -169,7 +175,15 @@ public sealed partial class Renderer
         if (retain)
         {
             _opaquePage.Begin(this, order.Length);
-            foreach (ref readonly var entry in order) _opaquePage.Add(SharedPose(commands[entry.Command], entry));
+            // Compare straight from the visible items instead of returning a
+            // temporary 144-byte pose for every slot of a shared command.
+            foreach (ref readonly var entry in order)
+            {
+                if (entry.Item < 0)
+                    _opaquePage.Add(SharedPose(commands[entry.Command], entry));
+                else
+                    _opaquePage.Add(_bounds[entry.Item].World, _items[entry.Item].Normal, entry.Tint);
+            }
             _opaquePage.Flush(this);
         }
         else

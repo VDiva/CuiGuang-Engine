@@ -15,6 +15,7 @@ pub enum Field {
     LogSearch,
     Rename,
     RenameInTree,
+    VariantName,
     Asset,
     Clip(model_inspector::Input),
     NewAsset(project::NewAsset),
@@ -238,6 +239,7 @@ impl Studio {
                 let edit = self.session.text.take().unwrap();
                 let id = self.doc.id;
                 match edit.field {
+                    Field::VariantName => self.session.director.name = edit.value.trim().to_string(),
                     Field::Clip(input) => self.session.models.set_input(input, edit.value),
                     Field::Search => {
                         if let Some(&(index, _, _)) = self.doc.rows().first() {

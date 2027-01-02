@@ -17,6 +17,8 @@ public abstract class FabricComponent : GameComponent
     public float BendStiffness { get; set; } = .18f;
     public int Iterations { get; set; } = 6;
     public bool Collision { get; set; } = true;
+    /// <summary>Sweep control points against oriented boxes between substeps to catch thin panels.</summary>
+    public bool SweepBoxes { get; set; }
     public bool SelfCollision { get; set; }
     public float Thickness { get; set; } = .025f;
     /// <summary>Optional low-resolution cage, expressed in the owner's local coordinates.</summary>
@@ -47,13 +49,19 @@ public abstract class FabricComponent : GameComponent
 }
 
 [ComponentDiscriminator("cloth")]
-public sealed class ClothComponent : FabricComponent
+public sealed partial class ClothComponent : FabricComponent
 {
     /// <summary>Set both dimensions to at least two to derive a planar cage when no control points are supplied.</summary>
     public int Columns { get; set; }
     public int Rows { get; set; }
     public bool PinTop { get; set; } = true;
     public float ShearStiffness { get; set; } = .72f;
+    /// <summary>Blend from isotropic drag to two-sided surface pressure. Zero keeps legacy wind.</summary>
+    public float AerodynamicResponse { get; set; }
+    /// <summary>Fraction of relative tangential velocity contributing to skin drag.</summary>
+    public float TangentialDrag { get; set; } = .1f;
+    /// <summary>Recovery of the signed rest fold across adjacent triangles, per 120 Hz step.</summary>
+    public float DihedralStiffness { get; set; }
 
     /// <summary>Row-major control points, top row first. With no grid, weld and constrain the mesh triangles directly.</summary>
     public void SetGrid(int columns, int rows, Vector3[] localPoints)
@@ -61,6 +69,7 @@ public sealed class ClothComponent : FabricComponent
         ArgumentNullException.ThrowIfNull(localPoints);
         if (columns < 2 || rows < 2 || (long)columns*rows != localPoints.Length || localPoints.Length > FabricTopology.MaxPoints)
             throw new ArgumentException("Invalid fabric grid dimensions.",nameof(localPoints));
+        if(Columns!=columns || Rows!=rows) Weights=null;
         Columns = columns;
         Rows = rows;
         ControlPoints = [..localPoints];
@@ -109,6 +118,7 @@ public sealed class FabricSimulation
     internal readonly List<(Vector3 Center,Vector3 Axis,WindZoneComponent Zone)> Winds = [];
     internal readonly List<FabricCollider> Obstacles = [];
     internal readonly List<WaterFlow.Volume> Water = [];
+    internal AirFlowComponent? Air;
     readonly List<(GameObject Owner, FabricComponent Fabric)> live = [];
     readonly HashSet<(GameObject Owner, int Slot)> claimed = [];
     Dictionary<FabricComponent,FabricBody> active = [], previous = [];
@@ -117,6 +127,7 @@ public sealed class FabricSimulation
     void Advance(Scene scene,float dt)
     {
         Winds.Clear();
+        Air=null;
         Obstacles.Clear();
         Water.Clear();
         live.Clear();
@@ -134,7 +145,8 @@ public sealed class FabricSimulation
                 switch (c)
                 {
                     case FabricComponent f: live.Add((owner,f)); break;
-                    case WindZoneComponent zone when WindField.Axis(owner,out var axis):
+                    case AirFlowComponent flow: Air??=flow; break;
+                    case WindZoneComponent {AirOnly:false} zone when WindField.Axis(owner,out var axis):
                         Winds.Add((owner.WorldPosition,axis,zone));
                         break;
                     case ColliderComponent {Trigger:false} col when FabricCollider.TryCreate(owner,col,out var collider):

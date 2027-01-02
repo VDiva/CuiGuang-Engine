@@ -385,7 +385,7 @@ float viewZ(float depth)
 }
 
 // CG_GRAPH_PROGRAM
-float4 PS(V i, bool front : SV_IsFrontFace) : SV_Target
+float4 PS(V i, bool front : SV_IsFrontFace, out float4 reactiveCoverage : SV_Target1) : SV_Target0
 {
     int style = (int)Material.x;
     if (style == MESH && Quality.z == 0 && !front) discard;
@@ -512,6 +512,9 @@ float4 PS(V i, bool front : SV_IsFrontFace) : SV_Target
         coverage *= sampleColor.a;
     }
     float alpha = saturate(i.color.a * coverage);
+    // The optional R8 MRT tracks visible particles after atlas, soft depth
+    // and lifetime fades, including fast streaks with no geometric velocity.
+    reactiveCoverage = saturate(alpha).xxxx;
     if (Quality.x > .5) return alpha > .001 ? float4(.035,.11,.22,1) : 0;
     return float4(color * alpha, alpha);
 }

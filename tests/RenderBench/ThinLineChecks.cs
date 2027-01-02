@@ -21,7 +21,7 @@ internal static class ThinLineChecks
         }
     }
 
-    static void Check(Renderer gpu)
+    internal static void Check(Renderer gpu, float scale = 1)
     {
         var scene = World.Create(true);
         scene.Objects[0].Add(new CameraComponent { ClearColor = new(0, 0, 0, 1) });
@@ -55,7 +55,8 @@ internal static class ThinLineChecks
             Strip(new(x, 98), new(x + 7, 150), .78f, Far);
         }
 
-        var high = new RenderPipelineAsset(RenderPipelinePreset.HDRP) { PerformanceMode = RenderPerformance.High60 };
+        var high = new RenderPipelineAsset(RenderPipelinePreset.HDRP)
+            { PerformanceMode = RenderPerformance.High60, RenderScale = scale, TemporalUpscale=scale<1 };
         float[] Draw(int tick, float shift = 0, RenderPipelineAsset? pipeline = null, float zoom = 1)
         {
             var eye = new Vector3(shift * PixelSize(Near), 0, 0);
@@ -71,8 +72,9 @@ internal static class ThinLineChecks
         }
 
         var first = Draw(0);
-        if (gpu.Samples != 1 || gpu.InternalWidth != W || gpu.InternalHeight != H)
-            throw new InvalidOperationException("Expected native High60 single-sample rendering.");
+        if (gpu.Samples != 1 || gpu.InternalWidth != Math.Round(W*scale) || gpu.InternalHeight != Math.Round(H*scale)
+            || gpu.TemporalHistoryWidth!=W || gpu.TemporalUpscaleActive!=(scale<1))
+            throw new InvalidOperationException("Expected High60 single-sample rendering with native history.");
         var last = first;
         var early = new float[W * H];
         var late = new float[W * H];
@@ -103,7 +105,7 @@ internal static class ThinLineChecks
         }
         var moving = Contrast(last, 8);
         if (moving.Wire < .82 * still.Wire || moving.Fence < .82 * still.Fence)
-            throw new InvalidOperationException("Camera pan washed out the wires or fence.");
+            throw new InvalidOperationException($"Camera pan washed out wires ({still.Wire:F1}->{moving.Wire:F1}) or fence ({still.Fence:F1}->{moving.Fence:F1}).");
         float displacement = PostCenter(late) - PostCenter(last);
         if (!float.IsFinite(displacement) || Math.Abs(displacement - 8) > .8f)
             throw new InvalidOperationException($"Camera pan left the near post at an unexpected offset: {displacement:F2}px.");
@@ -127,7 +129,7 @@ internal static class ThinLineChecks
         if (gpu.MaxSamples == 4)
         {
             volume.TemporalAA = false;
-            var reference = Draw(336, 0, high with { PerformanceMode = RenderPerformance.Quality });
+            var reference = Draw(336, 0, high with { PerformanceMode = RenderPerformance.Quality, RenderScale=1 });
             if (gpu.Samples != 4) throw new InvalidOperationException("Missing 4x reference.");
             Console.WriteLine($"4x MSAA gray MAE first={Mae(first, reference):F3} settled={Mae(settled, reference):F3} " +
                 $"mean16={Mae(late, reference):F3}");

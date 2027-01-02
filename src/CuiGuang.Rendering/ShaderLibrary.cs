@@ -100,6 +100,7 @@ namespace CuiGuang.Rendering
         [Required] public string DirectoryPath {get;set;}
         [Required] public string Destination {get;set;}
         public string CacheDirectory {get;set;}
+        public int SharedCompilerSlots {get;set;}
         const uint OptimizationLevel3 = 1u << 15;
         int reused;
 
@@ -272,12 +273,13 @@ namespace CuiGuang.Rendering
             return null;
         }
 
-        // Share the build's six compiler slots across processes using the same
-        // cache. Named mutexes recover on process exit. Cache hits need no slots.
+        // Jobs sharing a cache should use the same slot limit. A single build
+        // still runs at most six workers. Hits don't acquire a compiler slot.
         Lazy<Mutex[]> compilerSlots;
+        int slotCount;
         Mutex[] OpenCompilerSlots()
         {
-            var slots = new Mutex[Math.Min(6,Environment.ProcessorCount)];
+            var slots = new Mutex[slotCount];
             try
             {
                 using (var hash = SHA256.Create())
@@ -309,8 +311,8 @@ namespace CuiGuang.Rendering
             finally { slots[index].ReleaseMutex(); }
         }
 
-        // Keep just the newest result for each variant. Never trust a partial or stale
-        // cache record, and never make the cache a prerequisite for a successful build.
+        // Keep one prior revision per variant for undo/redo and branch switches.
+        // Both revisions must pass the same input and bytecode checks.
         byte[] GetOrCompile(string key,string asset,string entry,byte[] source,string fingerprint,string whole,bool wait)
         {
             if (CacheDirectory == null) return Compile(asset,entry,source);
@@ -321,7 +323,7 @@ namespace CuiGuang.Rendering
                 var input = hash.ComputeHash(Encoding.UTF8.GetBytes(fingerprint+suffix));
                 bool current;
                 byte[] code = ReadCached(path,hash,input,fingerprint,whole,suffix,out current);
-                if (current) return code;
+                if (current) { Interlocked.Increment(ref reused); return code; }
                 bool busy;
                 var gate = TryOwnCompilation(path,input,wait,out busy);
                 if (busy) return null;
@@ -330,14 +332,18 @@ namespace CuiGuang.Rendering
                     if (gate != null)
                     {
                         code = ReadCached(path,hash,input,fingerprint,whole,suffix,out current) ?? code;
-                        if (current) return code;
+                        if (current) { Interlocked.Increment(ref reused); return code; }
                     }
+                    // Check the prior revision only on a miss, while holding
+                    // the input gate if available. Promote a hit for the next edit.
+                    if (code == null)
+                        code = ReadCached(path+".previous",hash,input,fingerprint,whole,suffix,out current);
                     if (code == null)
                     {
                         code = CompileShared(asset,entry,source,wait);
                         if (code == null) return null;
                     }
-                    else Interlocked.Increment(ref reused); // Migrate a verified whole-source hit.
+                    else Interlocked.Increment(ref reused);
                     Publish(path,hash,input,code);
                     return code;
                 }
@@ -366,7 +372,6 @@ namespace CuiGuang.Rendering
                     byte[] bytes = reader.ReadBytes((int)length-64);
                     if (bytes.Length!=length-64 || !digest.SequenceEqual(hash.ComputeHash(bytes))) return null;
                     current = exact;
-                    if (exact) Interlocked.Increment(ref reused);
                     return bytes;
                 }
             }
@@ -384,7 +389,7 @@ namespace CuiGuang.Rendering
                     writer.Write(hash.ComputeHash(code));
                     writer.Write(code);
                 }
-                if (File.Exists(path)) File.Replace(tmp,path,null);
+                if (File.Exists(path)) File.Replace(tmp,path,path+".previous");
                 else File.Move(tmp,path);
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
@@ -396,6 +401,14 @@ namespace CuiGuang.Rendering
 
         public override bool Execute()
         {
+            if (SharedCompilerSlots<0 || SharedCompilerSlots>8)
+            {
+                Log.LogError("ShaderCompilerSlots must be 0 (automatic) or 1 through 8.");
+                return false;
+            }
+            int cores = Environment.ProcessorCount;
+            int automatic = Math.Min(8,Math.Max(6,cores/2));
+            slotCount = Math.Min(cores,SharedCompilerSlots==0 ? automatic : SharedCompilerSlots);
             // The large scene permutations can take longer than another edit.
             // Never give older bytecode a timestamp newer than its inputs.
             var started = DateTime.UtcNow;
@@ -458,12 +471,13 @@ namespace CuiGuang.Rendering
             add("Particles","Standard",1,"VS PS CSAdvance");
             add("ObjectMotion","Standard",1,"VSMotion VSMotionDeformed VSMotionSkin PSMotion");
             add("Spatial","Standard",1,"PSScale");
-            add("PostEffects","Standard",1,"PSMeter PSBloom PSReduce PSUpsample PSFinish PSTemporal PSDisplayTemporal PSDisplayFinish");
+            add("PostEffects","Standard",1,"PSMeter PSMeterHistogram PSLocalExposure PSBloom PSReduce PSUpsample PSFinish PSTemporal PSDisplayTemporal PSDisplayFinish PSTemporalScale");
             add("Scene","Standard",1,"PSAmbientOcclusion PSCloudLayer PSCloudSun");
             add("ClusterDepth","Standard",1,"CSDepthTiles CSDepthReduce");
             add("ClusterDepth","Standard",4,"CSDepthTiles");
             add("ClusterCull","Standard",1,"CSCompact");
             add("Smoke","Standard",1,"CSAdvect CSDivergence CSRelax CSProject");
+            add("AirFlow","Standard",1,"CSAdvect CSCurl CSDivergence CSRelax CSProject");
             add("SmokeLighting","Standard",1,"CSFogLight");
 
             var keys = jobs.Keys.ToArray();
@@ -472,7 +486,7 @@ namespace CuiGuang.Rendering
             compilerSlots = new Lazy<Mutex[]>(OpenCompilerSlots);
             try
             {
-                var options = new ParallelOptions {MaxDegreeOfParallelism=Math.Min(6,Environment.ProcessorCount)};
+                var options = new ParallelOptions {MaxDegreeOfParallelism=Math.Min(6,slotCount)};
                 // Do not tie up workers waiting for another build while local
                 // work is available. Each job releases its gate before either
                 // pass completes. Retry busy entries once, in original slots.
@@ -508,8 +522,8 @@ namespace CuiGuang.Rendering
                 output.Write(bytes);
             }
             File.SetLastWriteTimeUtc(Destination,started);
-            Log.LogMessage(MessageImportance.High,"Shader library: {0} reused, {1} compiled in {2:F2}s, {3} deferred",
-                reused,keys.Length-reused,(DateTime.UtcNow-started).TotalSeconds,deferred);
+            Log.LogMessage(MessageImportance.High,"Shader library: {0} reused, {1} compiled in {2:F2}s, {3} deferred, {4} shared slots",
+                reused,keys.Length-reused,(DateTime.UtcNow-started).TotalSeconds,deferred,slotCount);
             return true;
         }
     }

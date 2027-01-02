@@ -420,6 +420,18 @@ static partial class Program
         File.WriteAllBytes(picture,pixel);
         File.WriteAllText(Path.Combine(folder,"invalid.png"),"not an image");
         using (var file = File.Create(Path.Combine(folder,"oversize.jpg"))) file.SetLength(4*1024*1024+1);
+        int movie = Create("video");
+        void OutputTo(string value) => Change("property",new { index=0, name="TargetTexture", value });
+        var videoFields = Rows(0);
+        Require(videoFields["TargetTexture"].GetProperty("type").GetString() == "string" &&
+            videoFields.ContainsKey("WidthPercent"), "screen video layout and editable output name");
+        OutputTo("  Intro  ");
+        Change("property",new { index=0, name="MaxTextureSize", value="960" });
+        Require(!Rows(0).ContainsKey("WidthPercent") && doc.Object.Get<VideoPlayerComponent>()?.TargetTexture == "Intro",
+            "texture output hides overlay fields");
+        OutputTo("");
+        Require(Rows(0).ContainsKey("WidthPercent"), "clear video output restores overlay fields");
+        doc.History(false);
         int image = Create("rawImage");
         var choices = JsonSerializer.SerializeToElement(doc.Message("changed","test")).GetProperty("references")
             .GetProperty("asset:Texture2D").Deserialize<string[]>()!;
@@ -442,12 +454,25 @@ static partial class Program
         Require(doc.Object.Get<HudComponent>()!.Color == imageColor, "cancel restores image color");
         Set("Color","#801234AB");
         Reject(() => Set("Color","#QQ1234AB"));
+        Require(Rows(1)["RenderTexture"].GetProperty("caption").GetString() == "渲染纹理", "RawImage texture input");
+        Set("RenderTexture","Intro");
+        Set("PreserveAspect","true");
+        Set("RenderTexture","");
+        Require(doc.Object.Get<HudComponent>()!.Widget!.RenderTexture == "", "clear RawImage texture");
+        Require(!JsonSerializer.Serialize(new UiWidget {Kind=UiKind.RawImage},SceneFile.JsonOptions).Contains("RenderTexture") &&
+            !JsonSerializer.Serialize(new VideoPlayerComponent(),SceneFile.JsonOptions).Contains("TargetTexture"),
+            "no empty texture fields in legacy scenes");
+        doc.History(false);
         string saved = Path.Combine(output,"picture.cgs");
         doc.Save(saved,false);
         doc.Open(saved);
         var restored = doc.Scene.Objects[image].Get<HudComponent>()!.Widget!;
         Require(restored.PictureName == "Sprites/图标.bmp" && restored.Picture!.SequenceEqual(pixel) &&
             doc.Scene.Objects[image].Get<HudComponent>()!.Color == "#801234AB", "embedded UI image and tint");
+        Require(restored is { RenderTexture:"Intro", PreserveAspect:true } &&
+            doc.Scene.Objects[movie].Get<VideoPlayerComponent>() is { TargetTexture:"Intro", MaxTextureSize:960 },
+            "video texture binding and limit survive undo and reload");
+        Console.WriteLine("PASS VideoPlayer and RawImage texture fields, clear, undo, reload and embedded fallback");
         Console.WriteLine("PASS UI texture choices, embedded bytes, project boundary, malformed image, size rejection, clear and undo");
 
         doc.Open("",true);

@@ -42,7 +42,7 @@ internal sealed class DirectView : IDisposable
         catch { device?.Dispose(); api.Dispose(); throw; }
     }
 
-    public void Draw(Image target, Scene scene, RenderFrame frame, SceneParticles? particles = null)
+    public void Draw(Image target, Scene scene, RenderFrame frame, SceneParticles? particles = null, GameSurface? surface = null)
     {
         // Attach before the first dirty region so the compositor can acknowledge it.
         if (target.Source != image) target.Source = image;
@@ -79,7 +79,11 @@ internal sealed class DirectView : IDisposable
             RenderStats = output.RenderStats;
             frames.Presented();
         }
-        if (frames.Idle) frames.Submit(scene,frame,particles);
+        if (frames.Idle)
+        {
+            surface?.SubmitVideos(frames.VideoTextures);
+            frames.Submit(scene,frame,particles);
+        }
     }
     public void Dispose()
     {

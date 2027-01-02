@@ -30,9 +30,12 @@ public readonly ref struct RenderContext
     public ID3D11Device Device { get; }
     public ID3D11DeviceContext Commands { get; }
     public RenderResources Resources { get; }
+    /// <summary>Transient texture dependencies in declaration order. Valid only for this call.</summary>
+    public ReadOnlySpan<ID3D11ShaderResourceView> Inputs { get; }
 
     internal RenderContext(Scene scene, RenderFrame frame, RenderPipelineAsset asset,
-        ID3D11Device device, ID3D11DeviceContext commands, RenderResources resources)
+        ID3D11Device device, ID3D11DeviceContext commands, RenderResources resources,
+        ReadOnlySpan<ID3D11ShaderResourceView> inputs = default)
     {
         Scene = scene;
         Frame = frame;
@@ -40,6 +43,7 @@ public readonly ref struct RenderContext
         Device = device;
         Commands = commands;
         Resources = resources;
+        Inputs = inputs;
     }
 }
 
@@ -82,8 +86,11 @@ public sealed class RenderGraph
     }
 
     internal readonly record struct Step(string Name, Operation Op, RenderStage Stage = default,
-        RenderPass? Execute = null);
+        RenderPass? Execute = null, int? OutputSlot = null, int[]? InputSlots = null);
     readonly Dictionary<string, (Step Step, string[] Dependencies)> passes = new(StringComparer.Ordinal);
+    readonly HashSet<string> transient = new(StringComparer.Ordinal);
+    internal int TextureSlots { get; private set; }
+    internal int CulledPasses { get; private set; }
     RenderPass? replacement;
     public RenderPipelineAsset Asset { get; }
     internal Step[] Steps { get; private set; } = [];
@@ -105,6 +112,16 @@ public sealed class RenderGraph
             !passes.TryAdd(name, (new(name, Operation.Custom, after, execute), [.. dependsOn])))
             throw new ArgumentException($"渲染阶段名称重复或已保留：{name}", nameof(name));
         if (after >= RenderStage.Resolve) NeedsDepth = true;
+    }
+
+    /// <summary>Define a pure pass writing an internal-resolution RGBA16F texture.
+    /// Its output is available to dependants through RenderContext.Inputs.
+    /// No side effects are allowed. Clear or overwrite the entire borrowed target.
+    /// A pass with no path to a normal AddPass consumer will be removed.</summary>
+    public void AddTexturePass(string name,RenderStage after,RenderPass execute,params string[] dependsOn)
+    {
+        AddPass(name,after,execute,dependsOn);
+        transient.Add(name);
     }
 
     /// <summary>Replace the built-in HDR-to-BGRA conversion. Write the entire output target.</summary>
@@ -165,6 +182,44 @@ public sealed class RenderGraph
         if (replacement == null) BuiltIn(Operation.PostProcess);
         else steps.Add(new("PostProcess", Operation.Custom, RenderStage.PostProcess, replacement));
         Insert(RenderStage.PostProcess);
+        if(transient.Count!=0)
+        {
+            // Validate all dependencies first. Then walk the topological order
+            // backwards from side-effecting consumers to find last uses.
+            var end=new Dictionary<string,int>(StringComparer.Ordinal);
+            for(int i=steps.Count-1;i>=0;i--)
+            {
+                string name=steps[i].Name;
+                if(!passes.TryGetValue(name,out var pass))continue;
+                if(transient.Contains(name) && !end.ContainsKey(name))continue;
+                foreach(string input in pass.Dependencies)
+                    if(transient.Contains(input))end.TryAdd(input,i);
+            }
+            var slots=new Dictionary<string,int>(StringComparer.Ordinal);
+            var occupied=new List<int>();
+            int write=0;
+            for(int i=0;i<steps.Count;i++)
+            {
+                var step=steps[i];
+                if(passes.TryGetValue(step.Name,out var pass))
+                {
+                    if(transient.Contains(step.Name))
+                    {
+                        if(!end.TryGetValue(step.Name,out int last)){CulledPasses++;continue;}
+                        int slot=occupied.FindIndex(until=>until<i);
+                        if(slot<0){slot=occupied.Count;occupied.Add(last);}
+                        else occupied[slot]=last;
+                        slots.Add(step.Name,slot);
+                        step=step with{OutputSlot=slot};
+                    }
+                    step=step with{InputSlots=pass.Dependencies.Where(transient.Contains).Select(x=>slots[x]).ToArray()};
+                }
+                steps[write++]=step;
+            }
+            steps.RemoveRange(write,steps.Count-write);
+            TextureSlots=occupied.Count;
+            NeedsDepth=steps.Any(s=>s.Op==Operation.Custom && s.Stage>=RenderStage.Resolve);
+        }
         Steps = [.. steps];
         Names = Array.AsReadOnly(Steps.Select(s => s.Name).ToArray());
     }

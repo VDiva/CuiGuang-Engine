@@ -1,42 +1,48 @@
 using System.Numerics;
 using CuiGuang.Core;
 using Vortice.Direct3D11;
-using Vortice.DXGI;
 
 namespace CuiGuang.Rendering;
 
 public sealed partial class Renderer
 {
+    readonly bool _videoSupport;
+
     public sealed partial class WindowOutput
     {
         readonly Dictionary<Component,VideoFrame> videoFrames = [];
         readonly List<VideoFrame> visibleVideos = [];
+        // Borrow the uploaded frame for this viewport only. A receiver never owns the texture.
+        readonly Dictionary<string,VideoFrame> renderTextures = new(StringComparer.Ordinal);
 
-        sealed class VideoFrame : IDisposable
+        sealed class VideoFrame(ID3D11Device device, Component clip, int width, int height)
+            : RenderTexture(device,width,height)
         {
-            public readonly Component Clip;
-            public readonly int Width, Height;
-            public readonly ID3D11Texture2D Texture;
-            public readonly ID3D11ShaderResourceView View;
+            public readonly Component Clip = clip;
             public bool Attached;
-
-            public VideoFrame(ID3D11Device device, Component clip, int width, int height)
+            public GameObject? Owner;
+            int ownerIndex = -1;
+            public bool StillIn(Scene scene)
             {
-                Clip = clip;
-                Width = width;
-                Height = height;
-                // RV32's unused fourth byte can be zero. X8 samples as opaque alpha.
-                Texture = device.CreateTexture2D(new Texture2DDescription(Format.B8G8R8X8_UNorm,
-                    (uint)width,(uint)height,mipLevels:1,bindFlags:BindFlags.ShaderResource));
-                try { View = device.CreateShaderResourceView(Texture); }
-                catch { Texture.Dispose(); throw; }
+                // Sync omits inactive owners, and the editor can present a filtered scene.
+                // Keep their paused frame without retaining objects removed from the session.
+                if (Owner != null && Owner.Components.Contains(Clip))
+                {
+                    if ((uint)ownerIndex < (uint)scene.Objects.Count && scene.Objects[ownerIndex] == Owner) return true;
+                    ownerIndex = scene.Objects.IndexOf(Owner);
+                    if (ownerIndex >= 0) return true;
+                }
+                for (int i=0;i<scene.Objects.Count;i++)
+                    if (scene.Objects[i].Components.Contains(Clip))
+                    {
+                        Owner = scene.Objects[i];
+                        ownerIndex = i;
+                        return true;
+                    }
+                return false;
             }
-
-            public void Dispose()
-            {
-                View.Dispose();
-                Texture.Dispose();
-            }
+            public Vector2 DisplayScale => Clip is VideoPlayerComponent { VideoWidth: > 0, VideoHeight: > 0 } video
+                ? new((float)Width/video.VideoWidth, (float)Height/video.VideoHeight) : Vector2.One;
         }
 
         /// <summary>Upload top-down BGRX on the renderer thread. The decoder can reuse the buffer on return.</summary>
@@ -48,20 +54,38 @@ public sealed partial class Renderer
             if (buffer == 0) throw new ArgumentNullException(nameof(buffer));
             if (width is < 1 or > 16384 || height is < 1 or > 16384 || stride < width * 4)
                 throw new ArgumentException("Invalid RV32 frame dimensions or pitch.");
+            var frame = VideoTarget(clip,width,height);
+            owner._context.UpdateSubresource(frame.Texture,0,null,buffer,(uint)stride,0);
+        }
+
+        VideoFrame VideoTarget(Component clip, int width, int height)
+        {
             if (!videoFrames.TryGetValue(clip,out var frame) || frame.Width != width || frame.Height != height)
             {
                 ClearFrame(clip);
                 videoFrames.Add(clip,frame = new VideoFrame(owner._device,clip,width,height));
             }
-            owner._context.UpdateSubresource(frame.Texture,0,null,buffer,(uint)stride,0);
+            return frame;
         }
 
         public void ClearVideo(VideoPlayerComponent clip) => ClearFrame(clip);
+
+        /// <summary>Borrow a named video texture for a custom HUD pass. Reacquire each frame, do not dispose.</summary>
+        public ID3D11ShaderResourceView? RenderTextureView(string? name) =>
+            string.IsNullOrWhiteSpace(name) ? null : renderTextures.GetValueOrDefault(name.Trim())?.View;
+
+        internal void CollectVideoDisplays()
+        {
+            foreach (var (channel,frame) in renderTextures)
+                owner._displayViews.Add((channel,frame.View,true));
+        }
 
         void ClearFrame(Component clip)
         {
             if (!videoFrames.Remove(clip,out var frame)) return;
             visibleVideos.Remove(frame);
+            foreach (var (name,source) in renderTextures)
+                if (source == frame) { renderTextures.Remove(name); break; }
             frame.Dispose();
         }
 
@@ -70,22 +94,20 @@ public sealed partial class Renderer
             foreach (var frame in videoFrames.Values) frame.Dispose();
             videoFrames.Clear();
             visibleVideos.Clear();
+            renderTextures.Clear();
         }
 
         // A paused or hidden clip keeps its last frame. Drop detached textures on
         // scene changes even if the next frame is presented in the editor view.
-        unsafe void PrepareVideos(Scene scene, PlaySession? session)
+        internal unsafe void PrepareVideos(Scene scene, PlaySession? session)
         {
             visibleVideos.Clear();
+            renderTextures.Clear();
             foreach (var frame in videoFrames.Values) frame.Attached = false;
-            // Keep paused video textures attached while their owner is hidden
-            // by the editor's temporary visibility filter.
-            foreach (var obj in (session?.Scene ?? scene).Objects)
-            foreach (var component in obj.Components)
+            foreach (var (obj,component) in owner._activeWorld.VideoItems)
             {
-                if (component is not (VideoPlayerComponent or Stage2DComponent)) continue;
-                bool shown = session != null && (session.Scene == scene || scene.Objects.Contains(obj))
-                    && component.Enabled && obj.ActiveInHierarchy;
+                bool shown = session != null && (session.Scene == scene || session.Scene.Objects.Contains(obj))
+                    && component.Enabled;
                 if (shown && component is Stage2DComponent stage && !stage.Pixels.IsEmpty)
                 {
                     fixed (int* pixels = stage.Pixels)
@@ -93,10 +115,14 @@ public sealed partial class Renderer
                 }
                 if (!videoFrames.TryGetValue(component,out var frame)) continue;
                 frame.Attached = true;
-                if (shown) visibleVideos.Add(frame);
+                frame.Owner = obj;
+                if (!shown) continue;
+                if (component is VideoPlayerComponent { TargetTexture.Length: > 0 } video)
+                    renderTextures.TryAdd(video.TargetTexture,frame);
+                else visibleVideos.Add(frame);
             }
             foreach (var (clip,frame) in videoFrames)
-                if (!frame.Attached) ClearFrame(clip);
+                if (!frame.Attached && !frame.StillIn(session?.Scene ?? scene)) ClearFrame(clip);
         }
 
         // Share the HUD's textured-quad pass and uniform scaling. Movies are
@@ -123,11 +149,10 @@ public sealed partial class Renderer
                 if (width == 0 || height == 0) continue;
                 // The shader divides Rect by the texture dimensions. Normalize
                 // those dimensions to the visible size reported by the decoder.
-                float scaleX = clip?.VideoWidth > 0 ? (float)frame.Width/clip.VideoWidth : 1;
-                float scaleY = clip?.VideoHeight > 0 ? (float)frame.Height/clip.VideoHeight : 1;
+                var displayScale = frame.DisplayScale;
                 var data = new HudData
                 {
-                    Rect = new(width*w*scaleX,height*h*scaleY,0,0),
+                    Rect = new(width*w*displayScale.X,height*h*displayScale.Y,0,0),
                     Ink = Vector4.One, Style = new(3,0,0,0), UV = new(0,0,1,1), Params = new(1,1,1,0),
                     TopLeft = new(2*x-1,1-2*y,0,1)
                 };

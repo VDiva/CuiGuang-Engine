@@ -281,6 +281,8 @@ internal sealed partial class StudioDocument
     }
     void ClearHistory()
     {
+        Array.Clear(looks);
+        beforeSolo = null;
         dragBefore = null;
         undo.Clear();
         redo.Clear();
@@ -494,12 +496,14 @@ internal sealed partial class StudioDocument
         var runtime = play?.Session.Scripts;
         object Description(Component c)
         {
-            // This sealed component has just three owner-independent bools.
-            // Share only within this reply, so schema and live edits stay fresh.
+            // Three flags, channel mask and bake mode describe the renderer. Share only
+            // within this reply, so schema and live edits stay fresh.
             int key = -1;
-            if (rendererFields != null && c is MeshRendererComponent mesh)
+            if (rendererFields != null && c is MeshRendererComponent mesh && (uint)mesh.BakeMode < 4 &&
+                (uint)mesh.LightingChannels < 8)
             {
-                key = (mesh.Enabled ? 1 : 0) | (mesh.CastShadows ? 2 : 0) | (mesh.ReceiveShadows ? 4 : 0);
+                key = (mesh.LightingChannels << 5) | ((int)mesh.BakeMode << 3) | (mesh.Enabled ? 1 : 0) |
+                    (mesh.CastShadows ? 2 : 0) | (mesh.ReceiveShadows ? 4 : 0);
                 if (rendererFields[key] is {} cached) return cached;
             }
             string name = c is ScriptComponent script ? script.ClassName : ComponentName(node,c);
@@ -728,7 +732,7 @@ internal sealed partial class StudioDocument
                     }
             }
         }
-        object?[]? rendererFields = updatedIds.Count > 1 ? new object?[8] : null;
+        object?[]? rendererFields = updatedIds.Count > 1 ? new object?[256] : null;
         var updates = updatedIds.Distinct().Where(i => (uint)i < (play?.Count ?? Scene.Objects.Count))
             .Select(i => (id:i, node:play == null ? Scene.Objects[i] : play.Inspect(i)))
             .Where(item => item.node != null)
@@ -1244,6 +1248,10 @@ internal sealed partial class StudioDocument
             "SkyAtmosphere" => new SkyAtmosphereComponent(),
             "LensFlare" => new LensFlareComponent(),
             "WindZone" => new WindZoneComponent(),
+            "AirFlow" => new AirFlowComponent(),
+            "CineCamera" => new CineCameraComponent(),
+            "WeatherDirector" => new WeatherDirectorComponent(),
+            "MeshDistanceField" => new MeshDistanceFieldComponent(),
             "FoliagePatch" => new FoliagePatchComponent(),
             "TerrainRenderer" => new TerrainRendererComponent(),
             "SceneCapture" => new SceneCaptureComponent(),
@@ -1271,6 +1279,8 @@ internal sealed partial class StudioDocument
             throw new InvalidOperationException("对象已包含该组件。");
         if (c is ClimateComponent climate && SceneComponentField.WeatherConflict(Scene, climate) is { } conflict)
             throw new InvalidOperationException(conflict);
+        if (c is AirFlowComponent air && SceneComponentField.AirConflict(Scene,air) is { } airConflict)
+            throw new InvalidOperationException(airConflict);
         if (c is ThirdPersonCameraComponent && o.GetComponent<CameraComponent>() == null) o.Add(new CameraComponent());
         if (c is CharacterComponent or RopeComponent)
         {

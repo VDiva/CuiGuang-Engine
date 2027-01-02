@@ -54,6 +54,7 @@ internal sealed class VlcPlayback : IDisposable
     public int VideoWidth { get; private set; }
     public int VideoHeight { get; private set; }
     public bool HasVideo => VideoWidth > 0;
+    public bool IsPrepared => prepared;
     public double Duration { get; private set; }
     public double Position
     {
@@ -102,6 +103,7 @@ internal sealed class VlcPlayback : IDisposable
     }
     public void Open(VideoPlayerComponent.VideoPlayback request,string? root)
     {
+        frames.MaxTextureSize = (uint)request.MaxTextureSize;
         if (request.HasStream) Open(request.BindStream(this));
         else if (request.Data is { } data) Open(new MemoryStream(data,writable:false));
         else Open(VideoPlayerComponent.ResolveFile(root,request.Source)
@@ -117,9 +119,10 @@ internal sealed class VlcPlayback : IDisposable
         data.Position = 0;
         input = new StreamMediaInput(data);
         var source = new Media(engine.Value,input);
-        // VLC's native AVI demuxer reports read-ahead timestamps for callback
-        // inputs. The avformat demuxer keeps seeks and loops on the media clock.
-        if (read == header.Length && header.StartsWith("RIFF"u8) && header[8..].SequenceEqual("AVI "u8))
+        // For callback inputs, avformat avoids AVI read-ahead timestamps and
+        // stale paused frames after an MP4 seek in an archive.
+        if (read == header.Length && (header[4..8].SequenceEqual("ftyp"u8) ||
+            header.StartsWith("RIFF"u8) && header[8..].SequenceEqual("AVI "u8)))
             source.AddOption(":demux=avformat");
         Open(source);
     }
@@ -266,10 +269,19 @@ internal sealed class VlcPlayback : IDisposable
         bool presenting;
         volatile bool pending;
         public bool Pending => pending;
+        public uint MaxTextureSize { get; set; }
 
         public uint Format(ref nint opaque, nint chroma, ref uint width, ref uint height, ref uint pitch, ref uint lines)
         {
             if (width is 0 or > 16384 || height is 0 or > 16384 || (long)width * height > 4096L * 8192) return 0;
+            // Let VLC scale when converting to RV32, before allocating all three
+            // host buffers. Natural video dimensions still come from player.Size.
+            uint edge = Math.Max(width,height);
+            if (MaxTextureSize > 0 && edge > MaxTextureSize)
+            {
+                width = Math.Max(1u,(width * MaxTextureSize + edge / 2) / edge);
+                height = Math.Max(1u,(height * MaxTextureSize + edge / 2) / edge);
+            }
             pitch = (width * 4 + 31) & ~31u;
             lines = (height + 31) & ~31u;
             "RV32"u8.CopyTo(new Span<byte>((void*)chroma, 4));

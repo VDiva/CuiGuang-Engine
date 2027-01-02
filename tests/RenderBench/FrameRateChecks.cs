@@ -104,6 +104,10 @@ internal static class FrameRateChecks
                 }
                 for(int y=0;y<h;y++)
                     Check(destination.AsSpan(y*stride,w*4).SequenceEqual(scaled.AsSpan(y*w*4,w*4)),"readback pitch or output mismatch");
+                Array.Clear(destination);
+                gpu.RenderInto(scene,queued,destination,stride);
+                for(int y=0;y<h;y++)
+                    Check(destination.AsSpan(y*stride,w*4).SequenceEqual(scaled.AsSpan(y*w*4,w*4)),"direct scaled capture resolution");
                 // A one-pixel resize can map to the same internal size.
                 Check(gpu.Render(scene,queued with { Width=w+1 }).Length==(w+1)*h*4,"stale display size");
                 Check(initial.SequenceEqual(Draw(full)) && gpu.Samples==gpu.MaxSamples,"restoring quality");

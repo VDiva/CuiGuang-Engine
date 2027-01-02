@@ -47,9 +47,11 @@ public sealed partial class Renderer
     // The identity is independent of draw order and GPU mesh sharing.
     void TrackRigidMotion(in Item item, in DrawCommand draw)
     {
-        if (item.Graphic != null || item.Model == SurfaceModel.Water || draw.Data.RenderFlags.X > .5f ||
+        if (item.Graphic != null || item.Model == SurfaceModel.Water ||
             draw.Graph != null || draw.Geometry.PageVertices != null) return;
         var source = draw.Mesh.Source;
+        bool thinLayer = draw.Data.RenderFlags.X > .5f;
+        if (thinLayer && (!_displayTaa || !source.IsDeformed)) return;
         Mesh? shape = source.Pose != null || source.IsDeformed ? source : null;
         if (shape == null && (draw.Mesh.Revision != 0 ||
             !_uploaded.TryGetValue(source,out var mesh) || !ReferenceEquals(mesh,draw.Mesh))) return;
@@ -70,6 +72,7 @@ public sealed partial class Renderer
         // depth test alone cannot tell TAA that its history belongs to somebody else.
         if (!known && !_wasTemporal) return;
         var pose = new Pose { World=world, Normal=known ? previous.World : world, Tint=known ? Vector4.One : Vector4.Zero };
+        if (thinLayer) pose.Tint.Y = -1;
         _motionDraws.Add(new(draw.Mesh,draw.Geometry,draw.DoubleSided,pose,known ? previous.Shape : shape));
         if (known) MotionVectorInstances++;
     }
@@ -117,7 +120,7 @@ public sealed partial class Renderer
     // A small moving prop should not require reading the velocity buffer
     // across the whole viewport. A box crossing the eye plane, paged
     // geometry or a busy scene falls back to the full depth-tested buffer.
-    Vector4 MotionBounds(in Matrix4x4 current)
+    Vector4 MotionBounds(in Matrix4x4 current,in Matrix4x4 previous)
     {
         var full = new Vector4(0,0,_width,_height);
         if (!_displayTaa || _motionDraws.Count > 64) return full;
@@ -126,18 +129,23 @@ public sealed partial class Renderer
         foreach (ref readonly var draw in CollectionsMarshal.AsSpan(_motionDraws))
         {
             if (draw.Geometry.PageVertices != null) return full;
-            var m = draw.Instance.World*current;
-            var c = draw.Mesh.Center;
-            var e = draw.Mesh.Extents;
-            for (int i=0; i<8; i++)
+            // Upscaling also uses these bounds to clamp newly uncovered pixels.
+            int poses=TemporalUpscaleActive ? 2 : 1;
+            for (int pose=0;pose<poses;pose++)
             {
-                Vector3 corner = c + new Vector3((i&1)==0 ? -e.X : e.X,
-                    (i&2)==0 ? -e.Y : e.Y,(i&4)==0 ? -e.Z : e.Z);
-                var q = Vector4.Transform(new Vector4(corner,1),m);
-                if (q.W <= .001f || !float.IsFinite(q.X+q.Y+q.W)) return full;
-                var pixel = half + half*new Vector2(q.X,-q.Y)/q.W;
-                min = Vector2.Min(min,pixel);
-                max = Vector2.Max(max,pixel);
+                var m = pose==0 ? draw.Instance.World*current : draw.Instance.Normal*previous;
+                var c = draw.Mesh.Center;
+                var e = draw.Mesh.Extents;
+                for (int i=0; i<8; i++)
+                {
+                    Vector3 corner = c + new Vector3((i&1)==0 ? -e.X : e.X,
+                        (i&2)==0 ? -e.Y : e.Y,(i&4)==0 ? -e.Z : e.Z);
+                    var q = Vector4.Transform(new Vector4(corner,1),m);
+                    if (q.W <= .001f || !float.IsFinite(q.X+q.Y+q.W)) return full;
+                    var pixel = half + half*new Vector2(q.X,-q.Y)/q.W;
+                    min = Vector2.Min(min,pixel);
+                    max = Vector2.Max(max,pixel);
+                }
             }
         }
         return new(min.X-2,min.Y-2,max.X+2,max.Y+2);
@@ -171,7 +179,11 @@ public sealed partial class Renderer
             ref readonly var draw = ref items[first];
             int last = first+1;
             while (last < items.Length && last-first < BatchSize && items[last].Mesh == draw.Mesh &&
-                   items[last].Geometry == draw.Geometry && items[last].DoubleSided == draw.DoubleSided) last++;
+                   items[last].Geometry == draw.Geometry && items[last].DoubleSided == draw.DoubleSided &&
+                   (items[last].Instance.Tint.Y<0)==(draw.Instance.Tint.Y<0)) last++;
+            // Blended cloth does not write opaque depth. Test visibility
+            // against the wall behind it without changing the depth buffer.
+            _context.OMSetDepthStencilState(draw.Instance.Tint.Y<0 ? _transparentDepth : _equalDepth!);
             UploadMotionPoses(items[first..last]);
             _context.RSSetState(draw.DoubleSided ? _doubleSided : _solid);
             if (draw.PreviousShape != null) BindShapeMotion(draw.Mesh,draw.PreviousShape);
@@ -198,7 +210,7 @@ public sealed partial class Renderer
         _boundVertices = _boundIndices = null;
         _context.PSSetShaderResource(Samples > 1 ? 38u : 37u,_rigidMotionTarget.Input);
         _post.PreviousLook.Y = Samples;
-        _post.MotionBounds = MotionBounds(current);
+        _post.MotionBounds = MotionBounds(current,views.Previous);
         _post.PreviousLook.Z = correction.X;
         _post.PreviousLook.W = correction.Y;
     }

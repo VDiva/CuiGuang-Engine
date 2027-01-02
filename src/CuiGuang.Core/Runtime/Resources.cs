@@ -41,11 +41,13 @@ public static partial class Resources
     /// <summary>Raw bytes, UTF-16 string payloads and source size estimates for parsed assets.</summary>
     public static long CachedBytes => Current?.Bytes ?? 0;
     public static int CachedCount => Current?.Count ?? 0;
+    /// <summary>Queued notifications and deferred script initializations, excluding work already claimed.</summary>
     public static int PendingCallbacks => Current?.Backlog ?? 0;
     public static double LongestCallbackMs => Current?.LongestCallbackMs ?? 0;
 
     /// <summary>Soft limits per simulation step. Zero leaves that limit disabled.
-    /// Callbacks are never interrupted. Includes deferred data asset initialization.</summary>
+    /// Includes deferred data asset initialization. Canceled queue entries do not consume a slot.
+    /// Callbacks already running are never interrupted. New arrivals wait for the next step.</summary>
     public static void SetCallbackBudget(int maxCallbacks = 0, double maxMilliseconds = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxCallbacks);

@@ -22,9 +22,8 @@ internal sealed partial class ModelView
     readonly GameObject key = new("主光") { Source = World.Light };
     EnvironmentComponent lighting = null!;
     Renderer? renderer;
-    WriteableBitmap? bitmap;
+    WriteableBitmap? bitmap, nextBitmap;
     RenderFrame? pending;
-    byte[] scratch = [];
     bool smoothMesh, meshDirty, redraw, queued;
     ModelMaterial[]? pendingMaterials;
     Vector3 pivot;
@@ -118,8 +117,7 @@ internal sealed partial class ModelView
         renderer?.Dispose();
         renderer = null;
         pending = null;
-        engineImage.Source = bitmap = null;
-        scratch = [];
+        engineImage.Source = bitmap = nextBitmap = null;
     }
 
     void FailRenderer(Exception error)
@@ -144,12 +142,11 @@ internal sealed partial class ModelView
         {
             if (pending != null && !capture)
             {
-                if (!renderer!.TryReadLatest(scratch, pending.Width*4, out var result))
+                if (!TryPresent(pending))
                 {
                     poll.Start();
                     return;
                 }
-                Present(result.Frame, scratch);
                 pending = null;
                 poll.Stop();
             }
@@ -178,13 +175,13 @@ internal sealed partial class ModelView
             {
                 poll.Stop();
                 pending = null;
-                Present(frame, device.Render(scene, frame));
+                var target = FrameTarget(frame);
+                CuiGuang.Editor.ProjectRendering.RenderSnapshot(device, scene, frame, target);
+                Present(target);
             }
             else
             {
                 if (!device.TrySubmit(scene, frame)) throw new InvalidOperationException("渲染队列未释放。");
-                int bytes = frame.Width * frame.Height * 4;
-                if (scratch.Length < bytes) scratch = new byte[bytes];
                 pending = frame;
                 poll.Start();
             }
@@ -193,17 +190,40 @@ internal sealed partial class ModelView
     }
 
     // MCP and PNG exports require this exact camera and pose, even immediately
-    // after a slider change. Renderer.Render discards any older queued readback.
+    // after a slider change. RenderInto discards any older queued readback.
     public void FlushFrame() => DrawFrame(true);
 
-    void Present(RenderFrame frame, byte[] data)
+    // Keep showing the last complete image during a resize. Reuse the new
+    // target across polls, even if the first poll precedes GPU completion.
+    WriteableBitmap FrameTarget(RenderFrame frame)
     {
-        if (bitmap == null || bitmap.PixelWidth != frame.Width || bitmap.PixelHeight != frame.Height)
+        if (bitmap != null && bitmap.PixelWidth == frame.Width && bitmap.PixelHeight == frame.Height)
+            return bitmap;
+        if (nextBitmap == null || nextBitmap.PixelWidth != frame.Width || nextBitmap.PixelHeight != frame.Height)
+            nextBitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+        return nextBitmap;
+    }
+
+    unsafe bool TryPresent(RenderFrame frame)
+    {
+        var target = FrameTarget(frame);
+        if (!target.TryLock(new Duration(TimeSpan.Zero))) return false;
+        try
         {
-            bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
-            engineImage.Source = bitmap;
+            int stride = target.BackBufferStride;
+            var pixels = new Span<byte>(target.BackBuffer.ToPointer(), checked(stride * target.PixelHeight));
+            if (!renderer!.TryReadLatest(pixels, stride, out _)) return false;
+            target.AddDirtyRect(new Int32Rect(0,0,frame.Width,frame.Height));
         }
-        bitmap.WritePixels(new Int32Rect(0,0,frame.Width,frame.Height), data, frame.Width*4, 0);
+        finally { target.Unlock(); }
+        Present(target);
+        return true;
+    }
+
+    void Present(WriteableBitmap target)
+    {
+        nextBitmap = null;
+        if (bitmap != target) engineImage.Source = bitmap = target;
         engineImage.Visibility = Visibility.Visible;
         RenderError = null;
     }

@@ -9,7 +9,7 @@ internal sealed class FabricSurface
     public readonly Mesh Source;
     public Mesh Current { get; private set; }
     readonly FabricSkin skin;
-    readonly Vector3[] normals;
+    readonly FabricSkin.Workspace workspace;
     readonly Vertex[][] buffers=new Vertex[2][];
     readonly Mesh?[] frames=new Mesh?[2];
     int next;
@@ -18,8 +18,7 @@ internal sealed class FabricSurface
     {
         Slot=slot;
         Source=Current=source;
-        skin=new(source,binder,cage);
-        normals=new Vector3[source.VertexCount];
+        skin=new(source,binder,cage,out workspace);
     }
 
     public Mesh Update(Vector3[] frozen)
@@ -30,7 +29,7 @@ internal sealed class FabricSurface
         next^=1;
         frames[index]?.RetirePose();
         var output=buffers[index] ??= GC.AllocateUninitializedArray<Vertex>(Source.VertexCount);
-        skin.Write(frozen,output,normals);
+        skin.Write(frozen,output,workspace);
         return Current=frames[index]=new Mesh(new FabricPose(skin,frozen),output);
     }
 }
@@ -42,7 +41,7 @@ internal sealed record FabricPose(FabricSkin Skin, Vector3[] Delta)
     public Vertex[] Expand()
     {
         var output=GC.AllocateUninitializedArray<Vertex>(Source.VertexCount);
-        Skin.Write(Delta,output,new Vector3[output.Length]);
+        Skin.Write(Delta,output,Skin.CreateWorkspace());
         return output;
     }
 }
@@ -52,29 +51,52 @@ internal sealed class FabricSkin
 {
     public readonly Mesh Source;
     readonly FabricBinding[] coordinates;
-    readonly bool strand;
-    readonly Vector3[] originalNormals;
-    readonly Vector3[] rest;
+    readonly Vector3[] originalNormals=[];
+    readonly Vector3[] strandCenters=[];
+    readonly Vector3[] tangents=[];
 
-    public FabricSkin(Mesh source,FabricBinder binder,FabricTopology cage)
+    // Live updates reuse one workspace. A retired pose may be expanded concurrently
+    // so the shared binding must never hold the deformed positions or rotations.
+    public readonly record struct Workspace(Vector3[] Positions,Vector3[] Normals,Quaternion[] Rotations);
+
+    public Workspace CreateWorkspace() => tangents.Length!=0
+        ? new([],[],new Quaternion[tangents.Length])
+        : new(new Vector3[coordinates.Length],new Vector3[coordinates.Length],[]);
+
+    public FabricSkin(Mesh source,FabricBinder binder,FabricTopology cage,out Workspace workspace)
     {
         Source=source;
-        strand=cage.Strand;
-        rest=cage.Rest;
+        var vertices=source.Vertices;
         coordinates=new FabricBinding[source.VertexCount];
-        for (int i=0;i<coordinates.Length;i++) coordinates[i]=binder.Bind(source.Vertices[i].Position);
-        originalNormals=new Vector3[source.VertexCount];
-        if (!strand) GeometricNormals(source.Vertices,originalNormals);
+        if (cage.Strand)
+        {
+            tangents=new Vector3[cage.Rest.Length-1];
+            for (int i=0;i<tangents.Length;i++) tangents[i]=cage.Rest[i+1]-cage.Rest[i];
+            strandCenters=new Vector3[coordinates.Length];
+        }
+        workspace=CreateWorkspace();
+        for (int i=0;i<coordinates.Length;i++)
+        {
+            var p=vertices[i].Position;
+            coordinates[i]=binder.Bind(p);
+            if (cage.Strand) strandCenters[i]=coordinates[i].Sample(cage.Rest);
+            else workspace.Positions[i]=p;
+        }
+        if (!cage.Strand)
+        {
+            originalNormals=new Vector3[coordinates.Length];
+            GeometricNormals(workspace.Positions,originalNormals);
+        }
     }
 
-    void GeometricNormals(Vertex[] vertices,Vector3[] result)
+    void GeometricNormals(Vector3[] positions,Vector3[] result)
     {
         Array.Clear(result);
         var ix=Source.Indices;
         for (int i=0;i+2<ix.Length;i+=3)
         {
             int a=ix[i],b=ix[i+1],c=ix[i+2];
-            var n=Vector3.Cross(vertices[b].Position-vertices[a].Position,vertices[c].Position-vertices[a].Position);
+            var n=Vector3.Cross(positions[b]-positions[a],positions[c]-positions[a]);
             result[a]+=n;
             result[b]+=n;
             result[c]+=n;
@@ -94,31 +116,44 @@ internal sealed class FabricSkin
         return Quaternion.Normalize(new(Vector3.Cross(a,b),w));
     }
 
-    public void Write(Vector3[] delta,Vertex[] output,Vector3[] normals)
+    public void Write(Vector3[] delta,Vertex[] output,Workspace workspace)
     {
         var original=Source.Vertices;
-        for (int i=0;i<coordinates.Length;i++)
+        if (tangents.Length!=0)
         {
-            var binding=coordinates[i];
-            var displacement=binding.Sample(delta);
-            if (strand)
+            // Every strand binding addresses consecutive controls (A, A+1).
+            // Reuse the same rotation for all vertices around that segment.
+            var rotations=workspace.Rotations;
+            for (int i=0;i<tangents.Length;i++)
+                rotations[i]=Rotation(tangents[i],tangents[i]+delta[i+1]-delta[i]);
+            for (int i=0;i<coordinates.Length;i++)
             {
-                var tangent=rest[binding.B]-rest[binding.A];
-                var rotation=Rotation(tangent,tangent+delta[binding.B]-delta[binding.A]);
-                var offset=original[i].Position-binding.Sample(rest);
+                var binding=coordinates[i];
+                var rotation=rotations[binding.A];
+                ref readonly var v=ref original[i];
+                var offset=v.Position-strandCenters[i];
+                var displacement=binding.Sample(delta);
                 displacement+=Vector3.Transform(offset,rotation)-offset;
-                normals[i]=Vector3.Transform(original[i].Normal,rotation);
+                output[i]=new(v.Position+displacement,Vector3.Transform(v.Normal,rotation),v.Color,v.UV);
             }
-            output[i]=original[i] with { Position=original[i].Position+displacement };
+            return;
         }
-        if (!strand) GeometricNormals(output,normals);
+
+        // Keep triangle gathers on the compact position stream, then emit each
+        // complete render vertex once after all adjacent normals are known.
+        var positions=workspace.Positions;
+        var normals=workspace.Normals;
+        for (int i=0;i<coordinates.Length;i++)
+            positions[i]=original[i].Position+coordinates[i].Sample(delta);
+        GeometricNormals(positions,normals);
         for (int i=0;i<output.Length;i++)
         {
             // Rotate artist-authored smooth normals by the change in geometric normal.
-            var n=strand ? normals[i] : original[i].Normal.LengthSquared()<1e-12f
+            ref readonly var v=ref original[i];
+            var n=v.Normal.LengthSquared()<1e-12f
                 ? (normals[i].LengthSquared()>1e-12f ? Vector3.Normalize(normals[i]) : Vector3.UnitY)
-                : Vector3.Transform(original[i].Normal,Rotation(originalNormals[i],normals[i]));
-            output[i]=output[i] with { Normal=n };
+                : Vector3.Transform(v.Normal,Rotation(originalNormals[i],normals[i]));
+            output[i]=new(positions[i],n,v.Color,v.UV);
         }
     }
 }
@@ -139,6 +174,33 @@ internal readonly record struct FabricCollider(GameObject Owner, CollisionShape 
 
     public bool Overlaps(Vector3 min,Vector3 max) =>
         Vector3.DistanceSquared(Center,Vector3.Clamp(Center,min,max))<=Half.LengthSquared();
+
+    // Clip the segment against a box expanded by the control point radius.
+    // Keep the tangential component so hitting a window does not pin the cloth.
+    public void SweepBox(Vector3 start,ref Vector3 end,float radius)
+    {
+        var inverse=Quaternion.Conjugate(Rotation);
+        var a=Vector3.Transform(start-Center,inverse);
+        var b=Vector3.Transform(end-Center,inverse);
+        var extents=Half+new Vector3(radius);
+        float enter=0,exit=1;
+        int normal=-1;
+        for (int i=0;i<3;i++)
+        {
+            float lo=-extents[i], hi=extents[i];
+            if ((a[i]>hi && b[i]>hi) || (a[i]<lo && b[i]<lo)) return;
+            float d=b[i]-a[i];
+            if (MathF.Abs(d)<1e-9f) continue;
+            float near=((d>0 ? lo : hi)-a[i])/d;
+            float far=((d>0 ? hi : lo)-a[i])/d;
+            if (near>=enter) {enter=near;normal=i;}
+            exit=Math.Min(exit,far);
+            if (enter>exit) return;
+        }
+        if (normal<0) return; // Starts inside. The penetration projection handles it.
+        b[normal]=MathF.CopySign(extents[normal]+1e-5f,a[normal]);
+        end=Center+Vector3.Transform(b,Rotation);
+    }
 
     public void Project(ref Vector3 point,float radius)
     {

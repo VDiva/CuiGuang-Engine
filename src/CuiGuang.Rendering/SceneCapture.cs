@@ -117,6 +117,14 @@ public sealed partial class Renderer
 
     readonly bool _captureOnly;
     readonly List<CaptureTarget> _captureTargets = [];
+    // Per-draw table for CaptureDisplay. Window videos and capture cameras own the views.
+    readonly List<(string Channel, ID3D11ShaderResourceView View, bool Video)> _displayViews = [];
+    int DisplayIndex(string? channel)
+    {
+        for (int i=0; i<_displayViews.Count; i++)
+            if (_displayViews[i].Channel == channel) return i;
+        return -1;
+    }
     readonly List<(GameObject Owner, SceneCaptureComponent Settings)> _captureRequests = new(2);
     readonly HashSet<string> _captureReceivers = new(StringComparer.Ordinal);
     public int LastCaptureUpdates { get; private set; }
@@ -141,7 +149,8 @@ public sealed partial class Renderer
             var mesh = obj.Meshes[display.Slot];
             if (mesh.VertexCount == 0 || mesh.Indices.Length < 3 ||
                 ResolveSurface(mesh.Material, obj.MaterialSlots.GetValueOrDefault(display.Slot)) == SurfaceModel.Water) continue;
-            _captureReceivers.Add(display.Channel);
+            // An active video already supplies this screen. Leave the camera budget for other channels.
+            if (DisplayIndex(display.Channel.Trim()) < 0) _captureReceivers.Add(display.Channel);
         }
     }
 

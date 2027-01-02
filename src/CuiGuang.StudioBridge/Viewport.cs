@@ -630,6 +630,36 @@ static partial class Program
                     Reply(doc.Diagnostics(scene,section,page,address,section=="textures" ? renderer.GetAtlasStats() : [],
                         trackedAgent?.owner),reqId);
                     return;
+                case "surfaceTools":
+                {
+                    string operation=data.GetProperty("tool").GetString()??"";
+                    if((session!=null || brush!=null) && operation!="maps")
+                        throw new InvalidOperationException("请先停止运行并退出世界工具。");
+                    flight.Reset();
+                    string info=tools.EditSurface(data,operation,doc,renderer);
+                    if(operation!="maps") { Bind(doc.Scene); handlesDirty=framePending=true; }
+                    Reply(doc.Message("changed",Device,message:info),reqId);
+                    return;
+                }
+                case "sceneDirector":
+                    if (session!=null || brush!=null) throw new InvalidOperationException("请停止运行并退出世界工具。");
+                    if(data.GetProperty("action").GetString()=="previewShot")
+                    {
+                        PreviewShot(data.GetProperty("seconds").GetSingle());
+                        Reply(doc.DirectorStatus("镜头预览 · 视角菜单可返回原视图"),reqId);
+                        return;
+                    }
+                    (bool changed,string note) edit;
+                    try { edit=doc.DirectScene(data); }
+                    catch { Bind(doc.Scene); throw; }
+                    if(edit.changed)
+                    {
+                        Bind(doc.Scene);
+                        handlesDirty=framePending=true;
+                        Reply(doc.Message("changed",Device,message:edit.note),reqId);
+                    }
+                    Reply(doc.DirectorStatus(edit.note),edit.changed ? null : reqId);
+                    return;
                 case "scenePerformance":
                     if (session!=null) throw new InvalidOperationException("请停止运行后检查编辑场景。");
                     Reply(doc.InspectPerformance(),reqId);

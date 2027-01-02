@@ -13,11 +13,15 @@ internal sealed class FabricBody
     readonly Vector3[] last, velocity, target, start, localDelta;
     Vector3[]? published;
     readonly float[] mass, restLength, lambda;
-    readonly Dictionary<(int X,int Y,int Z),int> cells = [];
+    readonly float[] freedom, load, airResponse, drag, travel, bendGain;
+    FabricBending? hinges;
+    FabricPressure? air;
+    int[]? cells;
     readonly int[] next;
     readonly List<FabricCollider> nearby = [];
     public readonly Vector3[] Points;
     bool initialized;
+    Matrix4x4 restTransform;
 
     static (int,int,int,int,string,Vector3[]) Config(FabricComponent f) =>
         (f.MeshIndex, (f as ClothComponent)?.Columns ?? 0, (f as ClothComponent)?.Rows ?? 0,
@@ -47,6 +51,8 @@ internal sealed class FabricBody
         start=new Vector3[count];
         localDelta=new Vector3[count];
         mass=new float[count];
+        freedom=new float[count];load=new float[count];airResponse=new float[count];
+        drag=new float[count];travel=new float[count];bendGain=new float[topology.Links.Count];
         next=new int[count];
         restLength=new float[topology.Links.Count];
         lambda=new float[restLength.Length];
@@ -111,6 +117,8 @@ internal sealed class FabricBody
     {
         Vector3 min=new(float.MaxValue),max=new(float.MinValue);
         var pins=settings.PinWeights;
+        var cloth=settings as ClothComponent;
+        var zones=cloth?.Weights;
         for (int i=0;i<Points.Length;i++)
         {
             float pin=settings switch
@@ -120,12 +128,25 @@ internal sealed class FabricBody
                 _=>0
             };
             if (pins!=null && i<pins.Length) pin=Limit(pins[i]);
-            mass[i]=1-pin;
+            load[i]=zones?.Sample(ClothMap.Mass,i)??1;
+            drag[i]=zones?.Sample(ClothMap.Damping,i)??1;
+            airResponse[i]=zones?.Sample(ClothMap.Wind,i)??1;
+            travel[i]=zones?.Sample(ClothMap.Distance,i)??-1;
+            freedom[i]=travel[i]==0?0:1-pin;
+            mass[i]=freedom[i]/load[i];
             start[i]=target[i];
             target[i]=Vector3.Transform(topology.Rest[i],transform);
             var p=initialized ? Points[i] : target[i];
             min=Vector3.Min(min,Vector3.Min(p,target[i]));
             max=Vector3.Max(max,Vector3.Max(p,target[i]));
+        }
+        if(cloth!=null)
+        {
+            for(int k=0;k<bendGain.Length;k++){
+                var e=topology.Links[k];
+                if(e.Type==FabricTopology.Kind.Bend)
+                    bendGain[k]=cloth.BendFactor(e.A,e.B);
+            }
         }
         if (settings is StrandComponent chain)
         {
@@ -138,12 +159,18 @@ internal sealed class FabricBody
             target.CopyTo(Points,0);
             initialized=true;
         }
-        var links=CollectionsMarshal.AsSpan(topology.Links);
-        for (int j=0;j<links.Length;j++)
+        if (settings is ClothComponent { DihedralStiffness: >0 })
+            (hinges??=new(topology)).Prepare(target);
+        if (transform!=restTransform)
         {
-            var edge=links[j];
-            var span=topology.Rest[edge.A]-topology.Rest[edge.B];
-            restLength[j]=Vector3.TransformNormal(span,transform).Length();
+            restTransform=transform;
+            var links=CollectionsMarshal.AsSpan(topology.Links);
+            for (int j=0;j<links.Length;j++)
+            {
+                var edge=links[j];
+                var span=topology.Rest[edge.A]-topology.Rest[edge.B];
+                restLength[j]=Vector3.TransformNormal(span,transform).Length();
+            }
         }
         nearby.Clear();
         if (!settings.Collision) return;
@@ -184,22 +211,34 @@ internal sealed class FabricBody
         float windScale=Limit(settings.WindInfluence,0,100);
         float waterScale=Limit(settings.WaterInfluence,0,10);
         float radius=Limit(settings.Thickness,.0001f,1);
+        var cloth=settings as ClothComponent;
+        float pressure=Limit(cloth?.AerodynamicResponse??0);
+        bool surfaceWind=pressure>0 && windScale>0 && h>0;
+        if (surfaceWind)
+            (air??=new(Points.Length)).Sample(topology,Points,velocity,world,time,Limit(cloth!.TangentialDrag));
         for (int i=0;i<Points.Length;i++)
         {
             var p=last[i]=Points[i];
             var anchor=Vector3.Lerp(start[i],target[i],phase);
             if (mass[i]==0) { Points[i]=anchor; continue; }
             if (h==0) continue;
-            Vector3 wind=default;
-            if (windScale>0)
-                foreach (var zone in world.Winds)
-                    wind+=WindField.Evaluate(p,time,zone.Center,zone.Axis,zone.Zone);
             // Wind is an air velocity, not a translation of the complete mesh.
             var force=-Vector3.UnitY*gravity;
-            if (wind!=Vector3.Zero)
+            if (surfaceWind)
             {
-                var relative=wind-velocity[i];
-                force+=relative*Math.Min(1/h,windScale*Math.Min(10,relative.Length()));
+                var acceleration=air!.Acceleration(i,windScale*airResponse[i],pressure,h,velocity[i]);
+                force+=acceleration/load[i];
+                if (world.Air is { FabricFeedback: >0 } region)
+                    region.Exchange.React(p,-acceleration*h,air.PointArea(i));
+            }
+            else if (windScale>0)
+            {
+                var wind=WindAt(world,p,time);
+                if (wind!=Vector3.Zero)
+                {
+                    var relative=wind-velocity[i];
+                    force+=relative*Math.Min(1/h,windScale*airResponse[i]*Math.Min(10,relative.Length())/load[i]);
+                }
             }
             if (waterScale>0)
             {
@@ -219,10 +258,13 @@ internal sealed class FabricBody
                     force+=(sample.Velocity-velocity[i])*Math.Min(1/h,flow.Drag*immersion);
                 }
             }
-            var predicted=p+h*damping*(velocity[i]+h*force);
-            Points[i]=mass[i]<1 ? Vector3.Lerp(predicted,anchor,1-MathF.Pow(mass[i],120*h)) : predicted;
+            var attenuation=drag[i]==1?damping:MathF.Exp(-Limit(settings.Damping,0,100)*drag[i]*h);
+            var predicted=p+h*attenuation*(velocity[i]+h*force);
+            Points[i]=freedom[i]<1 ? Vector3.Lerp(predicted,anchor,1-MathF.Pow(freedom[i],120*h)) : predicted;
         }
         if (h<=0) return;
+        if (cloth is {DihedralStiffness: >0})
+            hinges!.Solve(Points,mass,Limit(cloth.DihedralStiffness),h,cloth);
 
         // XPBD: accumulate one multiplier per constraint during the substep.
         float Alpha(float stiffness)
@@ -231,7 +273,7 @@ internal sealed class FabricBody
             return k==0 ? float.PositiveInfinity : (1-k)*1e-4f/(k*h*h);
         }
         float stretch=Alpha(settings.StretchStiffness), bend=Alpha(settings.BendStiffness);
-        float shear=Alpha((settings as ClothComponent)?.ShearStiffness ?? 0);
+        float shear=Alpha(cloth?.ShearStiffness ?? 0);
         int count=Math.Clamp(settings.Iterations,1,24);
         var links=CollectionsMarshal.AsSpan(topology.Links);
         Array.Clear(lambda);
@@ -246,7 +288,7 @@ internal sealed class FabricBody
                 {
                     FabricTopology.Kind.Stretch=>stretch,
                     FabricTopology.Kind.Shear=>shear,
-                    _=>bend
+                    _=>cloth==null||bendGain[j]==1 ? bend: Alpha(settings.BendStiffness*bendGain[j])
                 };
                 int a=edge.A,b=edge.B;
                 float weight=mass[a]+mass[b];
@@ -261,9 +303,28 @@ internal sealed class FabricBody
                 Points[b]+=mass[b]*push;
             }
             if (settings.SelfCollision && iteration==count-1) Separate(radius*2);
+            // Limit motion relative to the moving attachment. Contacts take priority.
+            if(cloth?.Weights!=null)
+                for(int i=0;i<Points.Length;i++){
+                    float reach=travel[i];
+                    if(reach<0 || mass[i]==0)continue;
+                    var anchor=Vector3.Lerp(start[i],target[i],phase);
+                    var d=Points[i]-anchor;
+                    if(d.LengthSquared()>reach*reach) Points[i]=anchor+d*(reach/d.Length());
+                }
             foreach (var collider in nearby)
+            {
+                bool sweep=settings.SweepBoxes && collider.Shape==CollisionShape.Box;
+                // Short segments cannot cross the nearest-face plane of a thin wall.
+                float minStep=radius+Math.Min(collider.Half.X,Math.Min(collider.Half.Y,collider.Half.Z));
                 for (int i=0;i<Points.Length;i++)
-                    if (mass[i]>0) collider.Project(ref Points[i],radius);
+                {
+                    if (mass[i]<=0) continue;
+                    if (sweep && Vector3.DistanceSquared(last[i],Points[i])>=minStep*minStep)
+                        collider.SweepBox(last[i],ref Points[i],radius);
+                    collider.Project(ref Points[i],radius);
+                }
+            }
         }
         for (int i=0;i<Points.Length;i++)
         {
@@ -274,25 +335,85 @@ internal sealed class FabricBody
         }
     }
 
-    // Uniform bins bound the candidate set for control-point self contacts.
+    static Vector3 WindAt(FabricSimulation world,Vector3 p,float time)
+    {
+        if (world.Air!=null && world.Air.TryGetVelocity(p,out var velocity)) return velocity;
+        Vector3 wind=default;
+        foreach (var zone in world.Winds)
+            wind+=WindField.Evaluate(p,time,zone.Center,zone.Axis,zone.Zone);
+        return wind;
+    }
+
+    // A triangle receives pressure on either side. Weight its force by current
+    // area and divide by the area represented by each point to avoid a change
+    // of wind strength when tessellation or triangle winding changes.
+    sealed class FabricPressure(int count)
+    {
+        readonly Vector3[] relative=new Vector3[count], force=new Vector3[count];
+        readonly float[] area=new float[count];
+        public float PointArea(int i) => area[i]/6; // half cross-product magnitude, shared by 3 corners
+        public void Sample(FabricTopology topology,Vector3[] p,Vector3[] speed,FabricSimulation world,
+                           float time,float drag)
+        {
+            Array.Clear(force);
+            Array.Clear(area);
+            for (int i=0;i<p.Length;i++) relative[i]=WindAt(world,p[i],time)-speed[i];
+            foreach (var (a,b,c) in topology.Faces)
+            {
+                var cross=Vector3.Cross(p[b]-p[a],p[c]-p[a]);
+                float size=cross.Length();
+                if (!(size>1e-10f)) continue;
+                var v=(relative[a]+relative[b]+relative[c])*(1f/3);
+                float normal=Vector3.Dot(v,cross)/size;
+                var tangent=v-cross*(normal/size);
+                var load=cross*(normal*Math.Min(10,MathF.Abs(normal)))+
+                         tangent*(size*drag*Math.Min(10,tangent.Length()));
+                force[a]+=load; force[b]+=load; force[c]+=load;
+                area[a]+=size; area[b]+=size; area[c]+=size;
+            }
+        }
+
+        public Vector3 Acceleration(int i,float scale,float blend,float h,Vector3 speed)
+        {
+            var v=relative[i];
+            float length=v.Length();
+            if (!(length>1e-7f)) return default;
+            var legacy=v == -speed ? default : v*Math.Min(1/h,scale*Math.Min(10,length));
+            var pressure=area[i]>0 ? force[i]*(scale/area[i]) : default;
+            // Limit one step to the local relative speed, even in a narrow gust.
+            float max=length/h;
+            if (pressure.LengthSquared()>max*max) pressure*=max/pressure.Length();
+            return Vector3.Lerp(legacy,pressure,blend);
+        }
+    }
+
+    // A cell spans two contact distances. Only its nearer neighbour on
+    // each axis can contain a contact, giving 8 bucket probes instead of 27.
+    // Wrap the grid to bound storage. Exact distances reject remote aliases.
     void Separate(float spacing)
     {
-        cells.Clear();
+        int side=Points.Length<=128 ? 8 : Points.Length<=1024 ? 16 : 32;
+        int mask=side-1;
+        var heads=cells??=new int[side*side*side];
+        Array.Fill(heads,-1);
+        float limit=spacing*spacing;
         for (int i=0;i<Points.Length;i++)
         {
-            var p=Points[i]/spacing;
+            var p=Points[i]/(2*spacing);
             int x=(int)MathF.Floor(p.X), y=(int)MathF.Floor(p.Y), z=(int)MathF.Floor(p.Z);
-            for (int dx=-1;dx<=1;dx++)
-            for (int dy=-1;dy<=1;dy++)
-            for (int dz=-1;dz<=1;dz++)
+            int ax=p.X-x<.5f ? -1 : 1, ay=p.Y-y<.5f ? -1 : 1, az=p.Z-z<.5f ? -1 : 1;
+            for (int k=0;k<8;k++)
             {
-                if (!cells.TryGetValue((x+dx,y+dy,z+dz),out int head)) continue;
-                for (int j=head;j>=0;j=next[j])
+                int xx=(k&1)==0 ? x : x+ax;
+                int yy=(k&2)==0 ? y : y+ay;
+                int zz=(k&4)==0 ? z : z+az;
+                int bin=(xx&mask)+side*((yy&mask)+side*(zz&mask));
+                for (int j=heads[bin];j>=0;j=next[j])
                 {
                     float weight=mass[i]+mass[j];
                     var delta=Points[i]-Points[j];
                     float d=delta.LengthSquared();
-                    if (weight<=0 || d>=spacing*spacing || Vector3.DistanceSquared(target[i],target[j])<=spacing*spacing) continue;
+                    if (weight<=0 || d>=limit || Vector3.DistanceSquared(target[i],target[j])<=limit) continue;
                     float distance=MathF.Sqrt(d);
                     var normal=distance>1e-6f ? delta/distance : Vector3.Normalize(target[i]-target[j]);
                     var push=normal*((spacing-distance)/weight);
@@ -300,8 +421,9 @@ internal sealed class FabricBody
                     Points[j]-=push*mass[j];
                 }
             }
-            next[i]=cells.GetValueOrDefault((x,y,z),-1);
-            cells[(x,y,z)]=i;
+            int cell=(x&mask)+side*((y&mask)+side*(z&mask));
+            next[i]=heads[cell];
+            heads[cell]=i;
         }
     }
 }

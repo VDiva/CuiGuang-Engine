@@ -423,7 +423,7 @@ partial class Studio
                         directView.Draw(gameImage,scene,new(w,h,gameCamera.View,gameCamera.Projection((float)w/h),
                             gameCamera.Position,World.Sun(sun),sun.ActiveInHierarchy ? scene.SunIntensity : 0,
                             sceneTime,scene.Shadows,false,false,null) { AssetRoot = ProjectRoot, Pipeline = renderPipeline },
-                            playing ? gameSurface.SceneEffects : null);
+                            playing ? gameSurface.SceneEffects : null, playing ? gameSurface : null);
                     }
                     catch (Exception ex) { ToggleDirect(); Log("直显已停用  ·  " + ex.GetBaseException().Message); }
                 }
@@ -475,6 +475,7 @@ partial class Studio
             { AssetRoot = ProjectRoot, Pipeline = renderPipeline, CameraOverride = surface == miniView ? selected : null };
         if (!game && preview == null) data = data with { Selection = SelectedObjects };
         var particles = game && playing && surface == gameScreen ? gameSurface.SceneEffects : null;
+        if (game && playing && surface == gameScreen) gameSurface.SubmitVideos(device.VideoTextures);
         if (!device.TrySubmit(viewScene, data, particles) && counters != null) counters.QueueFull++;
         if (!presented || game) return;
         var shown = ready.Frame;

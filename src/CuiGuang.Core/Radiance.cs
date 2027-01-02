@@ -16,4 +16,6 @@ public sealed class RadianceComponent : GameComponent
     public float BounceStrength { get; set; } = .35f;
     public int BounceSamples { get; set; } = 6;
     public float BounceRadius { get; set; } = 3;
+    /// <summary>Limit the radius by a second visibility ray along the hit normal.</summary>
+    public bool ClipBounce { get; set; }
 }

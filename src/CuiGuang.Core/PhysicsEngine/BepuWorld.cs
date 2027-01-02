@@ -266,6 +266,7 @@ public sealed partial class BepuWorld : IDisposable
     }
 
     public int BodyCount => state.EntriesById.Count;
+    internal bool HasMovingBodies => state.DynamicByHandle.Count != 0;
     public IReadOnlyList<PhysicsContactEvent> LastStepContacts => state.Contacts;
 
     public BepuWorld(Vector3? gravity = null, int velocityIterations = DefaultIterations,

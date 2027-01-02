@@ -110,6 +110,8 @@ partial class Studio
     FrameworkElement InspectGeometry(Func<(Scene scene, GameObject root)> get, out Action invalidate)
     {
         var image = new Image { Stretch = Stretch.Uniform, Cursor = Cursors.Hand };
+        var target = new System.Windows.Media.Imaging.WriteableBitmap(768, 576, 96, 96, PixelFormats.Bgra32, null);
+        image.Source = target;
         float angle = .57f, pitch = .37f, zoomLevel = 1;
         void Render()
         {
@@ -118,11 +120,10 @@ partial class Studio
             r = Math.Max(.1f, r);
             var dir = new System.Numerics.Vector3(MathF.Sin(angle)*MathF.Cos(pitch), MathF.Sin(pitch), MathF.Cos(angle)*MathF.Cos(pitch));
             var eye = center + dir * (r * 3.5f);
-            var frame = new RenderFrame(768, 576, System.Numerics.Matrix4x4.CreateLookAt(eye, center, System.Numerics.Vector3.UnitY),
+            var frame = new RenderFrame(target.PixelWidth, target.PixelHeight, System.Numerics.Matrix4x4.CreateLookAt(eye, center, System.Numerics.Vector3.UnitY),
                 System.Numerics.Matrix4x4.CreateOrthographic(r*3*zoomLevel, r*2.25f*zoomLevel, .01f, r*8), eye,
                 System.Numerics.Vector3.Normalize(new(-.6f, .85f, .36f)), 1, 0, false, false, false, null);
-            var pixels = renderer.Render(source, frame);
-            image.Source = System.Windows.Media.Imaging.BitmapSource.Create(frame.Width, frame.Height, 96,96,PixelFormats.Bgra32,null,pixels,frame.Width*4);
+            ProjectRendering.RenderSnapshot(renderer, source, frame, target);
         }
         Point last = default;
         image.MouseLeftButtonDown += (_,e) => { last = e.GetPosition(image); image.CaptureMouse(); };
